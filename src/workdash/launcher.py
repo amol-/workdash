@@ -885,14 +885,25 @@ class Zellij:
         """Attach to a live dashboard, or start one unless setup is still needed."""
         zellij = _resolve_zellij_binary()
 
+        # The control API speaks to this module, so the address arrives late.
+        from .control import server_address, session_name_for_address
+
         original_args = list(argv) if argv is not None else sys.argv[1:]
-        session_name = "workdash"
-        for index, arg in enumerate(original_args):
-            if arg == "--session":
-                session_name = original_args[index + 1]
-            elif arg.startswith("--session="):
-                session_name = arg.partition("=")[2]
-        workdash_command = _build_direct_workdash_command(["--persistent-pane", *original_args])
+        # The resolved address reaches the dashboard through WORKDASH_HOST, so the
+        # inner invocation must not repeat --host: it would conflict with that env.
+        workdash_args = []
+        skip_host_value = False
+        for arg in original_args:
+            if skip_host_value:
+                skip_host_value = False
+            elif arg == "--host":
+                skip_host_value = True
+            elif not arg.startswith("--host="):
+                workdash_args.append(arg)
+        workdash_command = _build_direct_workdash_command(["--persistent-pane", *workdash_args])
+        host, port = server_address()
+        address = f"{host}:{port}"
+        session_name = session_name_for_address(host, port)
         try:
             result = subprocess.run(
                 [zellij, "list-sessions", "--no-formatting"],
@@ -916,7 +927,10 @@ class Zellij:
 
         if attach_only and sessions.get(session_name, True):
             return
-        if dashboard_is_running(session_name, attach_only=attach_only):
+        # Discovery probes the resolved address: only a dashboard serving the derived
+        # session name is attached to; a foreign one is left alone and the normal
+        # start flow runs (its bind then fails with the usual in-use guidance).
+        if _dashboard_session_at(address) == session_name:
             print("Workdash is already running; new options are ignored. Attaching...", flush=True)
             time.sleep(1)
             command = [zellij, "attach", session_name]
@@ -966,11 +980,7 @@ class Zellij:
                 pane_id = _launch_zellij_pane(
                     [
                         "env",
-                        *(
-                            [f"WORKDASH_HOST={os.environ['WORKDASH_HOST']}"]
-                            if "WORKDASH_HOST" in os.environ
-                            else ["-u", "WORKDASH_HOST"]
-                        ),
+                        f"WORKDASH_HOST={address}",
                         *workdash_command,
                     ],
                     context="Failed to start dashboard in Zellij",
@@ -993,6 +1003,9 @@ class Zellij:
                 return
             layout_path = _write_zellij_startup_layout(workdash_command, session_name=session_name)
             command = [zellij, "--layout", layout_path]
+        # The Zellij server and every pane inherit the resolved address, which is how
+        # panes find the dashboard they belong to.
+        os.environ["WORKDASH_HOST"] = address
         try:
             os.execvp(zellij, command)
         except OSError as error:
@@ -1039,7 +1052,7 @@ class Zellij:
             if "(EXITED" in line:
                 continue
             session_name = line.split(" [Created ", maxsplit=1)[0].strip()
-            if session_name.startswith("workdash"):
+            if re.fullmatch(r"workdash-\d+", session_name):
                 sessions.append(session_name)
         return sessions
 

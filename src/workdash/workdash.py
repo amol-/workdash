@@ -200,7 +200,6 @@ class CLIOptions:
     json_output: bool
     persistent_pane: bool = False
     command: str | None = None
-    session: str | None = None
     target: str | None = None
     agent: str | None = None
     group: str | None = None
@@ -815,9 +814,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         action="store_true",
         help="Interactively set up or update the configuration file.",
     )
-    parser.add_argument("--session", help="Select the persistent Zellij session.")
     parser.add_argument("--persistent-pane", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--host", default=argparse.SUPPRESS, help="Workdash server HOST[:PORT].")
+    parser.add_argument(
+        "--host",
+        default=argparse.SUPPRESS,
+        help="Workdash server HOST[:PORT]; on a plain start this selects where the server "
+        "binds, like setting WORKDASH_HOST.",
+    )
     parser.add_argument(
         "--json",
         dest="json_output",
@@ -1146,8 +1149,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         "write",
         "close",
     }
-    if host is not None and (namespace.command not in client_commands or namespace.configure):
-        parser.error("--host is only supported by server-backed client commands")
+    if host is not None and (
+        namespace.command not in client_commands | {None} or namespace.configure
+    ):
+        parser.error("--host is only supported by server-backed client commands and a plain start")
+    if host is not None and namespace.command is None and not namespace.configure:
+        # A plain start with --host behaves like setting WORKDASH_HOST: the address is
+        # validated with the same IPv4-only rules and propagated to the Zellij session.
+        if "WORKDASH_HOST" in os.environ:
+            parser.error("--host cannot be combined with WORKDASH_HOST; set only one of them")
+        os.environ["WORKDASH_HOST"] = host
+        host = None
     if namespace.command in client_commands | {"show-config", None} and not namespace.configure:
         try:
             server_address(None if namespace.command not in client_commands else host)
@@ -1162,7 +1174,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         json_output=namespace.json_output,
         persistent_pane=namespace.persistent_pane,
         command=namespace.command,
-        session=getattr(namespace, "session", None),
         target=getattr(namespace, "target", None),
         agent=getattr(namespace, "agent", None),
         group=getattr(namespace, "group", None),
