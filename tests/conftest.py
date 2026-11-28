@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from wsgiref.simple_server import WSGIServer
 
 import pytest
@@ -31,6 +32,23 @@ def _not_inside_zellij(monkeypatch):
 
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _restore_workdash_host():
+    """Restore WORKDASH_HOST around every test.
+
+    Startup writes the resolved address into os.environ directly (that is how the
+    Zellij session and its panes inherit it), and monkeypatch records no undo for a
+    key that is absent, so snapshot and restore it explicitly.
+    """
+    missing = object()
+    original = os.environ.get("WORKDASH_HOST", missing)
+    yield
+    if original is missing:
+        os.environ.pop("WORKDASH_HOST", None)
+    else:
+        os.environ["WORKDASH_HOST"] = original
 
 
 @pytest.fixture(autouse=True)
