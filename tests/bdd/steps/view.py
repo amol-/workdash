@@ -77,9 +77,15 @@ def _run_view(target, item, key, scenario_state, monkeypatch):
     )
 
     def request(_client, endpoint, payload=None, **kwargs):
-        if endpoint == "info" and "project_panes" in scenario_state:
+        # A scenario that answers neither of the two discoveries has no server,
+        # and any other endpoint would mean the viewer asked for the wrong thing.
+        if endpoint == "info":
+            if "project_panes" not in scenario_state:
+                raise WorkdashControlError("server_unreachable", "No Workdash server")
             return {"session": "workdash-test", "panes": scenario_state["project_panes"]}
-        if endpoint == "show_config" and "viewer_agents" in scenario_state:
+        if endpoint == "show_config":
+            if "viewer_agents" not in scenario_state:
+                raise WorkdashControlError("server_unreachable", "No Workdash server")
             return {"agents": scenario_state["viewer_agents"]}
         if endpoint == "code":
             assert payload == {
@@ -99,7 +105,9 @@ def _run_view(target, item, key, scenario_state, monkeypatch):
                 "initial_check_complete": True,
                 "outcome": "No ready work found.",
             }
-        raise WorkdashControlError("server_unreachable", "No Workdash server")
+        raise AssertionError(
+            f"the viewer asked an endpoint this scenario does not offer: {endpoint}"
+        )
 
     def run(app):
         async def exercise():

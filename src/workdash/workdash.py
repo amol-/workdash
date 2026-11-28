@@ -564,8 +564,6 @@ class WorkdashCommands:
             suggestion_markers=suggestion_markers,
             zellij_session=zellij_session,
         )
-        host, port = server_address()
-        dashboard_address = f"{host}:{port}"
         app = WorkdashApp(
             work_items=session.work_items,
             suggestion_markers=session.suggestion_markers,
@@ -576,14 +574,14 @@ class WorkdashCommands:
                 zellij_session=zellij_session,
             ),
             view_callback=lambda item: open_item_document(item.url, zellij_session=zellij_session),
-            open_markdown_callback=lambda path, item_url: open_markdown(
+            open_markdown_callback=lambda path, item_target: open_markdown(
                 path,
                 config.analysis_viewer["command"],
                 format=config.analysis_viewer["format"],
                 needs_pane=config.analysis_viewer["needs_pane"],
                 zellij_session=zellij_session,
                 focus=True,
-                item_url=item_url,
+                item_target=item_target,
             ),
             refresh_callback=lambda: (
                 session.list_items(refresh=True)
@@ -643,11 +641,12 @@ class WorkdashCommands:
         records = DashboardRecords()
         try:
             if zellij_session:
+                host, port = server_address()
                 records.save(
                     DashboardRecord(
                         session=zellij_session,
                         pid=os.getpid(),
-                        address=dashboard_address,
+                        address=f"{host}:{port}",
                         pane_id=os.environ.get("ZELLIJ_PANE_ID"),
                     )
                 )

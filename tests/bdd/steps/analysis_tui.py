@@ -370,7 +370,7 @@ async def _use_analysis_menu(dashboard, choice):
         analyze_callback=lambda item, tool: session.analyze(
             target=format_work_item_id(item), agent=tool, prefer_cache=tool == "cached"
         )["path"],
-        open_markdown_callback=lambda path, _item_url: launcher.open_markdown(
+        open_markdown_callback=lambda path, _item_target: launcher.open_markdown(
             path, zellij_session=zellij_session, focus=True, **viewer
         ),
         session=session,

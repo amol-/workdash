@@ -96,6 +96,42 @@ _DASHBOARD_PROBE_RETRY_SECONDS = 0.5
 _DASHBOARD_PROBE_TIMEOUT_SECONDS = 2.0
 
 
+def parse_item_target(target: str) -> tuple[str, int, WorkItemType | None, bool] | None:
+    """Read the item a target names, or return None when it names no item.
+
+    A targeted todo is listed under the repository it targets, so its repository is
+    that target repository while the todo itself lives in the todo repository. The
+    type is None when the target names no kind.
+
+    :param str target: A Workdash item ID, ``owner/repo#NUMBER``, or an item URL.
+    """
+
+    if (parsed_url := parse_github_item_url(target)) is not None:
+        return parsed_url.repo, parsed_url.number, parsed_url.item_type, False
+    reference = _ITEM_REFERENCE_RE.match(target)
+    if (
+        reference is None
+        or not is_repository_name(reference["repo"])
+        or (reference["todo"] is not None and reference["label"] != "ISSUE")
+    ):
+        return None
+    label = reference["label"]
+    if label is None:
+        item_type = None
+    else:
+        item_type = WorkItemType.ISSUE if label == "ISSUE" else WorkItemType.PR
+    return reference["repo"], int(reference["number"]), item_type, reference["todo"] is not None
+
+
+def format_item_kind_hint(repo: str, number: int, item_type: WorkItemType) -> str:
+    """Name the item's own kind and the Workdash ID that names it."""
+
+    kind, label = (
+        ("a pull request", "PR") if item_type == WorkItemType.PR else ("an issue", "ISSUE")
+    )
+    return f"{repo}#{number} is {kind}; use {repo}#{label}-{number}."
+
+
 def server_address(value: str | None = None) -> tuple[str, int]:
     """Resolve a control address, applying the environment default when omitted."""
     label = "WORKDASH_HOST" if value is None else "--host"
@@ -1603,21 +1639,13 @@ class WorkdashSession:
     def _item_target(self, target: str) -> tuple[str, int, WorkItemType, bool]:
         """Resolve a target to its repository, number, type, and whether it is a todo."""
 
-        parsed_url = parse_github_item_url(target)
-        reference = _ITEM_REFERENCE_RE.match(target)
-        if parsed_url is not None:
-            return parsed_url.repo, parsed_url.number, parsed_url.item_type, False
-        if (
-            reference is not None
-            and is_repository_name(reference["repo"])
-            and (reference["todo"] is None or reference["label"] == "ISSUE")
-        ):
-            # A targeted todo is an issue of the todo repository, listed under its target.
-            targeted_todo = reference["todo"] is not None
+        reference = parse_item_target(target)
+        if reference is not None:
+            repo, number, item_type, targeted_todo = reference
             return (
-                self.config.todo_repository if targeted_todo else reference["repo"],
-                int(reference["number"]),
-                WorkItemType.ISSUE if reference["label"] in {None, "ISSUE"} else WorkItemType.PR,
+                self.config.todo_repository if targeted_todo else repo,
+                number,
+                item_type or WorkItemType.ISSUE,
                 targeted_todo,
             )
         raise WorkdashControlError(
@@ -1664,14 +1692,9 @@ class WorkdashSession:
                 status=HTTPStatus.NOT_FOUND,
             )
         if item.item_type != item_type:
-            kind, label = (
-                ("a pull request", "PR")
-                if item.item_type == WorkItemType.PR
-                else ("an issue", "ISSUE")
-            )
             raise WorkdashControlError(
                 "unsupported_item_type",
-                f"{item.repo}#{number} is {kind}; use {item.repo}#{label}-{number}.",
+                format_item_kind_hint(item.repo, number, item.item_type),
                 status=HTTPStatus.BAD_REQUEST,
             )
         return item
@@ -1868,6 +1891,16 @@ class WorkdashControlClient:
     ) -> dict[str, object]:
         return _dashboard_api_result(self._address, endpoint, payload, timeout=timeout)
 
+    def dashboard_session(self, *, timeout: float | None = None) -> str:
+        """Ask the dashboard at this address which Zellij session it serves."""
+        session = self.request("info", {"panes": "none"}, timeout=timeout).get("session")
+        if not isinstance(session, str) or not session:
+            raise WorkdashControlError(
+                "invalid_response",
+                f"Workdash server at {self._address} did not report a Zellij session.",
+            )
+        return session
+
     def start_autodispatch(
         self,
         scope: str,
@@ -1904,12 +1937,10 @@ def probe_dashboard_session(address: str) -> str | None:
     :param str address: ``HOST:PORT`` to ask.
     """
 
+    client = WorkdashControlClient(address)
     for attempt in range(1, _DASHBOARD_PROBE_ATTEMPTS + 1):
         try:
-            result = _dashboard_api_result(
-                address, "info", {"panes": "none"}, timeout=_DASHBOARD_PROBE_TIMEOUT_SECONDS
-            )
-            break
+            return client.dashboard_session(timeout=_DASHBOARD_PROBE_TIMEOUT_SECONDS)
         except WorkdashControlError as error:
             if error.code == "server_unreachable":
                 return None
@@ -1918,13 +1949,6 @@ def probe_dashboard_session(address: str) -> str | None:
             if attempt == _DASHBOARD_PROBE_ATTEMPTS:
                 raise
             time.sleep(_DASHBOARD_PROBE_RETRY_SECONDS)
-    session = result.get("session")
-    if not isinstance(session, str) or not session:
-        raise WorkdashControlError(
-            "invalid_response",
-            f"Workdash server at {address} did not report a Zellij session.",
-        )
-    return session
 
 
 def _is_loopback_address(address: str) -> bool:
@@ -1969,6 +1993,8 @@ def _dashboard_api_result(
         if _is_loopback_address(address)
         else urllib.request.urlopen
     )
+    # A reply cut short is translated outermost, so it also covers an error reply that
+    # is cut short while its own body is read.
     try:
         try:
             with open_url(request, timeout=timeout) as response:
@@ -2024,12 +2050,20 @@ def _dashboard_api_result(
 def format_work_item_id(item: WorkItem) -> str:
     """Return the copy/paste identifier accepted by work-item commands."""
 
-    item_type = format_type_label(item).removesuffix("+")
     if item.todo_target is not None:
-        # A targeted todo is listed under its target, so the ID is marked to
-        # never collide with the target's own issue of the same number.
-        return f"{display_repo(item)}#{item_type}-WT{item.number}"
+        return format_targeted_todo_id(display_repo(item), item.number)
+    item_type = format_type_label(item).removesuffix("+")
     return f"{item.repo}#{item_type}-{item.number}"
+
+
+def format_targeted_todo_id(repo: str, number: int) -> str:
+    """Return the identifier of the targeted todo in ``repo`` numbered ``number``.
+
+    A targeted todo is listed under its target, so the ID is marked to never
+    collide with the target's own issue of the same number.
+    """
+
+    return f"{repo}#ISSUE-WT{number}"
 
 
 def show_config_payload(config: WorkdashConfig) -> dict[str, object]:

@@ -6,6 +6,7 @@ import os
 import subprocess
 import urllib.error
 import urllib.request
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -33,6 +34,7 @@ from workdash import github_client, launcher, view
 from workdash.config import WorkdashConfig
 from workdash.control import WorkdashControlClient, WorkdashControlError, WorkdashSession
 from workdash.git import GitHelper
+from workdash.workdash import main
 
 
 @pytest.fixture(autouse=True)
@@ -44,14 +46,36 @@ def _no_workdash_server(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", unavailable)
 
 
+@pytest.fixture(autouse=True)
+def _restored_path(monkeypatch):
+    # `workdash view` adds its own bin directory to PATH, outside `monkeypatch`.
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+
+
 def _capture(monkeypatch) -> list[view.Document]:
     documents: list[view.Document] = []
     monkeypatch.setattr(view, "show_document", documents.append)
     return documents
 
 
-@pytest.mark.parametrize("reference", ["owner/repo#12", "#12", ISSUE_URL])
-def test_view_pull_request_document_reports_ci_reviews_and_threads(monkeypatch, reference):
+@pytest.fixture
+def document(tmp_path, monkeypatch) -> Path:
+    """A local document to view, with `gh` answering for one issue behind it."""
+    path = tmp_path / "report.md"
+    path.write_text("# Report", encoding="utf-8")
+    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
+    return path
+
+
+@pytest.fixture
+def dashboard_requests(monkeypatch) -> MagicMock:
+    """Record the viewer's dashboard requests and answer them from ``side_effect``."""
+    request = MagicMock()
+    monkeypatch.setattr(WorkdashControlClient, "request", request)
+    return request
+
+
+def test_view_pull_request_document_reports_ci_reviews_and_threads(monkeypatch):
     documents = _capture(monkeypatch)
     routes = issue_routes()
     routes["api repos/owner/repo/issues/12"] = issue(pull_request={"url": "pulls/12"})
@@ -118,10 +142,8 @@ def test_view_pull_request_document_reports_ci_reviews_and_threads(monkeypatch, 
         }
     }
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(routes))
-    monkeypatch.setattr(GitHelper, "get_repo_root", lambda *args: "/repo")
-    monkeypatch.setattr(GitHelper, "remote_url", lambda *args: "git@codeberg.org:owner/repo.git")
 
-    assert view.run_view(reference) == 0
+    assert view.run_view("owner/repo#12") == 0
 
     document = documents[0].content
     assert "**Draft:** yes" in document
@@ -451,15 +473,52 @@ def test_view_nested_subissues_across_repositories(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("target", [ISSUE_URL, "owner/repo#12", "12", "#12"])
-def test_view_github_target_spellings_name_the_same_item(monkeypatch, target):
+@pytest.mark.parametrize(
+    ("target", "origin"),
+    [
+        (ISSUE_URL, None),
+        ("owner/repo#12", None),
+        ("12", "git@github.com:owner/repo.git"),
+        ("#12", "git@github.com:owner/repo.git"),
+        # A bare number reads the origin remote even when that remote is not GitHub.
+        ("#12", "git@codeberg.org:owner/repo.git"),
+    ],
+)
+def test_view_github_target_spellings_name_the_same_item(monkeypatch, target, origin):
     documents = _capture(monkeypatch)
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
     monkeypatch.setattr(GitHelper, "get_repo_root", lambda *args, **kwargs: "/repo")
-    monkeypatch.setattr(GitHelper, "remote_url", lambda *args: "git@github.com:owner/repo.git")
+    monkeypatch.setattr(GitHelper, "remote_url", lambda *args: origin)
 
     assert view.run_view(target) == 0
     assert f"**Item:** [owner/repo#12]({ISSUE_URL})" in documents[0].content
+
+
+def test_item_shaped_argument_is_an_item_even_when_a_file_matches(tmp_path, monkeypatch):
+    collision = tmp_path / "owner/repo#ISSUE-12"
+    collision.parent.mkdir()
+    collision.write_text("# Local notes", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
+    documents = _capture(monkeypatch)
+
+    assert view.run_view("owner/repo#ISSUE-12") == 0
+    [document] = documents
+    assert f"**Item:** [owner/repo#12]({ISSUE_URL})" in document.content
+    assert document.source == ISSUE_URL
+
+
+def test_workdash_id_is_not_a_document_argument(tmp_path, monkeypatch, capsys):
+    """A targeted-todo ID names a launch item, so as a document it is read as a file."""
+    monkeypatch.chdir(tmp_path)
+    commands = []
+    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes(), recorded=commands))
+    documents = _capture(monkeypatch)
+
+    assert main(["view", "owner/repo#ISSUE-WT12"]) == 1
+
+    assert documents == [] and commands == []
+    assert "Failed to read owner/repo#ISSUE-WT12" in capsys.readouterr().err
 
 
 def test_issue_document_ends_with_generation_timestamp(monkeypatch):
@@ -480,10 +539,8 @@ def test_view_reports_a_failed_github_lookup(monkeypatch, capsys):
     assert "Failed to fetch GitHub data with gh: no such issue" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("path_arg", ["notes.md", "notes/chapter#PR-12"])
+@pytest.mark.parametrize("path_arg", ["notes.md", "notes/chapter.md"])
 def test_view_reads_a_local_file_without_contacting_github(monkeypatch, tmp_path, path_arg):
-    from workdash.workdash import main
-
     documents = _capture(monkeypatch)
     commands = []
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run({}, recorded=commands))
@@ -574,28 +631,58 @@ def _run_viewer(monkeypatch, exercise) -> None:
     monkeypatch.setattr(App, "run", run)
 
 
-def test_viewer_opens_a_github_item_link_without_launching_anything(monkeypatch):
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
+def _run_view(monkeypatch, arguments, exercise) -> int:
+    """Show a document through the CLI, exercising the viewer it opens."""
+    _run_viewer(monkeypatch, exercise)
+    return main(["view", *arguments])
+
+
+async def _wait_viewer(pilot, condition):
+    async with asyncio.timeout(4):
+        while not condition():
+            await pilot.pause(0.01)
+
+
+async def _press_when_offered(pilot, app, *keys):
+    """Wait until the launch actions are offered, then press ``keys``."""
+    await _wait_viewer(pilot, lambda: app.screen.active_bindings[keys[0]].enabled is True)
+    await pilot.press(*keys)
+
+
+def _viewer_status(app) -> str:
+    return app.query_one("#status", Static).render().plain
+
+
+def _menu_agents(app):
+    options = app.screen.query_one(OptionList)
+    return [str(options.get_option_at_index(index).prompt) for index in range(options.option_count)]
+
+
+def test_viewer_opens_a_github_item_link_without_launching_anything(
+    document, dashboard_requests, monkeypatch
+):
+    dashboard_requests.side_effect = WorkdashControlError(
+        "server_unreachable", "No Workdash server"
+    )
     launched = []
     monkeypatch.setattr(launcher, "open_in_browser", lambda *args, **kwargs: launched.append(args))
-    app = view._MarkdownApp(view.Document("# Analysis", "file:///analysis.md"), "xdg-open", False)
     shown = []
 
     async def exercise(pilot, app):
         app.follow(ISSUE_URL)
-        for _ in range(200):
-            await pilot.pause()
-            if (
-                app.query_one(view._DocumentViewer).document.source.startswith("# Crash")
-                and "unavailable" in app.query_one("#status", Static).render().plain
-            ):
-                break
-        shown.append(app.query_one(view._DocumentViewer).document.source)
-        shown.append(app.query_one("#status", Static).render().plain)
+        viewer = app.query_one(view._DocumentViewer)
+        await _wait_viewer(
+            pilot,
+            lambda: (
+                viewer.document.source.startswith("# Crash")
+                and "unavailable" in _viewer_status(app)
+            ),
+        )
+        shown.append(viewer.document.source)
+        shown.append(_viewer_status(app))
         shown.append("b" in app.screen.active_bindings)
 
-    _run_viewer(monkeypatch, exercise)
-    app.run()
+    assert _run_view(monkeypatch, [str(document)], exercise) == 0
 
     assert shown[0].startswith("# Crash on startup\n")
     assert "No Workdash server" in shown[1]
@@ -605,7 +692,7 @@ def test_viewer_opens_a_github_item_link_without_launching_anything(monkeypatch)
 
 @pytest.mark.parametrize("session", [None, "workdash-current"], ids=["standalone", "zellij"])
 def test_viewer_follows_a_pull_request_without_launching_or_replacing_a_process(
-    monkeypatch, session
+    document, monkeypatch, session
 ):
     if session is not None:
         monkeypatch.setenv("ZELLIJ_SESSION_NAME", session)
@@ -616,20 +703,22 @@ def test_viewer_follows_a_pull_request_without_launching_or_replacing_a_process(
     monkeypatch.setattr(os, "execvp", replace)
     opener = MagicMock()
     monkeypatch.setattr(launcher, "open_in_browser", opener)
-    app = view._MarkdownApp(view.Document("# Analysis", "file:///analysis.md"), "xdg-open", False)
 
     async def exercise(pilot, app):
         app.follow("https://github.com/owner/repo/pull/12")
-        async with asyncio.timeout(5):
-            while app.query_one("#status", Static).render().plain.startswith("Loading "):
-                await asyncio.sleep(0.03)
+        viewer = app.query_one(view._DocumentViewer)
+        await _wait_viewer(
+            pilot,
+            lambda: (
+                viewer.document.source.startswith("# Crash")
+                and "unavailable" in _viewer_status(app)
+            ),
+        )
         assert app.is_running
-        content = app.query_one(view._DocumentViewer).document.source
-        assert content.startswith("# Crash on startup\n")
-        assert "**Draft:** yes" in content
+        assert viewer.document.source.startswith("# Crash on startup\n")
+        assert "**Draft:** yes" in viewer.document.source
 
-    _run_viewer(monkeypatch, exercise)
-    app.run()
+    assert _run_view(monkeypatch, [str(document)], exercise) == 0
 
     pane.assert_not_called()
     replace.assert_not_called()
@@ -974,70 +1063,105 @@ def test_project_supplemental_reads_stop_at_a_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("args", "reason"),
+    ("argument", "target", "origin", "answers", "fails", "reason", "reads_github"),
     [
-        (["owner/repo#ISSUE-3", "--target", "owner/repo#ISSUE-12"], "conflicts with --target"),
-        (["#3", "--target", "owner/repo#ISSUE-12"], "conflicts with --target"),
-        (["report.md", "--target", "owner/repo#ISSUE-404"], "no such issue"),
-        (["report.md", "--target", "owner/repo#PR-12"], "is an issue; use owner/repo#ISSUE-12"),
-    ],
-)
-def test_view_rejects_conflicting_or_unresolvable_targets(monkeypatch, capsys, args, reason):
-    from workdash.workdash import main
-
-    documents = _capture(monkeypatch)
-    gh = MagicMock(side_effect=fake_gh_view_run(issue_routes(), fails="404" in args[-1]))
-    monkeypatch.setattr(view.subprocess, "run", gh)
-    request = MagicMock()
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
-
-    assert main(["view", *args]) == 1
-    error = capsys.readouterr().err
-    assert reason in error and "--target" in error
-    assert not documents
-    request.assert_not_called()
-    if "conflicts" in reason:
-        gh.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("target", "origin", "reason"),
-    [
-        ("owner/repo#12", None, "is a pull request; use owner/repo#PR-12"),
-        ("#12", "git@github.com:owner/repo.git", "is a pull request; use owner/repo#PR-12"),
-        ("#12", "https://codeberg.org/owner/repo.git", "origin remote is not a GitHub repository"),
+        # The document argument already names an item, so it cannot also carry --target.
         (
+            "owner/repo#ISSUE-3",
+            "owner/repo#ISSUE-12",
+            None,
+            {},
+            False,
+            "conflicts with --target",
+            False,
+        ),
+        ("#3", "owner/repo#ISSUE-12", None, {}, False, "conflicts with --target", False),
+        # The target itself must name one item of the kind the document expects.
+        ("report.md", "owner/repo#ISSUE-404", None, issue_routes(), True, "no such issue", True),
+        (
+            "report.md",
+            "owner/repo#PR-12",
+            None,
+            issue_routes(),
+            False,
+            "is an issue; use owner/repo#ISSUE-12",
+            True,
+        ),
+        (
+            "report.md",
+            "owner/repo#12",
+            None,
+            pull_request_routes(),
+            False,
+            "is a pull request; use owner/repo#PR-12",
+            True,
+        ),
+        (
+            "report.md",
+            "#12",
+            "git@github.com:owner/repo.git",
+            pull_request_routes(),
+            False,
+            "is a pull request; use owner/repo#PR-12",
+            True,
+        ),
+        (
+            "report.md",
+            "#12",
+            "https://codeberg.org/owner/repo.git",
+            {},
+            False,
+            "origin remote is not a GitHub repository",
+            False,
+        ),
+        (
+            "report.md",
             "#12",
             "https://github.com:8443/owner/repo.git",
+            {},
+            False,
             "origin remote is not a GitHub repository",
+            False,
         ),
         (
+            "report.md",
             "#12",
             "ssh://git@ssh.github.com:443/owner/repo.git",
+            {},
+            False,
             "origin remote is not a GitHub repository",
+            False,
         ),
     ],
 )
-def test_explicit_issue_shorthand_rejects_prs_and_non_github_origins(
-    tmp_path, monkeypatch, capsys, target, origin, reason
+def test_view_rejects_a_document_and_target_it_cannot_combine(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    dashboard_requests,
+    argument,
+    target,
+    origin,
+    answers,
+    fails,
+    reason,
+    reads_github,
 ):
-    from workdash.workdash import main
-
-    path = tmp_path / "report.md"
-    path.write_text("# Report", encoding="utf-8")
+    (tmp_path / "report.md").write_text("# Report", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
     documents = _capture(monkeypatch)
-    github_origin = "origin remote" not in reason
-    gh = MagicMock(
-        side_effect=fake_gh_view_run(pull_request_routes() if github_origin else issue_routes())
-    )
+    gh = MagicMock(side_effect=fake_gh_view_run(answers, fails=fails))
     monkeypatch.setattr(view.subprocess, "run", gh)
     monkeypatch.setattr(GitHelper, "get_repo_root", lambda *args: "/repo")
     monkeypatch.setattr(GitHelper, "remote_url", lambda *args: origin)
 
-    assert main(["view", str(path), "--target", target]) == 1
-    assert reason in capsys.readouterr().err
-    assert not documents
-    if not github_origin:
+    assert main(["view", argument, "--target", target]) == 1
+
+    error = capsys.readouterr().err
+    assert reason in error and "--target" in error
+    assert documents == []
+    dashboard_requests.assert_not_called()
+    if not reads_github:
         gh.assert_not_called()
 
 
@@ -1053,11 +1177,8 @@ def test_explicit_issue_shorthand_rejects_prs_and_non_github_origins(
     ],
 )
 def test_target_identifies_item_without_rendering_it(tmp_path, monkeypatch, target, origin, lookup):
-    from workdash.workdash import main
-
     monkeypatch.chdir(tmp_path)
-    path = tmp_path / "owner/repo#ISSUE-12"
-    path.parent.mkdir()
+    path = tmp_path / "report.md"
     path.write_text("# Report\n\n[Details](details.md)", encoding="utf-8")
     calls = []
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes(), recorded=calls))
@@ -1067,7 +1188,7 @@ def test_target_identifies_item_without_rendering_it(tmp_path, monkeypatch, targ
     monkeypatch.setattr(WorkdashControlClient, "request", request)
     documents = _capture(monkeypatch)
 
-    assert main(["view", "owner/repo#ISSUE-12", "--target", target]) == 0
+    assert main(["view", "report.md", "--target", target]) == 0
     [document] = documents
     assert document.item.canonical_url == ISSUE_URL
     assert document.source == path.as_uri() and document.content == path.read_text()
@@ -1101,47 +1222,66 @@ def test_explicit_targeted_todo_uses_configured_repository(
         assert not docs
 
 
-@pytest.mark.parametrize("offline", [False, True], ids=["no-item", "offline"])
-def test_disabled_launch_actions_explain_why(tmp_path, monkeypatch, offline):
-    from workdash.workdash import main
-
-    path = tmp_path / "report.md"
-    path.write_text("# Report", encoding="utf-8")
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
-    request = MagicMock(
-        side_effect=WorkdashControlError("server_unreachable", "No Workdash server")
-    )
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
+def test_launch_on_a_targeted_todo_names_the_todo(document, dashboard_requests, monkeypatch):
+    routes = {
+        "api repos/owner/todos/issues/12": issue(
+            html_url="https://github.com/owner/todos/issues/12", body=todo_body("owner/repo")
+        )
+    }
+    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(routes))
+    monkeypatch.setattr(view, "load_config", lambda: WorkdashConfig(todo_repository="owner/todos"))
+    dashboard_requests.side_effect = [
+        {"agents": {"code": ["studio"], "analyze": ["studio"]}},
+        {"status": "launched", "pane_id": "terminal_17"},
+    ]
 
     async def exercise(pilot, app):
-        status = app.query_one("#status", Static)
-        expected = "No Workdash server" if offline else "no GitHub item"
-        await _wait_viewer(pilot, lambda: expected in status.render().plain)
+        await _press_when_offered(pilot, app, "c", "enter")
+        await _wait_viewer(pilot, lambda: "terminal_17" in _viewer_status(app))
+
+    assert (
+        _run_view(monkeypatch, [str(document), "--target", "owner/repo#ISSUE-WT12"], exercise) == 0
+    )
+    assert dashboard_requests.call_args_list[1:] == [
+        call("code", {"target": "owner/repo#ISSUE-WT12", "agent": "studio"})
+    ]
+
+
+@pytest.mark.parametrize("case", ["no-item", "offline", "invalid-host"])
+def test_disabled_launch_actions_explain_why(document, dashboard_requests, monkeypatch, case):
+    expected = {
+        "no-item": "no GitHub item",
+        "offline": "No Workdash server",
+        "invalid-host": "Invalid WORKDASH_HOST",
+    }[case]
+    dashboard_requests.side_effect = WorkdashControlError(
+        "server_unreachable", "No Workdash server"
+    )
+    arguments = [str(document)]
+    if case != "no-item":
+        arguments += ["--target", ISSUE_URL]
+    if case == "invalid-host":
+        monkeypatch.setenv("WORKDASH_HOST", "not-an-address")
+
+    async def exercise(pilot, app):
+        await _wait_viewer(pilot, lambda: expected in _viewer_status(app))
         assert all(not app.screen.active_bindings[key].enabled for key in "cd")
         await pilot.press("c", "d")
-        assert expected in status.render().plain
+        assert expected in _viewer_status(app)
         assert app.query_one(Markdown).source == "# Report"
-        await pilot.press("q")
 
-    _run_viewer(monkeypatch, exercise)
-    assert main(["view", str(path), *(["--target", ISSUE_URL] if offline else [])]) == 0
-    if offline:
-        assert (
-            request.call_args_list
-            == [call("show_config", timeout=view._LAUNCH_PROBE_TIMEOUT_SECONDS)]
-            * view._LAUNCH_PROBE_ATTEMPTS
-        )
+    assert _run_view(monkeypatch, arguments, exercise) == 0
+    if case == "offline":
+        # A server that does not answer is reported, not retried.
+        assert [c.args[0] for c in dashboard_requests.call_args_list] == ["show_config"]
     else:
-        request.assert_not_called()
+        dashboard_requests.assert_not_called()
 
 
 @pytest.mark.parametrize("status_line", ["200 OK", "503 Unavailable"])
-def test_interrupted_config_reply_leaves_document_open(tmp_path, monkeypatch, status_line):
-    path = tmp_path / "report.md"
-    path.write_text("# Report")
+def test_interrupted_config_reply_leaves_document_open(document, monkeypatch, status_line):
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr(view, "load_config", WorkdashConfig)
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
 
     def open_response(request, **_kwargs):
         assert request.selector == "/api/v0/show_config"
@@ -1157,49 +1297,36 @@ def test_interrupted_config_reply_leaves_document_open(tmp_path, monkeypatch, st
     monkeypatch.setattr(urllib.request, "urlopen", open_response)
 
     async def exercise(pilot, app):
-        status = app.query_one("#status", Static)
-        await _wait_viewer(pilot, lambda: "unavailable" in status.render().plain)
+        await _wait_viewer(pilot, lambda: "unavailable" in _viewer_status(app))
         assert not any(app.screen.active_bindings[key].enabled for key in "cd")
         assert app.query_one(Markdown).source == "# Report"
-        await pilot.press("q")
 
-    _run_viewer(monkeypatch, exercise)
-    assert view.run_view(str(path), item_target=ISSUE_URL) == 0
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
 
 
-def test_view_pr_code_menu_cancels_or_reports_existing_pane(tmp_path, monkeypatch):
-    from workdash.workdash import main
-
-    path = tmp_path / "report.md"
-    path.write_text("# Report", encoding="utf-8")
+def test_view_pr_code_menu_cancels_or_reports_existing_pane(
+    document, dashboard_requests, monkeypatch
+):
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(pull_request_routes()))
-    request = MagicMock(
-        side_effect=[
-            {"agents": {"code": ["studio", "editorial"], "analyze": ["analyst"]}},
-            {"status": "already_running", "pane_id": "terminal_31"},
-        ]
-    )
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
+    dashboard_requests.side_effect = [
+        {"agents": {"code": ["studio", "editorial"], "analyze": ["analyst"]}},
+        {"status": "already_running", "pane_id": "terminal_31"},
+    ]
 
     async def exercise(pilot, app):
-        await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled)
+        await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled is True)
         assert "d" not in app.screen.active_bindings
         await pilot.press("d", "c")
         assert _menu_agents(app) == ["studio", "editorial"]
         await pilot.press("escape")
-        request.assert_called_once_with("show_config", timeout=2)
+        dashboard_requests.assert_called_once()
         await pilot.press("c", "down", "enter")
         await _wait_viewer(
-            pilot,
-            lambda: (
-                app.query_one("#status", Static).render().plain
-                == "Code already_running: pane terminal_31"
-            ),
+            pilot, lambda: _viewer_status(app) == "Code already_running: pane terminal_31"
         )
 
-    _run_viewer(monkeypatch, exercise)
-    assert main(["view", str(path), "--target", "owner/repo#PR-12"]) == 0
-    assert request.call_args_list[1:] == [
+    assert _run_view(monkeypatch, [str(document), "--target", "owner/repo#PR-12"], exercise) == 0
+    assert dashboard_requests.call_args_list[1:] == [
         call("code", {"target": "https://github.com/owner/repo/pull/12", "agent": "editorial"})
     ]
 
@@ -1211,94 +1338,126 @@ def test_view_pr_code_menu_cancels_or_reports_existing_pane(tmp_path, monkeypatc
         {"status": "failed", "error": "GitHub blocker lookup failed."},
     ],
 )
-def test_view_dispatch_waits_for_real_first_check(monkeypatch, final):
-    from workdash.workdash import main
-
+def test_view_dispatch_waits_for_real_first_check(dashboard_requests, monkeypatch, final):
     routes = issue_routes()
     routes["api repos/owner/repo/issues/12/sub_issues"] = []
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(routes))
-    request = MagicMock(
-        side_effect=[
-            {
-                "agents": {
-                    "code": ["coder", "studio", "editorial"],
-                    "analyze": ["analyst", "editorial", "studio"],
-                }
-            },
-            {
-                "id": "dispatch-1",
-                "status": "running",
-                "issue_scope": True,
-                "initial_check_complete": False,
-            },
-            {"session": {"id": "dispatch-1", "initial_check_complete": True, **final}},
-        ]
-    )
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
+    dashboard_requests.side_effect = [
+        {
+            "agents": {
+                "code": ["coder", "studio", "editorial"],
+                "analyze": ["analyst", "editorial", "studio"],
+            }
+        },
+        {
+            "id": "dispatch-1",
+            "status": "running",
+            "issue_scope": True,
+            "initial_check_complete": False,
+        },
+        {"session": {"id": "dispatch-1", "initial_check_complete": True, **final}},
+    ]
 
     async def exercise(pilot, app):
-        await _wait_viewer(pilot, lambda: app.screen.active_bindings["d"].enabled)
+        # Dispatch waits for the item's first check, while coding is offered at once.
+        await _wait_viewer(pilot, lambda: app.screen.active_bindings["d"].enabled is True)
         assert app.screen.active_bindings["c"].enabled
         await pilot.press("d")
         assert _menu_agents(app) == ["studio", "editorial"]
         await pilot.press("enter")
-        status = app.query_one("#status", Static)
         await _wait_viewer(
-            pilot, lambda: status.render().plain.startswith("Autodispatch dispatch-1:")
+            pilot, lambda: _viewer_status(app).startswith("Autodispatch dispatch-1:")
         )
-        assert final["status"] in status.render().plain
-        assert (final.get("outcome") or final["error"]) in status.render().plain
+        assert final["status"] in _viewer_status(app)
+        assert (final.get("outcome") or final["error"]) in _viewer_status(app)
 
-    _run_viewer(monkeypatch, exercise)
-    assert main(["view", "owner/repo#ISSUE-12"]) == 0
-    assert request.call_args_list[1:] == [
+    assert _run_view(monkeypatch, ["owner/repo#ISSUE-12"], exercise) == 0
+    assert dashboard_requests.call_args_list[1:] == [
         call("autodispatch", {"scope": ISSUE_URL, "agent": "studio"}),
         call("autodispatch_status", {"id": "dispatch-1"}),
     ]
 
 
-def test_followed_document_cannot_launch_original_item_but_back_restores_it(tmp_path, monkeypatch):
-    from workdash.workdash import main
-
-    path = tmp_path / "report.md"
-    path.write_text("# Report\n\n[Details](details.md)", encoding="utf-8")
-    path.with_name("details.md").write_text("# Details", encoding="utf-8")
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
-    request = MagicMock(
-        side_effect=[
-            {"agents": {"code": ["studio"], "analyze": []}},
-            {"agents": {"code": ["studio"], "analyze": []}},
-            {"status": "launched", "pane_id": "terminal_18"},
-        ]
-    )
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
+def test_view_dispatch_reports_a_session_that_disappears(document, dashboard_requests, monkeypatch):
+    dashboard_requests.side_effect = [
+        {"agents": {"code": ["studio"], "analyze": ["studio"]}},
+        {
+            "id": "dispatch-1",
+            "status": "running",
+            "issue_scope": True,
+            "initial_check_complete": False,
+        },
+        {"session": None},
+    ]
 
     async def exercise(pilot, app):
-        await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled)
+        await _press_when_offered(pilot, app, "d", "enter")
+        await _wait_viewer(
+            pilot, lambda: _viewer_status(app) == "Autodispatch session was replaced or removed."
+        )
+        assert all(app.screen.active_bindings[key].enabled for key in "cd")
+        assert app.query_one(Markdown).source == "# Report"
+
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    assert [c.args[0] for c in dashboard_requests.call_args_list] == [
+        "show_config",
+        "autodispatch",
+        "autodispatch_status",
+    ]
+
+
+def test_viewer_explains_when_no_agent_can_run_a_launch(document, dashboard_requests, monkeypatch):
+    dashboard_requests.side_effect = [{"agents": {"code": ["studio"], "analyze": []}}]
+
+    async def exercise(pilot, app):
+        await _press_when_offered(pilot, app, "c")
+        assert _menu_agents(app) == ["studio"]
+        await pilot.press("escape")
+        await pilot.press("d")
+        assert _viewer_status(app) == "No agents configured to both code and analyze."
+
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    # No agent could be chosen, so the viewer never asked for a launch.
+    assert [c.args[0] for c in dashboard_requests.call_args_list] == ["show_config"]
+
+
+def test_followed_document_cannot_launch_original_item_but_back_restores_it(
+    document, dashboard_requests, monkeypatch
+):
+    document.write_text("# Report\n\n[Details](details.md)", encoding="utf-8")
+    document.with_name("details.md").write_text("# Details", encoding="utf-8")
+    dashboard_requests.side_effect = [
+        {"agents": {"code": ["studio"], "analyze": []}},
+        {"agents": {"code": ["studio"], "analyze": []}},
+        {"status": "launched", "pane_id": "terminal_18"},
+    ]
+
+    async def exercise(pilot, app):
+        await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled is True)
         await pilot.click(Markdown, offset=(2, 4))
-        status = app.query_one("#status", Static)
-        await _wait_viewer(pilot, lambda: "no GitHub item" in status.render().plain)
+        await _wait_viewer(pilot, lambda: "no GitHub item" in _viewer_status(app))
         assert app.query_one(Markdown).source == "# Details"
         await pilot.press("c", "d")
-        request.assert_called_once_with("show_config", timeout=2)
+        dashboard_requests.assert_called_once()
         await pilot.press("b")
-        await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled)
-        assert app.query_one(Markdown).source == path.read_text()
+        await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled is True)
+        assert app.query_one(Markdown).source == document.read_text()
         await pilot.press("c", "enter")
-        await _wait_viewer(pilot, lambda: "terminal_18" in status.render().plain)
+        await _wait_viewer(pilot, lambda: "terminal_18" in _viewer_status(app))
 
-    _run_viewer(monkeypatch, exercise)
-    assert main(["view", str(path), "--target", ISSUE_URL]) == 0
-    assert request.call_args_list[2:] == [call("code", {"target": ISSUE_URL, "agent": "studio"})]
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    assert dashboard_requests.call_args_list[2:] == [
+        call("code", {"target": ISSUE_URL, "agent": "studio"})
+    ]
 
 
 @pytest.mark.parametrize("replaced", [False, True], ids=["wrong-session", "replaced-server"])
-def test_viewer_refuses_launch_into_another_zellij_session(tmp_path, monkeypatch, replaced):
-    path = tmp_path / "report.md"
-    path.write_text("# Report")
+def test_viewer_refuses_launch_into_another_zellij_session(
+    document, dashboard_requests, monkeypatch, replaced
+):
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "viewer-session")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
+    monkeypatch.setattr(view, "load_config", WorkdashConfig)
     server_session = "viewer-session" if replaced else "other-session"
 
     def respond(endpoint, payload=None, **kwargs):
@@ -1307,145 +1466,104 @@ def test_viewer_refuses_launch_into_another_zellij_session(tmp_path, monkeypatch
         assert endpoint == "show_config", "viewer must not send launch requests to another session"
         return {"agents": {"code": ["studio"], "analyze": ["studio"]}}
 
-    monkeypatch.setattr(WorkdashControlClient, "request", MagicMock(side_effect=respond))
+    dashboard_requests.side_effect = respond
 
     async def exercise(pilot, app):
         nonlocal server_session
-        status = app.query_one("#status", Static)
         if replaced:
-            await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled)
-            await pilot.press("c")
+            await _press_when_offered(pilot, app, "c")
             server_session = "other-session"
             await pilot.press("enter")
-        await _wait_viewer(pilot, lambda: "other-session" in status.render().plain)
+        await _wait_viewer(pilot, lambda: "other-session" in _viewer_status(app))
         assert all(not app.screen.active_bindings[key].enabled for key in "cd")
         await pilot.press("c", "d")
         assert app.query_one(Markdown).source == "# Report"
 
-    _run_viewer(monkeypatch, exercise)
-    monkeypatch.setattr(view, "load_config", WorkdashConfig)
-    assert view.run_view(str(path), item_target=ISSUE_URL) == 0
-
-
-@pytest.mark.parametrize("local", [True, False], ids=["local-lan", "remote-lan"])
-def test_viewer_launch_requires_local_address_in_zellij(tmp_path, monkeypatch, local):
-    path = tmp_path / "report.md"
-    path.write_text("# Report")
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "viewer-session")
-    monkeypatch.setenv("WORKDASH_HOST", "192.0.2.5:8765")
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
-    bind = MagicMock(side_effect=None if local else OSError("Cannot assign requested address"))
-    probe = MagicMock()
-    probe.__enter__.return_value.bind = bind
-    monkeypatch.setattr(
-        view,
-        "socket",
-        SimpleNamespace(AF_INET=2, socket=MagicMock(return_value=probe)),
-        raising=False,
-    )
-    request = MagicMock(
-        side_effect=[
-            {"session": "viewer-session"},
-            {"agents": {"code": ["studio"], "analyze": ["studio"]}},
-            {"session": "viewer-session"},
-            {"status": "launched", "pane_id": "terminal_31"},
-        ]
-    )
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
-
-    async def exercise(pilot, app):
-        status = app.query_one("#status", Static)
-        if local:
-            await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled)
-            await pilot.press("c", "enter")
-            await _wait_viewer(pilot, lambda: "terminal_31" in status.render().plain)
-            assert request.call_args_list[-1] == call(
-                "code", {"target": ISSUE_URL, "agent": "studio"}
-            )
-        else:
-            await _wait_viewer(pilot, lambda: "requires a local" in status.render().plain)
-            assert not app.screen.active_bindings["c"].enabled
-            request.assert_not_called()
-
-    _run_viewer(monkeypatch, exercise)
-    monkeypatch.setattr(view, "load_config", WorkdashConfig)
-    assert view.run_view(str(path), item_target=ISSUE_URL) == 0
-    bind.assert_called_once_with(("192.0.2.5", 0))
-
-
-def test_busy_viewer_server_recovers_without_navigation(tmp_path, monkeypatch):
-    path = tmp_path / "report.md"
-    path.write_text("# Report")
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
-    request = MagicMock(
-        side_effect=[
-            WorkdashControlError("server_unresponsive", "The server did not answer."),
-            WorkdashControlError("server_unresponsive", "The server did not answer."),
-            {"agents": {"code": ["studio"], "analyze": ["studio"]}},
-        ]
-    )
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
-
-    async def exercise(pilot, app):
-        await _wait_viewer(
-            pilot, lambda: all(app.screen.active_bindings[key].enabled for key in "cd")
-        )
-        await pilot.press("d")
-        assert _menu_agents(app) == ["studio"]
-
-    _run_viewer(monkeypatch, exercise)
-    monkeypatch.setattr(view, "load_config", WorkdashConfig)
-    assert view.run_view(str(path), item_target=ISSUE_URL) == 0
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
 
 
 @pytest.mark.parametrize("timeout_at", ["info", "code"], ids=["preflight", "launch-reply"])
-def test_launch_timeout_recovers_controls_without_relaunch(tmp_path, monkeypatch, timeout_at):
-    path = tmp_path / "report.md"
-    path.write_text("# Report")
+def test_failed_launch_reports_why_and_can_be_tried_again(
+    document, dashboard_requests, monkeypatch, timeout_at
+):
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "viewer-session")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr(view, "load_config", WorkdashConfig)
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
     session = {"session": "viewer-session"}
     config = {"agents": {"code": ["studio"], "analyze": ["studio"]}}
     timeout = WorkdashControlError("server_unresponsive", "The server did not answer.")
-    request = MagicMock(
-        side_effect=[
-            session,
-            config,
-            *([] if timeout_at == "info" else [session]),
-            timeout,
-            session,
-            config,
-            session,
-            {"status": "launched", "pane_id": "terminal_31"},
-        ]
-    )
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
+    launched = {"status": "launched", "pane_id": "terminal_19"}
+    dashboard_requests.side_effect = [
+        session,
+        config,
+        *([] if timeout_at == "info" else [session]),
+        timeout,
+        session,
+        launched,
+    ]
     launch = call("code", {"target": ISSUE_URL, "agent": "studio"})
 
     async def exercise(pilot, app):
-        status = app.query_one("#status", Static)
-        await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled)
+        await _press_when_offered(pilot, app, "c", "enter")
+        await _wait_viewer(pilot, lambda: "code failed" in _viewer_status(app))
+        assert "The server did not answer." in _viewer_status(app)
+        # The server's own message asks for another try, so the keys stay usable.
+        assert all(app.screen.active_bindings[key].enabled for key in "cd")
         await pilot.press("c", "enter")
-        await _wait_viewer(pilot, lambda: "code failed" in status.render().plain)
-        await _wait_viewer(
-            pilot, lambda: all(app.screen.active_bindings[key].enabled for key in "cd")
-        )
-        assert request.call_args_list.count(launch) == (timeout_at == "code")
-        await pilot.press("c", "enter")
-        await _wait_viewer(pilot, lambda: "terminal_31" in status.render().plain)
-        assert request.call_args_list.count(launch) == 1 + (timeout_at == "code")
+        await _wait_viewer(pilot, lambda: "terminal_19" in _viewer_status(app))
+        assert app.query_one(Markdown).source == "# Report"
 
-    _run_viewer(monkeypatch, exercise)
-    assert view.run_view(str(path), item_target=ISSUE_URL) == 0
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    assert dashboard_requests.call_args_list.count(launch) == 1 + (timeout_at == "code")
 
 
-def test_viewer_reports_launch_result_after_following_a_link(tmp_path, monkeypatch):
-    path = tmp_path / "report.md"
-    path.write_text("# Report\n\n[Details](details.md)")
-    path.with_name("details.md").write_text("# Details")
-    monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes()))
+def test_slow_server_leaves_launch_actions_to_ask_again_on_the_same_press(
+    document, dashboard_requests, monkeypatch
+):
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "viewer-session")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+    monkeypatch.setattr(view, "load_config", WorkdashConfig)
+    slow = WorkdashControlError("server_unresponsive", "The server did not answer.")
+    answering = Event()
+    asked = []
+
+    def respond(endpoint, payload=None, **kwargs):
+        asked.append(endpoint)
+        if endpoint == "info":
+            if len(asked) == 1:
+                raise slow
+            return {"session": "viewer-session"}
+        assert answering.wait(4)
+        return {"agents": {"code": ["studio"], "analyze": ["studio"]}}
+
+    dashboard_requests.side_effect = respond
+
+    async def exercise(pilot, app):
+        await _wait_viewer(pilot, lambda: "did not answer" in _viewer_status(app))
+        assert app.screen.active_bindings["c"].enabled
+        await pilot.press("c")
+        try:
+            await _wait_viewer(pilot, lambda: "Checking Workdash server..." in _viewer_status(app))
+            # A press while the answer is on its way waits for it instead of asking again.
+            assert not app.screen.active_bindings["c"].enabled
+            await pilot.press("c", "d")
+        finally:
+            answering.set()
+        await _wait_viewer(pilot, lambda: len(app.screen.query(OptionList)) == 1)
+        assert _menu_agents(app) == ["studio"]
+        await pilot.press("escape")
+
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    # The press asked the failed discovery again and opened the menu with its answer.
+    assert asked.count("info") == 2 and asked.count("show_config") == 1
+
+
+def test_viewer_reports_launch_result_after_following_a_link(
+    document, dashboard_requests, monkeypatch
+):
+    document.write_text("# Report\n\n[Details](details.md)")
+    document.with_name("details.md").write_text("# Details")
+    monkeypatch.setattr(view, "load_config", WorkdashConfig)
     release = Event()
 
     def respond(endpoint, payload=None, **kwargs):
@@ -1456,12 +1574,11 @@ def test_viewer_reports_launch_result_after_following_a_link(tmp_path, monkeypat
         assert release.wait(4)
         return {"id": "dispatch-1", "status": "running"}
 
-    monkeypatch.setattr(WorkdashControlClient, "request", MagicMock(side_effect=respond))
+    dashboard_requests.side_effect = respond
 
     async def exercise(pilot, app):
         try:
-            await _wait_viewer(pilot, lambda: app.screen.active_bindings["d"].enabled)
-            await pilot.press("d", "enter")
+            await _press_when_offered(pilot, app, "d", "enter")
             await pilot.click(Markdown, offset=(2, 4))
             await _wait_viewer(pilot, lambda: app.query_one(Markdown).source == "# Details")
         finally:
@@ -1473,19 +1590,6 @@ def test_viewer_reports_launch_result_after_following_a_link(tmp_path, monkeypat
                 for toast in app.query("Toast")
             ),
         )
-        assert "no GitHub item" in app.query_one("#status", Static).render().plain
+        assert "no GitHub item" in _viewer_status(app)
 
-    _run_viewer(monkeypatch, exercise)
-    monkeypatch.setattr(view, "load_config", WorkdashConfig)
-    assert view.run_view(str(path), item_target=ISSUE_URL) == 0
-
-
-async def _wait_viewer(pilot, condition):
-    async with asyncio.timeout(4):
-        while not condition():
-            await pilot.pause(0.01)
-
-
-def _menu_agents(app):
-    options = app.screen.query_one(OptionList)
-    return [str(options.get_option_at_index(index).prompt) for index in range(options.option_count)]
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0

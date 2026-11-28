@@ -119,26 +119,9 @@ binds like `WORKDASH_HOST`), `--debug`, `--version`.
 
 ### Reading a document
 
-`workdash view DOCUMENT [--target ITEM]` shows one document in the built-in
-viewer: a local path, a URL, or a GitHub issue or pull request. It needs no
-running server. With one running, `c` chooses a coding agent for the item the
-document is about, and `d` on an issue chooses an agent that also analyzes and
-starts autodispatch; both report the pane or session in the status line, and a
-pull request offers only `c`.
-
-For a file or a URL that is not itself an item, `--target` names that item.
-`owner/repo#NUMBER` and `#NUMBER` select issues only, a bare number needs a
-GitHub `origin` remote, and `owner/repo#ISSUE-WT12` selects a targeted todo in
-the configured todo repository. A GitHub item URL is taken as written; the other
-forms are looked up with `gh`. Using `--target` with a document argument that
-already names an item is an error.
-
-```bash
-workdash view report.md --target 'owner/repo#ISSUE-12'
-```
-
-Opening an analysis from the dashboard in the built-in viewer supplies the item
-automatically; other viewers receive only the analysis file.
+`workdash view DOCUMENT [--target ITEM]` shows a file, URL or GitHub item in
+the built-in viewer. `c` and `d` launch work on the item it is about, which
+`--target` names for a file or URL; a pull request offers `c` only.
 
 ## Agent-controlled dashboard
 

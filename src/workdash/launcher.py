@@ -83,7 +83,7 @@ def _run_browser_open(
     zellij_session: str | None = None,
     direct_nonblocking: bool = False,
     focus: bool = False,
-    item_url: str | None = None,
+    item_target: str | None = None,
 ) -> str:
     try:
         command_tokens = (
@@ -94,13 +94,13 @@ def _run_browser_open(
     if not command_tokens:
         raise RuntimeError(f"Failed to open {kind}: command is empty.")
     command_name = command or command_tokens[0]
-    built_in_viewer = command_tokens[1:] == ["view"] and (
-        command_tokens[0] == "workdash"
-        or (Path(command_tokens[0]).is_absolute() and Path(command_tokens[0]).name == "workdash")
+    # Only Workdash's own document viewer accepts the item the document is about.
+    built_in_viewer = command_tokens[1:] == list(_ITEM_DOCUMENT_COMMAND[1:]) and (
+        Path(command_tokens[0]).name == _ITEM_DOCUMENT_COMMAND[0]
     )
     arguments = [target]
-    if built_in_viewer and item_url is not None:
-        arguments += ["--target", item_url]
+    if built_in_viewer and item_target is not None:
+        arguments += ["--target", item_target]
     if needs_pane:
         session = zellij_session or os.getenv("ZELLIJ_SESSION_NAME")
         if not session:
@@ -246,7 +246,7 @@ def open_markdown(
     zellij_session: str | None = None,
     format: str = "html",
     focus: bool = False,
-    item_url: str | None = None,
+    item_target: str | None = None,
 ) -> None:
     """Open a local analysis, passing the item to the viewer command."""
 
@@ -266,7 +266,7 @@ def open_markdown(
         kind="file",
         direct_nonblocking=True,
         focus=focus,
-        item_url=item_url,
+        item_target=item_target,
         needs_pane=needs_pane,
         zellij_session=zellij_session,
     )

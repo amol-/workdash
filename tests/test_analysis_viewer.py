@@ -68,7 +68,7 @@ def test_local_viewer_receives_encoded_url_with_correct_content(tmp_path, monkey
         str(path),
         "viewer --quiet",
         format=format,
-        item_url="https://github.com/owner/repo/issues/42",
+        item_target="https://github.com/owner/repo/issues/42",
     )
     expected = path if format == "markdown" else path.with_suffix(".html")
     opened.assert_called_once_with(
@@ -110,7 +110,7 @@ def test_builtin_analysis_viewer_receives_item_as_target_argument(
 ):
     path = tmp_path / "analysis with spaces.md"
     path.write_text("# Analysis")
-    item_url = "https://github.com/owner/repo/pull/42"
+    item_target = "https://github.com/owner/repo/pull/42"
     opened = MagicMock(return_value="terminal_17")
     process = MagicMock()
     process.return_value.wait.return_value = 0
@@ -123,11 +123,11 @@ def test_builtin_analysis_viewer_receives_item_as_target_argument(
         format="markdown",
         needs_pane=needs_pane,
         zellij_session="workdash-main",
-        item_url=item_url,
+        item_target=item_target,
     )
 
     argv = opened.call_args.args[1] if needs_pane else process.call_args.args[0]
-    assert argv[-4:] == ["view", path.as_uri(), "--target", item_url]
+    assert argv[-4:] == ["view", path.as_uri(), "--target", item_target]
     assert "env" not in argv
 
 
