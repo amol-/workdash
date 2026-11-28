@@ -229,7 +229,12 @@ def _no_server_backed_workdash_session(
         scenario_state.setdefault("urlopen_requests", []).append(request)
         raise ConnectionRefusedError("connection refused")
 
-    monkeypatch.setattr(control_module.urllib.request, "urlopen", fail_urlopen)
+    # The default address is loopback, so the client bypasses the proxy opener.
+    monkeypatch.setattr(
+        control_module.urllib.request,
+        "build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=fail_urlopen),
+    )
 
 
 # -- Shared server-backed session setup --------------------------------------

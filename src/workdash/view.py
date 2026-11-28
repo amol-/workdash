@@ -477,7 +477,7 @@ def _project_coding_activity() -> tuple[set[tuple[WorkItemType, str, int]], bool
             if not IPv4Address(host).is_loopback:
                 return set(), True
             address = f"{host}:{port}"
-        info = WorkdashControlClient(address).request("info", timeout=2, direct=bool(session))
+        info = WorkdashControlClient(address).request("info", timeout=2)
     except (RuntimeError, ValueError, OSError, http.client.HTTPException):
         return set(), True
     if session and info.get("session") != session:

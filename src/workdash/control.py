@@ -1864,11 +1864,8 @@ class WorkdashControlClient:
         payload: dict[str, object] | None = None,
         *,
         timeout: float | None = None,
-        direct: bool = False,
     ) -> dict[str, object]:
-        return _dashboard_api_result(
-            self._address, endpoint, payload, timeout=timeout, direct=direct
-        )
+        return _dashboard_api_result(self._address, endpoint, payload, timeout=timeout)
 
 
 def probe_dashboard_session(address: str) -> str | None:
@@ -1904,18 +1901,31 @@ def probe_dashboard_session(address: str) -> str | None:
     return session
 
 
+def _is_loopback_address(address: str) -> bool:
+    """Return whether a ``HOST:PORT`` address names the local machine."""
+    host = address.rsplit(":", 1)[0]
+    if host in ("localhost", "::1"):
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _dashboard_api_result(
     address: str,
     endpoint: str,
     payload: dict[str, object] | None = None,
     *,
     timeout: float | None = None,
-    direct: bool = False,
 ) -> dict[str, object]:
     """POST to a dashboard endpoint and return its envelope result.
 
     Transport, HTTP, and envelope failures become ``WorkdashControlError``, so no
-    caller mistakes another server for a dashboard.
+    caller mistakes another server for a dashboard. Workdash is designed for
+    localhost, LAN, or Tailscale use only — never through an internet proxy — so
+    a request to a loopback address bypasses any environment proxy. A redirect
+    is always an error: the dashboard API never redirects.
     """
 
     request = urllib.request.Request(
@@ -1930,12 +1940,12 @@ def _dashboard_api_result(
     )
     open_url = (
         urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-        if direct
+        if _is_loopback_address(address)
         else urllib.request.urlopen
     )
     try:
         with open_url(request, timeout=timeout) as response:
-            if direct and response.geturl() != request.full_url:
+            if response.geturl() != request.full_url:
                 raise WorkdashControlError(
                     "invalid_response", "Workdash server redirected the request."
                 )

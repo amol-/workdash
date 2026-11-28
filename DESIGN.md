@@ -29,3 +29,8 @@ to distinguish the cause of the change.
   `WORKDASH_HOST` (DNS hostnames remain available to client-command `--host` and
   extra listeners). Giving both `--host` and `WORKDASH_HOST` for the interactive
   start is a clear error.
+
+Workdash is designed for localhost, LAN, or Tailscale use only. Its control API
+is never called through an internet proxy: requests to a loopback address bypass
+any environment proxy, and a redirect is always an error because the dashboard
+API never redirects. Do not add proxy or internet-reachability handling.
