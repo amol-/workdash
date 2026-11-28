@@ -116,6 +116,17 @@ def server_address(value: str | None = None) -> tuple[str, int]:
     return host, int(port) if separator else SERVER_PORT
 
 
+def session_name_for_address(host: str, port: int) -> str:
+    """Derive the one Zellij session name a Workdash dashboard uses for a control address.
+
+    The name is a function of the control address alone (its port), so rerunning
+    Workdash on the same address finds the same session and a different port gets
+    its own session. ``host`` is part of the address even though only the port
+    feeds the name.
+    """
+    return f"workdash-{port}"
+
+
 class WorkdashControlError(RuntimeError):
     """A user-visible control API or client failure."""
 

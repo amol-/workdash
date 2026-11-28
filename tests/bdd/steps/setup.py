@@ -490,13 +490,14 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
             os.write(2, f"Could not launch {workdash_entrypoint}: {exc}\n".encode())
         finally:
             os._exit(127)
-    request.addfinalizer(lambda: _cleanup_sessions(zellij, env, [("workdash", pid, fd)]))
-    setup_cli["dashboard"] = (zellij, env, fd)
+    session = f"workdash-{env['WORKDASH_HOST'].rsplit(':', maxsplit=1)[1]}"
+    request.addfinalizer(lambda: _cleanup_sessions(zellij, env, [(session, pid, fd)]))
+    setup_cli["dashboard"] = (zellij, env, fd, session)
 
 
 @then(parsers.parse('the dashboard shows the tracked issue "{title}"'))
 def shows_tracked_issue(setup_cli, title):
-    zellij, env, fd = setup_cli["dashboard"]
+    zellij, env, fd, session = setup_cli["dashboard"]
     os.set_blocking(fd, False)
     output = bytearray()
     deadline = time.monotonic() + 15
@@ -508,7 +509,7 @@ def shows_tracked_issue(setup_cli, title):
         except OSError:
             pytest.fail(f"Workdash exited before opening the dashboard: {output[-2000:]!r}")
         result = subprocess.run(
-            [zellij, "--session", "workdash", "action", "dump-screen"],
+            [zellij, "--session", session, "action", "dump-screen"],
             env=env,
             capture_output=True,
             text=True,

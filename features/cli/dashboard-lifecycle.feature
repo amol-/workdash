@@ -14,9 +14,13 @@ Feature: Start and reopen a persistent dashboard
     Then the reopened dashboard is usable and the sibling shell still holds the user's work
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S015
-  Scenario: Start a second dashboard on a free address
-    Given the dashboard in session `other` is running at the selected address
-    When the user runs `workdash --session project` from another terminal
-    Then Workdash identifies the session and address already in use
-    When the user sets `WORKDASH_HOST` to a free address and reruns `workdash --session project`
-    Then `workdash info` finds `project` at the new address and `other` at the original address
+  Scenario: Start a second dashboard on a different port
+    Given the dashboard is running at the selected address
+    When the user sets `WORKDASH_HOST` to a free address and reruns `workdash` from another terminal
+    Then `workdash info` reports the session named after the new port at the new address and the original session at the selected address
+
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S026
+  Scenario: Refuse to combine `--host` with `WORKDASH_HOST`
+    Given the dashboard is running at the selected address
+    When the user runs `workdash --host` with a free port while `WORKDASH_HOST` is set
+    Then Workdash exits with an error that `--host` and `WORKDASH_HOST` cannot be combined

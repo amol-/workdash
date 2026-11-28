@@ -370,10 +370,12 @@ def test_list_workdash_sessions_ignores_exited_resurrectable_sessions(
             args,
             0,
             stdout=(
-                "workdash-live [Created 2m ago]\n"
-                "workdash-dead [Created 1h ago] (EXITED - attach to resurrect)\n"
+                "workdash-8765 [Created 2m ago]\n"
+                "workdash-9000 [Created 1h ago] (EXITED - attach to resurrect)\n"
                 "other [Created 3m ago]\n"
-                "workdash-current [Created 4m ago] (current)\n"
+                "workdash-8766 [Created 4m ago] (current)\n"
+                "workdashfoo [Created 5m ago]\n"
+                "workdash- [Created 6m ago]\n"
             ),
         )
 
@@ -384,7 +386,7 @@ def test_list_workdash_sessions_ignores_exited_resurrectable_sessions(
     )
     monkeypatch.setattr(launcher_module.subprocess, "run", fake_run)
 
-    assert launcher_module.zellij.list_workdash_sessions() == ["workdash-live", "workdash-current"]
+    assert launcher_module.zellij.list_workdash_sessions() == ["workdash-8765", "workdash-8766"]
     assert run_args == [["/usr/bin/zellij", "list-sessions", "--no-formatting"]]
 
 
@@ -1158,10 +1160,13 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
     monkeypatch.setattr(launcher_module.os, "execvp", fake_execvp)
     monkeypatch.setattr(launcher_module.sys, "argv", ["/usr/local/bin/workdash"])
     monkeypatch.setenv("SHELL", "/opt/homebrew/bin/nu")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
         launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"])
 
+    assert launcher_module.os.environ["WORKDASH_HOST"] == "127.0.0.1:8765"
     assert exec_calls == [
         (
             "/usr/bin/zellij",
@@ -1174,7 +1179,7 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
     ]
     with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
         layout = layout_file.read()
-    assert 'session_name "workdash"' in layout
+    assert 'session_name "workdash-8765"' in layout
     assert 'on_force_close "detach"' in layout
     assert "session_serialization true" in layout
     assert "disable_session_metadata false" in layout
@@ -1227,6 +1232,8 @@ def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
         ["/repo/src/workdash/__main__.py"],
     )
     monkeypatch.setattr(launcher_module.sys, "executable", "/usr/bin/python3.12")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
         launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"])
@@ -1264,6 +1271,8 @@ def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
     )
     monkeypatch.setattr(launcher_module.sys, "executable", "/usr/bin/python3.12")
     monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
         launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"])
@@ -1277,6 +1286,7 @@ def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
 def test_exec_zellij_wrapped_workdash_reports_exec_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr(
         shutil,
         "which",
@@ -2147,12 +2157,15 @@ def test_workdash_pane_listing_and_lookup_ignore_plugins(monkeypatch):
 def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
+    session = "workdash-9999"
     records = DashboardRecords()
     if case != "no_record":
-        records.save(DashboardRecord("project", 42, "a:1", None if case == "old" else "3"))
+        records.save(DashboardRecord(session, 42, "127.0.0.1:9999", None if case == "old" else "3"))
     monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
     monkeypatch.setattr(
-        launcher_module, "dashboard_is_running", lambda session, *, attach_only: True
+        "workdash.control.probe_dashboard_session",
+        lambda address: session if address == "127.0.0.1:9999" else None,
     )
     monkeypatch.setattr(launcher_module.time, "sleep", lambda _: None)
     client = MagicMock()
@@ -2160,8 +2173,8 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
     popen = MagicMock(return_value=client)
     monkeypatch.setattr(launcher_module.subprocess, "Popen", popen)
 
-    def read_panes(session):
-        popen.assert_called_once_with(["zellij", "attach", "project"])
+    def read_panes(pane_session):
+        popen.assert_called_once_with(["zellij", "attach", session])
         if case == "lookup_failure":
             raise RuntimeError("lookup failed")
         return (
@@ -2193,7 +2206,7 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
             "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n1 terminal_4 sh\n"
             + ("2 terminal_3 sh\n" if client_lookups > 1 else "")
             if "list-clients" in command
-            else "project [Created now]\n"
+            else f"{session} [Created now]\n"
         )
         return subprocess.CompletedProcess(command, 0, output, "")
 
@@ -2202,23 +2215,23 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
     monkeypatch.setattr(launcher_module.os, "execvp", execvp)
     with pytest.raises(SystemExit):
         launcher_module.zellij.exec_zellij_wrapped_workdash(
-            ["--session", "project"], preflight=lambda: pytest.fail("preflight")
+            [], preflight=lambda: pytest.fail("preflight")
         )
     actions = [
         command for command in commands if "action" in command and "list-clients" not in command
     ]
     if case in ("old", "no_record"):
         popen.assert_not_called()
-        execvp.assert_called_once_with("zellij", ["zellij", "attach", "project"])
+        execvp.assert_called_once_with("zellij", ["zellij", "attach", session])
     else:
-        popen.assert_called_once_with(["zellij", "attach", "project"])
+        popen.assert_called_once_with(["zellij", "attach", session])
         execvp.assert_not_called()
     if case in ("missing", "old", "no_record", "lookup_failure"):
         assert not actions
     else:
         assert actions == [
-            ["zellij", "--session", "project", "action", "go-to-tab-by-id", "0"],
-            ["zellij", "--session", "project", "action", "focus-pane-id", "terminal_3"],
+            ["zellij", "--session", session, "action", "go-to-tab-by-id", "0"],
+            ["zellij", "--session", session, "action", "focus-pane-id", "terminal_3"],
         ]
 
 

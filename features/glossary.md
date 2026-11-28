@@ -45,7 +45,7 @@ Canonical product vocabulary used by the feature files.
 - API client: A command or trusted LAN automation agent that sends JSON requests to the Workdash server.
 - Pane ID: The copy/paste Zellij pane identifier reported by `workdash info`, used by pane content and send APIs.
 - Zellij session: A terminal multiplexer session used by the system to host terminal-backed work actions.
-- Workdash Zellij session: A Zellij session used by a Workdash dashboard as the live terminal surface for orchestration commands and terminal-backed work actions. Automatically created sessions have names starting with `workdash`.
+- Workdash Zellij session: A Zellij session used by a Workdash dashboard as the live terminal surface for orchestration commands and terminal-backed work actions. A dashboard started by Workdash runs in the session named `workdash-<port>`, derived from the port of the control address it serves, so each port has its own session and Workdash never attaches to a session with another name.
 - Agent pane: A Zellij pane opened by the system for a terminal-hosted coding agent.
 - Claim: The exclusive right to run a coding agent in a worktree, held by the live agent pane working there. It is never stored: it ends when that pane exits or closes, which does not mean the work is finished.
 - Autostart: A coding request option that briefs a newly launched agent to work autonomously and publish a pull request instead of proposing a plan first. `workdash code` is plan-first unless given `--autostart` or `--autoclose`; the TUI's code menu never autostarts.
