@@ -20,6 +20,7 @@ Before starting any work, read these files in order:
 ## Zellij session assumptions
 
 - Workdash runs inside a Zellij session. Its actions operate only in that same session; cross-session capabilities are out of scope.
+- Workdash sets `WORKDASH_HOST` for the Zellij sessions it creates and every pane inherits it, so commands inside the session already point at its dashboard; add no per-command address handling.
 - When Workdash quits, it no longer manages any remaining panes. On a later run, Workdash can discover panes it created in the current session and should generally reuse them rather than create duplicates.
 
 ## Verifying visual/TUI behavior
