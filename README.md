@@ -71,9 +71,11 @@ with `workdash --configure`.
 workdash
 ```
 
-launches the dashboard in a persistent Zellij session (use `--session NAME` for
-another one). Each row is an issue or pull request; one row is marked `*` as
-the suggested next pick. Keys:
+launches the dashboard in a persistent Zellij session named after its control
+address port (`workdash-8765` by default, `workdash-<port>` with a custom
+`WORKDASH_HOST` or `--host HOST[:PORT]`, which behaves like `WORKDASH_HOST` on a
+plain start and cannot be combined with it). Each row is an issue or pull
+request; one row is marked `*` as the suggested next pick. Keys:
 
 | Key | Action |
 | --- | --- |
@@ -111,8 +113,9 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash show-config [--json]` | Show the effective configuration. |
 | `workdash view TARGET` | Read a document — a GitHub item, local file, or URL — in the built-in viewer. |
 
-Global flags: `--configure` (rerun the setup wizard), `--session NAME`,
-`--host HOST[:PORT]`, `--debug`, `--version`.
+Global flags: `--configure` (rerun the setup wizard), `--host HOST[:PORT]`
+(also accepted by a plain `workdash` start, where it selects where the server
+binds like `WORKDASH_HOST`), `--debug`, `--version`.
 
 ## Agent-controlled dashboard
 
