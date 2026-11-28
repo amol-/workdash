@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -102,6 +103,35 @@ class _AutodispatchSession:
                 self.ended = time.monotonic()
                 self.owner.completed_autodispatch_item(self.current_item)
 
+    def _development_revealed_dependencies(self, result: dict[str, object]) -> bool:
+        """True when the worked issue gained open sub-issues or blockers during development.
+
+        The next dispatch cycle then picks the sub-issue or blocker first, because
+        ready work skips issues with open descendants or blockers.
+        """
+
+        from .control import _ITEM_REFERENCE_RE
+
+        with contextlib.suppress(RuntimeError):
+            match = _ITEM_REFERENCE_RE.match(str(result["item_id"]))
+            if match is None:
+                return False
+            state = self.owner.backend.github_client.resolve_issue_scope(
+                match["repo"],
+                int(match["number"]),
+                todo_repository=self.owner.config.todo_repository,
+            )[0]
+            if state.is_open is True and (
+                state.has_open_descendants is True or state.blocked is True
+            ):
+                logger.info(
+                    "Session %s defers %s: open sub-issues or blockers appeared during development",
+                    self.id,
+                    result["item_id"],
+                )
+                return True
+        return False
+
     def run(self) -> None:
         stage = "configuration"
         try:
@@ -182,6 +212,8 @@ class _AutodispatchSession:
                     if absent >= 2:
                         break
                 if not self.stop_event.is_set():
+                    if self._development_revealed_dependencies(result):
+                        continue
                     with self.lock:
                         self.stage = "reviewing"
                         self.pane = None

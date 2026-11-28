@@ -42,6 +42,25 @@ def _issue_item(number: int) -> WorkItem:
     )
 
 
+def _clean_issue_state(item: WorkItem, **overrides):
+    from dataclasses import replace
+
+    from workdash.work_state import IssueWorkState
+
+    return replace(
+        IssueWorkState(
+            item=item,
+            is_open=True,
+            has_sub_issues=False,
+            has_open_descendants=False,
+            blocked=False,
+            open_pull_requests=(),
+            merged_pull_requests=(),
+        ),
+        **overrides,
+    )
+
+
 def test_autodispatch_supervises_reminders_blocking_and_recovery(monkeypatch, tmp_path, capsys):
     from bdd.steps.autoclose import _install_supervision
     from bdd.steps.common import ensure_api_session
@@ -1450,6 +1469,48 @@ def test_autodispatch_reviews_before_reselecting_and_limits_consecutive_issues(
         assert review_event == ("review", *dispatch_event[1:])
 
 
+def test_autodispatch_skips_review_when_development_reveals_dependencies(monkeypatch):
+    session = WorkdashSession(
+        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    issue = _issue_item(1)
+    events = []
+
+    def dispatch(**kwargs):
+        if events:
+            events.append("no_ready_task")
+            return {"status": "no_ready_task"}
+        events.append("dispatch")
+        return {
+            "status": "launched",
+            "item_id": "owner/repo#ISSUE-1",
+            "pane_id": "terminal_1",
+            "session": "workdash",
+        }
+
+    def review(**kwargs):
+        events.append("review")
+        return {"status": "nothing_to_review"}
+
+    monkeypatch.setattr(session, "dispatch_once", dispatch)
+    monkeypatch.setattr(session, "review", review)
+    session.backend.github_client.resolve_issue_scope.return_value = [
+        _clean_issue_state(issue, has_open_descendants=True)
+    ]
+    monkeypatch.setattr("workdash.launcher.zellij", MagicMock(load_zellij_panes=lambda _: []))
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.001)
+    session.start_autodispatch(scope="owner/repo")
+    entry = next(iter(session._autodispatch.values()))
+    entry.thread.join(timeout=3)
+    assert not entry.thread.is_alive()
+    assert entry.status == "finished"
+    assert events == ["dispatch", "no_ready_task"]
+
+
 def test_autodispatch_reviews_in_its_group(monkeypatch):
     session = WorkdashSession(
         config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
@@ -1928,6 +1989,9 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         finding = False
         resolved = False
         stale_ready = False
+
+        def resolve_issue_scope(self, repo, number, **kwargs):
+            return [_clean_issue_state({1: issue, 51: pr}[number])]
 
         def find_ready_work(self, **kwargs):
             if self.stale_ready and not self.resolved:
