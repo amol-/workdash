@@ -288,15 +288,27 @@ def test_cli_top_and_format_parity(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *args, **kwargs: None)
     app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session))
 
-    def urlopen(request, **kwargs):
+    class AppReply(BytesIO):
+        def __init__(self, data, url):
+            super().__init__(data)
+            self._url = url
+
+        def geturl(self):
+            return self._url
+
+    def open_via_app(request, timeout=None):
         inbound = Request.blank(request.full_url, method=request.method, body=request.data)
         inbound.headers.update(request.header_items())
         inbound.environ["REMOTE_ADDR"] = "127.0.0.1"
         response = inbound.get_response(app)
         assert response.status_int == 200, response.text
-        return BytesIO(response.body)
+        return AppReply(response.body, request.full_url)
 
-    monkeypatch.setattr("workdash.control.urllib.request.urlopen", urlopen)
+    # The default address is loopback, so the client bypasses the proxy opener.
+    monkeypatch.setattr(
+        "workdash.control.urllib.request.build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=open_via_app),
+    )
     assert main(["birdview", "--top", "2", "--format", "json"]) == 0
     snapshot = json.loads(capsys.readouterr().out)
     for name in ("open_pull_requests", "recent_items"):

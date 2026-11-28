@@ -1651,7 +1651,11 @@ def test_main_server_backed_command_reports_unreachable_server(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
 ) -> None:
     refuse_connection = MagicMock(side_effect=ConnectionRefusedError)
-    monkeypatch.setattr("urllib.request.urlopen", refuse_connection)
+    # The default address is loopback, so the client bypasses the proxy opener.
+    monkeypatch.setattr(
+        "urllib.request.build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=refuse_connection),
+    )
     monkeypatch.delenv("WORKDASH_HOST", raising=False)
 
     assert workdash_module.main(argv) == 1
@@ -2647,12 +2651,17 @@ def test_main_refuses_to_start_at_an_unusable_dashboard_address(
             "Workdash client version differs from dashboard version; restart the dashboard.",
         )
 
-    def urlopen(request, *, timeout):
+    def open_info(request, timeout=None):
         assert request.full_url == f"http://{address}/api/v0/info"
         body = json.dumps({"ok": False, "error": {"code": code, "message": message}})
         raise HTTPError(request.full_url, status, message, {}, io.BytesIO(body.encode()))
 
-    monkeypatch.setattr(control_module.urllib.request, "urlopen", urlopen)
+    # The address is loopback, so the client bypasses the proxy opener.
+    monkeypatch.setattr(
+        control_module.urllib.request,
+        "build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=open_info),
+    )
 
     assert workdash_module.main([]) == 1
 

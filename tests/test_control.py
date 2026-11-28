@@ -3392,6 +3392,7 @@ def test_wildcard_listener_is_rejected_and_closed(monkeypatch) -> None:
 def test_client_names_selected_host_for_invalid_responses(monkeypatch, body) -> None:
     response = MagicMock()
     response.__enter__.return_value.read.return_value = body
+    response.__enter__.return_value.geturl.return_value = "http://dashboard.lan:8765/api/v0/list"
     urlopen = MagicMock(return_value=response)
     monkeypatch.setattr(control_module.urllib.request, "urlopen", urlopen)
     with pytest.raises(control_module.WorkdashControlError, match="dashboard.lan:8765") as error:
@@ -3450,13 +3451,26 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
         zellij_session="project",
     )
     server = control_module.WorkdashControlServer(session)
-    urlopen = MagicMock(wraps=control_module.urllib.request.urlopen)
-    monkeypatch.setattr(control_module.urllib.request, "urlopen", urlopen)
+    real_build_opener = control_module.urllib.request.build_opener
+    opened = []
+
+    def spy_build_opener(*args, **kwargs):
+        opener = real_build_opener(*args, **kwargs)
+        real_open = opener.open
+
+        def open_spy(request, timeout=None):
+            opened.append(request)
+            return real_open(request, timeout=timeout)
+
+        opener.open = open_spy
+        return opener
+
+    monkeypatch.setattr(control_module.urllib.request, "build_opener", spy_build_opener)
     server.start()
     try:
         with session._lock:
             assert probe_dashboard_session(f"127.0.0.1:{port}") == "project"
-        request = urlopen.call_args.args[0]
+        request = opened[0]
         assert request.get_method() == "POST"
         assert request.full_url == f"http://127.0.0.1:{port}/api/v0/info"
         assert json.loads(request.data) == {"panes": "none"}
@@ -3641,21 +3655,33 @@ def test_explicit_host_only_client_uses_default_port(monkeypatch, capsys):
     )
     server = control_module.WorkdashControlServer(session)
     server.start()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    real_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     requested = []
 
     def redirect(request, timeout=None):
         requested.append(request.full_url)
-        return opener.open(
+        with real_opener.open(
             urllib.request.Request(
                 request.full_url.replace("127.0.0.1:8765", f"127.0.0.1:{port}"),
                 data=request.data,
                 headers=dict(request.header_items()),
                 method=request.method,
             )
-        )
+        ) as response:
+            raw = response.read()
+        reply = MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = raw
+        reply.geturl.return_value = request.full_url
+        return reply
 
-    monkeypatch.setattr(control_module.urllib.request, "urlopen", redirect)
+    # A loopback address bypasses the environment proxy, so the client opens the
+    # request through a proxy-free opener rather than urlopen.
+    monkeypatch.setattr(
+        control_module.urllib.request,
+        "build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=redirect),
+    )
     try:
         assert cli.main(["--host", "127.0.0.1", "list", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["items"][0]["title"] == "Default port"

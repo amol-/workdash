@@ -51,6 +51,14 @@ def server(scenario_state, work_items, tmp_path, monkeypatch):
     )
     app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session))
 
+    class AppReply(BytesIO):
+        def __init__(self, data, url):
+            super().__init__(data)
+            self._url = url
+
+        def geturl(self):
+            return self._url
+
     def urlopen(request, **kwargs):
         destination = urlsplit(request.full_url)
         assert destination.hostname == "dashboard.lan" and destination.port == 9001
@@ -59,7 +67,7 @@ def server(scenario_state, work_items, tmp_path, monkeypatch):
         inbound.environ["REMOTE_ADDR"] = "127.0.0.1"
         response = inbound.get_response(app)
         assert response.status_int == 200, response.text
-        return BytesIO(response.body)
+        return AppReply(response.body, request.full_url)
 
     monkeypatch.setattr("workdash.control.urllib.request.urlopen", urlopen)
 

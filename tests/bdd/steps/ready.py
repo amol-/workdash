@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -113,7 +114,12 @@ def _no_workdash_server(scenario_state: dict[str, Any], monkeypatch: pytest.Monk
         scenario_state.setdefault("urlopen_requests", []).append(request)
         raise ConnectionRefusedError("connection refused")
 
-    monkeypatch.setattr(control_module.urllib.request, "urlopen", refuse)
+    # The default address is loopback, so the client bypasses the proxy opener.
+    monkeypatch.setattr(
+        control_module.urllib.request,
+        "build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=refuse),
+    )
 
 
 @given(
