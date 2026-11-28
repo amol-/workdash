@@ -599,11 +599,6 @@ def _lists_candidate_sessions(scenario_state: dict[str, Any]) -> None:
     assert "workdash-alt" in output
 
 
-@then("the system asks the user to pass `--session`")
-def _asks_for_session(scenario_state: dict[str, Any]) -> None:
-    assert "--session" in scenario_state["output"]
-
-
 @then("the system analyzes the current item with the selected configured agent")
 def _analyzes_with_selected_agent(scenario_state: dict[str, Any]) -> None:
     assert scenario_state["exit_code"] == 0, scenario_state

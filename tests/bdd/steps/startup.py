@@ -132,7 +132,7 @@ def _dashboard_opens_showing_the_issue(title, startup_pane):
 
 
 @given(
-    "the dashboard is running in a named session and the active tab is a work tab",
+    "the dashboard is running in the session named after its address and the active tab is a work tab",
     target_fixture="dashboard_return",
 )
 def _dashboard_in_other_tab(tmp_path):
@@ -150,7 +150,7 @@ def _move_config_aside(dashboard_return, tmp_path):
 
 
 @when(
-    "the user runs `workdash --session NAME --refresh` from another terminal and sends input there",
+    "the user runs `workdash --refresh` from another terminal and sends input there",
     target_fixture="returning_cli_output",
 )
 def _reattach_with_refresh(dashboard_return):
@@ -226,41 +226,45 @@ def _reopened_dashboard_preserves_shell_work(dashboard_lifecycle, reopened_panes
 
 
 @given(
-    "the dashboard in session `other` is running at the selected address",
+    "the dashboard is running at the selected address",
     target_fixture="address_recovery",
 )
-def _address_in_use(tmp_path):
+def _dashboard_at_selected_address(tmp_path):
     if not shutil.which("zellij"):
         pytest.skip("Zellij is not installed")
     with _private_socket_dir() as sockets:
         yield from dashboard_address_recovery(tmp_path, sockets)
 
 
-@when("the user runs `workdash --session project` from another terminal", target_fixture="blocked")
-def _try_project_at_used_address(address_recovery):
-    _, try_project, _, _ = address_recovery
-    return try_project()
+@when(
+    "the user sets `WORKDASH_HOST` to a free address and reruns `workdash` from another terminal",
+    target_fixture="second_dashboard",
+)
+def _start_second_dashboard_on_free_address(address_recovery):
+    *_, start_second, verify_both = address_recovery
+    return start_second()
 
 
-@then("Workdash identifies the session and address already in use")
-def _reports_address_in_use(address_recovery, blocked):
-    original_address, _, _, _ = address_recovery
-    assert (
-        f"session 'other' already has a Workdash dashboard at {original_address}" in blocked.stderr
-    )
-    assert "set WORKDASH_HOST to a different address" in blocked.stderr
+@then(
+    "`workdash info` reports the session named after the new port at the new address "
+    "and the original session at the selected address"
+)
+def _both_dashboards_are_listed(address_recovery, second_dashboard):
+    *_, verify_both = address_recovery
+    verify_both(second_dashboard)
 
 
 @when(
-    "the user sets `WORKDASH_HOST` to a free address and reruns `workdash --session project`",
-    target_fixture="project_dashboard",
+    "the user runs `workdash --host` with a free port while `WORKDASH_HOST` is set",
+    target_fixture="host_conflict",
 )
-def _start_project_on_free_address(address_recovery):
-    _, _, restart_project, _ = address_recovery
-    return restart_project()
+def _host_flag_while_env_is_set(address_recovery):
+    _, conflict_with_host_flag, *_ = address_recovery
+    return conflict_with_host_flag()
 
 
-@then("`workdash info` finds `project` at the new address and `other` at the original address")
-def _both_dashboards_are_listed(address_recovery, project_dashboard):
-    _, _, _, verify_both_dashboards = address_recovery
-    verify_both_dashboards(project_dashboard)
+@then("Workdash exits with an error that `--host` and `WORKDASH_HOST` cannot be combined")
+def _host_env_conflict_is_reported(host_conflict):
+    assert host_conflict.returncode == 2
+    assert "--host" in host_conflict.stderr
+    assert "WORKDASH_HOST" in host_conflict.stderr
