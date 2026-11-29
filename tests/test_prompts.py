@@ -19,7 +19,8 @@ import pytest
 from workdash.analyzer import Analyzer
 from workdash.control import format_work_item_id
 from workdash.launcher import build_launch_agent_prompt
-from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType
+from workdash.prompt_templates import render_prompt
 from workdash.review import build_review_prompt
 from workdash.work_instruction import (
     autostart_briefing,
@@ -34,7 +35,8 @@ CHECKOUT = str(FIXTURE_ROOT / "workdash")
 MERGE_BASE = "4b8f0d1"
 ANALYSIS_URL = "http://127.0.0.1:8765/analysis/workdash-workdash-57.md"
 REVIEW_DOCUMENT = FIXTURE_ROOT / "workdash" / ".workdash" / "reviews" / "review-151.md"
-REVIEW_TEMP_DIR = FIXTURE_ROOT / "workdash-review"
+REVIEW_CONTEXT_FILE = FIXTURE_ROOT / "workdash-review" / "github-context.txt"
+REVIEW_PREVIOUS_OUTPUT = FIXTURE_ROOT / "workdash-review" / "previous-output.txt"
 DIFF_PATH = str(FIXTURE_ROOT / "workdash" / "pr-57.diff")
 TODO_REPOSITORY = "workdash/todos"
 
@@ -353,9 +355,12 @@ def autostart(
         carry that appendix.
     """
 
-    # The sub-issue parent is resolved before the briefing can switch an issue to
-    # the open pull request that already carries its work.
+    # The sub-issue parent and the todo note are resolved before the briefing can
+    # switch an issue to the open pull request that already carries its work.
     item_id = format_work_item_id(item)
+    analysis_item = (
+        item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
+    )
     item, briefing, _ = autostart_briefing(
         item,
         github_username="octocat",
@@ -363,11 +368,15 @@ def autostart(
         github_client=StubGitHub(state),
     )
     prompt = launch(item, analysis_path=analysis_path)
-    if item.todo_target is not None or item.repo == TODO_REPOSITORY:
-        prompt += (
-            "\n\nThis work originates from a todo; never disclose or reference the todo "
-            "in the pull request."
+    if (
+        analysis_item is not None
+        and analysis_item.item_type == WorkItemType.ISSUE
+        and (
+            analysis_item.todo_target is not None
+            or analysis_item.repo.lower() == TODO_REPOSITORY.lower()
         )
+    ):
+        prompt += "\n\n" + render_prompt("section_todo_note.txt").rstrip("\n")
     prompt = f"{prompt.rstrip()}\n\n{briefing}"
     if decompose:
         prompt = (
@@ -388,6 +397,7 @@ PROMPTS = {
         ISSUE, None, analysis_path=ANALYSIS_URL, decompose=True
     ),
     "autostart_implement_issue_todo": lambda: autostart(TODO, None, decompose=True),
+    "autostart_todo_with_open_pr": lambda: autostart(TODO, ADDRESS_REVIEW_STATE, decompose=True),
     "autostart_address_review_from_issue": lambda: autostart(
         ISSUE, ADDRESS_REVIEW_STATE, decompose=True
     ),
@@ -422,10 +432,13 @@ PROMPTS = {
         AUTHORED_PR, ANALYSIS_PR_CONTEXT, diff_path=DIFF_PATH
     ),
     "review_pull_request": lambda: build_review_prompt(
-        REVIEW_PR, REVIEW_DOCUMENT, temp_dir=REVIEW_TEMP_DIR
+        REVIEW_PR, REVIEW_DOCUMENT, context_file=REVIEW_CONTEXT_FILE
     ),
     "review_pull_request_retry": lambda: build_review_prompt(
-        REVIEW_PR, REVIEW_DOCUMENT, temp_dir=REVIEW_TEMP_DIR, retry=True
+        REVIEW_PR,
+        REVIEW_DOCUMENT,
+        context_file=REVIEW_CONTEXT_FILE,
+        previous_output=REVIEW_PREVIOUS_OUTPUT,
     ),
 }
 

@@ -1,0 +1,4 @@
+WORK ALREADY IN PROGRESS:
+An open pull request of yours already addresses this issue. Review its context
+below and build on the work already done instead of starting over. Check which
+changes are present locally; do not assume this checkout contains its commits.

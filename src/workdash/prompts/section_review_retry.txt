@@ -1,0 +1,2 @@
+The previous attempt exited without a non-empty completion document. Check existing review threads before posting to avoid duplicate comments, then complete the review and write the required document. Read the previous agent output file for context.
+Previous agent output file: ${output_file}

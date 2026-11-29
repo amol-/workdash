@@ -2,22 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemType
+from .prompt_templates import render_prompt
 from .work_state import PullRequestWorkState
 
-_PROMPTS_DIR = Path(__file__).parent / "prompts"
-_ALSO = {
-    "address_review": "Also address these review requests: {feedback}. Address the full body of each changes-requested review. For each inline thread, fix the valid request or reply with a concise explanation, then resolve the thread. Request re-review from each reviewer whose changes-requested review you addressed; report a blocker if the request fails.",
-    "fix_merge_conflicts": (
-        "Also resolve the confirmed merge conflicts into {base_ref} (base head {base_sha}) "
-        "using the repository's established merge or rebase workflow and verify the "
-        "pull request merges cleanly."
-    ),
-    "fix_ci": "Also investigate and fix these failing checks: {failing_checks}.",
-}
 # Pull requests needing nothing from the agent: what they wait for, and what the CI status
 # of an open one means. CI is never failing there, which would be work to do.
 _AWAITING = {
@@ -53,7 +42,7 @@ def autostart_briefing(
     """
 
     if item.kind in REVIEW_KINDS:
-        return item, _load("autostart_review.txt"), "review"
+        return item, render_prompt("autostart_review.txt"), "review"
 
     github = github_client if github_client is not None else GitHubClient()
     state = github.work_pull_request(
@@ -76,7 +65,7 @@ def autostart_briefing(
 def render_autonomous_work_instruction(action: str, work: WorkItem | PullRequestWorkState) -> str:
     """Render actionable work with its autonomous publishing rules."""
 
-    appendix = _load("autostart_implement.txt")
+    appendix = render_prompt("autostart_implement.txt")
     return f"{appendix}\n{render_work_instruction(action, work)}"
 
 
@@ -92,7 +81,7 @@ def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) 
     if action != ("implement" if isinstance(work, WorkItem) else work.action):
         raise ValueError(f"Action {action!r} does not match the work it is rendered for.")
     if action == "implement":
-        return _load("work_implement.txt").format(url=work.url).strip()
+        return render_prompt("work_implement.txt", url=work.url).strip()
     fields = {
         "url": work.item.url,
         "head_sha": work.head_sha,
@@ -109,9 +98,16 @@ def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) 
         fields["status"] = _AWAITING[action]
         if work.state == "OPEN":
             fields["status"] += f" ({_CI[work.ci_status]})"
-    template = _load("work_awaiting.txt" if action in _AWAITING else f"work_{action}.txt")
-    also = [] if action in _AWAITING else [_ALSO[reason] for reason in work.reasons[1:]]
-    return " ".join([template.strip(), *also]).format(**fields)
+    template_name = "work_awaiting.txt" if action in _AWAITING else f"work_{action}.txt"
+    also = (
+        []
+        if action in _AWAITING
+        else [
+            render_prompt(f"work_also_{reason}.txt", **fields).strip()
+            for reason in work.reasons[1:]
+        ]
+    )
+    return " ".join([render_prompt(template_name, **fields).strip(), *also])
 
 
 def render_decompose_instruction(*, item_id: str, repo: str) -> str:
@@ -122,8 +118,4 @@ def render_decompose_instruction(*, item_id: str, repo: str) -> str:
     :param str repo: The repository the sub-issues are created in.
     """
 
-    return _load("autodispatch_decompose.txt").format(item_id=item_id, repo=repo).strip()
-
-
-def _load(name: str) -> str:
-    return (_PROMPTS_DIR / name).read_text(encoding="utf-8")
+    return render_prompt("autodispatch_decompose.txt", item_id=item_id, repo=repo).strip()

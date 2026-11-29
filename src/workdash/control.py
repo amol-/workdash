@@ -55,6 +55,7 @@ from .models import (
     display_repo,
     format_type_label,
 )
+from .prompt_templates import render_prompt
 from .repo_resolver import dashboard_items, validate_repository_selectors
 from .repo_worktree import (
     analysis_worktree,
@@ -1083,10 +1084,7 @@ class WorkdashSession:
                     or analysis_item.repo.lower() == self.config.todo_repository.lower()
                 )
             ):
-                prompt += (
-                    "\n\nThis work originates from a todo; never disclose or reference the todo "
-                    "in the pull request."
-                )
+                prompt += "\n\n" + render_prompt("section_todo_note.txt").rstrip("\n")
             if autostart:
                 prompt = f"{prompt.rstrip()}\n\n{autostart_text}"
             if decompose:

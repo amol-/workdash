@@ -9,20 +9,20 @@ of the system can leverage. Never split for purely internal technical reasons,
 and never create sub-issues that deliver no standalone value. Stop splitting as
 soon as a piece is small enough to ship as one pull request.
 
-Before creating anything, check the existing sub-issues of {item_id} so you do
+Before creating anything, check the existing sub-issues of ${item_id} so you do
 not duplicate sub-issues that already exist.
 
-Create each sub-issue of {item_id} with the prefilled command:
+Create each sub-issue of ${item_id} with the prefilled command:
 
-  workdash create {item_id} --repo {repo} --title "..." --body-file -
+  workdash create ${item_id} --repo ${repo} --title "..." --body-file -
 
 For a standalone issue with no parent, use:
 
-  workdash create none --repo {repo} --title "..." --body-file -
+  workdash create none --repo ${repo} --title "..." --body-file -
 
 Write each sub-issue body following this repository's best practices and
 configured conventions. No fixed structure is imposed, but the value bar above
 decides what qualifies as a sub-issue at all.
 
-Never close {item_id} just because you decomposed it: the parent issue stays
+Never close ${item_id} just because you decomposed it: the parent issue stays
 open while its sub-deliverables are open. Do not handle obscure corner cases.
