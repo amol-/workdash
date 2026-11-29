@@ -49,3 +49,9 @@ Feature: Run and monitor autodispatch from the command line
     Then the session waits without merging or dispatching again
     When the reviewer approves the pull request
     Then the pull request is merged
+
+  @id:F-AUTODISPATCH-S027
+  Scenario: Autodispatch briefs the agent to decompose the issue into sub-issues
+    Given an autodispatch server with one ready issue
+    When the user runs `workdash autodispatch owner/repo`
+    Then the launched agent is briefed to decompose the dispatched issue into GitHub sub-issues via `workdash create` with the exact command prefilled for it

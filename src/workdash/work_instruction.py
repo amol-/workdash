@@ -114,5 +114,16 @@ def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) 
     return " ".join([template.strip(), *also]).format(**fields)
 
 
+def render_decompose_instruction(*, item_id: str, repo: str) -> str:
+    """Render the briefing that teaches an autodispatched agent to decompose its issue.
+
+    :param str item_id: The dispatched work item, prefilled into the ``workdash create``
+        command for its sub-issues.
+    :param str repo: The repository the sub-issues are created in.
+    """
+
+    return _load("autodispatch_decompose.txt").format(item_id=item_id, repo=repo).strip()
+
+
 def _load(name: str) -> str:
     return (_PROMPTS_DIR / name).read_text(encoding="utf-8")

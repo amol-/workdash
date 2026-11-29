@@ -2016,6 +2016,37 @@ def test_code_with_autostart_adds_the_implementation_appendix_once(monkeypatch, 
     assert "Continue the assigned issue https://github.com/owner/repo/issues/1." in normalized
 
 
+def test_code_by_default_never_appends_the_decompose_section(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    session, _worktree, _ensure, launch_agent = _coding_session(monkeypatch, tmp_path, [])
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+
+    prompt = _launched_prompt(launch_agent)
+    assert result["status"] == "launched"
+    assert "DECOMPOSE" not in prompt
+    assert "workdash create" not in prompt
+
+
+def test_code_with_decompose_appends_the_prefilled_decompose_section_once(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    session, _worktree, _ensure, launch_agent = _coding_session(monkeypatch, tmp_path, [])
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, decompose=True)
+
+    prompt = _launched_prompt(launch_agent)
+    assert result["status"] == "launched"
+    assert prompt.count("DECOMPOSE") == 1
+    assert prompt.index("AUTOSTART:") < prompt.index("DECOMPOSE")
+    assert (
+        'workdash create owner/repo#ISSUE-1 --repo owner/repo --title "..." --body-file -' in prompt
+    )
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 def test_autostart_full_briefing_publishes(monkeypatch, tmp_path, conflict):
     github = install_fake_github(monkeypatch)
@@ -2485,6 +2516,40 @@ def test_code_api_forwards_boolean_autostart_and_autoclose_defaulting_to_false(
     session.code.assert_called_once_with(
         target="owner/repo#1", agent=None, autostart=autostart, autoclose=autoclose
     )
+
+
+def test_code_api_ignores_a_decompose_key_in_the_payload() -> None:
+    session = MagicMock()
+    session.code.return_value = {"status": "launched"}
+    request = Request.blank(
+        "/api/v0/code",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps({"target": "owner/repo#1", "decompose": True}).encode(),
+    )
+
+    response = request.get_response(control_module._make_turbogears_app(session))
+
+    assert response.status_int == 200
+    session.code.assert_called_once_with(
+        target="owner/repo#1", agent=None, autostart=False, autoclose=False
+    )
+
+
+def test_dispatch_api_ignores_a_decompose_key_in_the_payload() -> None:
+    session = MagicMock()
+    session.dispatch_once.return_value = {"status": "no_ready_task"}
+    request = Request.blank(
+        "/api/v0/dispatch",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps({"scope": "owner/repo", "decompose": True}).encode(),
+    )
+
+    response = request.get_response(control_module._make_turbogears_app(session))
+
+    assert response.status_int == 200
+    session.dispatch_once.assert_called_once_with(scope="owner/repo", agent=None)
 
 
 def test_code_api_rejects_autoclose_without_autostart(monkeypatch, tmp_path) -> None:

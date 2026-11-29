@@ -166,6 +166,7 @@ class _AutodispatchSession:
                     agent=selected,
                     before_launch=check_limit,
                     on_ready=self.initial_check.set,
+                    decompose=True,
                 )
                 outcome = None
                 blocked_issue = result.get("blocked_issue")
