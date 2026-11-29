@@ -134,8 +134,6 @@ def _run_view(target, item, key, scenario_state, monkeypatch):
                     if name in app.screen.active_bindings
                 }
                 scenario_state["status"] = status.render().plain
-                # A headless app never refreshes the footer, so ask it to fill before the screenshot.
-                app.query_one(Footer).recompose()
                 await pilot.pause()
                 scenario_state["screen"] = unescape(app.export_screenshot()).replace("\xa0", " ")
                 scenario_state["footer"] = [

@@ -3407,17 +3407,26 @@ def test_client_names_selected_host_for_invalid_responses(monkeypatch, body) -> 
 def test_client_refuses_a_reply_redirected_away_from_the_selected_host(monkeypatch) -> None:
     reply = MagicMock()
     reply.geturl.return_value = "http://dashboard.example:8765/api/v0/away"
-    reply.read.return_value = b'{"ok": true, "result": {}}'
+    reply.read.return_value = b'{"ok": true, "result": {"items": []}}'
+    requested = []
+
+    def open_reply(request, timeout=None):
+        requested.append(request.full_url)
+        return nullcontext(reply)
+
     monkeypatch.setattr(
         control_module.urllib.request,
         "build_opener",
-        lambda *args, **kwargs: SimpleNamespace(
-            open=lambda request, timeout=None: nullcontext(reply)
-        ),
+        lambda *args, **kwargs: SimpleNamespace(open=open_reply),
     )
     with pytest.raises(control_module.WorkdashControlError, match="redirected") as error:
         control_module.WorkdashControlClient("127.0.0.1").request("list")
     assert error.value.code == "invalid_response"
+    assert requested == ["http://127.0.0.1:8765/api/v0/list"]
+
+    # The same reply is accepted once it answers the URL that was asked for.
+    reply.geturl.return_value = requested[0]
+    assert control_module.WorkdashControlClient("127.0.0.1").request("list") == {"items": []}
 
 
 @pytest.mark.parametrize(

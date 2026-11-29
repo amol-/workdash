@@ -1144,6 +1144,16 @@ def test_project_supplemental_reads_stop_at_a_deadline(monkeypatch):
             "origin remote is not a GitHub repository",
             False,
         ),
+        # A target naming no GitHub item at all is refused by name, before any lookup.
+        (
+            "report.md",
+            "notes.md",
+            None,
+            {},
+            False,
+            "expected a GitHub item ID, number or URL",
+            False,
+        ),
     ],
 )
 def test_view_rejects_a_document_and_target_it_cannot_combine(
@@ -1235,6 +1245,22 @@ def test_explicit_targeted_todo_uses_configured_repository(
         reported = capsys.readouterr().err
         assert "--target" in reported and error in reported
         assert not docs
+
+
+def test_targeted_todo_without_a_configured_repository_is_refused(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "report.md"
+    path.write_text("# Report")
+    docs = _capture(monkeypatch)
+    monkeypatch.setattr(view, "load_config", lambda: WorkdashConfig())
+    run = MagicMock()
+    monkeypatch.setattr(view.subprocess, "run", run)
+
+    assert view.run_view(str(path), item_target="owner/repo#ISSUE-WT12") == 1
+
+    reported = capsys.readouterr().err
+    assert "--target" in reported and "No todo repository is configured." in reported
+    assert not docs
+    run.assert_not_called()
 
 
 def test_launch_on_a_targeted_todo_names_the_todo(document, dashboard_requests, monkeypatch):
