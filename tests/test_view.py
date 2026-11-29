@@ -44,6 +44,9 @@ def _no_workdash_server(monkeypatch):
 
     monkeypatch.delenv("ZELLIJ_SESSION_NAME", raising=False)
     monkeypatch.setattr(urllib.request, "urlopen", unavailable)
+    # A loopback address bypasses the proxy opener, so refusing at the handler keeps
+    # every opener proxy-free and offline.
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", unavailable)
 
 
 @pytest.fixture(autouse=True)
@@ -1288,13 +1291,19 @@ def test_interrupted_config_reply_leaves_document_open(document, monkeypatch, st
         wire = f'HTTP/1.1 {status_line}\r\nContent-Length: 100\r\n\r\n{{"ok":'.encode()
         response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *_: io.BytesIO(wire)))
         response.begin()
+        response.url = request.full_url
         if response.status != 200:
             raise urllib.error.HTTPError(
                 request.full_url, response.status, response.reason, {}, response
             )
         return response
 
-    monkeypatch.setattr(urllib.request, "urlopen", open_response)
+    # The configured address is loopback, so the client bypasses the proxy opener.
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=open_response),
+    )
 
     async def exercise(pilot, app):
         await _wait_viewer(pilot, lambda: "unavailable" in _viewer_status(app))
