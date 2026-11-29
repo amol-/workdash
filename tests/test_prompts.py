@@ -1,8 +1,7 @@
-"""Every prompt Workdash can send an agent, frozen as golden text.
+"""Every prompt Workdash can send an agent, frozen as exact golden text.
 
-Each golden is produced by calling the production prompt builders with fixed
-inputs, and compared after collapsing whitespace, so any change to the text an
-agent receives fails here. Regenerate the goldens with
+Each golden holds exactly what the production prompt builders return for fixed
+inputs, so a single changed character fails here. Regenerate the goldens with
 ``WORKDASH_UPDATE_PROMPTS=1 pytest tests/test_prompts.py``.
 """
 
@@ -443,23 +442,31 @@ PROMPTS = {
 }
 
 
+def test_goldens_cover_every_prompt_exactly_once() -> None:
+    assert {path.stem for path in GOLDENS_DIR.glob("*.txt")} == set(PROMPTS)
+
+
 @pytest.mark.parametrize("name", sorted(PROMPTS))
 def test_prompt_matches_golden(name: str) -> None:
     golden = GOLDENS_DIR / f"{name}.txt"
     text = PROMPTS[name]()
     if os.environ.get("WORKDASH_UPDATE_PROMPTS") == "1":
-        golden.write_text(f"{text.rstrip()}\n", encoding="utf-8")
+        golden.write_text(text, encoding="utf-8")
         return
-    # Wrapping and blank lines differ freely between builders; the words an agent
-    # reads must not.
-    actual = " ".join(text.split())
-    expected = " ".join(golden.read_text(encoding="utf-8").split())
+    # Splitting on newlines alone keeps a missing final newline visible as a diff.
+    expected = golden.read_text(encoding="utf-8").split("\n")
+    actual = text.split("\n")
     if actual != expected:
         diff = unified_diff(
-            expected.split(),
-            actual.split(),
+            expected,
+            actual,
             fromfile=f"{golden} (golden)",
             tofile="prompt Workdash sends",
+            n=2,
             lineterm="",
         )
-        pytest.fail("Prompt text drifted:\n" + "\n".join(diff))
+        pytest.fail(
+            "Prompt text drifted:\n"
+            + "\n".join(diff)
+            + "\n\nRegenerate with: WORKDASH_UPDATE_PROMPTS=1 pytest tests/test_prompts.py"
+        )

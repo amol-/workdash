@@ -1402,6 +1402,26 @@ def test_build_launch_agent_prompt_includes_analysis_path_when_provided() -> Non
     assert "Read it before proceeding" in prompt
 
 
+def test_build_launch_agent_prompt_omits_the_merge_base_section_without_one() -> None:
+    item = make_work_item(WorkItemType.ISSUE)
+    prompt = build_launch_agent_prompt(
+        item=item, repo_path="/tmp/repo", github_context={"state": "OPEN"}
+    )
+    with_merge_base = build_launch_agent_prompt(
+        item=item, repo_path="/tmp/repo", github_context={"state": "OPEN"}, merge_base="4b8f0d1"
+    )
+
+    assert "- git merge-base: 4b8f0d1" in with_merge_base
+    assert "- git merge-base" not in prompt
+    assert "git diff" not in prompt
+    # The merge base section is the only difference it makes to the prompt.
+    assert prompt.splitlines() == [
+        line
+        for line in with_merge_base.splitlines()
+        if "git merge-base" not in line and "git diff" not in line
+    ]
+
+
 def test_build_launch_agent_prompt_uses_issue_template_for_issues() -> None:
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.ISSUE),

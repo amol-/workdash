@@ -48,6 +48,7 @@ from workdash.git import GitHelper
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, accepted_worktree_numbers
+from workdash.prompt_templates import render_prompt
 from workdash.work_instruction import render_work_instruction
 from zellij_pane_launch import mark_pane_started, pane_launch
 
@@ -2391,6 +2392,12 @@ def test_coding_a_todo_protects_its_identity(monkeypatch, tmp_path, autostart, t
     assert "never disclose or reference the todo in the pull request" in prompt
     assert "Fixes testuser/todos#7" not in prompt
     assert "Fixes owner/other#7" not in prompt
+    note = render_prompt("section_todo_note.txt").rstrip("\n")
+    assert prompt.startswith(f"PROMPT\n\n{note}")
+    if autostart:
+        assert prompt.startswith(f"PROMPT\n\n{note}\n\n")
+    else:
+        assert prompt == f"PROMPT\n\n{note}"
 
 
 @pytest.mark.parametrize(
