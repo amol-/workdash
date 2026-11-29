@@ -231,7 +231,9 @@ class _MarkdownApp(App):
 
     def action_launch(self, command: str) -> None:
         item, client = self._document.item, self._launch_client
-        if item is None or self._launch_pending:
+        # A menu already offered is waiting for its answer, so a second key from the same read
+        # batch must not stack another one.
+        if item is None or self._launch_pending or isinstance(self.screen, _AgentMenu):
             return
         if client is not None:
             self._open_agent_menu(command, client, item)

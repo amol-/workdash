@@ -1397,6 +1397,28 @@ def test_presses_read_together_ask_the_failed_discovery_once(
     assert asked == ["show_config", "show_config", "code"]
 
 
+def test_presses_read_together_open_one_menu(document, dashboard_requests, monkeypatch):
+    dashboard_requests.side_effect = [
+        {"agents": {"code": ["studio"], "analyze": ["studio"]}},
+        {"status": "launched", "pane_id": "terminal_22"},
+    ]
+
+    async def exercise(pilot, app):
+        await _wait_viewer(pilot, lambda: app.screen.active_bindings["c"].enabled is True)
+        # Both presses arrive after the controls were read and before the menu is answered.
+        app.action_launch("code")
+        app.action_launch("code")
+        await _wait_viewer(pilot, lambda: len(app.screen.query(OptionList)) == 1)
+        assert sum(isinstance(screen, view._AgentMenu) for screen in app.screen_stack) == 1
+        await pilot.press("enter")
+        await _wait_viewer(pilot, lambda: "terminal_22" in _viewer_status(app))
+
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    assert dashboard_requests.call_args_list[1:] == [
+        call("code", {"target": ISSUE_URL, "agent": "studio"})
+    ]
+
+
 @pytest.mark.parametrize(
     "code", ["version_mismatch", "zellij_session_required"], ids=["upgrade", "no-session"]
 )
