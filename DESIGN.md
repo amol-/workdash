@@ -5,6 +5,18 @@ content change as activity and recovery from an idle or blocked state, regardles
 of whether it followed human input or the agent resumed on its own. Do not try
 to distinguish the cause of the change.
 
+## Re-check instead of detecting completion
+
+When the end state of a supervised loop is observable from outside, the loop
+does not need to know whether the agent really finished. Autodispatch relies
+on this: an open pull request that is mergeable, has passing CI and no
+unresolved review threads is a checkable end state, so the loop simply
+dispatches again and re-checks until that state holds, converging over time
+regardless of what the agent did. If the only cost of a wasted cycle is time
+or tokens, that cost is acceptable — do not add heuristics, completion
+detection or harness plumbing to avoid it, and keep the implementation
+simple.
+
 ## Session and host rules
 
 - The Zellij session name of a Workdash dashboard is a function of the control
