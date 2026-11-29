@@ -19,6 +19,7 @@ from textual.widgets import DataTable, Input, Static
 
 from .backend import IncludeResult, compute_suggestion_markers
 from .config import WorkdashAgentChoice
+from .control import format_work_item_id
 from .github_client import parse_github_item_url
 from .launcher import (
     ANSI_ESCAPE_RE,
@@ -577,7 +578,7 @@ class WorkdashApp(App[None]):
         work_items: Sequence[WorkItem] | None = None,
         suggestion_markers: SuggestionMarkers | None = None,
         open_callback: Callable[[WorkItem], None] | None = None,
-        open_markdown_callback: Callable[[str], None] | None = None,
+        open_markdown_callback: Callable[[str, str], None] | None = None,
         open_url_callback: Callable[[str], None] | None = None,
         view_callback: Callable[[WorkItem], None] | None = None,
         refresh_callback: Callable[[], RefreshCallbackResult] | None = None,
@@ -606,7 +607,9 @@ class WorkdashApp(App[None]):
         self._search_filter = ""
         self._suggestion_markers = dict(suggestion_markers or {})
         self._open_callback = open_callback
-        self._open_markdown_callback = open_markdown_callback or open_markdown
+        self._open_markdown_callback = open_markdown_callback or (
+            lambda path, item_target: open_markdown(path, item_target=item_target)
+        )
         self._open_url_callback = open_url_callback or open_in_browser
         self._view_callback = view_callback
         self._refresh_callback = refresh_callback
@@ -1341,8 +1344,11 @@ class WorkdashApp(App[None]):
             self.notify(f"Analyze failed: {error}", severity="error", timeout=10, markup=False)
             return
         if analysis_path is not None:
+            # An item URL names its own launch item, but a targeted todo has no URL for
+            # that, so its Workdash ID names the todo the viewer resolves.
+            item_target = format_work_item_id(item) if item.todo_target is not None else item.url
             try:
-                self._open_markdown_callback(analysis_path)
+                self._open_markdown_callback(analysis_path, item_target)
             except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
                 self._update_status(f"Failed to open analysis: {error}")
                 self.notify(f"Failed to open analysis: {error}", severity="error", timeout=10)

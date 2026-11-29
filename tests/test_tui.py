@@ -5,7 +5,7 @@ import subprocess
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -559,7 +559,7 @@ def test_workdash_app_renders_review_for_review_requested_pr_type() -> None:
 def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path: None)
+    monkeypatch.setattr("workdash.tui.open_markdown", lambda path, **_item: None)
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     work_items = [
         WorkItem(
@@ -844,7 +844,7 @@ def test_workdash_app_refresh_from_session_reloads_visible_rows() -> None:
 def test_workdash_app_footer_shows_success_status_for_actions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path: None)
+    monkeypatch.setattr("workdash.tui.open_markdown", lambda path, **_item: None)
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     work_item = WorkItem(
         kind=WorkItemKind.TRACKED_PR,
@@ -928,7 +928,9 @@ def test_workdash_app_analyze_opens_markdown_file(
         url="https://example.com/issues/11",
     )
     opened_paths: list[str] = []
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path: opened_paths.append(path))
+    monkeypatch.setattr(
+        "workdash.tui.open_markdown", lambda path, **_item: opened_paths.append(path)
+    )
 
     def analyze_callback(item: WorkItem, tool: str = "codex") -> str:
 
@@ -955,7 +957,7 @@ def test_workdash_app_analyze_opens_markdown_file(
 def test_workdash_app_analyze_runs_without_blocking_ui_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path: None)
+    monkeypatch.setattr("workdash.tui.open_markdown", lambda path, **_item: None)
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     work_item = WorkItem(
         kind=WorkItemKind.TRACKED_ISSUE,
@@ -1414,7 +1416,7 @@ def test_agent_names_with_markup_characters_are_shown_literally() -> None:
 def test_workdash_app_uses_only_configured_tui_agent_choices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path: None)
+    monkeypatch.setattr("workdash.tui.open_markdown", lambda path, **_item: None)
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     work_item = WorkItem(
         kind=WorkItemKind.TRACKED_PR,
@@ -1520,6 +1522,53 @@ def test_workdash_app_reports_shared_analysis_failure_without_opening_viewer() -
             assert worktree_attempts == []
             open_markdown.assert_not_called()
 
+            await pilot.press("q")
+
+    asyncio.run(run_smoke())
+
+
+@pytest.mark.parametrize(
+    ("todo_target", "number", "expected_target"),
+    [
+        (None, 12, "https://github.com/owner/repo/issues/12"),
+        ("owner/repo", 110, "owner/repo#ISSUE-WT110"),
+    ],
+    ids=["issue", "targeted-todo"],
+)
+def test_analysis_viewer_receives_the_items_launch_target(todo_target, number, expected_target):
+    """A targeted todo has no URL naming its work, so its Workdash ID stands in."""
+    now_utc = datetime(2026, 2, 26, tzinfo=UTC)
+    repo = "owner/todos" if todo_target else "owner/repo"
+    work_item = WorkItem(
+        kind=WorkItemKind.ASSIGNED_ISSUE,
+        item_type=WorkItemType.ISSUE,
+        repo=repo,
+        number=number,
+        title="Crash on startup",
+        created_at=now_utc,
+        updated_at=now_utc,
+        url=f"https://github.com/{repo}/issues/{number}",
+        todo_target=todo_target,
+    )
+    open_markdown = MagicMock()
+    app = WorkdashApp(
+        work_items=[work_item],
+        analyze_callback=lambda item, tool="codex": "/tmp/analysis.md",
+        analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
+        open_markdown_callback=open_markdown,
+        now_utc=now_utc,
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("a")
+            await pilot.press("1")
+            await _wait_for_footer(
+                app.query_one("#status-footer", Static),
+                f"Analyzed issue {repo}#{number} with claude.",
+                pilot,
+            )
+            assert open_markdown.call_args == call("/tmp/analysis.md", expected_target)
             await pilot.press("q")
 
     asyncio.run(run_smoke())

@@ -511,7 +511,9 @@ def _choose_todo_analysis(scenario_state, monkeypatch, tmp_path):
         analyze_callback=lambda item, agent: session.analyze(
             target=format_work_item_id(item), agent=agent, prefer_cache=False
         )["path"],
-        open_markdown_callback=lambda path: opened.append(Path(path).read_text()),
+        open_markdown_callback=lambda path, item_target: opened.append(
+            (Path(path).read_text(), item_target)
+        ),
     )
 
     async def interactions():
@@ -524,13 +526,15 @@ def _choose_todo_analysis(scenario_state, monkeypatch, tmp_path):
             assert opened, _static_text(footer)
 
     asyncio.run(interactions())
-    [scenario_state["opened_analysis"]] = opened
+    [(scenario_state["opened_analysis"], scenario_state["opened_analysis_item"])] = opened
 
 
 @then("the opened analysis draws on both the target code and the todo discussion")
 def _opened_target_analysis(scenario_state):
     assert "cards are stored by suit" in scenario_state["opened_analysis"]
     assert "find the missing ace" in scenario_state["opened_analysis"]
+    # The viewer acts on the todo, which only its own Workdash ID names.
+    assert scenario_state["opened_analysis_item"] == "owner/repo#ISSUE-WT110"
 
 
 # ----- F-CLI-ORCHESTRATION-S024/S025 -----

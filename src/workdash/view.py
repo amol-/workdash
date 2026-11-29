@@ -1,8 +1,9 @@
 """Show a document in the built-in Markdown viewer.
 
 `workdash view` reads a GitHub issue or pull request with `gh`, a local file, or a
-remote document, and shows it with no server dependency. The viewer follows the
-document's own links and keeps the documents it visited in a history.
+remote document, and shows it. The document itself needs no server, but the viewer
+asks the session's dashboard for the code and dispatch launch actions. The viewer
+follows the document's own links and keeps the documents it visited in a history.
 """
 
 from __future__ import annotations
@@ -18,7 +19,8 @@ import subprocess
 import sys
 import threading
 import urllib.request
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -27,21 +29,32 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.widgets import Footer, MarkdownViewer, Static
+from textual.containers import Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Footer, MarkdownViewer, OptionList, Static
 
 from . import launcher
 from .config import load_config
-from .git import GitHelper
+from .control import (
+    WorkdashControlClient,
+    WorkdashControlError,
+    format_item_kind_hint,
+    format_targeted_todo_id,
+    parse_item_target,
+    server_address,
+)
+from .git import GitHelper, is_repository_name
 from .github_client import (
     GitHubClient,
+    ParsedGitHubItemURL,
     ProjectIssueDetails,
     ProjectPullDetails,
     parse_github_item_url,
+    todo_target_from_body,
 )
-from .models import WorkItemType
+from .models import WorkItemType, todo_target_repo
 from .work_state import select_actionable_pull_request
 
-_ITEM_REFERENCE_RE = re.compile(r"^(?P<repo>[\w.-]+/[\w.-]+)#(?P<number>\d+)$")
 _BARE_NUMBER_RE = re.compile(r"^#?(?P<number>\d+)$")
 _PR_JSON_FIELDS = "isDraft,mergeable,mergeStateStatus,reviewDecision,headRefOid,reviews"
 _FAILING_CHECKS = frozenset(
@@ -52,23 +65,47 @@ _MAX_CHECKS = 20
 _DIFF_HUNK_LINES = 10
 _DOCUMENT_SUFFIXES = (".md", ".markdown")
 _DOCUMENT_FETCH_TIMEOUT_SECONDS = 10
+# Launch controls are optional, so a slow or missing server must not hold them up.
+_LAUNCH_TIMEOUT_SECONDS = 2
+# A dashboard that is absent, serves another session, answers with another version,
+# or does not answer as one cannot serve the launch actions any better on a later press.
+_UNRECOVERABLE_LAUNCH_ERRORS = frozenset(
+    {
+        "server_unreachable",
+        "session_mismatch",
+        "invalid_response",
+        "version_mismatch",
+        "zellij_session_required",
+    }
+)
 # A Markdown file on GitHub is a repository page, not a document to fetch.
 _GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 
 
 @dataclass(frozen=True)
 class Document:
-    """A document's text and the address its relative links resolve against."""
+    """A document's text, the address its relative links resolve against, and the item it launches."""
 
     content: str
     source: str
+    item: ParsedGitHubItemURL | None = None
+    todo_id: str | None = None
 
 
-def run_view(target: str) -> int:
-    """Show the document named by a command-line target."""
+def run_view(target: str, *, item_target: str | None = None) -> int:
+    """Show the named document, optionally with a separate GitHub launch item."""
     try:
+        item = todo_id = None
+        if item_target is not None:
+            if _BARE_NUMBER_RE.fullmatch(target.strip()) or _github_item(target) is not None:
+                raise RuntimeError(
+                    f"Document argument {target!r} conflicts with --target: it already names an item."
+                )
+            item, todo_id = _resolve_view_target(item_target)
         document = load_document(target)
-    except (OSError, RuntimeError) as error:
+        if item is not None:
+            document = replace(document, item=item, todo_id=todo_id)
+    except (OSError, RuntimeError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     show_document(document)
@@ -83,9 +120,9 @@ def load_document(target: str) -> Document:
     except ValueError as error:
         raise RuntimeError(f"Unsupported target {target}: {error}") from error
     if item is not None:
-        repo, number = item
+        repo, number, expected_kind = item
         try:
-            issue = _gh_json(["gh", "api", f"repos/{repo}/issues/{number}"])
+            issue, launch_item = _fetch_github_item(repo, number, expected_kind)
             pull = (
                 _gh_json(
                     ["gh", "pr", "view", str(number), "--repo", repo, "--json", _PR_JSON_FIELDS]
@@ -93,7 +130,7 @@ def load_document(target: str) -> Document:
                 if "pull_request" in issue
                 else None
             )
-            return Document(_document(repo, number, issue, pull), issue["html_url"])
+            return Document(_document(repo, number, issue, pull), issue["html_url"], launch_item)
         except RuntimeError as error:
             # A link's failure names the item it could not load.
             raise RuntimeError(f"Failed to load {target}: {error}") from error
@@ -150,6 +187,8 @@ class _MarkdownApp(App):
     BINDINGS = [
         Binding("ctrl+c", "screen.copy_text", "Copy selected text", priority=True),
         Binding("b", "back", "Back"),
+        Binding("c", "launch('code')", "Code"),
+        Binding("d", "launch('autodispatch')", "Dispatch"),
         ("q", "quit", "Quit"),
     ]
 
@@ -158,7 +197,13 @@ class _MarkdownApp(App):
         self._document = document
         self._open_command = open_command
         self._open_needs_pane = open_needs_pane
+        self._zellij_session = os.getenv("ZELLIJ_SESSION_NAME")
         self._history: list[Document] = []
+        self._launch_client: WorkdashControlClient | None = None
+        self._discovery_failure: Exception | None = None
+        self._agents: dict[str, list[str]] = {}
+        self._launch_pending = False
+        self._loading = False
 
     def compose(self) -> ComposeResult:
         yield _DocumentViewer(
@@ -167,8 +212,37 @@ class _MarkdownApp(App):
         yield Static("", id="status", markup=False)
         yield Footer()
 
+    def on_mount(self) -> None:
+        self._check_launch_actions()
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        return action != "back" or bool(self._history)
+        if action == "back":
+            return bool(self._history)
+        if action == "launch":
+            item = self._document.item
+            # A key that does not apply is hidden; one with nothing to do stays visible but dim.
+            if parameters == ("autodispatch",) and item and item.item_type == WorkItemType.PR:
+                return False
+            if self._launch_pending or self._loading:
+                return None
+            if self._launch_client is None and not self._can_retry_discovery():
+                return None
+        return True
+
+    def action_launch(self, command: str) -> None:
+        item, client = self._document.item, self._launch_client
+        # A menu already offered is waiting for its answer, so a second key from the same read
+        # batch must not stack another one.
+        if item is None or self._launch_pending or isinstance(self.screen, _AgentMenu):
+            return
+        if client is not None:
+            self._open_agent_menu(command, client, item)
+        elif self._can_retry_discovery():
+            # One press asks the failed discovery again and continues into the menu. Marking it
+            # in flight here, before the worker starts, keeps a second key from the same read
+            # batch from starting a discovery of its own.
+            self._launch_pending = True
+            self.run_worker(self._launch_after_discovery(command, item), group="launch-config")
 
     def follow(self, href: str) -> None:
         """Open a link found in the current document."""
@@ -215,16 +289,152 @@ class _MarkdownApp(App):
         except (OSError, subprocess.SubprocessError):
             self.notify("Copy unavailable: could not access the system clipboard", severity="error")
 
+    async def _launch(
+        self,
+        client: WorkdashControlClient,
+        command: str,
+        target: str,
+        agent: str,
+        document: Document,
+    ) -> None:
+        def request() -> str:
+            self._require_current_session(client)
+            if command == "code":
+                result = client.request("code", {"target": target, "agent": agent})
+                return f"Code {result['status']}: pane {result['pane_id']}"
+            result = client.start_autodispatch(target, agent=agent)
+            if result is None:
+                return "Autodispatch session was replaced or removed."
+            details = " — ".join(
+                str(result[key]) for key in ("outcome", "error") if result.get(key)
+            )
+            status = f"Autodispatch {result['id']}: {result['status']}"
+            return f"{status} — {details}" if details else status
+
+        try:
+            message = await _in_daemon(request)
+        except WorkdashControlError as error:
+            message = f"{command} failed: {error}"
+            if not _may_retry_launch(error) and self._launch_client is client:
+                # These controls cannot reach a dashboard, so only a new document discovers again.
+                self._launch_client = None
+        finally:
+            self._launch_pending = False
+            self.refresh_bindings()
+        if self._document is document and not self._loading:
+            self._set_status(message)
+        else:
+            self.notify(message, title=target, markup=False)
+
+    async def _launch_after_discovery(self, command: str, item: ParsedGitHubItemURL) -> None:
+        document = self._document
+        await self._discover_launch_controls(document)
+        if self._document is document and self._launch_client is not None:
+            self._open_agent_menu(command, self._launch_client, item)
+
+    def _open_agent_menu(
+        self, command: str, client: WorkdashControlClient, item: ParsedGitHubItemURL
+    ) -> None:
+        """Offer the agents that can run the command and launch the chosen one."""
+        document = self._document
+        code = command == "code"
+        agents = self._agents["code"]
+        if not code:
+            agents = [agent for agent in agents if agent in self._agents["analyze"]]
+        if not agents:
+            self._set_status(
+                "No coding agents configured."
+                if code
+                else "No agents configured to both code and analyze."
+            )
+            return
+
+        target = document.todo_id or item.canonical_url
+
+        def chosen(agent: str | None) -> None:
+            if agent is not None and self._document is document and not self._loading:
+                self._launch_pending = True
+                self._set_status(f"Starting {command} with {agent}...")
+                self.refresh_bindings()
+                self.run_worker(
+                    self._launch(client, command, target, agent, document), group="launch"
+                )
+
+        self.push_screen(_AgentMenu("Code with" if code else "Autodispatch with", agents), chosen)
+
+    def _check_launch_actions(self) -> None:
+        """Read the launch controls the document on screen can offer."""
+        self._launch_client, self._discovery_failure = None, None
+        self.refresh_bindings()
+        if self._document.item is None:
+            self._set_status("Code and dispatch unavailable: no GitHub item for this document.")
+            return
+        self.run_worker(
+            self._discover_launch_controls(self._document), group="launch-config", exclusive=True
+        )
+
+    def _can_retry_discovery(self) -> bool:
+        """Return whether asking the dashboard again could serve the launch actions."""
+        return self._discovery_failure is not None and _may_retry_launch(self._discovery_failure)
+
+    async def _discover_launch_controls(self, document: Document) -> None:
+        """Ask the dashboard for the agents the launch actions offer, or why they are unavailable."""
+        action = "Code" if document.item.item_type == WorkItemType.PR else "Code and dispatch"
+        self._launch_pending = True
+        self.refresh_bindings()
+        self._set_status("Checking Workdash server...")
+        client: WorkdashControlClient | None = None
+        try:
+            client = WorkdashControlClient()
+
+            def discover() -> dict[str, object]:
+                self._require_current_session(client)
+                return client.request("show_config", timeout=_LAUNCH_TIMEOUT_SECONDS)
+
+            config = await _in_daemon(discover)
+        except (ValueError, WorkdashControlError) as error:
+            client, failure = None, error
+            message = f"{action} unavailable: {error}"
+        else:
+            failure, message = None, ""
+        finally:
+            self._launch_pending = False
+        self.refresh_bindings()
+        if self._document is not document:
+            # The reader moved on while the dashboard was answering.
+            return
+        self._launch_client, self._discovery_failure = client, failure
+        if client is not None:
+            self._agents = config["agents"]
+        if not self._loading:
+            self._set_status(message)
+
+    def _require_current_session(self, client: WorkdashControlClient) -> None:
+        """Refuse to act through a dashboard that serves another Zellij session."""
+
+        if not self._zellij_session:
+            return
+        session = client.dashboard_session(timeout=_LAUNCH_TIMEOUT_SECONDS)
+        if session != self._zellij_session:
+            raise WorkdashControlError(
+                "session_mismatch",
+                f"Workdash serves Zellij session {session!r}, not {self._zellij_session!r}.",
+            )
+
     def _load(self, target: str, anchor: str = "") -> None:
         """Read a target off the message pump, then show it when the read lands."""
+        self._loading = True
+        self.refresh_bindings()
         self._set_status(f"Loading {target}...")
         self.run_worker(self._fetch(target, self._document, anchor), exclusive=True)
 
     async def _fetch(self, target: str, previous: Document, anchor: str) -> None:
         try:
-            document = await _read_document(target)
+            document = await _in_daemon(lambda: load_document(target))
         except (OSError, RuntimeError) as error:
             if self._document is previous:
+                self._loading = False
+                self.refresh_bindings()
                 # The loader's message already names the target and the reason.
                 self._set_status(str(error))
             return
@@ -235,66 +445,172 @@ class _MarkdownApp(App):
         await self._show(document, anchor)
 
     async def _show(self, document: Document, anchor: str = "") -> None:
+        self.workers.cancel_group(self, "launch-config")
+        self._loading = True
         self._document = document
         viewer = self.query_one(_DocumentViewer)
         await viewer.document.update(document.content)
         if not (anchor and viewer.document.goto_anchor(anchor)):
             viewer.scroll_home(animate=False)
-        self._set_status("")
-        self.refresh_bindings()
+        self._loading = False
+        self._check_launch_actions()
 
     def _set_status(self, message: str) -> None:
         self.query_one("#status", Static).update(message)
 
 
-async def _read_document(target: str) -> Document:
-    """Read a document in a daemon thread, so quitting never waits for a slow read."""
+class _AgentMenu(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    _AgentMenu { align: center middle; }
+    _AgentMenu > Vertical {
+        width: 50;
+        height: auto;
+        max-height: 90%;
+        padding: 1 2;
+        border: solid $accent;
+        background: $surface;
+    }
+    _AgentMenu OptionList { height: auto; max-height: 14; }
+    """
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, title: str, agents: list[str]) -> None:
+        super().__init__()
+        self._title = title
+        self._agents = agents
+        self._answered = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(f"{self._title}:")
+            yield OptionList(*self._agents, markup=False)
+            yield Static("Enter to select, Esc to cancel")
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if not self._answered:
+            self._answered = True
+            self.dismiss(self._agents[event.option_index])
+
+    def action_cancel(self) -> None:
+        if not self._answered:
+            self._answered = True
+            self.dismiss(None)
+
+
+async def _in_daemon[T](call: Callable[[], T]) -> T:
+    """Keep the viewer responsive without making quit wait for blocking I/O."""
     loop = asyncio.get_running_loop()
-    result: asyncio.Future[Document] = loop.create_future()
+    result: asyncio.Future[T] = loop.create_future()
 
-    def settle(document: Document | None, error: Exception | None) -> None:
-        if result.done():
-            return
-        if error is not None:
-            result.set_exception(error)
-        elif document is not None:
-            result.set_result(document)
+    def settle(value: T | None, error: Exception | None) -> None:
+        if not result.done():
+            if error is not None:
+                result.set_exception(error)
+            else:
+                result.set_result(value)
 
-    def read() -> None:
+    def run() -> None:
         try:
-            outcome: tuple[Document | None, Exception | None] = (load_document(target), None)
-        except Exception as error:  # noqa: BLE001 - re-raised where the read was awaited
+            outcome = (call(), None)
+        except Exception as error:  # noqa: BLE001 - re-raised in the worker
             outcome = (None, error)
-        # The loop is closed when the viewer quits before the read finishes.
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(settle, *outcome)
 
-    # Not the loop's executor: that one is joined on shutdown, which would stall quitting.
-    threading.Thread(target=read, daemon=True).start()
+    threading.Thread(target=run, daemon=True).start()
     return await result
 
 
-def _github_item(target: str) -> tuple[str, int] | None:
-    """Return the ``owner/repo`` and number named by a GitHub target, or None."""
-    parsed = parse_github_item_url(target)
-    if parsed is not None:
-        return parsed.repo, parsed.number
-    reference = _ITEM_REFERENCE_RE.match(target.strip())
+def _may_retry_launch(error: Exception) -> bool:
+    """Return whether asking the dashboard again could serve the launch actions."""
+    return (
+        isinstance(error, WorkdashControlError) and error.code not in _UNRECOVERABLE_LAUNCH_ERRORS
+    )
+
+
+def _github_item(target: str) -> tuple[str, int, WorkItemType | None] | None:
+    """Read a GitHub item reference, or return None for ordinary documents.
+
+    The argument decides by its own syntax, so a file that is named like an item
+    reference is still read as that item.
+
+    The returned kind is what the document kind is checked against: a URL states no
+    kind of its own, because GitHub serves a pull request under its issue URL too.
+    """
+    if (parsed := parse_github_item_url(target)) is not None:
+        return parsed.repo, parsed.number, None
+    reference = parse_item_target(target.strip())
     if reference is not None:
-        return reference["repo"], int(reference["number"])
-    number = _BARE_NUMBER_RE.match(target.strip())
+        repo, number, expected_kind, targeted_todo = reference
+        if targeted_todo:
+            return None
+        return repo, number, expected_kind
+    number = _BARE_NUMBER_RE.fullmatch(target.strip())
     if number is not None:
-        return _origin_repo(), int(number["number"])
+        return _origin_repo(), int(number["number"]), None
     return None
 
 
-def _origin_repo() -> str:
+def _resolve_view_target(target: str) -> tuple[ParsedGitHubItemURL, str | None]:
+    """Resolve a ``--target`` argument to the item it names and its Workdash ID.
+
+    The ID is only set for a targeted todo, which no URL names.
+    """
+
+    try:
+        if url := parse_github_item_url(target):
+            # An item URL already names the repository, number and kind.
+            return url, None
+        if bare := _BARE_NUMBER_RE.fullmatch(target.strip()):
+            _, item = _fetch_github_item(
+                _origin_repo(github_only=True), int(bare["number"]), WorkItemType.ISSUE
+            )
+            return item, None
+        reference = parse_item_target(target.strip())
+        if reference is None:
+            raise RuntimeError("expected a GitHub item ID, number or URL")
+        repo, number, expected_kind, targeted_todo = reference
+        if not targeted_todo:
+            return _fetch_github_item(repo, number, expected_kind or WorkItemType.ISSUE)[1], None
+        # A targeted todo is the issue in the todo repository that lists its target.
+        todo_repository = load_config().todo_repository
+        if not is_repository_name(todo_repository):
+            raise RuntimeError("No todo repository is configured.")
+        issue, item = _fetch_github_item(todo_repository, number, WorkItemType.ISSUE)
+        if todo_target_repo(todo_target_from_body(issue.get("body"))) != repo:
+            raise RuntimeError("The todo does not name the requested target repository.")
+        return item, format_targeted_todo_id(repo, number)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeError(f"Failed to resolve --target {target!r}: {error}") from error
+
+
+def _fetch_github_item(
+    repo: str, number: int, expected_kind: WorkItemType | None
+) -> tuple[dict, ParsedGitHubItemURL]:
+    issue = _gh_json(["gh", "api", f"repos/{repo}/issues/{number}"])
+    kind = WorkItemType.PR if "pull_request" in issue else WorkItemType.ISSUE
+    if expected_kind is not None and expected_kind != kind:
+        raise RuntimeError(format_item_kind_hint(repo, number, kind))
+    item = parse_github_item_url(issue.get("html_url"))
+    if item is None:
+        raise RuntimeError(f"GitHub did not return the requested item {repo}#{number}.")
+    return issue, item
+
+
+def _origin_repo(*, github_only: bool = False) -> str:
     """Return the ``owner/repo`` the current directory's ``origin`` remote points at."""
     git_helper = GitHelper()
     try:
-        remote_url = git_helper.remote_url(git_helper.get_repo_root(), "origin")
+        root = git_helper.get_repo_root()
     except RuntimeError as error:
         raise RuntimeError(f"Failed to resolve the current repository: {error}") from error
+    if github_only:
+        # The same check worktree reuse makes, so a resolved item is one a launch can reuse.
+        repo = git_helper.remote_repo(root, "origin")
+        if not repo:
+            raise RuntimeError("The origin remote is not a GitHub repository.")
+        return repo
+    remote_url = git_helper.remote_url(root, "origin")
     repo = git_helper.repo_from_remote_url(remote_url) if remote_url else ""
     if not repo:
         raise RuntimeError("Could not determine owner/repo from the origin remote.")
@@ -466,8 +782,6 @@ def _load_sub_issues(row: _IssueRow, rows: list[_IssueRow], *, project: bool) ->
 
 
 def _project_coding_activity() -> tuple[set[tuple[WorkItemType, str, int]], bool]:
-    from .control import WorkdashControlClient, server_address
-
     session = os.getenv("ZELLIJ_SESSION_NAME")
     address = None
     try:

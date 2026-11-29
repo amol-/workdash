@@ -111,11 +111,17 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash birdview [--top N] [--format telegram\|markdown\|json]` | Shareable snapshot of ongoing work. |
 | `workdash read PANE_ID [--full]` / `workdash write PANE_ID TEXT` | Read text from / send text to a live pane. |
 | `workdash show-config [--json]` | Show the effective configuration. |
-| `workdash view TARGET` | Read a document — a GitHub item, local file, or URL — in the built-in viewer. |
+| `workdash view DOCUMENT [--target ITEM]` | Read a document — a GitHub item, local file, or URL — in the built-in viewer, and launch work on the item it is about. |
 
 Global flags: `--configure` (rerun the setup wizard), `--host HOST[:PORT]`
 (also accepted by a plain `workdash` start, where it selects where the server
 binds like `WORKDASH_HOST`), `--debug`, `--version`.
+
+### Reading a document
+
+`workdash view DOCUMENT [--target ITEM]` shows a file, URL or GitHub item in
+the built-in viewer. `c` and `d` launch work on the item it is about, which
+`--target` names for a file or URL; a pull request offers `c` only.
 
 ## Agent-controlled dashboard
 
