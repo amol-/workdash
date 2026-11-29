@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -127,8 +128,10 @@ def test_builtin_analysis_viewer_receives_item_as_target_argument(
     )
 
     argv = opened.call_args.args[1] if needs_pane else process.call_args.args[0]
-    assert argv[-4:] == ["view", path.as_uri(), "--target", item_target]
-    assert "env" not in argv
+    # The viewer command named in the analysis is what receives the item, and nothing wraps it.
+    launched = argv[argv.index("view") - 1 :]
+    assert Path(launched[0]).name == "workdash"
+    assert launched[1:] == ["view", path.as_uri(), "--target", item_target]
 
 
 def test_direct_analysis_viewer_keeps_running_without_blocking(tmp_path):

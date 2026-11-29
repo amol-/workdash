@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from pytest_bdd import given, parsers, then, when
 from textual.app import App
-from textual.widgets import OptionList, Static
+from textual.widgets import Footer, OptionList, Static
 
 from gh_work_state_fake import AFTER_PUSH, HEAD_SHA, FakeGitHub, check_run, review
 from view_fake import (
@@ -134,7 +134,13 @@ def _run_view(target, item, key, scenario_state, monkeypatch):
                     if name in app.screen.active_bindings
                 }
                 scenario_state["status"] = status.render().plain
+                # A headless app never refreshes the footer, so ask it to fill before the screenshot.
+                app.query_one(Footer).recompose()
+                await pilot.pause()
                 scenario_state["screen"] = unescape(app.export_screenshot()).replace("\xa0", " ")
+                scenario_state["footer"] = [
+                    key.description for key in app.query_one(Footer).query("*")
+                ]
                 scenario_state["document"] = app._document.content
                 await pilot.press("q")
 
@@ -165,6 +171,9 @@ async def _wait_for_launch_actions(pilot, app):
 def _viewer_code_only(scenario_state):
     assert scenario_state["actions"] == {"c": True}
     assert "unavailable" not in scenario_state["status"]
+    # The footer is what a reader sees, so it names coding and never dispatch.
+    assert "Code" in scenario_state["footer"]
+    assert "Dispatch" not in scenario_state["footer"]
 
 
 @then("the viewer offers no launch actions because the document names no item")

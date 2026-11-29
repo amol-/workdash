@@ -3420,6 +3420,39 @@ def test_client_refuses_a_reply_redirected_away_from_the_selected_host(monkeypat
     assert error.value.code == "invalid_response"
 
 
+@pytest.mark.parametrize(
+    "status", [HTTPStatus.OK, HTTPStatus.SERVICE_UNAVAILABLE], ids=["answer", "refusal"]
+)
+def test_client_reports_a_reply_cut_short(monkeypatch, status) -> None:
+    import http.client
+    import io
+    import urllib.error
+
+    def open_url(request, timeout=None):
+        # A reply that promises more body than the server sends before it closes.
+        wire = f'HTTP/1.1 {int(status)} {status.phrase}\r\nContent-Length: 100\r\n\r\n{{"ok":'
+        reply = http.client.HTTPResponse(
+            SimpleNamespace(makefile=lambda *_: io.BytesIO(wire.encode()))
+        )
+        reply.begin()
+        reply.url = request.full_url
+        if reply.status != int(HTTPStatus.OK):
+            raise urllib.error.HTTPError(request.full_url, reply.status, reply.reason, {}, reply)
+        return reply
+
+    monkeypatch.setattr(
+        control_module.urllib.request,
+        "build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=open_url),
+    )
+    with pytest.raises(
+        control_module.WorkdashControlError,
+        match="127.0.0.1:8765 returned an incomplete or invalid",
+    ) as error:
+        control_module.WorkdashControlClient("127.0.0.1").request("show_config")
+    assert error.value.code == "invalid_response"
+
+
 def test_client_preserves_api_errors_and_names_selected_host(monkeypatch) -> None:
     import io
     import urllib.error

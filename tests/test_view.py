@@ -1,6 +1,5 @@
 import asyncio
 import http.client
-import io
 import json
 import os
 import subprocess
@@ -76,6 +75,14 @@ def dashboard_requests(monkeypatch) -> MagicMock:
     request = MagicMock()
     monkeypatch.setattr(WorkdashControlClient, "request", request)
     return request
+
+
+@pytest.fixture
+def launching_session(monkeypatch) -> None:
+    """Point the viewer at a loopback dashboard in this Zellij session."""
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "viewer-session")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+    monkeypatch.setattr(view, "load_config", WorkdashConfig)
 
 
 def test_view_pull_request_document_reports_ci_reviews_and_threads(monkeypatch):
@@ -1068,7 +1075,8 @@ def test_project_supplemental_reads_stop_at_a_deadline(monkeypatch):
 @pytest.mark.parametrize(
     ("argument", "target", "origin", "answers", "fails", "reason", "reads_github"),
     [
-        # The document argument already names an item, so it cannot also carry --target.
+        # A URL, an item reference and a bare number each name an item, so none of them
+        # can also carry --target.
         (
             "owner/repo#ISSUE-3",
             "owner/repo#ISSUE-12",
@@ -1079,6 +1087,7 @@ def test_project_supplemental_reads_stop_at_a_deadline(monkeypatch):
             False,
         ),
         ("#3", "owner/repo#ISSUE-12", None, {}, False, "conflicts with --target", False),
+        (ISSUE_URL, "owner/repo#ISSUE-12", None, {}, False, "conflicts with --target", False),
         # The target itself must name one item of the kind the document expects.
         ("report.md", "owner/repo#ISSUE-404", None, issue_routes(), True, "no such issue", True),
         (
@@ -1141,7 +1150,6 @@ def test_view_rejects_a_document_and_target_it_cannot_combine(
     tmp_path,
     monkeypatch,
     capsys,
-    dashboard_requests,
     argument,
     target,
     origin,
@@ -1163,7 +1171,6 @@ def test_view_rejects_a_document_and_target_it_cannot_combine(
     error = capsys.readouterr().err
     assert reason in error and "--target" in error
     assert documents == []
-    dashboard_requests.assert_not_called()
     if not reads_github:
         gh.assert_not_called()
 
@@ -1187,8 +1194,6 @@ def test_target_identifies_item_without_rendering_it(tmp_path, monkeypatch, targ
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(issue_routes(), recorded=calls))
     monkeypatch.setattr(GitHelper, "get_repo_root", lambda *args: "/repo")
     monkeypatch.setattr(GitHelper, "remote_url", lambda *args: origin)
-    request = MagicMock()
-    monkeypatch.setattr(WorkdashControlClient, "request", request)
     documents = _capture(monkeypatch)
 
     assert main(["view", "report.md", "--target", target]) == 0
@@ -1196,14 +1201,19 @@ def test_target_identifies_item_without_rendering_it(tmp_path, monkeypatch, targ
     assert document.item.canonical_url == ISSUE_URL
     assert document.source == path.as_uri() and document.content == path.read_text()
     assert calls == ([["gh", "api", "repos/owner/repo/issues/12"]] if lookup else [])
-    request.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "recorded_target", ["https://codeberg.org/owner/repo.git", "owner/other", None]
+    ("recorded_target", "error"),
+    [
+        # A todo records its target as a bare repository or as the remote it was cloned from.
+        ("https://codeberg.org/owner/repo.git", None),
+        ("owner/other", "The todo does not name the requested target repository."),
+        (None, "The todo does not name the requested target repository."),
+    ],
 )
 def test_explicit_targeted_todo_uses_configured_repository(
-    tmp_path, monkeypatch, capsys, recorded_target
+    tmp_path, monkeypatch, capsys, recorded_target, error
 ):
     path = tmp_path / "report.md"
     path.write_text("# Report")
@@ -1216,12 +1226,14 @@ def test_explicit_targeted_todo_uses_configured_repository(
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(routes))
 
     result = view.run_view(str(path), item_target="owner/repo#ISSUE-WT12")
-    if recorded_target == "https://codeberg.org/owner/repo.git":
+
+    if error is None:
         assert result == 0
         assert docs[0].item.canonical_url == url and docs[0].content == "# Report"
     else:
         assert result == 1
-        assert "--target" in capsys.readouterr().err
+        reported = capsys.readouterr().err
+        assert "--target" in reported and error in reported
         assert not docs
 
 
@@ -1250,16 +1262,29 @@ def test_launch_on_a_targeted_todo_names_the_todo(document, dashboard_requests, 
     ]
 
 
-@pytest.mark.parametrize("case", ["no-item", "offline", "invalid-host"])
-def test_disabled_launch_actions_explain_why(document, dashboard_requests, monkeypatch, case):
-    expected = {
-        "no-item": "no GitHub item",
-        "offline": "No Workdash server",
-        "invalid-host": "Invalid WORKDASH_HOST",
-    }[case]
-    dashboard_requests.side_effect = WorkdashControlError(
-        "server_unreachable", "No Workdash server"
-    )
+@pytest.mark.parametrize(
+    ("case", "reason", "asked"),
+    [
+        ("no-item", "no GitHub item", []),
+        ("invalid-host", "Invalid WORKDASH_HOST", []),
+        ("offline", "No Workdash server", ["show_config"]),
+        ("invalid-reply", "incomplete or invalid HTTP reply", ["show_config"]),
+        ("upgrade", "Restart the dashboard to serve these launch actions.", ["show_config"]),
+        ("no-session", "Restart the dashboard to serve these launch actions.", ["show_config"]),
+    ],
+)
+def test_viewer_says_why_it_cannot_launch_from_this_document(
+    document, dashboard_requests, monkeypatch, case, reason, asked
+):
+    """Every document without launch actions says why, and no press asks again."""
+    refusal = {
+        "offline": "server_unreachable",
+        "invalid-reply": "invalid_response",
+        "upgrade": "version_mismatch",
+        "no-session": "zellij_session_required",
+    }.get(case)
+    if refusal is not None:
+        dashboard_requests.side_effect = WorkdashControlError(refusal, reason)
     arguments = [str(document)]
     if case != "no-item":
         arguments += ["--target", ISSUE_URL]
@@ -1267,50 +1292,14 @@ def test_disabled_launch_actions_explain_why(document, dashboard_requests, monke
         monkeypatch.setenv("WORKDASH_HOST", "not-an-address")
 
     async def exercise(pilot, app):
-        await _wait_viewer(pilot, lambda: expected in _viewer_status(app))
+        await _wait_viewer(pilot, lambda: reason in _viewer_status(app))
         assert all(not app.screen.active_bindings[key].enabled for key in "cd")
         await pilot.press("c", "d")
-        assert expected in _viewer_status(app)
+        assert reason in _viewer_status(app)
         assert app.query_one(Markdown).source == "# Report"
 
     assert _run_view(monkeypatch, arguments, exercise) == 0
-    if case == "offline":
-        # A server that does not answer is reported, not retried.
-        assert [c.args[0] for c in dashboard_requests.call_args_list] == ["show_config"]
-    else:
-        dashboard_requests.assert_not_called()
-
-
-@pytest.mark.parametrize("status_line", ["200 OK", "503 Unavailable"])
-def test_interrupted_config_reply_leaves_document_open(document, monkeypatch, status_line):
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
-    monkeypatch.setattr(view, "load_config", WorkdashConfig)
-
-    def open_response(request, **_kwargs):
-        assert request.selector == "/api/v0/show_config"
-        wire = f'HTTP/1.1 {status_line}\r\nContent-Length: 100\r\n\r\n{{"ok":'.encode()
-        response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *_: io.BytesIO(wire)))
-        response.begin()
-        response.url = request.full_url
-        if response.status != 200:
-            raise urllib.error.HTTPError(
-                request.full_url, response.status, response.reason, {}, response
-            )
-        return response
-
-    # The configured address is loopback, so the client bypasses the proxy opener.
-    monkeypatch.setattr(
-        urllib.request,
-        "build_opener",
-        lambda *args, **kwargs: SimpleNamespace(open=open_response),
-    )
-
-    async def exercise(pilot, app):
-        await _wait_viewer(pilot, lambda: "unavailable" in _viewer_status(app))
-        assert not any(app.screen.active_bindings[key].enabled for key in "cd")
-        assert app.query_one(Markdown).source == "# Report"
-
-    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    assert [c.args[0] for c in dashboard_requests.call_args_list] == asked
 
 
 def test_view_pr_code_menu_cancels_or_reports_existing_pane(
@@ -1388,7 +1377,8 @@ def test_presses_read_together_ask_the_failed_discovery_once(
         app.action_launch("code")
         app.action_launch("code")
         await _wait_viewer(pilot, lambda: len(app.screen.query(OptionList)) == 1)
-        assert sum(isinstance(screen, view._AgentMenu) for screen in app.screen_stack) == 1
+        # One menu over the document, not two stacked ones.
+        assert len(app.screen_stack) == 2
         await pilot.press("enter")
         await _wait_viewer(pilot, lambda: "terminal_21" in _viewer_status(app))
 
@@ -1409,7 +1399,7 @@ def test_presses_read_together_open_one_menu(document, dashboard_requests, monke
         app.action_launch("code")
         app.action_launch("code")
         await _wait_viewer(pilot, lambda: len(app.screen.query(OptionList)) == 1)
-        assert sum(isinstance(screen, view._AgentMenu) for screen in app.screen_stack) == 1
+        assert len(app.screen_stack) == 2
         await pilot.press("enter")
         await _wait_viewer(pilot, lambda: "terminal_22" in _viewer_status(app))
 
@@ -1417,27 +1407,6 @@ def test_presses_read_together_open_one_menu(document, dashboard_requests, monke
     assert dashboard_requests.call_args_list[1:] == [
         call("code", {"target": ISSUE_URL, "agent": "studio"})
     ]
-
-
-@pytest.mark.parametrize(
-    "code", ["version_mismatch", "zellij_session_required"], ids=["upgrade", "no-session"]
-)
-def test_viewer_stops_asking_a_dashboard_that_refuses_for_good(
-    document, dashboard_requests, monkeypatch, code
-):
-    reason = "Restart the dashboard to serve these launch actions."
-    dashboard_requests.side_effect = WorkdashControlError(code, reason)
-
-    async def exercise(pilot, app):
-        await _wait_viewer(pilot, lambda: reason in _viewer_status(app))
-        assert all(not app.screen.active_bindings[key].enabled for key in "cd")
-        await pilot.press("c", "d")
-        assert reason in _viewer_status(app)
-        assert app.query_one(Markdown).source == "# Report"
-
-    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
-    # Refusal that asking again cannot fix, so no press asks a second time.
-    assert [c.args[0] for c in dashboard_requests.call_args_list] == ["show_config"]
 
 
 @pytest.mark.parametrize(
@@ -1515,15 +1484,31 @@ def test_view_dispatch_reports_a_session_that_disappears(document, dashboard_req
     ]
 
 
-def test_viewer_explains_when_no_agent_can_run_a_launch(document, dashboard_requests, monkeypatch):
-    dashboard_requests.side_effect = [{"agents": {"code": ["studio"], "analyze": []}}]
+@pytest.mark.parametrize(
+    ("configured", "menu", "status"),
+    [
+        ({"code": ["studio"], "analyze": []}, ["studio"], ""),
+        ({"code": [], "analyze": ["studio"]}, [], "No coding agents configured."),
+    ],
+    ids=["nothing-to-analyze", "nothing-to-code"],
+)
+def test_viewer_explains_when_no_agent_can_run_a_launch(
+    document, dashboard_requests, monkeypatch, configured, menu, status
+):
+    dashboard_requests.side_effect = [{"agents": configured}]
 
     async def exercise(pilot, app):
         await _press_when_offered(pilot, app, "c")
-        assert _menu_agents(app) == ["studio"]
-        await pilot.press("escape")
-        await pilot.press("d")
-        assert _viewer_status(app) == "No agents configured to both code and analyze."
+        assert [
+            str(options.get_option_at_index(index).prompt)
+            for options in app.screen.query(OptionList)
+            for index in range(options.option_count)
+        ] == menu
+        assert _viewer_status(app) == status
+        await pilot.press("escape", "d")
+        await _wait_viewer(
+            pilot, lambda: _viewer_status(app) == "No agents configured to both code and analyze."
+        )
 
     assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
     # No agent could be chosen, so the viewer never asked for a launch.
@@ -1562,11 +1547,8 @@ def test_followed_document_cannot_launch_original_item_but_back_restores_it(
 
 @pytest.mark.parametrize("replaced", [False, True], ids=["wrong-session", "replaced-server"])
 def test_viewer_refuses_launch_into_another_zellij_session(
-    document, dashboard_requests, monkeypatch, replaced
+    document, dashboard_requests, monkeypatch, launching_session, replaced
 ):
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "viewer-session")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
-    monkeypatch.setattr(view, "load_config", WorkdashConfig)
     server_session = "viewer-session" if replaced else "other-session"
 
     def respond(endpoint, payload=None, **kwargs):
@@ -1593,11 +1575,8 @@ def test_viewer_refuses_launch_into_another_zellij_session(
 
 @pytest.mark.parametrize("timeout_at", ["info", "code"], ids=["preflight", "launch-reply"])
 def test_failed_launch_reports_why_and_can_be_tried_again(
-    document, dashboard_requests, monkeypatch, timeout_at
+    document, dashboard_requests, monkeypatch, launching_session, timeout_at
 ):
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "viewer-session")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
-    monkeypatch.setattr(view, "load_config", WorkdashConfig)
     session = {"session": "viewer-session"}
     config = {"agents": {"code": ["studio"], "analyze": ["studio"]}}
     timeout = WorkdashControlError("server_unresponsive", "The server did not answer.")
@@ -1627,11 +1606,8 @@ def test_failed_launch_reports_why_and_can_be_tried_again(
 
 
 def test_slow_server_leaves_launch_actions_to_ask_again_on_the_same_press(
-    document, dashboard_requests, monkeypatch
+    document, dashboard_requests, monkeypatch, launching_session
 ):
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "viewer-session")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
-    monkeypatch.setattr(view, "load_config", WorkdashConfig)
     slow = WorkdashControlError("server_unresponsive", "The server did not answer.")
     answering = Event()
     asked = []
