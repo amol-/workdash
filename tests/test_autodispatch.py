@@ -88,7 +88,13 @@ def test_autodispatch_supervises_reminders_blocking_and_recovery(monkeypatch, tm
         pane_id = f"terminal_{state['panes'][0]['id']}"
         prompt = state["agent_launches"][0][1]
         assert prompt.startswith("PROMPT\n\n")
-        instruction = prompt.removeprefix("PROMPT\n\n")
+        # The launch briefing ends with the decompose section; the supervisor's nudge
+        # re-renders only the autonomous work instruction, without it.
+        from workdash.work_instruction import render_decompose_instruction
+
+        decompose = render_decompose_instruction(item_id="owner/repo#ISSUE-42", repo="owner/repo")
+        assert prompt.endswith(decompose)
+        instruction = prompt.removeprefix("PROMPT\n\n").removesuffix(f"\n\n{decompose}")
         assert instruction
         assert session.autodispatch_sessions()[0]["current_item"] == "owner/repo#ISSUE-42"
         for _ in range(40):
@@ -402,6 +408,67 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
         panes.clear()
         wait_for(status="finished")
         assert len(launches) == 3
+    finally:
+        session.stop_autodispatch_sessions()
+
+
+def test_autodispatch_briefs_the_launched_agent_to_decompose_the_dispatched_issue(
+    monkeypatch, tmp_path
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    item = _issue_item(1)
+    panes = []
+    launches = []
+
+    def worktree(_workdir, work_item, **_kwargs):
+        return str(tmp_path / f"owner_repo_{work_item.number}")
+
+    def launch(repo, prompt, **kwargs):
+        repo = Path(repo)
+        pane = {"id": len(launches) + 1, "title": f"code_{repo.name}", "pane_cwd": str(repo)}
+        launches.append((repo, prompt))
+        panes.append(pane)
+        return SimpleNamespace(
+            session="workdash",
+            pane_id=f"terminal_{pane['id']}",
+            pane_title=pane["title"],
+            cwd=str(repo),
+        )
+
+    monkeypatch.setattr("workdash.control.existing_worktree_path", worktree)
+    monkeypatch.setattr("workdash.control.ensure_worktree", worktree)
+    monkeypatch.setattr("workdash.control.get_merge_base", lambda _, **kwargs: None)
+    monkeypatch.setattr("workdash.control.launcher.zellij.load_zellij_panes", lambda _: list(panes))
+    monkeypatch.setattr("workdash.agent_execution.executor.launch", launch)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            workdir=str(tmp_path),
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(github_client=GitHubClient()),
+        work_items=[item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "review", MagicMock(return_value={"status": "nothing_to_review"}))
+    try:
+        session.start_autodispatch(scope="owner/repo", agent="pi")
+        deadline = time.monotonic() + 3
+        while not launches:
+            assert session.autodispatch_sessions()[0]["status"] != "failed"
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        prompt = " ".join(launches[0][1].split())
+        assert "AUTOSTART: IMPLEMENT" in prompt
+        assert prompt.count("DECOMPOSE") == 1
+        assert (
+            'workdash create owner/repo#ISSUE-1 --repo owner/repo --title "..." --body-file -'
+            in prompt
+        )
     finally:
         session.stop_autodispatch_sessions()
 

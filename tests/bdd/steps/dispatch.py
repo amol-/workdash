@@ -64,6 +64,20 @@ def _dispatch(args, scenario_state, monkeypatch, capsys):
     _run_workdash(["dispatch", *shlex.split(args)], scenario_state, monkeypatch, capsys)
 
 
+@when(parsers.re(r"the user runs `workdash code (?P<args>[^`]+)`"))
+def _code(args, scenario_state, monkeypatch, capsys):
+    _run_workdash(["code", *shlex.split(args)], scenario_state, monkeypatch, capsys)
+
+
+@then("the launched agent's briefing contains no decompose instructions")
+def _no_decompose_instructions(scenario_state):
+    assert scenario_state.get("agent_launches"), "expected a launched agent to inspect"
+    for _, prompt, _, _ in scenario_state["agent_launches"]:
+        normalized = " ".join(prompt.split())
+        assert "DECOMPOSE" not in normalized
+        assert "workdash create" not in normalized
+
+
 @then("the preview lists `owner/repo#ISSUE-42` first as work to fix CI")
 def _preview(scenario_state):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]

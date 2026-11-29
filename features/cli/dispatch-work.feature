@@ -47,3 +47,19 @@ Feature: Dispatch one ready issue
     Then dispatch reports launching `owner/repo#ISSUE-42` to `implement`
     And dispatch reports agent `pi` in tab `epic`
     And dispatch reports that autoclose is enabled
+
+  @id:F-DISPATCH-S011
+  Scenario: Dispatch does not brief the agent to decompose the issue
+    Given a server-backed Workdash session is ready to answer
+    And GitHub repository `owner/repo` has open issue #42 with no sub-issues or pull request
+    When the user runs `workdash dispatch owner/repo#42`
+    Then dispatch reports launching `owner/repo#ISSUE-42` to `implement`
+    And the launched agent's briefing contains no decompose instructions
+
+  @id:F-DISPATCH-S012
+  Scenario: Code does not brief the agent to decompose the issue
+    Given a server-backed Workdash session is ready to answer
+    And GitHub repository `owner/repo` has open issue #42 with no sub-issues or pull request
+    When the user runs `workdash code owner/repo#42 --agent pi`
+    Then the command reports that pi launched in a pane for `owner/repo#ISSUE-42`
+    And the launched agent's briefing contains no decompose instructions

@@ -39,7 +39,7 @@ def autodispatch_state(monkeypatch):
     calls = []
     panes = []
 
-    def dispatch(*, scope, agent, group, before_launch, on_ready):
+    def dispatch(*, scope, agent, group, before_launch, on_ready, decompose=False):
         calls.append((scope, group))
         if scope == "owner/empty":
             return {"status": "no_ready_task"}
@@ -103,6 +103,39 @@ def server_two(dashboard_dispatch, scenario_state, monkeypatch, request):
 @when("the user runs `workdash autodispatch owner/repo --group project`")
 def start_project():
     assert main(["autodispatch", "owner/repo", "--group", "project"]) == 0
+
+
+@given("an autodispatch server with one ready issue")
+def server_one(dashboard_dispatch, scenario_state, monkeypatch):
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.add_issue("owner/repo#1")
+    github.pull_requests.clear()
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_launch_context", lambda _: {"state": "OPEN"}
+    )
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    _install_cli(monkeypatch, session)
+
+
+@when("the user runs `workdash autodispatch owner/repo`")
+def start_repo():
+    assert main(["autodispatch", "owner/repo"]) == 0
+
+
+@then(
+    "the launched agent is briefed to decompose the dispatched issue into GitHub sub-issues "
+    "via `workdash create` with the exact command prefilled for it"
+)
+def briefed_to_decompose(scenario_state):
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    prompt = " ".join(scenario_state["agent_launches"][0][1].split())
+    assert "DECOMPOSE" in prompt
+    assert "sub-issue" in prompt
+    assert (
+        'workdash create owner/repo#ISSUE-1 --repo owner/repo --title "..." --body-file -' in prompt
+    )
 
 
 @then(parsers.parse("`workdash info` shows the {ordinal} issue developing in group `project`"))

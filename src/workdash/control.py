@@ -65,7 +65,7 @@ from .repo_worktree import (
     worktree_branch,
 )
 from .review import review_pull_request
-from .work_instruction import autostart_briefing
+from .work_instruction import autostart_briefing, render_decompose_instruction
 from .work_state import ReadyWork, ScopedReadyWork
 
 logger = logging.getLogger(__name__)
@@ -812,6 +812,7 @@ class WorkdashSession:
         autostart: bool = False,
         group: str | None = None,
         autoclose: bool = False,
+        decompose: bool = False,
         before_launch: Callable[[], None] | None = None,
         include_launch_reason: bool = False,
     ) -> dict[str, object]:
@@ -825,6 +826,8 @@ class WorkdashSession:
             current GitHub state of the work, instead of proposing a plan first.
         :param bool autoclose: Let the server supervise the newly launched pane, nudging it
             from GitHub state and closing it when the work is done. Needs ``autostart``.
+        :param bool decompose: Also brief the agent to decompose the work into GitHub
+            sub-issues. Only autodispatch sets this; no client payload can.
         """
 
         _validate_group(group)
@@ -990,6 +993,11 @@ class WorkdashSession:
                 )
             if autostart:
                 prompt = f"{prompt.rstrip()}\n\n{autostart_text}"
+            if decompose:
+                prompt = (
+                    f"{prompt.rstrip()}\n\n"
+                    f"{render_decompose_instruction(item_id=item_id, repo=item.repo)}"
+                )
             if selected_agent == "vscode":
                 # VSCode leaves no pane behind, so it never holds the claim.
                 agent_execution.executor.launch_vscode(repo_path, prompt)
@@ -1494,8 +1502,13 @@ class WorkdashSession:
         group: str | None = None,
         before_launch: Callable[[str], None] | None = None,
         on_ready: Callable[[], None] | None = None,
+        decompose: bool = False,
     ) -> dict[str, object]:
-        """Launch at most one currently ready issue, in ready order."""
+        """Launch at most one currently ready issue, in ready order.
+
+        :param bool decompose: Brief the launched agent to decompose its issue into
+            GitHub sub-issues. Only autodispatch sets this; no client payload can.
+        """
         if group is not None and (not isinstance(group, str) or not group.strip()):
             raise WorkdashControlError(
                 "bad_request", "Group must be a non-empty string.", status=HTTPStatus.BAD_REQUEST
@@ -1538,6 +1551,7 @@ class WorkdashSession:
                 group=selected_group,
                 autostart=True,
                 autoclose=True,
+                decompose=decompose,
                 include_launch_reason=True,
                 **({"before_launch": notify_before_launch} if before_launch or on_ready else {}),
             )
