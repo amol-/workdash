@@ -67,10 +67,16 @@ _DOCUMENT_SUFFIXES = (".md", ".markdown")
 _DOCUMENT_FETCH_TIMEOUT_SECONDS = 10
 # Launch controls are optional, so a slow or missing server must not hold them up.
 _LAUNCH_TIMEOUT_SECONDS = 2
-# A dashboard that is absent, serves another session, or does not answer as one
-# cannot serve the launch actions any better on a later press.
+# A dashboard that is absent, serves another session, answers with another version,
+# or does not answer as one cannot serve the launch actions any better on a later press.
 _UNRECOVERABLE_LAUNCH_ERRORS = frozenset(
-    {"server_unreachable", "session_mismatch", "invalid_response"}
+    {
+        "server_unreachable",
+        "session_mismatch",
+        "invalid_response",
+        "version_mismatch",
+        "zellij_session_required",
+    }
 )
 # A Markdown file on GitHub is a repository page, not a document to fetch.
 _GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
@@ -225,12 +231,15 @@ class _MarkdownApp(App):
 
     def action_launch(self, command: str) -> None:
         item, client = self._document.item, self._launch_client
-        if item is None:
+        if item is None or self._launch_pending:
             return
         if client is not None:
             self._open_agent_menu(command, client, item)
         elif self._can_retry_discovery():
-            # One press asks the failed discovery again and continues into the menu.
+            # One press asks the failed discovery again and continues into the menu. Marking it
+            # in flight here, before the worker starts, keeps a second key from the same read
+            # batch from starting a discovery of its own.
+            self._launch_pending = True
             self.run_worker(self._launch_after_discovery(command, item), group="launch-config")
 
     def follow(self, href: str) -> None:
@@ -467,6 +476,7 @@ class _AgentMenu(ModalScreen[str | None]):
         super().__init__()
         self._title = title
         self._agents = agents
+        self._answered = False
 
     def compose(self) -> ComposeResult:
         with Vertical():
@@ -475,10 +485,14 @@ class _AgentMenu(ModalScreen[str | None]):
             yield Static("Enter to select, Esc to cancel")
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self.dismiss(self._agents[event.option_index])
+        if not self._answered:
+            self._answered = True
+            self.dismiss(self._agents[event.option_index])
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        if not self._answered:
+            self._answered = True
+            self.dismiss(None)
 
 
 async def _in_daemon[T](call: Callable[[], T]) -> T:

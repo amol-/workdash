@@ -1340,6 +1340,84 @@ def test_view_pr_code_menu_cancels_or_reports_existing_pane(
     ]
 
 
+def test_code_menu_ignores_a_second_confirm_from_the_same_read_batch(
+    document, dashboard_requests, monkeypatch
+):
+    dashboard_requests.side_effect = [
+        {"agents": {"code": ["studio"], "analyze": ["studio"]}},
+        {"status": "launched", "pane_id": "terminal_20"},
+    ]
+
+    async def exercise(pilot, app):
+        await _press_when_offered(pilot, app, "c")
+        await _wait_viewer(pilot, lambda: len(app.screen.query(OptionList)) == 1)
+        options = app.screen.query_one(OptionList)
+        # Two Enter keys read together select the same agent twice, once after the menu is gone.
+        options.action_select()
+        options.action_select()
+        await _wait_viewer(pilot, lambda: "terminal_20" in _viewer_status(app))
+        assert not app.screen.query(OptionList)
+        assert app.query_one(Markdown).source == "# Report"
+
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    assert dashboard_requests.call_args_list[1:] == [
+        call("code", {"target": ISSUE_URL, "agent": "studio"})
+    ]
+
+
+def test_presses_read_together_ask_the_failed_discovery_once(
+    document, dashboard_requests, monkeypatch
+):
+    asked = []
+
+    def respond(endpoint, payload=None, **kwargs):
+        asked.append(endpoint)
+        if endpoint == "show_config":
+            if len(asked) == 1:
+                raise WorkdashControlError("server_unresponsive", "The server did not answer.")
+            return {"agents": {"code": ["studio"], "analyze": ["studio"]}}
+        assert endpoint == "code"
+        return {"status": "launched", "pane_id": "terminal_21"}
+
+    dashboard_requests.side_effect = respond
+
+    async def exercise(pilot, app):
+        await _wait_viewer(pilot, lambda: "did not answer" in _viewer_status(app))
+        assert app.screen.active_bindings["c"].enabled
+        # Both presses arrive before the discovery worker has read anything.
+        app.action_launch("code")
+        app.action_launch("code")
+        await _wait_viewer(pilot, lambda: len(app.screen.query(OptionList)) == 1)
+        assert sum(isinstance(screen, view._AgentMenu) for screen in app.screen_stack) == 1
+        await pilot.press("enter")
+        await _wait_viewer(pilot, lambda: "terminal_21" in _viewer_status(app))
+
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    # One discovery, one menu, one launch, however many presses arrived together.
+    assert asked == ["show_config", "show_config", "code"]
+
+
+@pytest.mark.parametrize(
+    "code", ["version_mismatch", "zellij_session_required"], ids=["upgrade", "no-session"]
+)
+def test_viewer_stops_asking_a_dashboard_that_refuses_for_good(
+    document, dashboard_requests, monkeypatch, code
+):
+    reason = "Restart the dashboard to serve these launch actions."
+    dashboard_requests.side_effect = WorkdashControlError(code, reason)
+
+    async def exercise(pilot, app):
+        await _wait_viewer(pilot, lambda: reason in _viewer_status(app))
+        assert all(not app.screen.active_bindings[key].enabled for key in "cd")
+        await pilot.press("c", "d")
+        assert reason in _viewer_status(app)
+        assert app.query_one(Markdown).source == "# Report"
+
+    assert _run_view(monkeypatch, [str(document), "--target", ISSUE_URL], exercise) == 0
+    # Refusal that asking again cannot fix, so no press asks a second time.
+    assert [c.args[0] for c in dashboard_requests.call_args_list] == ["show_config"]
+
+
 @pytest.mark.parametrize(
     "final",
     [
