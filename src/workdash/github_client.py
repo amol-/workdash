@@ -841,23 +841,7 @@ class GitHubClient:
         :param str | None body: Optional content appended after the metadata block.
         """
 
-        # gh exits non-zero when the label is already there, which is the steady
-        # state after the first capture and not a failure for us.
-        _run_gh(
-            [
-                "gh",
-                "label",
-                "create",
-                TODO_LABEL,
-                "--repo",
-                todo_repository,
-                "--description",
-                "Captured with workdash",
-            ],
-            operation=f"create the {TODO_LABEL} label in {todo_repository}",
-            todo_repository=todo_repository,
-            tolerate_stderr="already exists",
-        )
+        _ensure_todo_label(todo_repository)
         output = _run_gh(
             [
                 "gh",
@@ -896,6 +880,113 @@ class GitHubClient:
             updated_at=captured_at,
             url=url,
             todo_target=target,
+        )
+
+    def issue_node_id(self, repo: str, number: int) -> str:
+        """Return the GraphQL node ID of the issue ``repo#number``.
+
+        Raises ``RuntimeError`` when the item does not exist or is not an issue,
+        so a sub-issue parent is always a real GitHub issue and never a pull
+        request.
+        """
+
+        owner, _, name = repo.partition("/")
+        query = (
+            f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
+            f"{{ issueOrPullRequest(number: {number}) {{ __typename id url }} }} }}"
+        )
+        command = ["gh", "api", "graphql", "-f", f"query={query}"]
+        try:
+            completed = subprocess.run(command, check=True, capture_output=True, text=True)
+        except FileNotFoundError as error:
+            raise RuntimeError("gh CLI is not installed or not on PATH.") from error
+        except subprocess.CalledProcessError as error:
+            stderr = (error.stderr or "").strip()
+            if "could not resolve to an issue or pull request" in stderr.lower():
+                raise RuntimeError(
+                    f"{repo}#{number} does not exist or is not accessible on GitHub."
+                ) from error
+            raise RuntimeError(
+                f"Failed to look up {repo}#{number}: "
+                f"{stderr or f'gh exited with code {error.returncode}'}"
+            ) from error
+        payload = _parse_json_object(completed.stdout, context=f"issue lookup for {repo}#{number}")
+        data = payload.get("data")
+        repository = data.get("repository") if isinstance(data, dict) else None
+        node = repository.get("issueOrPullRequest") if isinstance(repository, dict) else None
+        typename = node.get("__typename") if isinstance(node, dict) else None
+        node_id = node.get("id") if isinstance(node, dict) else None
+        if node is None:
+            raise RuntimeError(f"{repo}#{number} does not exist or is not accessible on GitHub.")
+        if typename != "Issue" or not isinstance(node_id, str) or not node_id:
+            raise RuntimeError(
+                f"{repo}#{number} is not a GitHub issue; a sub-issue parent must be an issue, "
+                "not a pull request."
+            )
+        return node_id
+
+    def create_issue(
+        self,
+        *,
+        repo: str,
+        title: str,
+        body: str,
+        parent_id: str | None = None,
+        parent_ref: str | None = None,
+        todo: bool = False,
+    ) -> WorkItem:
+        """Create an issue in ``repo``, optionally as a native sub-issue of a parent.
+
+        :param str repo: Destination repository as ``owner/repo``.
+        :param str title: Issue title.
+        :param str body: Full Markdown issue body, preserved as given.
+        :param str | None parent_id: GraphQL node ID of the parent issue when the
+            new issue is a sub-issue.
+        :param str | None parent_ref: ``owner/repo#NUMBER`` form of the parent, used
+            in error messages.
+        :param bool todo: Apply the todo conventions (``workdash-todo`` label and
+            self-assignment) because ``repo`` is the configured todo repository.
+        """
+
+        if todo:
+            _ensure_todo_label(repo)
+        command = ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body]
+        if todo:
+            command += ["--assignee", "@me", "--label", TODO_LABEL]
+        output = _run_gh_operation(command, operation=f"create the issue in {repo}")
+        url = output.strip().splitlines()[-1].strip() if output.strip() else ""
+        match = _ISSUE_NUMBER_RE.search(url)
+        if match is None:
+            raise RuntimeError(
+                f"Failed to read the new issue URL from gh output: {output.strip()!r}"
+            )
+        number = int(match.group(1))
+        if parent_id is not None:
+            try:
+                sub_issue_id = self.issue_node_id(repo, number)
+                _add_sub_issue(
+                    parent_id=parent_id, sub_issue_id=sub_issue_id, parent_ref=parent_ref or ""
+                )
+            except RuntimeError as error:
+                # Never leave an orphan root issue behind when linking fails.
+                _run_gh_operation(
+                    ["gh", "issue", "close", str(number), "--repo", repo],
+                    operation=f"close the unlinked issue {repo}#{number}",
+                )
+                raise RuntimeError(
+                    f"Created {url} but failed to link it as a sub-issue of {parent_ref}: "
+                    f"{error} The new issue was closed to avoid leaving an orphan."
+                ) from error
+        captured_at = datetime.now(UTC)
+        return WorkItem(
+            kind=WorkItemKind.ASSIGNED_ISSUE if todo else WorkItemKind.TRACKED_ISSUE,
+            item_type=WorkItemType.ISSUE,
+            repo=repo,
+            number=number,
+            title=title,
+            created_at=captured_at,
+            updated_at=captured_at,
+            url=url,
         )
 
     def branch_pull_request(self, repo: str, branch: str) -> _PullRequestInfo | None:
@@ -3236,6 +3327,58 @@ def _aliased_pull_request_skips(
             )
         skips_by_alias[alias] = message
     return skips_by_alias
+
+
+def _ensure_todo_label(todo_repository: str) -> None:
+    """Create the todo label when missing; an existing label is the steady state."""
+
+    # gh exits non-zero when the label is already there, which is the steady
+    # state after the first capture and not a failure for us.
+    _run_gh(
+        [
+            "gh",
+            "label",
+            "create",
+            TODO_LABEL,
+            "--repo",
+            todo_repository,
+            "--description",
+            "Captured with workdash",
+        ],
+        operation=f"create the {TODO_LABEL} label in {todo_repository}",
+        todo_repository=todo_repository,
+        tolerate_stderr="already exists",
+    )
+
+
+def _add_sub_issue(*, parent_id: str, sub_issue_id: str, parent_ref: str) -> None:
+    """Link ``sub_issue_id`` as a native sub-issue of the issue ``parent_id``."""
+
+    mutation = (
+        "mutation { addSubIssue(input: {issueId: "
+        f"{json.dumps(parent_id)}, subIssueId: {json.dumps(sub_issue_id)}"
+        "}) { clientMutationId } }"
+    )
+    _run_gh_operation(
+        ["gh", "api", "graphql", "-f", f"query={mutation}"],
+        operation=f"link the new issue as a sub-issue of {parent_ref}",
+    )
+
+
+def _run_gh_operation(command: list[str], *, operation: str) -> str:
+    """Run a gh command once, translating its failures into a user-facing error."""
+
+    try:
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    except FileNotFoundError as error:
+        raise RuntimeError(
+            f"Failed to {operation}: gh CLI is not installed or not on PATH."
+        ) from error
+    except subprocess.CalledProcessError as error:
+        stderr = (error.stderr or "").strip()
+        raise RuntimeError(
+            f"Failed to {operation}: {stderr or f'exit code {error.returncode}'}"
+        ) from error
 
 
 def _encode_todo_metadata(target: str | None) -> str:

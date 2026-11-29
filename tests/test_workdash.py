@@ -3699,3 +3699,238 @@ def test_main_client_command_host_still_replaces_workdash_host(monkeypatch, caps
     assert workdash_module.main(["list", "--host", "dashboard.lan:8765"]) == 0
 
     assert requests == ["dashboard.lan:8765"]
+
+
+# ----- workdash create CLI -----
+
+
+_CREATE_RESULT = {
+    "id": "owner/repo#ISSUE-42",
+    "repo": "owner/repo",
+    "number": 42,
+    "title": "Root task",
+    "url": "https://github.com/owner/repo/issues/42",
+    "parent": None,
+}
+
+
+def _patch_create_client(monkeypatch, requests, result=_CREATE_RESULT, host="127.0.0.1"):
+    class FakeControlClient:
+        def __init__(self, selected_host="127.0.0.1") -> None:
+            assert selected_host == host
+
+        def request(self, endpoint: str, payload: dict[str, object] | None = None):
+            requests.append((endpoint, dict(payload or {})))
+            assert endpoint == "create"
+            return dict(result)
+
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", FakeControlClient)
+
+
+def test_main_create_reads_the_body_file_and_prints_the_created_issue(
+    monkeypatch, capsys, tmp_path
+):
+    requests: list[tuple[str, dict[str, object]]] = []
+    _patch_create_client(monkeypatch, requests)
+    body_file = tmp_path / "plan.md"
+    body_file.write_text("## Plan\n\n- step one\n- step two\n", encoding="utf-8")
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    assert (
+        workdash_module.main(
+            [
+                "create",
+                "none",
+                "--repo",
+                "owner/repo",
+                "--title",
+                "Root task",
+                "--body-file",
+                str(body_file),
+            ]
+        )
+        == 0
+    )
+
+    assert requests == [
+        (
+            "create",
+            {
+                "parent": "none",
+                "repo": "owner/repo",
+                "title": "Root task",
+                "body": "## Plan\n\n- step one\n- step two\n",
+            },
+        )
+    ]
+    output = capsys.readouterr().out
+    assert output == (
+        "Item: owner/repo#ISSUE-42\n"
+        "Repo: owner/repo\n"
+        "Title: Root task\n"
+        "Parent: -\n"
+        "Issue: https://github.com/owner/repo/issues/42\n"
+    )
+
+
+def test_main_create_json_outputs_the_server_response(monkeypatch, capsys, tmp_path):
+    requests: list[tuple[str, dict[str, object]]] = []
+    result = dict(_CREATE_RESULT, parent="owner/repo#23")
+    _patch_create_client(monkeypatch, requests, result=result, host="dashboard.lan")
+    body_file = tmp_path / "task.md"
+    body_file.write_text("details\n", encoding="utf-8")
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    assert (
+        workdash_module.main(
+            [
+                "create",
+                "owner/repo#23",
+                "--repo",
+                "owner/repo",
+                "--title",
+                "Child task",
+                "--body-file",
+                str(body_file),
+                "--json",
+                "--host",
+                "dashboard.lan",
+            ]
+        )
+        == 0
+    )
+
+    assert requests[0][1]["parent"] == "owner/repo#23"
+    assert requests[0][1]["body"] == "details\n"
+    assert json.loads(capsys.readouterr().out) == result
+
+
+def test_main_create_reads_the_body_from_stdin(monkeypatch, capsys, tmp_path):
+    requests: list[tuple[str, dict[str, object]]] = []
+    _patch_create_client(monkeypatch, requests)
+    monkeypatch.setattr("sys.stdin", io.StringIO("piped body\nwith two lines\n"))
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    assert (
+        workdash_module.main(
+            ["create", "none", "--repo", "owner/repo", "--title", "T", "--body-file", "-"]
+        )
+        == 0
+    )
+
+    assert requests[0][1]["body"] == "piped body\nwith two lines\n"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["create", "none", "--repo", "owner/repo", "--title", "   ", "--body-file", "x.md"],
+        ["create", "none", "--repo", "owner/repo", "--title", "T", "--body-file", "missing.md"],
+    ],
+    ids=["blank-title", "missing-body-file"],
+)
+def test_main_create_rejects_invalid_local_input_without_contacting_the_server(
+    argv, monkeypatch, capsys, tmp_path
+):
+    class NoServerClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pytest.fail("the CLI must not contact the server for invalid local input")
+
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", NoServerClient)
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    assert workdash_module.main(argv) == 1
+    assert capsys.readouterr().err.startswith("Error:")
+
+
+def test_main_create_rejects_a_whitespace_only_body_file(monkeypatch, capsys, tmp_path):
+    class NoServerClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pytest.fail("the CLI must not contact the server for a blank body")
+
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", NoServerClient)
+    body_file = tmp_path / "empty.md"
+    body_file.write_text("  \n\n", encoding="utf-8")
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    assert (
+        workdash_module.main(
+            [
+                "create",
+                "none",
+                "--repo",
+                "owner/repo",
+                "--title",
+                "T",
+                "--body-file",
+                str(body_file),
+            ]
+        )
+        == 1
+    )
+    assert "must not be empty" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["create", "--repo", "owner/repo", "--title", "T", "--body-file", "x.md"],
+        ["create", "none", "--title", "T", "--body-file", "x.md"],
+        ["create", "none", "--repo", "owner/repo", "--title", "T"],
+    ],
+    ids=["missing-parent", "missing-repo", "missing-body-file"],
+)
+def test_main_create_requires_parent_repo_title_and_body_file(argv, monkeypatch):
+    class NoServerClient:
+        def __init__(self, *args, **kwargs):
+            pytest.fail("argparse must reject the invocation before any client exists")
+
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", NoServerClient)
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    with pytest.raises(SystemExit) as error:
+        workdash_module.main(argv)
+    assert error.value.code == 2
+
+
+def test_main_create_reports_unreachable_server_without_github_fallback(
+    monkeypatch, capsys, tmp_path
+):
+    refuse_connection = MagicMock(side_effect=ConnectionRefusedError)
+    monkeypatch.setattr(
+        "urllib.request.build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=refuse_connection),
+    )
+    body_file = tmp_path / "plan.md"
+    body_file.write_text("details\n", encoding="utf-8")
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    assert (
+        workdash_module.main(
+            [
+                "create",
+                "none",
+                "--repo",
+                "owner/repo",
+                "--title",
+                "T",
+                "--body-file",
+                str(body_file),
+            ]
+        )
+        == 1
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        "No Workdash server is reachable at 127.0.0.1:8765. Start one with `workdash`."
+        in captured.err
+    )
+    refuse_connection.assert_called_once()

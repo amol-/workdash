@@ -170,6 +170,49 @@ same optional content as `body` on `POST /api/v0/todo`.
 `todo` prints the created Workdash item ID, todo repository, target, issue
 number, and issue URL.
 
+## Create issues and sub-issues
+
+```bash
+# Root issue in a repository (the parent argument is required and explicit):
+workdash create none --repo owner/repo --title "Add agent task lifecycle" --body-file lifecycle-spec.md
+
+# Native GitHub sub-issue of a parent, created in the given repository:
+workdash create 'owner/repo#42' --repo owner/repo --title "Implement dependency fetching" --body-file task.md
+
+# Read the body from stdin; talk to a remote Workdash server:
+cat task.md | workdash create owner/repo#42 --repo other/repo --title "..." --body-file -
+workdash create none --repo owner/repo --title "Root task" --body-file task.md --host dashboard.lan --json
+```
+
+Use `workdash create` for **public/project work** and for explicit,
+dependency-aware decomposition: when you intentionally split a larger task
+into child issues that separate agents can pick up as independent PRs. Use
+`workdash todo` instead for private/personal captured ideas that belong in the
+configured todo repository. Do not automatically split every coding task into
+children.
+
+All arguments are mandatory: the positional parent is `owner/repo#NUMBER` for
+a child or the literal `none` for a root (it is never inferred), `--repo`
+names the **destination** repository (`owner/repo`, or `todo` for the
+configured todo repository), `--title` must be non-blank, and `--body-file`
+must name a Markdown file (`-` reads stdin). The CLI reads the body file
+locally and sends its content; the running server performs all GitHub writes,
+so `--host HOST` works from another machine and the CLI never calls `gh`.
+
+The parent may live in a different repository than the new issue; the child is
+linked through GitHub's native cross-repository sub-issue relationship and is
+created in the explicitly supplied `--repo`. Creating in the todo repository
+keeps the todo conventions (the `workdash-todo` label and self-assignment).
+A parent link is hierarchy only, not sequencing: it never creates `blocked by`
+relations, so sibling children stay independently ready until separate native
+GitHub dependencies say otherwise. `ready` treats a parent with open children
+as a container, not as ready leaf work.
+
+The result reports the new Workdash item ID (`owner/repo#ISSUE-N`), repo,
+number, title, URL, and parent (`null` for a root); `--json` prints the same
+structure. An invalid, missing, or pull-request parent, or an unreachable
+server, is an error — there is no local GitHub fallback.
+
 ## Start useful work
 
 ```bash

@@ -110,6 +110,8 @@ def _ready_session(
 def _no_workdash_server(scenario_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     import workdash.control as control_module
 
+    scenario_state["no_server"] = True
+
     def refuse(request, timeout=None):
         scenario_state.setdefault("urlopen_requests", []).append(request)
         raise ConnectionRefusedError("connection refused")
