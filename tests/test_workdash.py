@@ -3619,6 +3619,23 @@ def test_session_name_for_address_derives_the_name_from_the_port():
     ) != control_module.session_name_for_address("127.0.0.1", 8766)
 
 
+def test_is_workdash_session_name_matches_only_derived_names():
+    assert control_module.is_workdash_session_name("workdash-8765")
+    assert not control_module.is_workdash_session_name("workdash-")
+    assert not control_module.is_workdash_session_name("workdash-abc")
+    assert not control_module.is_workdash_session_name("other-8765")
+
+
+def test_format_short_item_label_shortens_urls_and_ids():
+    assert (
+        control_module.format_short_item_label("https://github.com/owner/repo/issues/42")
+        == "owner/repo#42"
+    )
+    assert control_module.format_short_item_label("owner/repo#ISSUE-42") == "owner/repo#42"
+    assert control_module.format_short_item_label("owner/repo#PR-7") == "owner/repo#PR-7"
+    assert control_module.format_short_item_label("owner/repo") == "owner/repo"
+
+
 def test_main_plain_start_with_host_sets_workdash_host(monkeypatch, capsys):
     wrapper_calls = []
 

@@ -1057,12 +1057,14 @@ class Zellij:
                 f"Failed to list Zellij sessions: {details or error.returncode}"
             ) from error
 
+        from .control import is_workdash_session_name
+
         sessions = []
         for line in completed.stdout.splitlines():
             if "(EXITED" in line:
                 continue
             session_name = line.split(" [Created ", maxsplit=1)[0].strip()
-            if re.fullmatch(r"workdash-\d+", session_name):
+            if is_workdash_session_name(session_name):
                 sessions.append(session_name)
         return sessions
 
