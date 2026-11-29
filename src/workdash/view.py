@@ -78,28 +78,27 @@ _GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 
 @dataclass(frozen=True)
 class Document:
-    """A document's text and the address its relative links resolve against."""
+    """A document's text, the address its relative links resolve against, and the item it launches."""
 
     content: str
     source: str
     item: ParsedGitHubItemURL | None = None
-    # A targeted todo has no URL that names the work, so its Workdash ID stands in.
-    item_id: str | None = None
+    todo_id: str | None = None
 
 
 def run_view(target: str, *, item_target: str | None = None) -> int:
     """Show the named document, optionally with a separate GitHub launch item."""
     try:
-        item = item_id = None
+        item = todo_id = None
         if item_target is not None:
             if _BARE_NUMBER_RE.fullmatch(target.strip()) or _github_item(target) is not None:
                 raise RuntimeError(
                     f"Document argument {target!r} conflicts with --target: it already names an item."
                 )
-            item, item_id = _resolve_view_target(item_target)
+            item, todo_id = _resolve_view_target(item_target)
         document = load_document(target)
         if item is not None:
-            document = replace(document, item=item, item_id=item_id)
+            document = replace(document, item=item, todo_id=todo_id)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
@@ -234,42 +233,6 @@ class _MarkdownApp(App):
             # One press asks the failed discovery again and continues into the menu.
             self.run_worker(self._launch_after_discovery(command, item), group="launch-config")
 
-    async def _launch_after_discovery(self, command: str, item: ParsedGitHubItemURL) -> None:
-        document = self._document
-        await self._discover_launch_controls(document)
-        if self._document is document and self._launch_client is not None:
-            self._open_agent_menu(command, self._launch_client, item)
-
-    def _open_agent_menu(
-        self, command: str, client: WorkdashControlClient, item: ParsedGitHubItemURL
-    ) -> None:
-        """Offer the agents that can run the command and launch the chosen one."""
-        document = self._document
-        code = command == "code"
-        agents = self._agents["code"]
-        if not code:
-            agents = [agent for agent in agents if agent in self._agents["analyze"]]
-        if not agents:
-            self._set_status(
-                "No coding agents configured."
-                if code
-                else "No agents configured to both code and analyze."
-            )
-            return
-
-        target = document.item_id or item.canonical_url
-
-        def chosen(agent: str | None) -> None:
-            if agent is not None and self._document is document and not self._loading:
-                self._launch_pending = True
-                self._set_status(f"Starting {command} with {agent}...")
-                self.refresh_bindings()
-                self.run_worker(
-                    self._launch(client, command, target, agent, document), group="launch"
-                )
-
-        self.push_screen(_AgentMenu("Code with" if code else "Autodispatch with", agents), chosen)
-
     def follow(self, href: str) -> None:
         """Open a link found in the current document."""
         try:
@@ -351,6 +314,42 @@ class _MarkdownApp(App):
             self._set_status(message)
         else:
             self.notify(message, title=target, markup=False)
+
+    async def _launch_after_discovery(self, command: str, item: ParsedGitHubItemURL) -> None:
+        document = self._document
+        await self._discover_launch_controls(document)
+        if self._document is document and self._launch_client is not None:
+            self._open_agent_menu(command, self._launch_client, item)
+
+    def _open_agent_menu(
+        self, command: str, client: WorkdashControlClient, item: ParsedGitHubItemURL
+    ) -> None:
+        """Offer the agents that can run the command and launch the chosen one."""
+        document = self._document
+        code = command == "code"
+        agents = self._agents["code"]
+        if not code:
+            agents = [agent for agent in agents if agent in self._agents["analyze"]]
+        if not agents:
+            self._set_status(
+                "No coding agents configured."
+                if code
+                else "No agents configured to both code and analyze."
+            )
+            return
+
+        target = document.todo_id or item.canonical_url
+
+        def chosen(agent: str | None) -> None:
+            if agent is not None and self._document is document and not self._loading:
+                self._launch_pending = True
+                self._set_status(f"Starting {command} with {agent}...")
+                self.refresh_bindings()
+                self.run_worker(
+                    self._launch(client, command, target, agent, document), group="launch"
+                )
+
+        self.push_screen(_AgentMenu("Code with" if code else "Autodispatch with", agents), chosen)
 
     def _check_launch_actions(self) -> None:
         """Read the launch controls the document on screen can offer."""

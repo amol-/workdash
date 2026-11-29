@@ -248,7 +248,7 @@ def open_markdown(
     focus: bool = False,
     item_target: str | None = None,
 ) -> None:
-    """Open a local analysis, passing the item to the viewer command."""
+    """Open a local analysis with the viewer command, which also acts on the item the analysis is about."""
 
     if not isinstance(path, str) or not path.strip():
         raise ValueError("Path must be a non-empty string.")
