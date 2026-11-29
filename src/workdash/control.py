@@ -164,6 +164,12 @@ def session_name_for_address(host: str, port: int) -> str:
     return f"workdash-{port}"
 
 
+def is_workdash_session_name(name: str) -> bool:
+    """Whether ``name`` is a Zellij session name derived by ``session_name_for_address``."""
+
+    return re.fullmatch(r"workdash-\d+", name) is not None
+
+
 class WorkdashControlError(RuntimeError):
     """A user-visible control API or client failure."""
 
@@ -2054,6 +2060,20 @@ def format_work_item_id(item: WorkItem) -> str:
         return format_targeted_todo_id(display_repo(item), item.number)
     item_type = format_type_label(item).removesuffix("+")
     return f"{item.repo}#{item_type}-{item.number}"
+
+
+def format_short_item_label(value: str) -> str:
+    """Shorten a work-item URL or ID to a compact label for narrow displays."""
+
+    parsed = parse_github_item_url(value)
+    if parsed and parsed.item_type == WorkItemType.ISSUE:
+        return f"{parsed.repo}#{parsed.number}"
+    return re.sub(
+        r"#(?:ISSUE-)?(\d+)$",
+        lambda match: f"#{int(match.group(1))}",
+        value,
+        flags=re.IGNORECASE,
+    )
 
 
 def format_targeted_todo_id(repo: str, number: int) -> str:

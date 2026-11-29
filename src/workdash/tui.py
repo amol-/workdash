@@ -19,8 +19,7 @@ from textual.widgets import DataTable, Input, Static
 
 from .backend import IncludeResult, compute_suggestion_markers
 from .config import WorkdashAgentChoice
-from .control import format_work_item_id
-from .github_client import parse_github_item_url
+from .control import format_short_item_label, format_work_item_id
 from .launcher import (
     ANSI_ESCAPE_RE,
     launch_branchdiff_context,
@@ -744,17 +743,6 @@ class WorkdashApp(App[None]):
             self._autodispatch_refreshing = True
             asyncio.create_task(self._refresh_autodispatch_items())
 
-        def short(value: str) -> str:
-            parsed = parse_github_item_url(value)
-            if parsed and parsed.item_type == WorkItemType.ISSUE:
-                return f"{parsed.repo}#{parsed.number}"
-            return re.sub(
-                r"#(?:ISSUE-)?(\d+)$",
-                lambda match: f"#{int(match.group(1))}",
-                value,
-                flags=re.IGNORECASE,
-            )
-
         def failure(entry: dict, prefix: str, width: int) -> str:
             """Render a failed session as one line within ``width`` cells.
 
@@ -769,7 +757,7 @@ class WorkdashApp(App[None]):
                 return text
 
             error = " ".join(ANSI_ESCAPE_RE.sub("", str(entry["error"])).split())
-            scope = Text(short(entry["scope"]))
+            scope = Text(format_short_item_label(entry["scope"]))
             scope_width = max(
                 0, width - cell_len(prefix) - min(cell_len(error), _MIN_FAILURE_REASON_WIDTH) - 3
             )
@@ -809,7 +797,7 @@ class WorkdashApp(App[None]):
                 break
             if entry["status"] == "finished" and (entry["iteration"] == 1 or entry.get("outcome")):
                 self._update_status(
-                    f"Dispatch: {entry.get('outcome') or 'no work available to dispatch'}. ({short(entry['scope'])})"
+                    f"Dispatch: {entry.get('outcome') or 'no work available to dispatch'}. ({format_short_item_label(entry['scope'])})"
                 )
                 break
         empty = [
@@ -839,10 +827,14 @@ class WorkdashApp(App[None]):
                 if cell_len(line + suffix) <= self.size.width - 6:
                     line += suffix
             elif entry["status"] == "finished":
-                line = f"{entry.get('outcome') or 'No work available to dispatch'}: {short(entry['scope'])}  ({entry['id']})"
+                line = f"{entry.get('outcome') or 'No work available to dispatch'}: {format_short_item_label(entry['scope'])}  ({entry['id']})"
             else:
-                scope = short(entry["scope"])
-                item = short(entry["current_item"]) if entry["current_item"] else None
+                scope = format_short_item_label(entry["scope"])
+                item = (
+                    format_short_item_label(entry["current_item"])
+                    if entry["current_item"]
+                    else None
+                )
                 todo = re.search(r"#ISSUE-WT(\d+)$", item or "", re.IGNORECASE)
                 same_todo = todo and scope.lower() == (
                     f"{self._session.config.todo_repository}#{int(todo.group(1))}".lower()

@@ -6,7 +6,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -26,19 +25,20 @@ from .control import (
     WorkdashControlError,
     WorkdashControlServer,
     WorkdashSession,
+    format_short_item_label,
     format_work_item_id,
     server_address,
     show_config_payload,
 )
 from .dashboard_record import DashboardRecord, DashboardRecords
-from .github_client import GitHubClient, parse_github_item_url
+from .github_client import GitHubClient
 from .launcher import (
     inject_workdash_local_bin_into_path,
     open_in_browser,
     open_item_document,
     open_markdown,
 )
-from .models import WorkItem, WorkItemType, format_type_label
+from .models import WorkItem, format_type_label
 from .repo_worktree import ensure_worktree
 from .tui import WorkdashApp
 
@@ -1320,20 +1320,8 @@ def _print_pane_info(info: dict[str, object]) -> None:
     print(f"Session: {info['session']}")
     panes = info["panes"]
     for entry in info.get("autodispatch_sessions", []):
-
-        def short(value: str) -> str:
-            parsed = parse_github_item_url(value)
-            if parsed and parsed.item_type == WorkItemType.ISSUE:
-                return f"{parsed.repo}#{parsed.number}"
-            return re.sub(
-                r"#(?:ISSUE-)?(\d+)$",
-                lambda match: f"#{int(match.group(1))}",
-                value,
-                flags=re.IGNORECASE,
-            )
-
-        scope = short(entry["scope"])
-        item = short(entry["current_item"]) if entry["current_item"] else None
+        scope = format_short_item_label(entry["scope"])
+        item = format_short_item_label(entry["current_item"]) if entry["current_item"] else None
         target = f"scope={scope}"
         if item and item.lower() != scope.lower() and not entry.get("scope_is_current_item"):
             target += f" item={item}"
