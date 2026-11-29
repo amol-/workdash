@@ -9,6 +9,7 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import __version__, launcher
 from .backend import SuggestionMarkers, WorkdashBackend
@@ -70,6 +71,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "todo",
         "close",
         "terminal",
+        "create",
     }:
         return _run_server_backed_command(commands, options)
     if options.command == "view":
@@ -207,6 +209,10 @@ class CLIOptions:
     pane_id: str | None = None
     text: str | None = None
     body: str | None = None
+    parent: str | None = None
+    repo: str | None = None
+    title: str | None = None
+    body_file: str | None = None
     close_todo: str | None = None
     full: bool = False
     raw: bool = False
@@ -461,6 +467,46 @@ class WorkdashCommands:
             print(f"Closed {result['item_id']}: {result['url']}")
         else:
             _print_todo_result(result)
+        return 0
+
+    def create_cli(
+        self, *, parent: str, repo: str, title: str, body_file: str, json_output: bool
+    ) -> int:
+        """Create a GitHub issue through the Workdash server.
+
+        The Markdown body is read here on the client machine; the server only
+        receives the body text.
+        """
+
+        if not title.strip():
+            print("Error: --title must not be empty.", file=sys.stderr, flush=True)
+            return 1
+        try:
+            body = (
+                sys.stdin.read()
+                if body_file == "-"
+                else Path(body_file).read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeDecodeError) as error:
+            print(
+                f"Error: Cannot read the body file {body_file!r}: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        if not body.strip():
+            print("Error: The body file content must not be empty.", file=sys.stderr, flush=True)
+            return 1
+        payload = {"parent": parent, "repo": repo, "title": title, "body": body}
+        try:
+            result = self._client.request("create", payload)
+        except WorkdashControlError as error:
+            _print_control_error(error)
+            return 1
+        if json_output:
+            print(json.dumps(result, ensure_ascii=True, indent=2))
+        else:
+            _print_create_result(result)
         return 0
 
     def read_pane(self, *, pane_id: str, full: bool, json_output: bool) -> int:
@@ -753,6 +799,14 @@ def _run_server_backed_command(commands: WorkdashCommands, options: CLIOptions) 
             pane_id=options.pane_id or "",
             json_output=options.json_output,
         )
+    if options.command == "create":
+        return commands.create_cli(
+            parent=options.parent or "",
+            repo=options.repo or "",
+            title=options.title or "",
+            body_file=options.body_file or "",
+            json_output=options.json_output,
+        )
     raise AssertionError(f"Unsupported server-backed command: {options.command}")
 
 
@@ -1009,6 +1063,35 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         default=argparse.SUPPRESS,
         help="Emit machine-readable JSON.",
     )
+    create_parser = subparsers.add_parser(
+        "create",
+        help="Create a GitHub issue, optionally as a sub-issue of a parent issue.",
+    )
+    create_parser.add_argument(
+        "parent",
+        metavar="PARENT",
+        help="Parent issue `owner/repo#NUMBER`, or `none` to create a root issue.",
+    )
+    create_parser.add_argument(
+        "--repo",
+        required=True,
+        help="Destination repository `owner/repo` for the new issue, or `todo`.",
+    )
+    create_parser.add_argument("--title", required=True, help="Issue title.")
+    create_parser.add_argument(
+        "--body-file",
+        dest="body_file",
+        required=True,
+        metavar="PATH",
+        help="File with the Markdown issue body, or `-` to read it from stdin.",
+    )
+    create_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit machine-readable JSON.",
+    )
     read_parser = subparsers.add_parser(
         "read",
         help="Read text from a live pane.",
@@ -1073,6 +1156,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         code_parser,
         terminal_parser,
         todo_parser,
+        create_parser,
         read_parser,
         write_parser,
         close_parser,
@@ -1142,6 +1226,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         "code",
         "terminal",
         "todo",
+        "create",
         "read",
         "write",
         "close",
@@ -1179,6 +1264,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         pane_id=getattr(namespace, "pane_id", None),
         text=getattr(namespace, "text", None),
         body=getattr(namespace, "body", None),
+        parent=getattr(namespace, "parent", None),
+        repo=getattr(namespace, "repo", None),
+        title=getattr(namespace, "title", None),
+        body_file=getattr(namespace, "body_file", None),
         close_todo=getattr(namespace, "close_todo", None),
         full=getattr(namespace, "full", False),
         raw=getattr(namespace, "raw", False),
@@ -1292,6 +1381,14 @@ def _print_todo_result(result: dict[str, object]) -> None:
     print(f"Item: {result['item_id']}")
     print(f"Todo repository: {result['todo_repository']}")
     print(f"Target: {result['target'] or '-'}")
+    print(f"Issue: {result['url']}")
+
+
+def _print_create_result(result: dict[str, object]) -> None:
+    print(f"Item: {result['id']}")
+    print(f"Repo: {result['repo']}")
+    print(f"Title: {result['title']}")
+    print(f"Parent: {result['parent'] or '-'}")
     print(f"Issue: {result['url']}")
 
 

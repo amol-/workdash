@@ -82,6 +82,9 @@ _LOGGED_LOGGERS = ("workdash.autodispatch", "workdash.control", "workdash.autocl
 _ITEM_REFERENCE_RE = re.compile(
     r"^(?P<repo>[^#\s]+)#(?:(?P<label>ISSUE|PR|REVIEW|CHECK)-(?P<todo>WT)?)?(?P<number>\d+)$"
 )
+# The `workdash create` parent: `owner/repo#42` or `owner/repo#ISSUE-42`, or `none`.
+_CREATE_PARENT_RE = re.compile(r"^(?P<repo>[^#\s]+)#(?:ISSUE-)?(?P<number>\d+)$")
+_CREATE_LABELED_PARENT_RE = re.compile(r"^(?P<repo>[^#\s]+)#(?P<label>[A-Za-z]+)-(?P<number>\d+)$")
 # Zellij lists a new pane shortly after creating it; a launched agent whose pane
 # is still missing after these checks is reported as unconfirmed.
 _LAUNCH_VISIBILITY_CHECKS = 10
@@ -429,6 +432,99 @@ class WorkdashSession:
             "number": number,
             "url": f"https://github.com/{repository}/issues/{number}",
             "status": "closed",
+        }
+
+    def create_issue(self, *, parent: str, repo: str, title: str, body: str) -> dict[str, object]:
+        """Create a GitHub issue in ``repo``, optionally as a native sub-issue of ``parent``.
+
+        :param str parent: ``owner/repo#NUMBER`` (or ``owner/repo#ISSUE-NUMBER``)
+            naming the parent issue, or ``none`` to create a root issue.
+        :param str repo: Destination repository ``owner/repo`` for the new issue,
+            or ``todo`` for the configured todo repository.
+        :param str title: Issue title; must not be blank.
+        :param str body: Full Markdown issue body; must not be blank.
+        """
+
+        issue_title = title.strip()
+        if not issue_title:
+            raise WorkdashControlError(
+                "bad_request", "The issue title is required.", status=HTTPStatus.BAD_REQUEST
+            )
+        if not body.strip():
+            raise WorkdashControlError(
+                "bad_request", "The issue body is required.", status=HTTPStatus.BAD_REQUEST
+            )
+        destination = repo.strip()
+        if destination == "todo":
+            destination = self.config.todo_repository
+        if not is_repository_name(destination):
+            raise WorkdashControlError(
+                "bad_request",
+                f"The repository {repo!r} must be an owner/repo name or 'todo'.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        parent_value = parent.strip()
+        parent_repo: str | None = None
+        parent_number = 0
+        if parent_value != "none":
+            reference = _CREATE_PARENT_RE.match(parent_value)
+            if reference is not None and is_repository_name(reference["repo"]):
+                parent_repo = reference["repo"]
+                parent_number = int(reference["number"])
+            else:
+                labeled = _CREATE_LABELED_PARENT_RE.match(parent_value)
+                if labeled is not None and is_repository_name(labeled["repo"]):
+                    raise WorkdashControlError(
+                        "invalid_parent",
+                        f"The parent {parent_value!r} names a pull request; a sub-issue parent "
+                        "must be a GitHub issue.",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                raise WorkdashControlError(
+                    "invalid_parent",
+                    f"The parent {parent_value!r} must be owner/repo#NUMBER or 'none'.",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+        parent_ref = f"{parent_repo}#{parent_number}" if parent_repo is not None else None
+        with self._todo_lock:
+            parent_id = None
+            if parent_repo is not None:
+                try:
+                    parent_id = self.backend.github_client.issue_node_id(parent_repo, parent_number)
+                except RuntimeError as error:
+                    raise WorkdashControlError(
+                        "invalid_parent", str(error), status=HTTPStatus.BAD_REQUEST
+                    ) from error
+            item = self.backend.github_client.create_issue(
+                repo=destination,
+                title=issue_title,
+                body=body,
+                parent_id=parent_id,
+                parent_ref=parent_ref,
+                todo=destination.lower() == self.config.todo_repository.lower(),
+            )
+            with self._lock:
+                existing = next(
+                    (
+                        current
+                        for current in self.work_items
+                        if current.item_type == item.item_type
+                        and current.repo.lower() == item.repo.lower()
+                        and current.number == item.number
+                    ),
+                    None,
+                )
+                if existing is None:
+                    self.work_items.append(item)
+                    self.suggestion_markers = compute_suggestion_markers(self.work_items)
+        self._notify_items_changed()
+        return {
+            "id": format_work_item_id(item),
+            "repo": item.repo,
+            "number": item.number,
+            "title": item.title,
+            "url": item.url,
+            "parent": parent_ref,
         }
 
     def analyze(
@@ -2460,6 +2556,19 @@ def _make_turbogears_app(session: WorkdashSession):
                 request,
                 response,
                 lambda payload: self._session.close_todo(item=_required_text(payload, "item")),
+            )
+
+        @expose("json")
+        def create(self):
+            return _handle_json_request(
+                request,
+                response,
+                lambda payload: self._session.create_issue(
+                    parent=_required_text(payload, "parent"),
+                    repo=_required_text(payload, "repo"),
+                    title=_required_text(payload, "title"),
+                    body=_required_text(payload, "body"),
+                ),
             )
 
         @expose("json")

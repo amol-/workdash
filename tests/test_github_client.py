@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gh_create_fake import fake_gh_create_run as _fake_gh_create_run
 from gh_work_state_fake import install_fake_github, todo_body
 from workdash.github_client import (
     GitHubClient,
@@ -2425,3 +2426,176 @@ def test_sha_pinned_merge_rejection_is_distinguished(monkeypatch):
     )
     with pytest.raises(MergeHeadChangedError):
         GitHubClient().merge_pull_request("owner/repo", 42, "old-head")
+
+
+# ----- workdash create: GitHubClient.create_issue -----
+
+
+def test_create_issue_root_creates_a_plain_issue_without_linking(monkeypatch):
+    recorded: list[list[str]] = []
+    fake = _fake_gh_create_run(recorded)
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    item = GitHubClient().create_issue(
+        repo="owner/repo", title="Root task", body="## Plan\n\n- step\n"
+    )
+
+    assert item.repo == "owner/repo"
+    assert item.number == 42
+    assert item.title == "Root task"
+    assert item.url == "https://github.com/owner/repo/issues/42"
+    assert item.item_type == WorkItemType.ISSUE
+    assert item.kind == WorkItemKind.TRACKED_ISSUE
+    [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+    assert create[create.index("--repo") + 1] == "owner/repo"
+    assert create[create.index("--title") + 1] == "Root task"
+    # The body is piped via stdin (`--body-file -`), never passed as an argument.
+    assert create[create.index("--body-file") + 1] == "-"
+    assert "--body" not in create
+    [created] = fake.state["created"]
+    assert created["body"] == "## Plan\n\n- step\n"
+    assert "--label" not in create and "--assignee" not in create
+    assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "api", "graphql"]]
+
+
+def test_create_issue_pipes_an_oversized_body_via_stdin_instead_of_argv(monkeypatch):
+    recorded: list[list[str]] = []
+    fake = _fake_gh_create_run(recorded)
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    # 200 KiB exceeds the Linux per-argv-entry limit (MAX_ARG_STRLEN = 131072),
+    # so the body must travel on gh's stdin rather than its command line.
+    body = "x" * 200_000
+    item = GitHubClient().create_issue(repo="owner/repo", title="Big body", body=body)
+
+    assert item.number == 42
+    [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+    assert create[create.index("--body-file") + 1] == "-"
+    assert all(len(argument) < 131_072 for argument in create)
+    [created] = fake.state["created"]
+    assert created["body"] == body
+
+
+def test_create_issue_translates_an_oserror_from_gh_into_a_runtime_error(monkeypatch):
+    def raise_oserror(command, **_kwargs):
+        raise OSError(7, "Argument list too long")
+
+    monkeypatch.setattr(subprocess, "run", raise_oserror)
+
+    with pytest.raises(RuntimeError, match="Failed to create the issue in owner/repo"):
+        GitHubClient().create_issue(repo="owner/repo", title="T", body="details")
+
+
+def test_create_issue_with_parent_links_a_native_sub_issue(monkeypatch):
+    recorded: list[list[str]] = []
+    fake = _fake_gh_create_run(
+        recorded, nodes={"owner/repo#23": ("Issue", "I_parent_23"), "other/lib#7": ("Issue", "I_x")}
+    )
+    # The child node id is registered by the fake `gh issue create`; point the
+    # parent lookup at a cross-repository parent.
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    item = GitHubClient().create_issue(
+        repo="other/lib",
+        title="Child task",
+        body="details",
+        parent_id="I_parent_23",
+        parent_ref="owner/repo#23",
+    )
+
+    assert item.repo == "other/lib"
+    assert item.number == 42
+    assert fake.state["links"] == [("owner/repo#23", "other/lib#42")]
+    mutation = next(cmd for cmd in recorded if "addSubIssue" in cmd[-1])
+    assert 'issueId: "I_parent_23"' in mutation[-1]
+    assert 'subIssueId: "I_new_other/lib_42"' in mutation[-1]
+
+
+def test_create_issue_rejects_a_pull_request_parent_before_creating(monkeypatch):
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _fake_gh_create_run(recorded, nodes={"owner/repo#51": ("PullRequest", "PR_51")}),
+    )
+
+    with pytest.raises(RuntimeError, match="not a GitHub issue"):
+        GitHubClient().issue_node_id("owner/repo", 51)
+
+    assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+
+
+def test_create_issue_rejects_a_missing_parent_before_creating(monkeypatch):
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _fake_gh_create_run(recorded))
+
+    with pytest.raises(RuntimeError, match="does not exist or is not accessible"):
+        GitHubClient().issue_node_id("owner/repo", 999)
+
+    assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+
+
+def test_create_issue_closes_the_orphan_when_linking_fails(monkeypatch):
+    recorded: list[list[str]] = []
+    fake = _fake_gh_create_run(
+        recorded, nodes={"owner/repo#23": ("Issue", "I_parent_23")}, fail_add_sub_issue=True
+    )
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    with pytest.raises(RuntimeError, match="closed to avoid leaving an orphan"):
+        GitHubClient().create_issue(
+            repo="owner/repo",
+            title="Child task",
+            body="details",
+            parent_id="I_parent_23",
+            parent_ref="owner/repo#23",
+        )
+
+    assert fake.state["links"] == []
+    assert fake.state["closed"] == [["gh", "issue", "close", "42", "--repo", "owner/repo"]]
+
+
+def test_create_issue_reports_both_failures_when_orphan_close_also_fails(monkeypatch):
+    recorded: list[list[str]] = []
+    fake = _fake_gh_create_run(
+        recorded,
+        nodes={"owner/repo#23": ("Issue", "I_parent_23")},
+        fail_add_sub_issue=True,
+        fail_close=True,
+    )
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        GitHubClient().create_issue(
+            repo="owner/repo",
+            title="Child task",
+            body="details",
+            parent_id="I_parent_23",
+            parent_ref="owner/repo#23",
+        )
+
+    message = str(exc_info.value)
+    # The surfaced error keeps the created issue's URL, the addSubIssue failure,
+    # and the close failure instead of being replaced by the close error alone.
+    assert "https://github.com/owner/repo/issues/42" in message
+    assert "could not add the sub-issue" in message
+    assert "close failed too" in message
+    assert fake.state["links"] == []
+
+
+def test_create_issue_in_the_todo_repository_applies_todo_conventions(monkeypatch):
+    from workdash.github_client import TODO_LABEL
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _fake_gh_create_run(recorded))
+
+    item = GitHubClient().create_issue(
+        repo="testuser/todos", title="Todo child", body="details", todo=True
+    )
+
+    assert item.kind == WorkItemKind.ASSIGNED_ISSUE
+    assert item.repo == "testuser/todos"
+    assert any(cmd[:3] == ["gh", "label", "create"] for cmd in recorded)
+    [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+    assert create[create.index("--label") + 1] == TODO_LABEL
+    assert create[create.index("--assignee") + 1] == "@me"

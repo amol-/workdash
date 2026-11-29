@@ -107,6 +107,7 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash code ITEM [--agent NAME] [--autostart] [--autoclose]` | Launch a coding agent in the item's worktree. |
 | `workdash terminal ITEM` | Open a shell in the item's worktree. |
 | `workdash todo TEXT [--target REPO] [--body BODY]` | Capture a todo; `workdash todo --close ITEM` closes one. |
+| `workdash create PARENT --repo REPO --title TITLE --body-file PATH` | Create an issue (`none` parent) or a native sub-issue of `owner/repo#N`; `--body-file -` reads stdin. |
 | `workdash info [--all] [--json]` | Report live Workdash-owned Zellij panes and sessions. |
 | `workdash birdview [--top N] [--format telegram\|markdown\|json]` | Shareable snapshot of ongoing work. |
 | `workdash read PANE_ID [--full]` / `workdash write PANE_ID TEXT` | Read text from / send text to a live pane. |

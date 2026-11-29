@@ -8235,3 +8235,231 @@ def test_info_rejects_invalid_panes():
     response = request.get_response(app)
     assert response.status_int == 400
     assert response.json["error"]["code"] == "bad_request"
+
+
+# ----- workdash create: POST /api/v0/create -----
+
+
+def test_create_api_creates_a_root_issue_and_reports_it(monkeypatch):
+    from gh_create_fake import fake_gh_create_run
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", fake_gh_create_run(recorded))
+    session = WorkdashSession(
+        config=WorkdashConfig(todo_repository="testuser/todos"),
+        backend=MagicMock(github_client=GitHubClient()),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    request = Request.blank(
+        "/api/v0/create",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps(
+            {
+                "parent": "none",
+                "repo": "owner/repo",
+                "title": "Root task",
+                "body": "## Plan\n\n- step\n",
+            }
+        ).encode(),
+    )
+
+    response = request.get_response(control_module._make_turbogears_app(session))
+
+    assert response.status_int == 200
+    assert response.json == {
+        "ok": True,
+        "result": {
+            "id": "owner/repo#ISSUE-42",
+            "repo": "owner/repo",
+            "number": 42,
+            "title": "Root task",
+            "url": "https://github.com/owner/repo/issues/42",
+            "parent": None,
+        },
+    }
+    [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+    assert create[create.index("--repo") + 1] == "owner/repo"
+    # The body travels on gh's stdin (`--body-file -`), not as an argument.
+    assert create[create.index("--body-file") + 1] == "-"
+    assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "api", "graphql"]]
+    [entry] = session.list_items()["items"]
+    assert entry["id"] == "owner/repo#ISSUE-42"
+
+
+def test_create_api_links_a_cross_repository_parent_as_a_native_sub_issue(monkeypatch):
+    from gh_create_fake import fake_gh_create_run
+
+    recorded: list[list[str]] = []
+    fake = fake_gh_create_run(recorded, nodes={"owner/repo#23": ("Issue", "I_parent_23")})
+    monkeypatch.setattr(subprocess, "run", fake)
+    session = WorkdashSession(
+        config=WorkdashConfig(todo_repository="testuser/todos"),
+        backend=MagicMock(github_client=GitHubClient()),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    request = Request.blank(
+        "/api/v0/create",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps(
+            {
+                "parent": "owner/repo#23",
+                "repo": "other/lib",
+                "title": "Child task",
+                "body": "details",
+            }
+        ).encode(),
+    )
+
+    response = request.get_response(control_module._make_turbogears_app(session))
+
+    assert response.status_int == 200
+    result = response.json["result"]
+    assert result["repo"] == "other/lib"
+    assert result["id"] == "other/lib#ISSUE-42"
+    assert result["parent"] == "owner/repo#23"
+    assert fake.state["links"] == [("owner/repo#23", "other/lib#42")]
+
+
+def test_create_api_resolves_the_todo_alias_and_keeps_todo_conventions(monkeypatch):
+    from gh_create_fake import fake_gh_create_run
+
+    recorded: list[list[str]] = []
+    fake = fake_gh_create_run(recorded, nodes={"owner/repo#23": ("Issue", "I_parent_23")})
+    monkeypatch.setattr(subprocess, "run", fake)
+    session = WorkdashSession(
+        config=WorkdashConfig(todo_repository="testuser/todos"),
+        backend=MagicMock(github_client=GitHubClient()),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    request = Request.blank(
+        "/api/v0/create",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps(
+            {
+                "parent": "owner/repo#23",
+                "repo": "todo",
+                "title": "Todo child",
+                "body": "details",
+            }
+        ).encode(),
+    )
+
+    response = request.get_response(control_module._make_turbogears_app(session))
+
+    assert response.status_int == 200
+    result = response.json["result"]
+    assert result["repo"] == "testuser/todos"
+    assert result["parent"] == "owner/repo#23"
+    assert fake.state["links"] == [("owner/repo#23", "testuser/todos#42")]
+    [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+    assert create[create.index("--repo") + 1] == "testuser/todos"
+    assert create[create.index("--label") + 1] == "workdash-todo"
+    assert create[create.index("--assignee") + 1] == "@me"
+
+
+@pytest.mark.parametrize(
+    ("payload", "code", "message"),
+    [
+        (
+            {"parent": "none", "repo": "owner/repo", "title": "  ", "body": "details"},
+            "bad_request",
+            "The issue title is required.",
+        ),
+        (
+            {"parent": "none", "repo": "owner/repo", "title": "T", "body": " \n\t "},
+            "bad_request",
+            "The issue body is required.",
+        ),
+        (
+            {"parent": "none", "repo": "not a repo", "title": "T", "body": "details"},
+            "bad_request",
+            "must be an owner/repo name or 'todo'",
+        ),
+        (
+            {"parent": "garbage", "repo": "owner/repo", "title": "T", "body": "details"},
+            "invalid_parent",
+            "must be owner/repo#NUMBER or 'none'",
+        ),
+        (
+            {"parent": "owner/repo#PR-51", "repo": "owner/repo", "title": "T", "body": "details"},
+            "invalid_parent",
+            "names a pull request",
+        ),
+        (
+            {"parent": "owner/repo#999", "repo": "owner/repo", "title": "T", "body": "details"},
+            "invalid_parent",
+            "does not exist or is not accessible",
+        ),
+    ],
+)
+def test_create_api_rejects_invalid_input_without_creating_an_issue(
+    payload, code, message, monkeypatch
+):
+    from gh_create_fake import fake_gh_create_run
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", fake_gh_create_run(recorded))
+    session = WorkdashSession(
+        config=WorkdashConfig(todo_repository="testuser/todos"),
+        backend=MagicMock(github_client=GitHubClient()),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    request = Request.blank(
+        "/api/v0/create",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps(payload).encode(),
+    )
+
+    response = request.get_response(control_module._make_turbogears_app(session))
+
+    assert response.status_int == 400
+    assert response.json["ok"] is False
+    assert response.json["error"]["code"] == code
+    assert message in response.json["error"]["message"]
+    assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+    assert session.work_items == []
+
+
+def test_create_api_rejects_a_pull_request_parent_without_creating_an_issue(monkeypatch):
+    from gh_create_fake import fake_gh_create_run
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        fake_gh_create_run(recorded, nodes={"owner/repo#51": ("PullRequest", "PR_51")}),
+    )
+    session = WorkdashSession(
+        config=WorkdashConfig(todo_repository="testuser/todos"),
+        backend=MagicMock(github_client=GitHubClient()),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    request = Request.blank(
+        "/api/v0/create",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps(
+            {"parent": "owner/repo#51", "repo": "owner/repo", "title": "T", "body": "details"}
+        ).encode(),
+    )
+
+    response = request.get_response(control_module._make_turbogears_app(session))
+
+    assert response.status_int == 400
+    assert response.json["error"]["code"] == "invalid_parent"
+    assert "not a GitHub issue" in response.json["error"]["message"]
+    assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
