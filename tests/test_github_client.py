@@ -2555,6 +2555,34 @@ def test_create_issue_closes_the_orphan_when_linking_fails(monkeypatch):
     assert fake.state["closed"] == [["gh", "issue", "close", "42", "--repo", "owner/repo"]]
 
 
+def test_create_issue_reports_both_failures_when_orphan_close_also_fails(monkeypatch):
+    recorded: list[list[str]] = []
+    fake = _fake_gh_create_run(
+        recorded,
+        nodes={"owner/repo#23": ("Issue", "I_parent_23")},
+        fail_add_sub_issue=True,
+        fail_close=True,
+    )
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        GitHubClient().create_issue(
+            repo="owner/repo",
+            title="Child task",
+            body="details",
+            parent_id="I_parent_23",
+            parent_ref="owner/repo#23",
+        )
+
+    message = str(exc_info.value)
+    # The surfaced error keeps the created issue's URL, the addSubIssue failure,
+    # and the close failure instead of being replaced by the close error alone.
+    assert "https://github.com/owner/repo/issues/42" in message
+    assert "could not add the sub-issue" in message
+    assert "close failed too" in message
+    assert fake.state["links"] == []
+
+
 def test_create_issue_in_the_todo_repository_applies_todo_conventions(monkeypatch):
     from workdash.github_client import TODO_LABEL
 

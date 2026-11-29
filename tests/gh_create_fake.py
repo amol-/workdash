@@ -18,6 +18,7 @@ def fake_gh_create_run(
     *,
     nodes: dict[str, tuple[str, str]] | None = None,
     fail_add_sub_issue: bool = False,
+    fail_close: bool = False,
     next_number: int = 42,
     numbers: dict[str, int] | None = None,
 ):
@@ -27,6 +28,7 @@ def fake_gh_create_run(
     :param dict nodes: ``owner/repo#N`` -> ``(__typename, node_id)`` for lookups;
         ``gh issue create`` registers its new issue in the same map.
     :param bool fail_add_sub_issue: Make the ``addSubIssue`` mutation fail.
+    :param bool fail_close: Make ``gh issue close`` fail.
     :param int next_number: Number the next ``gh issue create`` reports for a
         repository not listed in ``numbers``.
     :param dict numbers: Per-repository next issue number; incremented after
@@ -121,6 +123,8 @@ def fake_gh_create_run(
             return subprocess.CompletedProcess(command, 0, stdout=f"{url}\n", stderr="")
         if command[:3] == ["gh", "issue", "close"]:
             state["closed"].append(command)
+            if fail_close:
+                raise subprocess.CalledProcessError(1, command, stderr="403: close failed too")
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         raise AssertionError(f"Unexpected gh command in a create test: {command}")
 

@@ -973,13 +973,19 @@ class GitHubClient:
                 )
             except RuntimeError as error:
                 # Never leave an orphan root issue behind when linking fails.
-                _run_gh_operation(
-                    ["gh", "issue", "close", str(number), "--repo", repo],
-                    operation=f"close the unlinked issue {repo}#{number}",
-                )
+                try:
+                    _run_gh_operation(
+                        ["gh", "issue", "close", str(number), "--repo", repo],
+                        operation=f"close the unlinked issue {repo}#{number}",
+                    )
+                    cleanup = " The new issue was closed to avoid leaving an orphan."
+                except RuntimeError as close_error:
+                    cleanup = (
+                        f" Closing the unlinked issue {repo}#{number} also failed: {close_error}"
+                    )
                 raise RuntimeError(
                     f"Created {url} but failed to link it as a sub-issue of {parent_ref}: "
-                    f"{error} The new issue was closed to avoid leaving an orphan."
+                    f"{error}{cleanup}"
                 ) from error
         captured_at = datetime.now(UTC)
         return WorkItem(
