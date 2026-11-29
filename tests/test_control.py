@@ -8217,7 +8217,8 @@ def test_create_api_creates_a_root_issue_and_reports_it(monkeypatch):
     }
     [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
     assert create[create.index("--repo") + 1] == "owner/repo"
-    assert create[create.index("--body") + 1] == "## Plan\n\n- step\n"
+    # The body travels on gh's stdin (`--body-file -`), not as an argument.
+    assert create[create.index("--body-file") + 1] == "-"
     assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "api", "graphql"]]
     [entry] = session.list_items()["items"]
     assert entry["id"] == "owner/repo#ISSUE-42"

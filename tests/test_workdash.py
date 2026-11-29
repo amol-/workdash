@@ -3877,6 +3877,41 @@ def test_main_create_rejects_a_whitespace_only_body_file(monkeypatch, capsys, tm
     assert "must not be empty" in capsys.readouterr().err
 
 
+def test_main_create_rejects_a_non_utf8_body_file_without_a_traceback(
+    monkeypatch, capsys, tmp_path
+):
+    class NoServerClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pytest.fail("the CLI must not contact the server for an unreadable body file")
+
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", NoServerClient)
+    body_file = tmp_path / "bad.md"
+    body_file.write_bytes(b"\xff\xfe\x00bad")
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    assert (
+        workdash_module.main(
+            [
+                "create",
+                "none",
+                "--repo",
+                "owner/repo",
+                "--title",
+                "T",
+                "--body-file",
+                str(body_file),
+            ]
+        )
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert captured.err.startswith("Error: Cannot read the body file")
+    assert "Traceback" not in captured.err
+
+
 @pytest.mark.parametrize(
     "argv",
     [

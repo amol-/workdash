@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-import re
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,100 +24,25 @@ NEXT_NUMBERS = {"owner/repo": 11, "other/lib": 7, "testuser/todos": 12}
 def install_fake_gh_create(scenario_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict:
     """Fake the ``gh`` boundary of issue creation and record everything it sees.
 
-    ``scenario_state["create_gh"]`` then holds the recorded gh commands, the known
-    GitHub nodes, the created issues, the native sub-issue links, and every GraphQL
-    mutation.
+    Built on the shared ``fake_gh_create_run`` dispatcher; ``scenario_state["create_gh"]``
+    then holds the recorded gh commands, the known GitHub nodes, the created
+    issues, the native sub-issue links, and every GraphQL mutation.
     """
 
     import workdash.github_client as github_client_module
+    from gh_create_fake import fake_gh_create_run
 
-    state: dict[str, Any] = {
-        "commands": [],
-        "nodes": dict(scenario_state.get("create_nodes", {})),
-        "numbers": dict(NEXT_NUMBERS),
-        "created": [],
-        "closed": [],
-        "links": [],
-        "mutations": [],
-        "fail_add_sub_issue": scenario_state.get("fail_add_sub_issue", False),
-    }
+    recorded: list[list[str]] = []
+    fake = fake_gh_create_run(
+        recorded,
+        nodes=scenario_state.get("create_nodes", {}),
+        fail_add_sub_issue=scenario_state.get("fail_add_sub_issue", False),
+        numbers=dict(NEXT_NUMBERS),
+    )
+    monkeypatch.setattr(github_client_module.subprocess, "run", fake)
+    state = fake.state
+    state["commands"] = recorded
     scenario_state["create_gh"] = state
-
-    def fake_run(command, **_kwargs):
-        command = list(command)
-        state["commands"].append(command)
-        if command[:3] == ["gh", "api", "graphql"]:
-            query = command[-1]
-            if "addSubIssue" in query:
-                state["mutations"].append(query)
-                if state["fail_add_sub_issue"]:
-                    raise subprocess.CalledProcessError(
-                        1, command, stderr="GraphQL: Field 'addSubIssue' doesn't exist"
-                    )
-                parent_id = re.search(r'issueId: "([^"]+)"', query).group(1)
-                sub_id = re.search(r'subIssueId: "([^"]+)"', query).group(1)
-                parent = next(ref for ref, node in state["nodes"].items() if node[1] == parent_id)
-                child = next(ref for ref, node in state["nodes"].items() if node[1] == sub_id)
-                state["links"].append((parent, child))
-                payload = {"data": {"addSubIssue": {"clientMutationId": "m1"}}}
-                return subprocess.CompletedProcess(
-                    command, 0, stdout=json.dumps(payload), stderr=""
-                )
-            match = re.search(
-                r'repository\(owner: "([^"]+)", name: "([^"]+)"\) '
-                r"\{ issueOrPullRequest\(number: (\d+)\)",
-                query,
-            )
-            assert match is not None, query
-            repo, number = f"{match.group(1)}/{match.group(2)}", int(match.group(3))
-            ref = f"{repo}#{number}"
-            node = state["nodes"].get(ref)
-            if node is None:
-                message = (
-                    f"Could not resolve to an issue or pull request with the number of {number}."
-                )
-                raise subprocess.CalledProcessError(1, command, stderr=f"GraphQL: {message}")
-            typename, node_id = node
-            payload = {
-                "data": {
-                    "repository": {
-                        "issueOrPullRequest": {
-                            "__typename": typename,
-                            "id": node_id,
-                            "url": f"https://github.com/{repo}/issues/{number}",
-                        }
-                    }
-                }
-            }
-            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
-        if command[:3] == ["gh", "label", "create"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command[:3] == ["gh", "issue", "create"]:
-            repo = command[command.index("--repo") + 1]
-            number = state["numbers"].get(repo, 11)
-            state["numbers"][repo] = number + 1
-            url = f"https://github.com/{repo}/issues/{number}"
-            state["nodes"][f"{repo}#{number}"] = (
-                "Issue",
-                f"I_new_{repo.replace('/', '_')}_{number}",
-            )
-            state["created"].append(
-                {
-                    "repo": repo,
-                    "number": number,
-                    "title": command[command.index("--title") + 1],
-                    "body": command[command.index("--body") + 1],
-                    "url": url,
-                    "command": command,
-                }
-            )
-            return subprocess.CompletedProcess(command, 0, stdout=f"{url}\n", stderr="")
-        if command[:3] == ["gh", "issue", "close"]:
-            state["closed"].append(command)
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        raise AssertionError(f"Unexpected gh command in a create test: {command}")
-
-    monkeypatch.setattr(github_client_module.subprocess, "run", fake_run)
     return state
 
 

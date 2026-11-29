@@ -487,7 +487,7 @@ class WorkdashCommands:
                 if body_file == "-"
                 else Path(body_file).read_text(encoding="utf-8")
             )
-        except OSError as error:
+        except (OSError, UnicodeDecodeError) as error:
             print(
                 f"Error: Cannot read the body file {body_file!r}: {error}",
                 file=sys.stderr,

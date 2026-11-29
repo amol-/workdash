@@ -1,8 +1,9 @@
 """Shared fake for the ``gh`` boundary that `workdash create` drives.
 
-Issue creation runs ``gh issue create`` plus GraphQL lookups and an ``addSubIssue``
-mutation, so unit tests and BDD steps replace ``subprocess.run`` with the same
-dispatcher and only vary the known GitHub nodes and failure modes.
+Issue creation runs ``gh issue create`` (with the body piped via stdin) plus
+GraphQL lookups and an ``addSubIssue`` mutation, so unit tests and BDD steps
+replace ``subprocess.run`` with the same dispatcher and only vary the known
+GitHub nodes, the per-repository issue numbers, and the failure modes.
 """
 
 from __future__ import annotations
@@ -18,20 +19,32 @@ def fake_gh_create_run(
     nodes: dict[str, tuple[str, str]] | None = None,
     fail_add_sub_issue: bool = False,
     next_number: int = 42,
+    numbers: dict[str, int] | None = None,
 ):
     """Return a ``subprocess.run`` replacement recording every gh command issued.
 
     :param list[list[str]] recorded: Every issued command is appended here.
     :param dict nodes: ``owner/repo#N`` -> ``(__typename, node_id)`` for lookups;
-        ``gh issue create`` registers its new issue under ``next_number``.
+        ``gh issue create`` registers its new issue in the same map.
     :param bool fail_add_sub_issue: Make the ``addSubIssue`` mutation fail.
-    :param int next_number: Number the next ``gh issue create`` reports.
-    :return: The dispatcher; its ``state`` attribute holds links and closed issues.
+    :param int next_number: Number the next ``gh issue create`` reports for a
+        repository not listed in ``numbers``.
+    :param dict numbers: Per-repository next issue number; incremented after
+        each ``gh issue create`` in that repository.
+    :return: The dispatcher; its ``state`` attribute holds the known nodes, the
+        created issues, the links, the closed issues, and every mutation.
     """
 
-    state: dict[str, object] = {"nodes": dict(nodes or {}), "links": [], "closed": []}
+    state: dict[str, object] = {
+        "nodes": dict(nodes or {}),
+        "links": [],
+        "closed": [],
+        "created": [],
+        "mutations": [],
+        "numbers": dict(numbers or {}),
+    }
 
-    def fake_run(command, **_kwargs):
+    def fake_run(command, **kwargs):
         command = list(command)
         recorded.append(command)
         nodes_dict = state["nodes"]
@@ -39,6 +52,7 @@ def fake_gh_create_run(
         if command[:3] == ["gh", "api", "graphql"]:
             query = command[-1]
             if "addSubIssue" in query:
+                state["mutations"].append(query)
                 if fail_add_sub_issue:
                     raise subprocess.CalledProcessError(
                         1, command, stderr="GraphQL: could not add the sub-issue"
@@ -83,8 +97,27 @@ def fake_gh_create_run(
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         if command[:3] == ["gh", "issue", "create"]:
             repo = command[command.index("--repo") + 1]
-            url = f"https://github.com/{repo}/issues/{next_number}"
-            nodes_dict[f"{repo}#{next_number}"] = ("Issue", f"I_new_{repo}_{next_number}")
+            numbers_dict = state["numbers"]
+            assert isinstance(numbers_dict, dict)
+            number = numbers_dict.get(repo, next_number)
+            numbers_dict[repo] = number + 1
+            url = f"https://github.com/{repo}/issues/{number}"
+            nodes_dict[f"{repo}#{number}"] = ("Issue", f"I_new_{repo}_{number}")
+            # The issue body is piped via stdin (`--body-file -`), not argv.
+            if "--body" in command:
+                body = command[command.index("--body") + 1]
+            else:
+                body = kwargs.get("input")
+            state["created"].append(
+                {
+                    "repo": repo,
+                    "number": number,
+                    "title": command[command.index("--title") + 1],
+                    "body": body,
+                    "url": url,
+                    "command": command,
+                }
+            )
             return subprocess.CompletedProcess(command, 0, stdout=f"{url}\n", stderr="")
         if command[:3] == ["gh", "issue", "close"]:
             state["closed"].append(command)

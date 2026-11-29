@@ -2433,7 +2433,8 @@ def test_sha_pinned_merge_rejection_is_distinguished(monkeypatch):
 
 def test_create_issue_root_creates_a_plain_issue_without_linking(monkeypatch):
     recorded: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", _fake_gh_create_run(recorded))
+    fake = _fake_gh_create_run(recorded)
+    monkeypatch.setattr(subprocess, "run", fake)
 
     item = GitHubClient().create_issue(
         repo="owner/repo", title="Root task", body="## Plan\n\n- step\n"
@@ -2448,9 +2449,41 @@ def test_create_issue_root_creates_a_plain_issue_without_linking(monkeypatch):
     [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
     assert create[create.index("--repo") + 1] == "owner/repo"
     assert create[create.index("--title") + 1] == "Root task"
-    assert create[create.index("--body") + 1] == "## Plan\n\n- step\n"
+    # The body is piped via stdin (`--body-file -`), never passed as an argument.
+    assert create[create.index("--body-file") + 1] == "-"
+    assert "--body" not in create
+    [created] = fake.state["created"]
+    assert created["body"] == "## Plan\n\n- step\n"
     assert "--label" not in create and "--assignee" not in create
     assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "api", "graphql"]]
+
+
+def test_create_issue_pipes_an_oversized_body_via_stdin_instead_of_argv(monkeypatch):
+    recorded: list[list[str]] = []
+    fake = _fake_gh_create_run(recorded)
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    # 200 KiB exceeds the Linux per-argv-entry limit (MAX_ARG_STRLEN = 131072),
+    # so the body must travel on gh's stdin rather than its command line.
+    body = "x" * 200_000
+    item = GitHubClient().create_issue(repo="owner/repo", title="Big body", body=body)
+
+    assert item.number == 42
+    [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+    assert create[create.index("--body-file") + 1] == "-"
+    assert all(len(argument) < 131_072 for argument in create)
+    [created] = fake.state["created"]
+    assert created["body"] == body
+
+
+def test_create_issue_translates_an_oserror_from_gh_into_a_runtime_error(monkeypatch):
+    def raise_oserror(command, **_kwargs):
+        raise OSError(7, "Argument list too long")
+
+    monkeypatch.setattr(subprocess, "run", raise_oserror)
+
+    with pytest.raises(RuntimeError, match="Failed to create the issue in owner/repo"):
+        GitHubClient().create_issue(repo="owner/repo", title="T", body="details")
 
 
 def test_create_issue_with_parent_links_a_native_sub_issue(monkeypatch):

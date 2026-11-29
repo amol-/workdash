@@ -950,10 +950,14 @@ class GitHubClient:
 
         if todo:
             _ensure_todo_label(repo)
-        command = ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body]
+        # The body goes via stdin, not argv: a long Markdown body would exceed
+        # the per-argument length limit and kill the gh process with OSError.
+        command = ["gh", "issue", "create", "--repo", repo, "--title", title, "--body-file", "-"]
         if todo:
             command += ["--assignee", "@me", "--label", TODO_LABEL]
-        output = _run_gh_operation(command, operation=f"create the issue in {repo}")
+        output = _run_gh_operation(
+            command, operation=f"create the issue in {repo}", input_text=body
+        )
         url = output.strip().splitlines()[-1].strip() if output.strip() else ""
         match = _ISSUE_NUMBER_RE.search(url)
         if match is None:
@@ -3365,15 +3369,22 @@ def _add_sub_issue(*, parent_id: str, sub_issue_id: str, parent_ref: str) -> Non
     )
 
 
-def _run_gh_operation(command: list[str], *, operation: str) -> str:
-    """Run a gh command once, translating its failures into a user-facing error."""
+def _run_gh_operation(command: list[str], *, operation: str, input_text: str | None = None) -> str:
+    """Run a gh command once, translating its failures into a user-facing error.
+
+    :param str | None input_text: Optional stdin payload for the gh command.
+    """
 
     try:
-        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+        return subprocess.run(
+            command, check=True, capture_output=True, text=True, input=input_text
+        ).stdout
     except FileNotFoundError as error:
         raise RuntimeError(
             f"Failed to {operation}: gh CLI is not installed or not on PATH."
         ) from error
+    except OSError as error:
+        raise RuntimeError(f"Failed to {operation}: {error}") from error
     except subprocess.CalledProcessError as error:
         stderr = (error.stderr or "").strip()
         raise RuntimeError(
