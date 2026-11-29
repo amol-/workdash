@@ -5,17 +5,16 @@ content change as activity and recovery from an idle or blocked state, regardles
 of whether it followed human input or the agent resumed on its own. Do not try
 to distinguish the cause of the change.
 
-## Re-check instead of detecting completion
+## Converge, don't detect
 
-When the end state of a supervised loop is observable from outside, the loop
-does not need to know whether the agent really finished. Autodispatch relies
-on this: an open pull request that is mergeable, has passing CI and no
-unresolved review threads is a checkable end state, so the loop simply
-dispatches again and re-checks until that state holds, converging over time
-regardless of what the agent did. If the only cost of a wasted cycle is time
-or tokens, that cost is acceptable — do not add heuristics, completion
-detection or harness plumbing to avoid it, and keep the implementation
-simple.
+When the desired end state is known, a simple action repeated over time will
+reach it, even if individual passes are imperfect: each pass notices what is
+missing and corrects it on the next one. There is no need to detect whether
+the work was really done or to make each pass perfect. Autodispatch works
+this way — it re-dispatches until the pull request is open, mergeable, CI
+green and free of unresolved review threads. If the only cost of a wasted
+pass is time or tokens, that cost is acceptable: prefer simple code that
+converges over complex heuristics that aim for a perfect result.
 
 ## Session and host rules
 
