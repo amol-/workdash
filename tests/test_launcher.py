@@ -3,6 +3,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1645,56 +1646,57 @@ def test_prepare_launch_agent_prompt_raises_clear_error_when_gh_fails(
         prepare_launch_agent_prompt(make_work_item(WorkItemType.PR), "/tmp/repo")
 
 
-def test_launch_editor_context_runs_the_command_directly(
+def test_launch_editor_context_spawns_the_command_detached(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[dict[str, object]] = []
 
-    def fake_run(*args, **kwargs):
-        calls.append(
-            {
-                "command": args[0],
-                "check": kwargs.get("check"),
-                "capture_output": kwargs.get("capture_output"),
-                "text": kwargs.get("text"),
-                "cwd": kwargs.get("cwd"),
-            }
-        )
-        return subprocess.CompletedProcess(args=args[0], returncode=0, stdout="", stderr="")
+    def fake_popen(*args, **kwargs):
+        calls.append({"command": args[0], **kwargs})
+        return MagicMock()
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     executor.launch_editor(["code", "--new-window", "/tmp/repo"], cwd="/tmp/repo")
 
     assert len(calls) == 1
     assert calls[0]["command"] == ["code", "--new-window", "/tmp/repo"]
-    assert calls[0]["check"] is True
-    assert calls[0]["capture_output"] is True
-    assert calls[0]["text"] is True
+    # Detached with stdio on /dev/null, so a foreground editor never blocks the caller.
     assert calls[0]["cwd"] == "/tmp/repo"
+    assert calls[0]["stdin"] is subprocess.DEVNULL
+    assert calls[0]["stdout"] is subprocess.DEVNULL
+    assert calls[0]["stderr"] is subprocess.DEVNULL
+    assert calls[0]["start_new_session"] is True
+
+
+def test_launch_editor_context_does_not_wait_for_a_foreground_editor() -> None:
+    # A long-running foreground command must return immediately instead of hanging.
+    start = time.monotonic()
+    executor.launch_editor(["sleep", "30"])
+    assert time.monotonic() - start < 5
 
 
 def test_launch_editor_context_raises_when_the_executable_is_not_on_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_run(*args, **kwargs):
+    def fake_popen(*args, **kwargs):
         raise FileNotFoundError("code")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
-    with pytest.raises(RuntimeError, match="Failed to launch editor"):
+    with pytest.raises(RuntimeError, match="Failed to launch editor.*not on PATH"):
         executor.launch_editor(["code", "--new-window", "/tmp/repo"])
 
 
-def test_launch_editor_context_raises_when_the_command_fails(
+def test_launch_editor_context_raises_when_the_process_cannot_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_run(*args, **kwargs):
-        raise subprocess.CalledProcessError(returncode=1, cmd=args[0], stderr="editor crashed")
+    def fake_popen(*args, **kwargs):
+        raise PermissionError("code")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
-    with pytest.raises(RuntimeError, match="editor crashed"):
+    with pytest.raises(RuntimeError, match="Failed to launch editor"):
         executor.launch_editor(["code", "--new-window", "/tmp/repo"])
 
 

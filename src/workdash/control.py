@@ -1147,16 +1147,14 @@ class WorkdashSession:
         """Open a configured editor on an explicit target's worktree.
 
         An authored PR with a linked issue resolves to that issue before choosing a
-        checkout, and the item's existing worktree is reused when there is one.
+        checkout, except for branchdiff, which diffs the PR's own branch in the PR's
+        worktree. The item's existing worktree is reused when there is one.
         Editors never hold the worktree claim: a pane editor opens in the active
         Zellij session, a non-pane editor launches directly.
         """
 
         item = self._require_item(target)
         item_id = format_work_item_id(item)
-        # branchdiff compares the original target's branch, so keep it before the
-        # linked-issue resolution below swaps an authored PR for its issue.
-        branchdiff_item = item
         editors = self.config.configured_editors()
         if editor is not None and editor not in editors and editor != BRANCHDIFF_EDITOR:
             raise WorkdashControlError(
@@ -1188,7 +1186,9 @@ class WorkdashSession:
                 f"{subject} needs a Zellij pane, but no Workdash Zellij session is active.",
                 status=HTTPStatus.CONFLICT,
             )
-        if item.kind == WorkItemKind.AUTHORED_PR:
+        # branchdiff must run in the PR's own worktree, so it skips the swap to the
+        # linked issue that editors open in.
+        if selected_editor != BRANCHDIFF_EDITOR and item.kind == WorkItemKind.AUTHORED_PR:
             linked_item = self._linked_issue_for_pr(item, target)
             if linked_item is not None:
                 item = linked_item
@@ -1213,7 +1213,7 @@ class WorkdashSession:
             repo_path = str(repo_path)
         if selected_editor == BRANCHDIFF_EDITOR:
             launch = launcher.launch_branchdiff_context(
-                repo_path, branchdiff_item, github_client=self.backend.github_client
+                repo_path, item, github_client=self.backend.github_client
             )
             return {
                 "status": "launched",

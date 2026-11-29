@@ -1877,11 +1877,17 @@ def test_edit_branchdiff_requires_a_zellij_session(monkeypatch, tmp_path) -> Non
 def test_edit_branchdiff_resolves_the_base_ref_from_the_original_pull_request(
     monkeypatch, tmp_path
 ) -> None:
-    session, worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
+    session, issue_worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
     pr = replace(
         _work_item(number=7, title="PR", item_type=WorkItemType.PR), kind=WorkItemKind.AUTHORED_PR
     )
     session.work_items = [session.work_items[0], pr]
+    pr_worktree = tmp_path / "owner_repo_pr_7"
+
+    def worktree_for(_workdir, item, **kwargs):
+        return pr_worktree if item.kind == WorkItemKind.AUTHORED_PR else issue_worktree
+
+    monkeypatch.setattr(control_module, "existing_worktree_path", worktree_for)
     monkeypatch.setattr(
         session.backend.github_client,
         "fetch_linked_issues_for_pull_request",
@@ -1911,11 +1917,50 @@ def test_edit_branchdiff_resolves_the_base_ref_from_the_original_pull_request(
 
     assert result["status"] == "launched"
     assert result["session"] == "workdash-main"
+    assert result["item_id"] == "owner/repo#PR-7"
     [(repo_path, command, work_action, _session_name)] = launches
-    assert repo_path == str(worktree)
+    # The PR's own worktree, not the linked issue's: branchdiff diffs the PR branch.
+    assert repo_path == str(pr_worktree)
+    assert result["cwd"] == str(pr_worktree)
     assert work_action == "diff"
     # The PR's base ref, not the linked issue's: the pane runs `workdash branchdiff origin/release/2026`.
     assert shlex.split(command[-1]) == ["workdash", "branchdiff", "origin/release/2026"]
+
+
+def test_edit_on_an_authored_pr_with_a_linked_issue_opens_the_issue_worktree(
+    monkeypatch, tmp_path
+) -> None:
+    session, issue_worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
+    pr = replace(
+        _work_item(number=7, title="PR", item_type=WorkItemType.PR), kind=WorkItemKind.AUTHORED_PR
+    )
+    session.work_items = [session.work_items[0], pr]
+    pr_worktree = tmp_path / "owner_repo_pr_7"
+
+    def worktree_for(_workdir, item, **kwargs):
+        return pr_worktree if item.kind == WorkItemKind.AUTHORED_PR else issue_worktree
+
+    monkeypatch.setattr(control_module, "existing_worktree_path", worktree_for)
+    monkeypatch.setattr(
+        session.backend.github_client,
+        "fetch_linked_issues_for_pull_request",
+        lambda _repo, _number: [("owner/repo", 1)],
+    )
+    session.config = replace(
+        session.config,
+        editors={"code": EditorConfig(command="code --new-window {worktree}", needs_pane=False)},
+    )
+    launch_editor = MagicMock()
+    monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch_editor)
+
+    result = session.edit(target="owner/repo#PR-7", editor="code")
+
+    # Editors other than branchdiff keep resolving to the linked issue's worktree.
+    assert result["item_id"] == "owner/repo#ISSUE-1"
+    assert result["cwd"] == str(issue_worktree)
+    launch_editor.assert_called_once_with(
+        ["code", "--new-window", str(issue_worktree)], cwd=str(issue_worktree)
+    )
 
 
 def test_code_retry_does_not_repeat_an_unconfirmed_launch(monkeypatch, tmp_path) -> None:
