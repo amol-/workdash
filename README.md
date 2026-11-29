@@ -83,7 +83,8 @@ request; one row is marked `*` as the suggested next pick. Keys:
 | `v` | View menu for the selected item: `v` reads it as Markdown in a pane, `o` opens its GitHub URL in your viewer. |
 | `r` | Refresh the list from GitHub. |
 | `a` | Analyze the selected item with a configured agent; the result opens in the analysis viewer (cached while the item is unchanged). |
-| `c` | Code menu: launch a coding agent in the item's dedicated worktree, or choose VSCode, a branch diff, a terminal, or an autonomous review. |
+| `c` | Code menu: launch a coding agent in the item's dedicated worktree, or choose a terminal or an autonomous review. |
+| `e` | Edit menu: open a configured editor (or a branch diff) on the item's worktree. |
 | `d` | Start an autodispatch session on the selected issue: the agent implements it, reviews the resulting PR, and loops until done. |
 | `m` | Toggle automerge for a running autodispatch session. |
 | `w` | Capture a todo (created as an issue in your todo repository). |
@@ -105,6 +106,7 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash analyze ITEM [--agent NAME]` | Analyze an item; result is cached and viewable. |
 | `workdash review ITEM [--agent NAME]` | Start an autonomous review of an open PR. |
 | `workdash code ITEM [--agent NAME] [--autostart] [--autoclose]` | Launch a coding agent in the item's worktree. |
+| `workdash edit ITEM [--editor NAME]` | Open a configured editor in the item's worktree. |
 | `workdash terminal ITEM` | Open a shell in the item's worktree. |
 | `workdash todo TEXT [--target REPO] [--body BODY]` | Capture a todo; `workdash todo --close ITEM` closes one. |
 | `workdash create PARENT --repo REPO --title TITLE --body-file PATH` | Create an issue (`none` parent) or a native sub-issue of `owner/repo#N`; `--body-file -` reads stdin. |

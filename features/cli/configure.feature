@@ -147,3 +147,24 @@ Feature: Configure Workdash from the command line
     Given the user has no Workdash configuration
     When the user runs `workdash` and presses Ctrl+C at the first wizard prompt
     Then Workdash reports that configuration was cancelled without saving it
+
+  @id:F-SETUP-CONFIGURE-S035
+  Scenario: Detect installed editors and ask which need a Zellij pane
+    Given the user has no Workdash configuration
+    And VSCode and vim are installed
+    When the user runs `workdash --configure` and answers the wizard:
+      | prompt                                            | answer |
+      | Agents for analyze                                | Enter  |
+      | Agents for code                                   | Enter  |
+      | Does the code editor require its own Zellij pane  | Enter  |
+      | Does the vim editor require its own Zellij pane   | Enter  |
+    Then the wizard saves `code` as an editor that does not need a pane
+    And the wizard saves `vim` as an editor that needs a pane
+    And the wizard explains that editors can be edited in `~/.config/workdash/config.json`
+
+  @id:F-SETUP-CONFIGURE-S036
+  Scenario: Keep saved editors when running setup again
+    Given the user already has a complete configuration with agents and a custom editor
+    When the user completes `workdash --configure`
+    Then the wizard saves the configuration without prompting
+    And the saved editors are unchanged

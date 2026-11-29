@@ -243,7 +243,7 @@ def _renderer_pull_request(scenario_state, tmp_path, monkeypatch):
     )
 
 
-@when("I press c and then d to open branchdiff")
+@when('I press "e" and choose the branchdiff entry from the edit menu')
 def _open_pull_request_diff(scenario_state, monkeypatch):
     panes = []
     real_run = subprocess.run
@@ -275,7 +275,11 @@ def _open_pull_request_diff(scenario_state, monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
 
     async def interactions(app, pilot):
-        await pilot.press("c", "d")
+        await pilot.press("e")
+        branchdiff_key = next(
+            choice.key for choice in app._edit_choices if choice.name == "branchdiff"
+        )
+        await pilot.press(branchdiff_key)
         for _ in range(40):
             if panes:
                 break

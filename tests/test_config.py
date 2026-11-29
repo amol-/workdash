@@ -146,6 +146,7 @@ def test_save_config_creates_parent_dirs_and_writes_json(tmp_path):
             "codex": {"analyze": "codex exec", "launch": "codex"},
             "pi": {"analyze": "pi -p", "launch": "pi"},
         },
+        "editors": {},
         "repositories": ["owner/repo"],
         "excluded_repositories": [],
         "workdir": "~/src",
@@ -1131,6 +1132,7 @@ def test_configure_restores_the_analysis_viewer_without_changing_other_settings(
     assert json.loads(config_path.read_text()) == {
         **settings,
         "analysis_viewer": {"command": "workdash view", "format": "markdown", "needs_pane": True},
+        "editors": {},
     }
 
 
@@ -2030,3 +2032,192 @@ def test_configure_retries_both_repository_answers_for_managed_login(
     output = capsys.readouterr().out
     assert "Enter a repository selector in owner/repo or owner/* form." in output
     assert "Enter a todo repository in owner/repo form." in output
+
+
+# -- Editors -----------------------------------------------------------------
+
+
+def test_editors_round_trip_through_save_and_load(tmp_path):
+    from workdash.editors import EditorConfig
+
+    config_path = tmp_path / "config.json"
+    editors = {
+        "code": EditorConfig(command="code --new-window {worktree}", needs_pane=False),
+        "vim": EditorConfig(command="vim {worktree}", needs_pane=True),
+    }
+    save_config(WorkdashConfig(editors=editors), config_path)
+
+    written = json.loads(config_path.read_text(encoding="utf-8"))
+    assert written["editors"] == {
+        "code": {"command": "code --new-window {worktree}", "needs_pane": False},
+        "vim": {"command": "vim {worktree}", "needs_pane": True},
+    }
+    assert load_config(config_path).editors == editors
+
+
+def test_load_config_ignores_non_dict_editor_entries(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"editors": {"vim": "vim {worktree}", "code": 42}}))
+
+    assert load_config(config_path).editors == {}
+
+
+@pytest.mark.parametrize("name", ["vscode", "branchdiff"])
+def test_require_valid_rejects_reserved_editor_names(name: str):
+    from workdash.editors import EditorConfig
+
+    config = WorkdashConfig(
+        github_username="octocat",
+        open_command="xdg-open",
+        analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
+        agents={"claude": AgentConfig(launch="claude")},
+        editors={name: EditorConfig(command="tool {worktree}")},
+        repositories=("owner/repo",),
+        workdir="~/src",
+        todo_repository="octocat/todos",
+    )
+
+    with pytest.raises(WorkdashConfigValidationError, match=f"editors.{name}: reserved name"):
+        config.require_valid()
+
+
+def test_require_valid_rejects_malformed_editor_entries():
+    from workdash.editors import EditorConfig
+
+    config = WorkdashConfig(
+        github_username="octocat",
+        open_command="xdg-open",
+        analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
+        agents={"claude": AgentConfig(launch="claude")},
+        editors={
+            "blank": EditorConfig(command="   "),
+            "unquoted": EditorConfig(command='vim "{worktree}'),
+            "badflag": EditorConfig(command="vim {worktree}", needs_pane="yes"),
+        },
+        repositories=("owner/repo",),
+        workdir="~/src",
+        todo_repository="octocat/todos",
+    )
+
+    with pytest.raises(WorkdashConfigValidationError) as error:
+        config.require_valid()
+    message = str(error.value)
+    assert "editors.blank: command: expected a non-empty string" in message
+    assert "editors.unquoted: command:" in message
+    assert "editors.badflag: needs_pane: expected a boolean" in message
+
+
+def test_tui_edit_choices_lists_configured_editors_then_branchdiff():
+    from workdash.editors import BRANCHDIFF_EDITOR, EditorConfig
+
+    config = WorkdashConfig(
+        editors={
+            "code": EditorConfig(command="code --new-window {worktree}"),
+            "vim": EditorConfig(command="vim {worktree}", needs_pane=True),
+        }
+    )
+
+    assert [(choice.key, choice.name) for choice in config.tui_edit_choices()] == [
+        ("1", "code"),
+        ("2", "vim"),
+        ("3", BRANCHDIFF_EDITOR),
+    ]
+    assert config.configured_editors() == ["code", "vim"]
+
+
+def test_editor_command_tokens_render_the_worktree_template():
+    from workdash.editors import EditorConfig
+
+    config = WorkdashConfig(editors={"code": EditorConfig(command="code --new-window {worktree}")})
+
+    assert config.editor_command_tokens("code", "/tmp/plain") == [
+        "code",
+        "--new-window",
+        "/tmp/plain",
+    ]
+    assert config.editor_command_tokens("code", "/tmp/with space") == [
+        "code",
+        "--new-window",
+        "/tmp/with space",
+    ]
+    with pytest.raises(ValueError, match="Unsupported editor: 'ghost'"):
+        config.editor_command_tokens("ghost", "/tmp/plain")
+
+
+def test_autodetect_editors_finds_code_and_vim_defaults():
+    from workdash.editors import autodetect_editors
+
+    detected = autodetect_editors(_on_path("code", "vim"))
+    assert detected == {
+        "code": ("code --new-window {worktree}", False),
+        "vim": ("vim {worktree}", True),
+    }
+    assert autodetect_editors(_on_path("code")) == {"code": ("code --new-window {worktree}", False)}
+    assert autodetect_editors(_on_path()) == {}
+
+
+def test_configure_detects_editors_and_asks_which_need_a_pane(tmp_path, capsys):
+    from workdash.editors import EditorConfig
+
+    config_path = tmp_path / "config.json"
+    # open command, viewer terminal, no more analyze agents, no more code agents,
+    # code editor pane (default n), vim editor pane (default y), username, workdir, todo
+    input_fn, prompts = _scripted_input("", "", "", "", "n", "", "octocat", "~/projects", "")
+
+    config = configure(
+        config_path,
+        input_fn=input_fn,
+        which_fn=_on_path("zellij", "gh", "xdg-open", "claude", "code", "vim"),
+    )
+
+    assert config.editors == {
+        "code": EditorConfig(command="code --new-window {worktree}", needs_pane=False),
+        "vim": EditorConfig(command="vim {worktree}", needs_pane=True),
+    }
+    assert any(
+        prompt.startswith("Does the code editor require its own Zellij pane? [y/N]")
+        for prompt in prompts
+    )
+    assert any(
+        prompt.startswith("Does the vim editor require its own Zellij pane? [Y/n]")
+        for prompt in prompts
+    )
+    output = capsys.readouterr().out
+    assert f"To add or edit editors later, edit 'editors' in {config_path}." in output
+
+
+def test_configure_preserves_existing_editors_on_rerun(tmp_path, capsys):
+    from workdash.editors import EditorConfig
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "github_username": "octocat",
+                "open": "xdg-open",
+                "open_needs_pane": False,
+                "analysis_viewer": {
+                    "command": "workdash view",
+                    "format": "markdown",
+                    "needs_pane": True,
+                },
+                "agents": {"claude": {"analyze": "claude -p", "launch": "claude"}},
+                "editors": {"emacs": {"command": "emacs {worktree}", "needs_pane": True}},
+                "repositories": ["owner/repo"],
+                "workdir": "~/src",
+                "todo_repository": "octocat/todos",
+            }
+        ),
+        encoding="utf-8",
+    )
+    input_fn, prompts = _scripted_input()
+
+    config = configure(
+        config_path,
+        input_fn=input_fn,
+        which_fn=_on_path("zellij", "gh", "xdg-open", "claude", "code", "vim"),
+    )
+
+    assert config.editors == {"emacs": EditorConfig(command="emacs {worktree}", needs_pane=True)}
+    assert not any("Zellij pane" in prompt for prompt in prompts)
+    assert "Detected 'code'" not in capsys.readouterr().out

@@ -1645,7 +1645,7 @@ def test_prepare_launch_agent_prompt_raises_clear_error_when_gh_fails(
         prepare_launch_agent_prompt(make_work_item(WorkItemType.PR), "/tmp/repo")
 
 
-def test_launch_vscode_context_opens_folder_then_chat(
+def test_launch_editor_context_runs_the_command_directly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[dict[str, object]] = []
@@ -1657,26 +1657,24 @@ def test_launch_vscode_context_opens_folder_then_chat(
                 "check": kwargs.get("check"),
                 "capture_output": kwargs.get("capture_output"),
                 "text": kwargs.get("text"),
+                "cwd": kwargs.get("cwd"),
             }
         )
         return subprocess.CompletedProcess(args=args[0], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    executor.launch_vscode("/tmp/repo", "explain this codebase")
+    executor.launch_editor(["code", "--new-window", "/tmp/repo"], cwd="/tmp/repo")
 
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert calls[0]["command"] == ["code", "--new-window", "/tmp/repo"]
     assert calls[0]["check"] is True
     assert calls[0]["capture_output"] is True
     assert calls[0]["text"] is True
-    assert calls[1]["command"] == ["code", "chat", "explain this codebase", "--reuse-window"]
-    assert calls[1]["check"] is True
-    assert calls[1]["capture_output"] is True
-    assert calls[1]["text"] is True
+    assert calls[0]["cwd"] == "/tmp/repo"
 
 
-def test_launch_vscode_context_raises_when_code_not_on_path(
+def test_launch_editor_context_raises_when_the_executable_is_not_on_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fake_run(*args, **kwargs):
@@ -1684,40 +1682,27 @@ def test_launch_vscode_context_raises_when_code_not_on_path(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    with pytest.raises(RuntimeError, match="Failed to open VSCode"):
-        executor.launch_vscode("/tmp/repo", "explain this codebase")
+    with pytest.raises(RuntimeError, match="Failed to launch editor"):
+        executor.launch_editor(["code", "--new-window", "/tmp/repo"])
 
 
-def test_launch_vscode_context_raises_when_chat_command_fails(
+def test_launch_editor_context_raises_when_the_command_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    call_count = 0
-
     def fake_run(*args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return subprocess.CompletedProcess(args=args[0], returncode=0, stdout="", stderr="")
-        raise subprocess.CalledProcessError(
-            returncode=1,
-            cmd=args[0],
-            stderr="copilot not available",
-        )
+        raise subprocess.CalledProcessError(returncode=1, cmd=args[0], stderr="editor crashed")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    with pytest.raises(RuntimeError, match="Failed to start Copilot chat"):
-        executor.launch_vscode("/tmp/repo", "explain this codebase")
+    with pytest.raises(RuntimeError, match="editor crashed"):
+        executor.launch_editor(["code", "--new-window", "/tmp/repo"])
 
 
-def test_launch_vscode_context_rejects_empty_repo_path() -> None:
-    with pytest.raises(ValueError, match="Repository path must be a non-empty string"):
-        executor.launch_vscode("  ", "explain this codebase")
-
-
-def test_launch_vscode_context_rejects_empty_prompt() -> None:
-    with pytest.raises(ValueError, match="Prompt must be a non-empty string"):
-        executor.launch_vscode("/tmp/repo", "  ")
+def test_launch_editor_context_rejects_empty_tokens() -> None:
+    with pytest.raises(ValueError, match="non-empty list of non-empty strings"):
+        executor.launch_editor([])
+    with pytest.raises(ValueError, match="non-empty list of non-empty strings"):
+        executor.launch_editor(["  "])
 
 
 def test_independent_zellij_uses_its_own_operations(monkeypatch: pytest.MonkeyPatch) -> None:

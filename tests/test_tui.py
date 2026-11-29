@@ -22,11 +22,13 @@ import workdash.tui as tui_module
 from workdash.backend import IncludeResult
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession, format_work_item_id
+from workdash.editors import EditorConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui import (
     AnalyzeDialog,
     BusyScreen,
     CodeDialog,
+    EditDialog,
     IncludeDialog,
     SearchDialog,
     ViewDialog,
@@ -41,6 +43,10 @@ _DEFAULT_TUI_CONFIG = WorkdashConfig(
         "codex": AgentConfig(analyze="codex exec", launch="codex"),
         "pi": AgentConfig(launch="pi"),
     },
+)
+_EDIT_TUI_CONFIG = replace(
+    _DEFAULT_TUI_CONFIG,
+    editors={"code": EditorConfig(command="code --new-window {worktree}", needs_pane=False)},
 )
 
 
@@ -210,7 +216,7 @@ def test_dashboard_initial_layout_and_shortcuts() -> None:
             assert table.scroll_x == 0
             assert table.cursor_row == 1
             hint = command.render()
-            for key in "/vracdiwq":
+            for key in "/vracediwq":
                 index = hint.plain.index(f"({key})") + 1
                 assert any(
                     span.start <= index < span.end and str(span.style) == "bold"
@@ -225,7 +231,8 @@ def test_dashboard_initial_layout_and_shortcuts() -> None:
             )
             assert all("bold" in str(span.style) for span in hint.spans)
             assert hint.plain == (
-                "(/)search (v)iew (r)efresh (a)nalyze (c)ode (d)ispatch (i)nclude (w)todo (q)uit"
+                "(/)search (v)iew (r)efresh (a)nalyze (c)ode (e)dit "
+                "(d)ispatch (i)nclude (w)todo (q)uit"
             )
 
     asyncio.run(exercise())
@@ -586,6 +593,7 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
     open_calls: list[tuple[WorkItemType, int]] = []
     analyze_calls: list[tuple[WorkItemType, int, str]] = []
     launch_calls: list[tuple[WorkItemType, int, str]] = []
+    edit_calls: list[tuple[WorkItemType, int, str]] = []
     terminal_calls: list[tuple[WorkItemType, int]] = []
 
     def open_callback(item: WorkItem) -> None:
@@ -599,6 +607,10 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
     def launch_callback(item: WorkItem, tool: str = "codex") -> None:
         launch_calls.append((item.item_type, item.number, tool))
 
+    def edit_callback(item: WorkItem, editor: str = "code") -> dict[str, object]:
+        edit_calls.append((item.item_type, item.number, editor))
+        return {"status": "launched"}
+
     def terminal_callback(item: WorkItem) -> None:
         terminal_calls.append((item.item_type, item.number))
 
@@ -607,8 +619,10 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
         open_callback=open_callback,
         analyze_callback=analyze_callback,
         launch_callback=launch_callback,
+        edit_callback=edit_callback,
         analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
         code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
+        edit_choices=_EDIT_TUI_CONFIG.tui_edit_choices(),
         terminal_callback=terminal_callback,
         now_utc=now_utc,
     )
@@ -634,9 +648,9 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
             await pilot.press("c")
             await pilot.press("3")
 
-            # Press "c" to open CodeDialog, then "e" to choose VSCode
-            await pilot.press("c")
+            # Press "e" to open EditDialog, then "1" to choose the code editor
             await pilot.press("e")
+            await pilot.press("1")
 
             await pilot.press("c", "t")
 
@@ -647,8 +661,8 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
             assert launch_calls == [
                 (WorkItemType.PR, 22, "codex"),
                 (WorkItemType.PR, 22, "pi"),
-                (WorkItemType.PR, 22, "vscode"),
             ]
+            assert edit_calls == [(WorkItemType.PR, 22, "code")]
             assert terminal_calls == [(WorkItemType.PR, 22)]
             assert [str(c) for c in table.get_row_at(0)] == [
                 "  VR 22",
@@ -867,8 +881,10 @@ def test_workdash_app_footer_shows_success_status_for_actions(
         refresh_callback=lambda: [work_item],
         analyze_callback=analyze_callback,
         launch_callback=lambda _, __tool="codex": {"status": "launched"},
+        edit_callback=lambda _, __editor="code": {"status": "launched"},
         analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
         code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
+        edit_choices=_EDIT_TUI_CONFIG.tui_edit_choices(),
         terminal_callback=lambda _: None,
         now_utc=now_utc,
     )
@@ -900,10 +916,10 @@ def test_workdash_app_footer_shows_success_status_for_actions(
             await pilot.press("3")
             assert footer.render().plain == "Launched pi for pr owner/repo#22."
 
-            # Press "c" to open CodeDialog, then "e" to choose VSCode
-            await pilot.press("c")
+            # Press "e" to open EditDialog, then "1" to choose the code editor
             await pilot.press("e")
-            assert footer.render().plain == "Launched VSCode for pr owner/repo#22."
+            await pilot.press("1")
+            assert footer.render().plain == "Opened code for pr owner/repo#22."
 
             await pilot.press("c", "t")
             assert footer.render().plain == "Opened terminal for pr owner/repo#22."
@@ -1016,7 +1032,8 @@ def test_workdash_app_shows_command_hint_bar() -> None:
         async with app.run_test() as pilot:
             command_bar = app.query_one("#command-footer", Static)
             assert command_bar.render().plain == (
-                "(/)search (v)iew (r)efresh (a)nalyze (c)ode (d)ispatch (i)nclude (w)todo (q)uit"
+                "(/)search (v)iew (r)efresh (a)nalyze (c)ode (e)dit "
+                "(d)ispatch (i)nclude (w)todo (q)uit"
             )
             await pilot.press("q")
 
@@ -1193,14 +1210,59 @@ def test_code_dialog_shows_every_choice_without_scrolling() -> None:
             assert isinstance(app.screen, CodeDialog)
             lines = [str(line.render()) for line in app.screen.query(".code-line")]
             assert lines[1] == "(1) agent1"
-            assert lines[-5:] == [
-                "(e) edit (VSCode Copilot)",
-                "(d) branchdiff",
+            assert lines[-3:] == [
                 "(t) terminal",
                 "(r) auto review",
                 "(Esc) Cancel",
             ]
             assert app.screen.query_one("#code-shell").max_scroll_y == 0
+
+    asyncio.run(run_smoke())
+
+
+def test_edit_dialog_lists_configured_editors_then_branchdiff() -> None:
+    work_item = WorkItem(
+        kind=WorkItemKind.TRACKED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=22,
+        title="Implement renderer",
+        created_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/pull/22",
+    )
+    config = WorkdashConfig(
+        editors={
+            "code": EditorConfig(command="code --new-window {worktree}", needs_pane=False),
+            "vim": EditorConfig(command="vim {worktree}", needs_pane=True),
+        }
+    )
+    edit_calls: list[tuple[WorkItem, str]] = []
+    app = WorkdashApp(
+        work_items=[work_item],
+        edit_choices=config.tui_edit_choices(),
+        edit_callback=lambda item, editor: (
+            edit_calls.append((item, editor)) or {"status": "launched"}
+        ),
+        now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("e")
+            assert isinstance(app.screen, EditDialog)
+            lines = [str(line.render()) for line in app.screen.query(".edit-line")]
+            assert lines[0] == "Edit menu:"
+            assert lines[1:4] == ["(1) code", "(2) vim", "(3) branchdiff"]
+            assert lines[-1] == "(Esc) Cancel"
+            await pilot.press("2")
+            await _wait_for_footer(
+                app.query_one("#status-footer", Static),
+                "Opened vim for pr owner/repo#22.",
+                pilot,
+            )
+            assert edit_calls == [(work_item, "vim")]
+            await pilot.press("q")
 
     asyncio.run(run_smoke())
 
@@ -1346,6 +1408,7 @@ def test_code_dialog_actions_target_the_item_selected_when_the_dialog_opened(
         session=session,
         worktree_callback=lambda item: worktree_calls.append(item) or "/tmp/worktree",
         terminal_callback=lambda item: terminal_calls.append(item) or {"status": "opened"},
+        edit_choices=_DEFAULT_TUI_CONFIG.tui_edit_choices(),
         now_utc=now_utc,
     )
 
@@ -1354,10 +1417,10 @@ def test_code_dialog_actions_target_the_item_selected_when_the_dialog_opened(
             await pilot.pause()
 
             # A server refresh drops the selected item while the dialog is open.
-            await pilot.press("c")
+            await pilot.press("e")
             session.work_items = [other]
             app.refresh_from_session()
-            await pilot.press("d")
+            await pilot.press("1")
             for _ in range(20):
                 await pilot.pause()
                 if worktree_calls:
@@ -1464,9 +1527,10 @@ def test_workdash_app_uses_only_configured_tui_agent_choices(
             assert worktree_attempts == []
             assert launch_calls == []
             assert isinstance(app.screen, CodeDialog)
+            await pilot.press("escape")
             await pilot.press("e")
-            assert worktree_attempts == []
-            assert launch_calls == [(work_item, "vscode")]
+            assert isinstance(app.screen, EditDialog)
+            assert launch_calls == []
 
             await pilot.press("q")
 
@@ -1759,8 +1823,6 @@ def test_code_menu_lists_numbered_agents_in_configuration_order_before_actions(
             options = [str(line.render()) for line in app.screen.query(".code-line")][1:]
             assert options == [
                 *(f"({index}) {name}" for index, name in enumerate(agent_names, 1)),
-                "(e) edit (VSCode Copilot)",
-                "(d) branchdiff",
                 "(t) terminal",
                 "(r) auto review",
                 "(Esc) Cancel",
@@ -1802,7 +1864,7 @@ def test_code_selection_handles_launch_failures_and_late_claims(
         session=session,
         code_choices=session.config.tui_code_choices(),
         launch_callback=lambda item, agent: session.code(
-            target=format_work_item_id(item), agent=agent, allow_vscode=True
+            target=format_work_item_id(item), agent=agent
         ),
         focus_callback=focus,
     )
@@ -4282,7 +4344,7 @@ def test_view_menu_offers_view_and_open_for_the_selected_item() -> None:
     ],
     ids=["issue", "pull-request", "preparation-failure"],
 )
-def test_code_menu_diff_uses_the_selected_worktree(
+def test_edit_menu_diff_uses_the_selected_worktree(
     item_index, preparation_fails, message, tmp_path, monkeypatch
 ):
     items = _search_work_items()[:2]
@@ -4292,14 +4354,18 @@ def test_code_menu_diff_uses_the_selected_worktree(
         prepare.side_effect = RuntimeError("worktree failed")
     launch = MagicMock()
     monkeypatch.setattr(tui_module, "launch_branchdiff_context", launch)
-    app = WorkdashApp(work_items=items, worktree_callback=prepare)
+    app = WorkdashApp(
+        work_items=items,
+        worktree_callback=prepare,
+        edit_choices=WorkdashConfig().tui_edit_choices(),
+    )
 
     async def run():
         async with app.run_test() as pilot:
             # Items start sorted by most recent update, so the issue is the second row.
             if item_index == 0:
                 await pilot.press("down")
-            await pilot.press("c", "d")
+            await pilot.press("e", "1")
             await _wait_for_footer(app.query_one("#status-footer", Static), message, pilot)
             prepare.assert_called_once_with(item)
             if preparation_fails:

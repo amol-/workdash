@@ -66,6 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "analyze",
         "review",
         "code",
+        "edit",
         "read",
         "write",
         "todo",
@@ -204,6 +205,7 @@ class CLIOptions:
     target: str | None = None
     view_target: str | None = None
     agent: str | None = None
+    editor: str | None = None
     group: str | None = None
     include_all_panes: bool = False
     pane_id: str | None = None
@@ -350,6 +352,21 @@ class WorkdashCommands:
             print(json.dumps(result, ensure_ascii=True, indent=2))
         else:
             _print_code_result(result)
+        return 0
+
+    def edit_cli(self, *, target: str, editor: str | None, json_output: bool) -> int:
+        """Open a configured editor through the local Workdash server."""
+
+        payload: dict[str, object] = {"target": target, "editor": editor}
+        try:
+            result = self._client.request("edit", payload)
+        except WorkdashControlError as error:
+            _print_control_error(error)
+            return 1
+        if json_output:
+            print(json.dumps(result, ensure_ascii=True, indent=2))
+        else:
+            _print_edit_result(result)
         return 0
 
     def terminal_cli(self, *, target: str, json_output: bool) -> int:
@@ -652,15 +669,19 @@ class WorkdashCommands:
             launch_callback=lambda item, tool: session.code(
                 target=format_work_item_id(item),
                 agent=tool,
-                allow_vscode=True,
                 autostart=False,
                 autoclose=False,
+            ),
+            edit_callback=lambda item, editor: session.edit(
+                target=format_work_item_id(item),
+                editor=editor,
             ),
             review_callback=lambda item, tool: session.review(
                 target=format_work_item_id(item), agent=tool, background=False
             ),
             analyze_choices=config.tui_analyze_choices(),
             code_choices=config.tui_code_choices(),
+            edit_choices=config.tui_edit_choices(),
             terminal_callback=lambda item: session.terminal(target=format_work_item_id(item)),
             include_callback=lambda url, _identities: session.include_item_by_url(url),
             todo_callback=lambda text, target: session.todo(text=text, target=target),
@@ -767,6 +788,12 @@ def _run_server_backed_command(commands: WorkdashCommands, options: CLIOptions) 
             json_output=options.json_output,
             autostart=options.autostart,
             autoclose=options.autoclose,
+        )
+    if options.command == "edit":
+        return commands.edit_cli(
+            target=options.target or "",
+            editor=options.editor,
+            json_output=options.json_output,
         )
     if options.command == "terminal":
         return commands.terminal_cli(
@@ -979,6 +1006,24 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         default=argparse.SUPPRESS,
         help="Emit machine-readable JSON.",
     )
+    edit_parser = subparsers.add_parser(
+        "edit",
+        help="Open a configured editor for a Workdash item.",
+    )
+    edit_parser.add_argument(
+        "target", metavar="ITEM", help="Workdash item ID, owner/repo#NUMBER issue, or GitHub URL."
+    )
+    edit_parser.add_argument(
+        "--editor",
+        help="Configured editor to launch.",
+    )
+    edit_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit machine-readable JSON.",
+    )
     terminal_parser = subparsers.add_parser(
         "terminal",
         help="Open a plain terminal in a Workdash item's worktree.",
@@ -1154,6 +1199,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         analyze_parser,
         review_parser,
         code_parser,
+        edit_parser,
         terminal_parser,
         todo_parser,
         create_parser,
@@ -1224,6 +1270,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         "analyze",
         "review",
         "code",
+        "edit",
         "terminal",
         "todo",
         "create",
@@ -1259,6 +1306,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         target=getattr(namespace, "target", None),
         view_target=getattr(namespace, "view_target", None),
         agent=getattr(namespace, "agent", None),
+        editor=getattr(namespace, "editor", None),
         group=getattr(namespace, "group", None),
         include_all_panes=getattr(namespace, "include_all_panes", False),
         pane_id=getattr(namespace, "pane_id", None),
@@ -1405,6 +1453,16 @@ def _print_code_result(result: dict[str, object]) -> None:
         print(f"Autoclose: {'enabled' if result['autoclose_enabled'] else 'not enabled'}")
 
 
+def _print_edit_result(result: dict[str, object]) -> None:
+    print(f"Status: {result['status']}")
+    print(f"Item: {result['item_id']}")
+    print(f"Editor: {result['editor'] or '-'}")
+    print(f"Session: {result['session']}")
+    print(f"Cwd: {result['cwd']}")
+    print(f"Pane title: {result['pane_title'] or '-'}")
+    print(f"Pane id: {result['pane_id'] or '-'}")
+
+
 def _print_terminal_result(result: dict[str, object]) -> None:
     print(f"Item: {result['item_id']}")
     print(f"Session: {result['session']}")
@@ -1454,6 +1512,7 @@ def _print_show_config(result: dict[str, object]) -> None:
     server = result["server"]
     print("Analysis agents: " + ", ".join(agents["analyze"] or ["-"]))
     print("Code agents: " + ", ".join(agents["code"] or ["-"]))
+    print("Editors: " + ", ".join(result["editors"] or ["-"]))
     print(f"Server: {server['host']}:{server['port']}")
 
 

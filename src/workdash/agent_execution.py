@@ -42,19 +42,16 @@ class AgentExecution:
             group=group,
         )
 
-    def launch_vscode(self, repo_path: str, prompt: str) -> None:
-        """Open VSCode on the repository and start a Copilot chat session."""
-        if not isinstance(repo_path, str) or not repo_path.strip():
-            raise ValueError("Repository path must be a non-empty string.")
-        if not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("Prompt must be a non-empty string.")
+    def launch_editor(self, command_tokens: list[str], *, cwd: str | None = None) -> None:
+        """Launch a non-pane editor directly, without a Zellij pane."""
+        if not command_tokens or any(
+            not isinstance(token, str) or not token.strip() for token in command_tokens
+        ):
+            raise ValueError("Editor command tokens must be a non-empty list of non-empty strings.")
         launcher._run_launch_command(
-            ["code", "--new-window", repo_path],
-            context="Failed to open VSCode",
-        )
-        launcher._run_launch_command(
-            ["code", "chat", prompt, "--reuse-window"],
-            context="Failed to start Copilot chat",
+            command_tokens,
+            context="Failed to launch editor",
+            cwd=cwd,
         )
 
     def run_in_pane(

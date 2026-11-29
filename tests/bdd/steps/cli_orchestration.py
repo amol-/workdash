@@ -138,6 +138,11 @@ def _run_workdash(
                         agent=payload.get("agent"),
                         group=payload.get("group"),
                     )
+                if endpoint == "edit":
+                    return scenario_state["api_session"].edit(
+                        target=payload["target"],
+                        editor=payload.get("editor"),
+                    )
                 if endpoint == "terminal":
                     return scenario_state["api_session"].terminal(
                         target=payload["target"],

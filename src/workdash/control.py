@@ -37,6 +37,7 @@ from .autodispatch import _AutodispatchSession
 from .backend import IncludeResult, SuggestionMarkers, WorkdashBackend, compute_suggestion_markers
 from .birdview import DEFAULT_TOP, FORMATS, birdview
 from .config import WorkdashConfig
+from .editors import BRANCHDIFF_EDITOR
 from .git import GitHelper, is_repository_name, is_todo_target
 from .github_client import parse_github_item_url
 from .launcher import (
@@ -904,7 +905,6 @@ class WorkdashSession:
         *,
         target: str,
         agent: str | None = None,
-        allow_vscode: bool = False,
         autostart: bool = False,
         group: str | None = None,
         autoclose: bool = False,
@@ -936,7 +936,7 @@ class WorkdashSession:
         item = self._require_item(target)
         item_id = format_work_item_id(item)
         agents = self.config.configured_code_agents()
-        if agent is not None and agent not in agents and not (allow_vscode and agent == "vscode"):
+        if agent is not None and agent not in agents:
             raise self._unusable_agent_error(agent, "code", "launch")
         selected_agent = agent or (agents[0] if agents else None)
         if selected_agent is None:
@@ -946,16 +946,15 @@ class WorkdashSession:
                 status=HTTPStatus.CONFLICT,
             )
         git = self.git
-        # Without Zellij no agent pane can exist, and VSCode needs none to launch.
-        no_zellij_vscode = self.zellij_session is None and selected_agent == "vscode"
 
         def existing_claim(item: WorkItem, item_id: str) -> dict[str, object] | None:
             with self._lock:
                 repo_path = existing_worktree_path(self.config.workdir, item, git=git)
                 if repo_path is None:
                     return None
-                panes = [] if no_zellij_vscode else self._live_panes()
-                return self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
+                return self._claimed_launch(
+                    item_id, repo_path, self._live_panes(), autoclose=autoclose
+                )
 
         if autostart and (claimed := existing_claim(item, item_id)) is not None:
             return claimed
@@ -963,23 +962,13 @@ class WorkdashSession:
             item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
         )
         if item.kind == WorkItemKind.AUTHORED_PR:
-            try:
-                linked = self.backend.github_client.fetch_linked_issues_for_pull_request(
-                    item.repo, item.number
-                )
-                if linked:
-                    repo, number = min(linked, key=lambda issue: (issue[0].lower(), issue[1]))
-                    item = self._require_item(f"{repo}#ISSUE-{number}")
-                    analysis_item = item
-                    item_id = format_work_item_id(item)
-                elif item.closing_issue_numbers:
-                    item = replace(item, closing_issue_numbers=())
-            except RuntimeError as error:
-                raise WorkdashControlError(
-                    "github_error",
-                    f"GitHub lookup for {target!r} failed: {error}",
-                    status=HTTPStatus.BAD_GATEWAY,
-                ) from error
+            linked_item = self._linked_issue_for_pr(item, target)
+            if linked_item is not None:
+                item = linked_item
+                analysis_item = item
+                item_id = format_work_item_id(item)
+            elif item.closing_issue_numbers:
+                item = replace(item, closing_issue_numbers=())
         if (
             not autostart
             and (item.item_type == WorkItemType.ISSUE or item.kind == WorkItemKind.AUTHORED_PR)
@@ -1029,7 +1018,7 @@ class WorkdashSession:
                 ) from error
 
         with self._lock:
-            panes = [] if no_zellij_vscode else self._live_panes()
+            panes = self._live_panes()
             # Reuse a live agent and verify its checkout before any pull.
             repo_path = existing_worktree_path(self.config.workdir, item, git=git)
             if (
@@ -1094,18 +1083,6 @@ class WorkdashSession:
                     f"{prompt.rstrip()}\n\n"
                     f"{render_decompose_instruction(item_id=item_id, repo=item.repo)}"
                 )
-            if selected_agent == "vscode":
-                # VSCode leaves no pane behind, so it never holds the claim.
-                agent_execution.executor.launch_vscode(repo_path, prompt)
-                return {
-                    "status": "launched",
-                    "item_id": item_id,
-                    "session": self.zellij_session,
-                    "agent": selected_agent,
-                    "cwd": repo_path,
-                    "pane_title": None,
-                    "pane_id": None,
-                }
             command_tokens = self.config.code_agent_launch_command_tokens(selected_agent)
             self._unconfirmed_launches[launch_key] = (
                 time.monotonic() + _UNCONFIRMED_LAUNCH_TTL_SECONDS
@@ -1165,6 +1142,134 @@ class WorkdashSession:
                 )
                 launched["autoclose_enabled"] = True
             return launched
+
+    def edit(self, *, target: str, editor: str | None = None) -> dict[str, object]:
+        """Open a configured editor on an explicit target's worktree.
+
+        An authored PR with a linked issue resolves to that issue before choosing a
+        checkout, and the item's existing worktree is reused when there is one.
+        Editors never hold the worktree claim: a pane editor opens in the active
+        Zellij session, a non-pane editor launches directly.
+        """
+
+        item = self._require_item(target)
+        item_id = format_work_item_id(item)
+        # branchdiff compares the original target's branch, so keep it before the
+        # linked-issue resolution below swaps an authored PR for its issue.
+        branchdiff_item = item
+        editors = self.config.configured_editors()
+        if editor is not None and editor not in editors and editor != BRANCHDIFF_EDITOR:
+            raise WorkdashControlError(
+                "unknown_editor",
+                f"Editor {editor!r} is not configured.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        selected_editor = editor or (editors[0] if editors else None)
+        if selected_editor is None:
+            raise WorkdashControlError(
+                "no_editor",
+                "No editors are configured.",
+                status=HTTPStatus.CONFLICT,
+            )
+        # Pane-requiring editors need the active Zellij session before any worktree
+        # is prepared, so a missing session is always a clear 409, never a clone error.
+        needs_pane = selected_editor == BRANCHDIFF_EDITOR or (
+            selected_editor in self.config.editors
+            and self.config.editors[selected_editor].needs_pane
+        )
+        if needs_pane and not self.zellij_session and not os.getenv("ZELLIJ", "").strip():
+            subject = (
+                "branchdiff"
+                if selected_editor == BRANCHDIFF_EDITOR
+                else f"Editor {selected_editor!r}"
+            )
+            raise WorkdashControlError(
+                "zellij_session_required",
+                f"{subject} needs a Zellij pane, but no Workdash Zellij session is active.",
+                status=HTTPStatus.CONFLICT,
+            )
+        if item.kind == WorkItemKind.AUTHORED_PR:
+            linked_item = self._linked_issue_for_pr(item, target)
+            if linked_item is not None:
+                item = linked_item
+                item_id = format_work_item_id(item)
+            elif item.closing_issue_numbers:
+                item = replace(item, closing_issue_numbers=())
+        with self._lock:
+            repo_path = existing_worktree_path(self.config.workdir, item, git=self.git)
+            if repo_path is None and item.kind == WorkItemKind.AUTHORED_PR:
+                branch, repo = self.backend.github_client.fetch_worktree_head(item)
+                repo_path = existing_worktree_for_branch(
+                    self.config.workdir, repo, branch, git=self.git
+                )
+            if repo_path is None:
+                repo_path = ensure_worktree(
+                    self.config.workdir,
+                    item,
+                    git=self.git,
+                    github_client=self.backend.github_client,
+                    todo_repository=self.config.todo_repository,
+                )
+            repo_path = str(repo_path)
+        if selected_editor == BRANCHDIFF_EDITOR:
+            launch = launcher.launch_branchdiff_context(
+                repo_path, branchdiff_item, github_client=self.backend.github_client
+            )
+            return {
+                "status": "launched",
+                "item_id": item_id,
+                "session": launch.session or self.zellij_session,
+                "editor": selected_editor,
+                "cwd": launch.cwd,
+                "pane_title": launch.pane_title,
+                "pane_id": launch.pane_id,
+            }
+        editor_config = self.config.editors[selected_editor]
+        command_tokens = self.config.editor_command_tokens(selected_editor, repo_path)
+        if editor_config.needs_pane:
+            launch = launcher.zellij.launch_pane(
+                repo_path,
+                command_tokens,
+                context=f"Failed to launch editor {selected_editor} in zellij",
+                work_action="edit",
+                zellij_session=self.zellij_session,
+            )
+            return {
+                "status": "launched",
+                "item_id": item_id,
+                "session": launch.session or self.zellij_session,
+                "editor": selected_editor,
+                "cwd": launch.cwd,
+                "pane_title": launch.pane_title,
+                "pane_id": launch.pane_id,
+            }
+        agent_execution.executor.launch_editor(command_tokens, cwd=repo_path)
+        return {
+            "status": "launched",
+            "item_id": item_id,
+            "session": self.zellij_session,
+            "editor": selected_editor,
+            "cwd": repo_path,
+            "pane_title": None,
+            "pane_id": None,
+        }
+
+    def _linked_issue_for_pr(self, item: WorkItem, target: str) -> WorkItem | None:
+        """The linked issue of an authored pull request, resolved from GitHub."""
+        try:
+            linked = self.backend.github_client.fetch_linked_issues_for_pull_request(
+                item.repo, item.number
+            )
+        except RuntimeError as error:
+            raise WorkdashControlError(
+                "github_error",
+                f"GitHub lookup for {target!r} failed: {error}",
+                status=HTTPStatus.BAD_GATEWAY,
+            ) from error
+        if not linked:
+            return None
+        repo, number = min(linked, key=lambda issue: (issue[0].lower(), issue[1]))
+        return self._require_item(f"{repo}#ISSUE-{number}")
 
     def _claimed_launch(
         self,
@@ -2203,6 +2308,7 @@ def show_config_payload(config: WorkdashConfig) -> dict[str, object]:
             "analyze": config.configured_analyze_agents(),
             "code": config.configured_code_agents(),
         },
+        "editors": config.configured_editors(),
         "server": {"host": host, "port": port},
     }
 
@@ -2468,6 +2574,17 @@ def _make_turbogears_app(session: WorkdashSession):
                     autostart=_optional_bool(payload, "autostart"),
                     **({"group": _required_text(payload, "group")} if "group" in payload else {}),
                     autoclose=_optional_bool(payload, "autoclose"),
+                ),
+            )
+
+        @expose("json")
+        def edit(self):
+            return _handle_json_request(
+                request,
+                response,
+                lambda payload: self._session.edit(
+                    target=_required_text(payload, "target"),
+                    editor=_optional_text(payload, "editor"),
                 ),
             )
 

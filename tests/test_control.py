@@ -44,6 +44,7 @@ from workdash.control import (
     format_work_item_id,
     probe_dashboard_session,
 )
+from workdash.editors import EditorConfig
 from workdash.git import GitHelper
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
@@ -1738,30 +1739,183 @@ def test_code_launches_after_unusable_pane_listings(monkeypatch, tmp_path, unusa
     launch.assert_called_once()
 
 
-def test_vscode_is_not_opened_while_an_agent_pane_is_live(monkeypatch, tmp_path) -> None:
-    panes = [{"id": 5, "title": "code_owner_repo_1", "pane_cwd": str(tmp_path / "owner_repo_1")}]
-    session, _worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, panes)
-    launch_vscode = MagicMock()
-    monkeypatch.setattr(control_module.agent_execution.executor, "launch_vscode", launch_vscode)
+def test_edit_opens_a_pane_editor_in_a_zellij_pane(monkeypatch, tmp_path) -> None:
+    session, worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
+    session.config = replace(
+        session.config,
+        editors={"vim": EditorConfig(command="vim {worktree}", needs_pane=True)},
+    )
+    launch_pane = MagicMock(
+        return_value=SimpleNamespace(
+            session="workdash-main",
+            pane_id="terminal_31",
+            pane_title=f"edit_{worktree.name}",
+            cwd=str(worktree),
+        )
+    )
+    monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_pane)
 
-    result = session.code(target="owner/repo#ISSUE-1", agent="vscode", allow_vscode=True)
+    result = session.edit(target="owner/repo#ISSUE-1", editor="vim")
 
-    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_5")
-    launch_vscode.assert_not_called()
+    assert (result["status"], result["editor"], result["pane_id"]) == (
+        "launched",
+        "vim",
+        "terminal_31",
+    )
+    assert result["cwd"] == str(worktree)
+    launch_pane.assert_called_once_with(
+        str(worktree),
+        ["vim", str(worktree)],
+        context="Failed to launch editor vim in zellij",
+        work_action="edit",
+        zellij_session="workdash-main",
+    )
 
 
-def test_vscode_opens_without_a_zellij_session(monkeypatch, tmp_path) -> None:
+def test_edit_opens_a_direct_editor_without_a_zellij_session(monkeypatch, tmp_path) -> None:
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
     session, worktree, _ensure, _launch = _coding_session(
         monkeypatch, tmp_path, [], zellij_session=None
     )
-    launch_vscode = MagicMock()
-    monkeypatch.setattr(control_module.agent_execution.executor, "launch_vscode", launch_vscode)
+    session.config = replace(
+        session.config,
+        editors={"code": EditorConfig(command="code --new-window {worktree}", needs_pane=False)},
+    )
+    launch_editor = MagicMock()
+    monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch_editor)
 
-    result = session.code(target="owner/repo#ISSUE-1", agent="vscode", allow_vscode=True)
+    result = session.edit(target="owner/repo#ISSUE-1", editor="code")
 
     assert result["status"] == "launched"
-    launch_vscode.assert_called_once_with(str(worktree), "PROMPT")
+    assert result["pane_id"] is None
+    launch_editor.assert_called_once_with(
+        ["code", "--new-window", str(worktree)], cwd=str(worktree)
+    )
+
+
+def test_edit_rejects_an_unconfigured_editor(monkeypatch, tmp_path) -> None:
+    session, _worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
+
+    with pytest.raises(WorkdashControlError, match="Editor 'emacs' is not configured."):
+        session.edit(target="owner/repo#ISSUE-1", editor="emacs")
+
+
+def test_edit_pane_editor_requires_a_zellij_session(monkeypatch, tmp_path) -> None:
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _worktree, _ensure, _launch = _coding_session(
+        monkeypatch, tmp_path, [], zellij_session=None
+    )
+    session.config = replace(
+        session.config,
+        editors={"vim": EditorConfig(command="vim {worktree}", needs_pane=True)},
+    )
+    monkeypatch.delenv("ZELLIJ", raising=False)
+
+    with pytest.raises(WorkdashControlError, match="needs a Zellij pane"):
+        session.edit(target="owner/repo#ISSUE-1", editor="vim")
+
+
+def test_edit_pane_editor_without_zellij_fails_before_preparing_a_worktree(
+    monkeypatch, tmp_path
+) -> None:
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _worktree, ensure, _launch = _coding_session(
+        monkeypatch, tmp_path, [], zellij_session=None
+    )
+    session.config = replace(
+        session.config,
+        editors={"vim": EditorConfig(command="vim {worktree}", needs_pane=True)},
+    )
+    monkeypatch.delenv("ZELLIJ", raising=False)
+    # No existing worktree, so any preparation attempt would clone.
+    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **k: None)
+    launch_pane = MagicMock()
+    monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_pane)
+
+    with pytest.raises(WorkdashControlError, match="needs a Zellij pane") as error:
+        session.edit(target="owner/repo#ISSUE-1", editor="vim")
+
+    assert error.value.code == "zellij_session_required"
+    assert error.value.status == HTTPStatus.CONFLICT
+    ensure.assert_not_called()
+    launch_pane.assert_not_called()
+
+
+def test_edit_branchdiff_without_zellij_fails_before_preparing_a_worktree(
+    monkeypatch, tmp_path
+) -> None:
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _worktree, ensure, _launch = _coding_session(
+        monkeypatch, tmp_path, [], zellij_session=None
+    )
+    monkeypatch.delenv("ZELLIJ", raising=False)
+    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **k: None)
+    launch = MagicMock()
+    monkeypatch.setattr(control_module.launcher, "launch_branchdiff_context", launch)
+
+    with pytest.raises(WorkdashControlError, match="branchdiff needs a Zellij pane"):
+        session.edit(target="owner/repo#ISSUE-1", editor="branchdiff")
+
+    ensure.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_edit_branchdiff_requires_a_zellij_session(monkeypatch, tmp_path) -> None:
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _worktree, _ensure, _launch = _coding_session(
+        monkeypatch, tmp_path, [], zellij_session=None
+    )
+    monkeypatch.delenv("ZELLIJ", raising=False)
+    launch = MagicMock()
+    monkeypatch.setattr(control_module.launcher, "launch_branchdiff_context", launch)
+
+    with pytest.raises(WorkdashControlError, match="branchdiff needs a Zellij pane"):
+        session.edit(target="owner/repo#ISSUE-1", editor="branchdiff")
+    launch.assert_not_called()
+
+
+def test_edit_branchdiff_resolves_the_base_ref_from_the_original_pull_request(
+    monkeypatch, tmp_path
+) -> None:
+    session, worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
+    pr = replace(
+        _work_item(number=7, title="PR", item_type=WorkItemType.PR), kind=WorkItemKind.AUTHORED_PR
+    )
+    session.work_items = [session.work_items[0], pr]
+    monkeypatch.setattr(
+        session.backend.github_client,
+        "fetch_linked_issues_for_pull_request",
+        lambda _repo, _number: [("owner/repo", 1)],
+    )
+    monkeypatch.setattr(
+        session.backend.github_client,
+        "fetch_branchdiff_base",
+        lambda item: ("release/2026", item.repo),
+    )
+    launches = []
+
+    def fake_launch_pane(
+        repo_path, command, *, context, work_action, zellij_session=None, group=None
+    ):
+        launches.append((repo_path, command, work_action, zellij_session))
+        return SimpleNamespace(
+            session=zellij_session,
+            pane_id="terminal_40",
+            pane_title=f"diff_{Path(repo_path).name}",
+            cwd=repo_path,
+        )
+
+    monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", fake_launch_pane)
+
+    result = session.edit(target="owner/repo#PR-7", editor="branchdiff")
+
+    assert result["status"] == "launched"
+    assert result["session"] == "workdash-main"
+    [(repo_path, command, work_action, _session_name)] = launches
+    assert repo_path == str(worktree)
+    assert work_action == "diff"
+    # The PR's base ref, not the linked issue's: the pane runs `workdash branchdiff origin/release/2026`.
+    assert shlex.split(command[-1]) == ["workdash", "branchdiff", "origin/release/2026"]
 
 
 def test_code_retry_does_not_repeat_an_unconfirmed_launch(monkeypatch, tmp_path) -> None:
@@ -2130,22 +2284,23 @@ def test_code_on_a_live_authored_pr_reports_its_pane_during_github_outage(
     assert github.operations == []
 
 
-def test_autostart_appends_the_appendix_once_to_a_vscode_briefing(monkeypatch, tmp_path) -> None:
-    github = install_fake_github(monkeypatch)
-    github.add_issue("owner/repo#1")
-    session, worktree, _ensure, _launch_agent = _coding_session(monkeypatch, tmp_path, [])
-    launch_vscode = MagicMock()
-    monkeypatch.setattr(control_module.agent_execution.executor, "launch_vscode", launch_vscode)
-
-    result = session.code(
-        target="owner/repo#ISSUE-1", agent="vscode", allow_vscode=True, autostart=True
+def test_edit_reuses_the_existing_worktree_without_a_new_checkout(monkeypatch, tmp_path) -> None:
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, worktree, ensure, _launch_agent = _coding_session(monkeypatch, tmp_path, [])
+    session.config = replace(
+        session.config,
+        editors={"code": EditorConfig(command="code --new-window {worktree}", needs_pane=False)},
     )
+    launch_editor = MagicMock()
+    monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch_editor)
 
-    [(path, prompt)] = [call.args for call in launch_vscode.call_args_list]
-    assert (result["status"], path) == ("launched", str(worktree))
-    assert prompt.startswith("PROMPT\n\nAUTOSTART: IMPLEMENT, PUBLISH AND VERIFY")
-    assert prompt.count("AUTOSTART:") == 1
-    assert prompt.endswith(render_work_instruction("implement", session.work_items[0]))
+    result = session.edit(target="owner/repo#ISSUE-1", editor="code")
+
+    assert (result["status"], result["cwd"]) == ("launched", str(worktree))
+    ensure.assert_not_called()
+    launch_editor.assert_called_once_with(
+        ["code", "--new-window", str(worktree)], cwd=str(worktree)
+    )
 
 
 def test_autostart_does_not_launch_where_the_redirected_pull_requests_agent_lives(
@@ -3661,6 +3816,7 @@ def test_show_config_api_reports_session_agents_and_default_server(monkeypatch):
     assert payload["ok"] is True
     assert payload["result"] == {
         "agents": {"analyze": ["codex", "claude"], "code": ["codex", "claude", "pi"]},
+        "editors": [],
         "server": {"host": "127.0.0.1", "port": 8765},
     }
 
@@ -6810,8 +6966,8 @@ def test_shared_agent_execution_can_simulate_analysis_and_coding(monkeypatch, tm
             self.calls.append(("analysis", item, prompt, command_tokens, cwd))
             return "  Analysis from fake  \n"
 
-        def launch_vscode(self, repo_path, prompt):
-            self.calls.append(("vscode", repo_path, prompt))
+        def launch_editor(self, command_tokens, *, cwd=None):
+            self.calls.append(("editor", command_tokens, cwd))
 
         def launch(self, repo_path, prompt, agent_command_tokens, *, zellij_session):
             self.calls.append(("code", repo_path, prompt, agent_command_tokens, zellij_session))
@@ -6836,14 +6992,15 @@ def test_shared_agent_execution_can_simulate_analysis_and_coding(monkeypatch, tm
     )
     assert session.code(target="owner/repo#ISSUE-1", agent="pi")["status"] == "launched"
     panes.clear()
-    assert (
-        session.code(target="owner/repo#ISSUE-1", agent="vscode", allow_vscode=True)["status"]
-        == "launched"
+    session.config = replace(
+        session.config,
+        editors={"code": EditorConfig(command="code --new-window {worktree}", needs_pane=False)},
     )
+    assert session.edit(target="owner/repo#ISSUE-1", editor="code")["status"] == "launched"
     assert fake.calls == [
         ("analysis", item, "analysis prompt", ["pi", "-p"], str(worktree)),
         ("code", str(worktree), "PROMPT", ["pi"], "workdash-main"),
-        ("vscode", str(worktree), "PROMPT"),
+        ("editor", ["code", "--new-window", str(worktree)], str(worktree)),
     ]
 
 
