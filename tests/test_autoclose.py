@@ -37,7 +37,12 @@ class Supervision:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         self.github = install_fake_github(monkeypatch)
         self.github.add_issue("owner/repo#42")
-        self.github.add_pull_request("owner/repo#51", closes=("owner/repo#42",))
+        # The launched pane exists because its pull request has work to do.
+        self.github.add_pull_request(
+            "owner/repo#51",
+            closes=("owner/repo#42",),
+            checks={HEAD_SHA: [check_run("tests", "FAILURE")]},
+        )
         self.worktree = tmp_path / "owner_repo_42"
         self.worktree.mkdir()
         self.now = 0.0
@@ -193,6 +198,14 @@ def failing_head(supervision: Supervision, head: str = HEAD_SHA) -> None:
     )
 
 
+def finished_work(supervision: Supervision) -> None:
+    """Let the supervised pull request pass its `tests` check, so only review waits."""
+
+    supervision.github.pull_requests["owner/repo#51"].update(
+        {"checks": {HEAD_SHA: [check_run("tests")]}}
+    )
+
+
 @pytest.mark.parametrize("already_running", [False, True], ids=["new-pane", "running-pane"])
 def test_code_does_not_supervise_without_a_new_autoclosed_pane(
     monkeypatch, tmp_path, already_running
@@ -329,6 +342,7 @@ def test_a_known_pull_request_is_only_asked_for_its_state_on_each_check(
 def test_replacing_session_git_changes_the_unpublished_work_check(monkeypatch, tmp_path) -> None:
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.launch(autoclose=True)
+    finished_work(supervision)
     replacement = MagicMock()
     replacement.has_unpublished_work.return_value = True
     supervision.session.git = replacement
@@ -345,9 +359,9 @@ def test_an_idle_pane_resolves_its_work_state_every_five_minutes(
 ) -> None:
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.local_work = True
-    supervision.github.pull_requests["owner/repo#51"]["checks"] = {HEAD_SHA: [check_run("tests")]}
     caplog.set_level(logging.INFO, logger=autoclose_module.logger.name)
     supervision.launch(autoclose=True)
+    finished_work(supervision)
 
     # Finished work held open by unpublished files is decided again every five minutes, so
     # the four checks between them only ask the known pull request for its state.
@@ -665,6 +679,8 @@ def test_a_screen_that_changes_after_the_idle_check_cancels_the_message(
 def test_unfinished_pull_request_leaves_its_pane_open(monkeypatch, tmp_path, unfinished):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.launch(autoclose=True)
+    # The launched work is done, but GitHub cannot yet confirm it as finished.
+    finished_work(supervision)
     pull_request = supervision.github.pull_requests["owner/repo#51"]
     if unfinished == "running-checks":
         pull_request["checks"] = {HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]}
@@ -679,8 +695,8 @@ def test_unfinished_pull_request_leaves_its_pane_open(monkeypatch, tmp_path, unf
 
 def test_finished_work_without_checks_closes_its_pane(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
-    supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
     supervision.launch(autoclose=True)
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
     supervision.poll(4)
     assert not supervision.closed
     supervision.poll()
@@ -690,6 +706,7 @@ def test_finished_work_without_checks_closes_its_pane(monkeypatch, tmp_path):
 def test_finished_work_is_not_closed_while_its_screen_changes(monkeypatch, tmp_path) -> None:
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.launch(autoclose=True)
+    finished_work(supervision)
     supervision.poll(4)
 
     # The recheck immediately before closing sees the agent writing again.
@@ -752,6 +769,7 @@ def test_finished_work_is_not_closed_when_the_pane_left_before_the_action(
 ) -> None:
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.launch(autoclose=True)
+    finished_work(supervision)
     supervision.pane_leaves_at_decision = True
 
     supervision.poll(5)
