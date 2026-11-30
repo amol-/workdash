@@ -665,6 +665,29 @@ def collect_launch_github_context(item: WorkItem) -> dict[str, Any]:
     return GitHubClient().fetch_launch_context(item)
 
 
+# The TASK line and the sentence naming it, per work action. A launch without an
+# action is interactive, so the template states that it plans instead.
+_REPORT_STATUS = ("REPORT STATUS", "This pull request is waiting on others; report its state.")
+_TASK_LINES = {
+    "implement": ("IMPLEMENT", "You are implementing this GitHub work item."),
+    "review": ("REVIEW", "You are reviewing this GitHub pull request; do not implement it."),
+    "address_review": (
+        "ADDRESS REVIEW",
+        "You are addressing review feedback on this pull request.",
+    ),
+    "fix_ci": ("FIX CI", "You are fixing failing checks on this pull request."),
+    "fix_merge_conflicts": (
+        "RESOLVE MERGE CONFLICTS",
+        "You are resolving merge conflicts on this pull request.",
+    ),
+    "awaiting_ci": _REPORT_STATUS,
+    "awaiting_review": _REPORT_STATUS,
+    "awaiting_merge": _REPORT_STATUS,
+    "merged": ("REPORT STATUS", "This pull request is already merged; report its state."),
+    "closed": ("REPORT STATUS", "This pull request is closed; report its state."),
+}
+
+
 def build_launch_agent_prompt(
     *,
     item: WorkItem,
@@ -673,8 +696,14 @@ def build_launch_agent_prompt(
     analysis_path: str | None = None,
     merge_base: str | None = None,
     linked_pr_context: dict[str, Any] | None = None,
+    work_action: str | None = None,
 ) -> str:
-    """Build the initial interactive launch prompt for a coding agent."""
+    """Build the launch prompt for a coding agent.
+
+    :param str work_action: The autonomous action the agent must carry out, which
+        states the task in the header. ``None`` starts an interactive session that
+        proposes a plan before changing code.
+    """
 
     if not isinstance(repo_path, str) or not repo_path.strip():
         raise ValueError("Repository path must be a non-empty string.")
@@ -684,6 +713,10 @@ def build_launch_agent_prompt(
     # A coding session either implements the user's own work or reviews somebody
     # else's pull request, so the work kind picks between two briefings.
     template_name = "launch_review.txt" if item.kind in REVIEW_KINDS else "launch_issue.txt"
+    interactive = work_action is None
+    if interactive:
+        work_action = "review" if item.kind in REVIEW_KINDS else "implement"
+    task, purpose = _TASK_LINES[work_action]
 
     context = render_github_context(github_context, item.item_type)
     partial_work_section = ""
@@ -714,6 +747,9 @@ def build_launch_agent_prompt(
 
     return render_prompt(
         template_name,
+        task=task,
+        purpose=purpose,
+        interactive=interactive,
         item_type=item.item_type.value,
         kind=item.kind.value,
         repo=item.repo,
@@ -739,6 +775,7 @@ def prepare_launch_agent_prompt(
     github_client=None,
     *,
     linked_pr_context: dict[str, Any] | None = None,
+    work_action: str | None = None,
 ) -> str:
     """Collect GitHub context and return the launch prompt text for a coding agent."""
 
@@ -753,6 +790,7 @@ def prepare_launch_agent_prompt(
         analysis_path=analysis_path,
         merge_base=merge_base,
         linked_pr_context=linked_pr_context,
+        work_action=work_action,
     )
 
 

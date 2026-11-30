@@ -403,7 +403,7 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
             "owner_repo_1",
             "owner_repo_2",
         ]
-        assert all("AUTOSTART: IMPLEMENT" in launch[1] for launch in launches)
+        assert all("AUTOSTART: ACT" in launch[1] for launch in launches)
         issues[1]["state"] = "CLOSED"
         panes.clear()
         wait_for(status="finished")
@@ -463,7 +463,7 @@ def test_autodispatch_briefs_the_launched_agent_to_decompose_the_dispatched_issu
             time.sleep(0.01)
 
         prompt = " ".join(launches[0][1].split())
-        assert "AUTOSTART: IMPLEMENT" in prompt
+        assert "AUTOSTART: ACT" in prompt
         assert prompt.count("DECOMPOSE") == 1
         assert (
             'workdash create owner/repo#ISSUE-1 --repo owner/repo --title "..." --body-file -'
@@ -2239,8 +2239,8 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         session.start_autodispatch(scope="owner/repo", agent="fake")
         prompt = agent.launches.get(timeout=3)
         assert "https://github.com/owner/repo/issues/1" in prompt
-        assert "AUTOSTART: IMPLEMENT" in prompt
-        assert "start implementing without asking" in prompt
+        assert "AUTOSTART: ACT" in prompt
+        assert "start working without asking" in prompt
         assert zellij.polled.wait(3)
         entry = session.autodispatch_sessions()[0]
         assert (entry["stage"], entry["launch_reason"], entry["iteration"]) == (

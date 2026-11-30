@@ -229,7 +229,9 @@ def test_plugin_with_same_id_does_not_stop_supervision(monkeypatch, tmp_path):
     assert supervision.sent[-1][0] == "terminal_21"
 
 
-def test_awaiting_launch_gets_publishing_rules_when_ci_fails(monkeypatch, tmp_path) -> None:
+def test_awaiting_launch_carries_publishing_rules_and_a_failing_ci_nudges_it(
+    monkeypatch, tmp_path
+) -> None:
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.pull_requests["owner/repo#51"]["checks"] = {
         HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]
@@ -240,7 +242,7 @@ def test_awaiting_launch_gets_publishing_rules_when_ci_fails(monkeypatch, tmp_pa
     supervision.launch(autoclose=True)
     briefing = launch.call_args.args[1]
     assert "still without a final CI result" in briefing
-    assert "AUTOSTART: IMPLEMENT, PUBLISH AND VERIFY" not in briefing
+    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in briefing
     supervision.poll(5)
     assert not supervision.sent
 

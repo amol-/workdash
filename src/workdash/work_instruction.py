@@ -56,9 +56,6 @@ def autostart_briefing(
 
     if state is None:
         return item, render_autonomous_work_instruction("implement", item), "implement"
-    # Nothing to implement or repair, so the briefing carries no order to start working.
-    if state.action in _AWAITING:
-        return item, render_work_instruction(state.action, state), state.action
     return item, render_autonomous_work_instruction(state.action, state), state.action
 
 
@@ -85,6 +82,8 @@ def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) 
     fields = {
         "url": work.item.url,
         "head_sha": work.head_sha,
+        "state": work.state,
+        "mergeability": work.mergeability,
         "base_ref": work.base_ref,
         "base_sha": work.base_head_sha or "unknown",
         "ci_status": work.ci_status,

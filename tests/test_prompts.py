@@ -327,8 +327,14 @@ class StubGitHub:
         return self._state
 
 
-def launch(item: WorkItem, *, analysis_path: str | None = None, linked_pr_context=None) -> str:
-    """The prompt an interactive coding session starts with."""
+def launch(
+    item: WorkItem,
+    *,
+    analysis_path: str | None = None,
+    linked_pr_context=None,
+    work_action: str | None = None,
+) -> str:
+    """The prompt a coding session starts with."""
 
     return build_launch_agent_prompt(
         item=item,
@@ -337,6 +343,7 @@ def launch(item: WorkItem, *, analysis_path: str | None = None, linked_pr_contex
         analysis_path=analysis_path,
         merge_base=MERGE_BASE,
         linked_pr_context=linked_pr_context,
+        work_action=work_action,
     )
 
 
@@ -350,8 +357,8 @@ def autostart(
     """The prompt an autostarted session starts with, as ``Control.code`` builds it.
 
     :param bool decompose: Append the decompose briefing, which only ``dispatch_once``
-        asks for. It dispatches issues alone, so review and waiting briefings never
-        carry that appendix.
+        asks for. Only an issue that is being implemented can be split, so review,
+        waiting and pull request briefings never carry that appendix.
     """
 
     # The sub-issue parent and the todo note are resolved before the briefing can
@@ -360,13 +367,13 @@ def autostart(
     analysis_item = (
         item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
     )
-    item, briefing, _ = autostart_briefing(
+    item, briefing, action = autostart_briefing(
         item,
         github_username="octocat",
         todo_repository=TODO_REPOSITORY,
         github_client=StubGitHub(state),
     )
-    prompt = launch(item, analysis_path=analysis_path)
+    prompt = launch(item, analysis_path=analysis_path, work_action=action)
     if (
         analysis_item is not None
         and analysis_item.item_type == WorkItemType.ISSUE
@@ -377,7 +384,7 @@ def autostart(
     ):
         prompt += "\n\n" + render_prompt("section_todo_note.txt").rstrip("\n")
     prompt = f"{prompt.rstrip()}\n\n{briefing}"
-    if decompose:
+    if decompose and item.item_type == WorkItemType.ISSUE and action == "implement":
         prompt = (
             f"{prompt.rstrip()}\n\n{render_decompose_instruction(item_id=item_id, repo=item.repo)}"
         )

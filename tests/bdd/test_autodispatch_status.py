@@ -240,7 +240,7 @@ def test_dashboard_selects_agent_or_cancels(scenario_state, monkeypatch, tmp_pat
                 if scenario_state.get("agent_launches"):
                     break
             assert scenario_state["agent_launches"][0][2] == ["second"]
-            assert "AUTOSTART: IMPLEMENT" in scenario_state["agent_launches"][0][1]
+            assert "AUTOSTART: ACT" in scenario_state["agent_launches"][0][1]
             scenario_state["github"].add_pull_request(
                 "owner/repo#9", closes=("other/repo#3",), mergeable="CONFLICTING"
             )

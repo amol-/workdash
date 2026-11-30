@@ -2190,21 +2190,21 @@ def test_code_with_autostart_adds_the_implementation_appendix_once(monkeypatch, 
 
     prompt = _launched_prompt(launch_agent)
     assert result["status"] == "launched"
-    assert prompt.startswith("PROMPT\n\nAUTOSTART: IMPLEMENT, PUBLISH AND VERIFY")
+    assert prompt.startswith("PROMPT\n\nAUTOSTART: ACT, PUBLISH AND VERIFY")
     assert prompt.count("AUTOSTART:") == 1
     assert prompt.endswith(render_work_instruction("implement", session.work_items[0]))
     assert prompt.count("coordination workflows") == 1
 
     normalized = " ".join(prompt.split())
     for instruction in (
-        "Disregard the interactive instruction above to stop at a plan",
-        "start implementing without asking for routine confirmation",
+        "This is an autonomous work session",
+        "start working without asking for routine confirmation",
         "existing commits and uncommitted changes",
         "continue valid partial work",
         "Replace or discard it only for a clear technical reason",
         "Preserve unrelated user changes",
         "committed, pushed, and represented by a GitHub pull request",
-        "create a pull request that closes it with `Fixes #NUMBER`",
+        "link it with `Fixes #NUMBER`",
         "Commit and push are explicitly requested and permitted",
         "force-push only the pull request branch",
         "--force-with-lease",
@@ -2227,7 +2227,7 @@ def test_code_with_autostart_adds_the_implementation_appendix_once(monkeypatch, 
         "Never merge the pull request or close the issue",
         "stay in this interactive session without exiting the agent",
         "development practices, skills, and coordination workflows you have been configured",
-        "do not open a duplicate pull request",
+        "never open a second one",
     ):
         assert instruction in normalized
     assert "anything else real" not in normalized
@@ -2265,6 +2265,23 @@ def test_code_with_decompose_appends_the_prefilled_decompose_section_once(
     )
 
 
+def test_code_never_decomposes_work_that_is_not_an_issue_to_implement(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_pull_request("owner/repo#51", closes=("owner/repo#1",), mergeable="CONFLICTING")
+    session, _worktree, _ensure, launch_agent, prepare = _authored_session(monkeypatch, tmp_path)
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, decompose=True)
+
+    prompt = _launched_prompt(launch_agent)
+    assert result["status"] == "launched"
+    assert prepare.call_args.args[0].item_type == WorkItemType.PR
+    assert "sub-issue" not in prompt
+    assert "DECOMPOSE" not in prompt
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 def test_autostart_full_briefing_publishes(monkeypatch, tmp_path, conflict):
     github = install_fake_github(monkeypatch)
@@ -2283,7 +2300,8 @@ def test_autostart_full_briefing_publishes(monkeypatch, tmp_path, conflict):
     session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
 
     prompt = _launched_prompt(launch_agent)
-    assert "TASK: IMPLEMENT" in prompt and "Do not start implementing code yet" in prompt
+    assert prompt.startswith("TASK: RESOLVE MERGE CONFLICTS" if conflict else "TASK: IMPLEMENT")
+    assert "Do not start implementing code yet" not in prompt
     assert "Commit and push are explicitly requested and permitted" in prompt
     assert "force-push only the pull request branch" in prompt
     assert "--force-with-lease" in prompt
@@ -2443,7 +2461,7 @@ def test_autostarting_an_issue_with_an_authored_pull_request_repairs_that_pull_r
         assert "do not create another pull request" in normalized.lower()
     # The result still names the target that was asked for.
     assert result["item_id"] == "owner/repo#ISSUE-1"
-    assert prompt.startswith("PROMPT\n\nAUTOSTART: IMPLEMENT")
+    assert prompt.startswith("PROMPT\n\nAUTOSTART: ACT")
     assert prompt.endswith(render_work_instruction(state.action, state))
     # The configured-practices rule belongs to the appendix, so repairs get it too.
     assert prompt.count("coordination workflows") == 1
@@ -2497,7 +2515,7 @@ def test_autostart_briefs_the_agent_on_pr_feedback_in_work_order(
     session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
 
     prompt = " ".join(_launched_prompt(launch).split())
-    assert prompt.startswith("PROMPT AUTOSTART: IMPLEMENT")
+    assert prompt.startswith("PROMPT AUTOSTART: ACT")
     positions = [prompt.index(instruction) for instruction in instructions]
     assert positions == sorted(positions)
 
@@ -2547,8 +2565,8 @@ def test_autostarting_a_pull_request_waiting_for_others_orders_no_work(
     prompt = " ".join(_launched_prompt(launch_agent).split())
     assert status in prompt
     assert "do not invent changes, make redundant commits, or create another pull request" in prompt
-    assert "AUTOSTART" not in prompt
-    assert "--add-assignee" not in prompt and "force-push" not in prompt
+    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in prompt
+    assert "--add-assignee" not in prompt
 
 
 def test_autostarting_an_issue_closed_by_somebody_elses_pull_request_still_implements_it(
@@ -2567,7 +2585,7 @@ def test_autostarting_an_issue_closed_by_somebody_elses_pull_request_still_imple
     assert ensure.call_args.args[1] is issue
     assert result["cwd"] == str(worktree)
     prompt = _launched_prompt(launch_agent)
-    assert prompt.startswith("PROMPT\n\nAUTOSTART: IMPLEMENT, PUBLISH AND VERIFY")
+    assert prompt.startswith("PROMPT\n\nAUTOSTART: ACT, PUBLISH AND VERIFY")
     assert prompt.count("AUTOSTART:") == 1
     assert "Continue the assigned issue https://github.com/owner/repo/issues/1." in prompt
     assert "development practices, skills, and coordination workflows" in " ".join(prompt.split())
@@ -5446,7 +5464,7 @@ def test_dispatch_launches_and_supervises_selected_issue(monkeypatch, tmp_path, 
     assert launch.call_args.kwargs["group"] == "repo"
     assert ("workdash-main", "terminal_30") in session.autoclose._panes
     prompt = _launched_prompt(launch)
-    assert "AUTOSTART: IMPLEMENT" in prompt
+    assert "AUTOSTART: ACT" in prompt
     assert "https://github.com/owner/repo/issues/42" in prompt
     if closed_subissue:
         assert (
@@ -6203,7 +6221,7 @@ def test_dispatch_briefs_review_wait_when_conflict_disappears_after_revalidation
     assert "https://github.com/owner/repo/pull/51" in prompt
     assert "waiting for human review" in prompt
     assert "cannot merge cleanly" not in prompt
-    assert "AUTOSTART: IMPLEMENT" not in prompt
+    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in prompt
     assert result["autoclose_enabled"] is True
     assert (result["session"], result["pane_id"]) in session.autoclose._panes
 
