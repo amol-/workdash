@@ -1800,6 +1800,24 @@ def test_edit_rejects_an_unconfigured_editor(monkeypatch, tmp_path) -> None:
         session.edit(target="owner/repo#ISSUE-1", editor="emacs")
 
 
+def test_edit_defaults_to_branchdiff_when_no_editors_are_configured(monkeypatch, tmp_path) -> None:
+    session, worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
+    launch = MagicMock(
+        return_value=SimpleNamespace(
+            session="workdash-main",
+            pane_id="terminal_9",
+            pane_title="branchdiff",
+            cwd=str(worktree),
+        )
+    )
+    monkeypatch.setattr(control_module.launcher, "launch_branchdiff_context", launch)
+
+    result = session.edit(target="owner/repo#ISSUE-1")
+
+    assert (result["status"], result["editor"]) == ("launched", "branchdiff")
+    launch.assert_called_once()
+
+
 def test_edit_pane_editor_requires_a_zellij_session(monkeypatch, tmp_path) -> None:
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
     session, _worktree, _ensure, _launch = _coding_session(

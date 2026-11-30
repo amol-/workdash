@@ -63,3 +63,10 @@ def test_render_editor_command_quotes_the_worktree_path():
     ]
     with pytest.raises(ValueError, match="Invalid editor command"):
         render_editor_command('vim "{worktree}', "/tmp/plain")
+
+
+def test_render_editor_command_honors_quoting_inside_the_template():
+    worktree = "/tmp/with space"
+    for template in ('code --new-window "{worktree}"', "code --new-window '{worktree}'"):
+        assert render_editor_command(template, worktree) == ["code", "--new-window", worktree]
+    assert render_editor_command("vim {worktree}/src", worktree) == ["vim", f"{worktree}/src"]

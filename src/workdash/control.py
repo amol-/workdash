@@ -1162,13 +1162,9 @@ class WorkdashSession:
                 f"Editor {editor!r} is not configured.",
                 status=HTTPStatus.BAD_REQUEST,
             )
-        selected_editor = editor or (editors[0] if editors else None)
-        if selected_editor is None:
-            raise WorkdashControlError(
-                "no_editor",
-                "No editors are configured.",
-                status=HTTPStatus.CONFLICT,
-            )
+        # With no configured editors the CLI defaults to the built-in branchdiff,
+        # matching the TUI edit menu which always lists it.
+        selected_editor = editor or (editors[0] if editors else BRANCHDIFF_EDITOR)
         # Pane-requiring editors need the active Zellij session before any worktree
         # is prepared, so a missing session is always a clear 409, never a clone error.
         needs_pane = selected_editor == BRANCHDIFF_EDITOR or (

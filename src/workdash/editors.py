@@ -101,11 +101,16 @@ def autodetect_editors(which_fn: Callable[[str], str | None]) -> dict[str, tuple
 
 
 def render_editor_command(template: str, worktree: str) -> list[str]:
-    """Render a command template into argv, substituting ``{worktree}``."""
+    """Render a command template into argv, substituting ``{worktree}``.
+
+    The template is split before substitution so quoting inside the template
+    (e.g. ``"{worktree}"``) is honored by the split and the raw path lands in
+    argv as a single element even when it contains spaces.
+    """
     problem = command_problem(template)
     if problem is not None:
         raise ValueError(f"Invalid editor command: {problem}")
-    return shlex.split(template.replace("{worktree}", shlex.quote(worktree)))
+    return [token.replace("{worktree}", worktree) for token in shlex.split(template)]
 
 
 def tui_edit_choices(editors: dict[str, EditorConfig]) -> list[EditorChoice]:
