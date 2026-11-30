@@ -4,11 +4,7 @@ import pytest
 
 from gh_work_state_fake import HEAD_SHA, check_run, install_fake_github
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.work_instruction import (
-    autostart_briefing,
-    render_decompose_instruction,
-    render_work_instruction,
-)
+from workdash.work_instruction import autostart_briefing, render_work_instruction
 from workdash.work_state import PullRequestWorkState, ReviewFeedback
 
 NOW = datetime(2026, 3, 1, tzinfo=UTC)
@@ -209,7 +205,6 @@ def test_autostart_tells_the_agent_to_watch_the_checks_of_a_pull_request(monkeyp
     briefing = " ".join(text.split())
 
     assert action == "awaiting_ci"
-    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in briefing
     assert "wait for its checks to finish" in briefing
     assert "If a required check fails on the current head, fix the failure" in briefing
     assert "If every required check passes, change nothing" in briefing
@@ -333,37 +328,7 @@ def test_autonomous_implementation_distinguishes_todos_from_ordinary_issues() ->
     from workdash.work_instruction import render_autonomous_work_instruction
 
     text = render_autonomous_work_instruction("implement", _item(WorkItemType.ISSUE, 42))
+    assert text.startswith("AUTOSTART: ACT, PUBLISH AND VERIFY")
     assert "Fixes #NUMBER" in text
     assert "Fixes OWNER/REPO#NUMBER" not in text
     assert "never disclose or reference the todo in the pull request" in text
-
-
-def test_decompose_instruction_prefills_the_create_commands_and_leaves_no_stray_braces() -> None:
-    text = render_decompose_instruction(item_id="owner/repo#ISSUE-42", repo="owner/repo")
-
-    assert (
-        'workdash create owner/repo#ISSUE-42 --repo owner/repo --title "..." --body-file -' in text
-    )
-    assert 'workdash create none --repo owner/repo --title "..." --body-file -' in text
-    assert "{" not in text
-    assert "}" not in text
-
-
-def test_decompose_instruction_teaches_when_to_split_and_never_to_close_the_parent() -> None:
-    text = render_decompose_instruction(item_id="owner/repo#ISSUE-42", repo="owner/repo")
-
-    normalized = " ".join(text.split())
-    for phrase in (
-        "Decide up front whether to decompose this issue into GitHub sub-issues or to "
-        "implement it directly",
-        "each sub-issue must ship a new user-facing capability or feature, or a new internal "
-        "component or capability that the rest of the system can leverage",
-        "Never split for purely internal technical reasons",
-        "small enough to ship as one pull request",
-        "check the existing sub-issues of owner/repo#ISSUE-42",
-        "repository's best practices and configured conventions",
-        "Never close owner/repo#ISSUE-42 just because you decomposed it: the parent issue "
-        "stays open while its sub-deliverables are open",
-        "Do not handle obscure corner cases",
-    ):
-        assert phrase in normalized

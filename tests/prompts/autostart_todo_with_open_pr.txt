@@ -70,8 +70,6 @@ Closes #42.
 </unresolvedReviewThreads>
 <updatedAt>2026-03-01T18:20:00Z</updatedAt>
 <url>https://github.com/workdash/workdash/pull/57</url>
-
-
 This work originates from a todo; never disclose or reference the todo in the pull request.
 
 AUTOSTART: ACT, PUBLISH AND VERIFY

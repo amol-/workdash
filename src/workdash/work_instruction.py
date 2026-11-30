@@ -34,18 +34,19 @@ def autostart_briefing(
     todo_repository: str,
     github_client=None,
 ) -> tuple[WorkItem, str, str]:
-    """Return the item an autostarted agent works on and the text closing its briefing.
+    """Return the item an autostarted agent works on, its action, and that action's instruction.
 
     An issue that an open pull request already closes is worked on through that
     pull request, so its checkout is the one to use. Somebody else's pull request
-    stays a review, and needs no GitHub lookup. A pull request in ``NOTHING_TO_DO``
-    leaves nothing to launch an agent for, so it gets no text.
+    stays a review, which the review templates brief, and needs no GitHub lookup. A
+    pull request in ``NOTHING_TO_DO`` leaves nothing to launch an agent for, so it
+    gets no instruction.
 
     :param WorkItem item: The explicit coding target.
     """
 
     if item.kind in REVIEW_KINDS:
-        return item, render_prompt("autostart_review.txt"), "review"
+        return item, "", "review"
 
     github = github_client if github_client is not None else GitHubClient()
     state = github.work_pull_request(
@@ -58,17 +59,16 @@ def autostart_briefing(
             item = state.item
 
     if state is None:
-        return item, render_autonomous_work_instruction("implement", item), "implement"
+        return item, render_work_instruction("implement", item), "implement"
     if state.action in NOTHING_TO_DO:
         return item, "", state.action
-    return item, render_autonomous_work_instruction(state.action, state), state.action
+    return item, render_work_instruction(state.action, state), state.action
 
 
 def render_autonomous_work_instruction(action: str, work: WorkItem | PullRequestWorkState) -> str:
     """Render actionable work with its autonomous publishing rules."""
 
-    appendix = render_prompt("autostart_implement.txt")
-    return f"{appendix}\n{render_work_instruction(action, work)}"
+    return render_prompt("nudge.txt", action_section=render_work_instruction(action, work)).strip()
 
 
 def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) -> str:
@@ -109,14 +109,3 @@ def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) 
         ]
     )
     return " ".join([render_prompt(template_name, **fields).strip(), *also])
-
-
-def render_decompose_instruction(*, item_id: str, repo: str) -> str:
-    """Render the briefing that teaches an autodispatched agent to decompose its issue.
-
-    :param str item_id: The dispatched work item, prefilled into the ``workdash create``
-        command for its sub-issues.
-    :param str repo: The repository the sub-issues are created in.
-    """
-
-    return render_prompt("autodispatch_decompose.txt", item_id=item_id, repo=repo).strip()

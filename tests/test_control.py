@@ -49,7 +49,6 @@ from workdash.git import GitHelper
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, accepted_worktree_numbers
-from workdash.prompt_templates import render_prompt
 from workdash.work_instruction import render_work_instruction
 from zellij_pane_launch import mark_pane_started, pane_launch
 
@@ -1564,7 +1563,9 @@ def _coding_session(
     )
     monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
     monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
-    monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", lambda *a, **k: "PROMPT")
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", MagicMock(return_value="PROMPT")
+    )
     monkeypatch.setattr(control_module.agent_execution.executor, "launch", launch_agent)
     monkeypatch.setattr(control_module, "_LAUNCH_VISIBILITY_INTERVAL_SECONDS", 0)
     session = WorkdashSession(
@@ -2159,6 +2160,12 @@ def _launched_prompt(launch_agent: MagicMock) -> str:
     return launch_agent.call_args.args[1]
 
 
+def _prompt_arguments() -> dict:
+    """The sections and conditions the launch handed the prompt builder."""
+
+    return control_module.prepare_launch_agent_prompt.call_args.kwargs
+
+
 def _authored_session(monkeypatch, tmp_path, panes=None):
     """A coding session whose user authored the pull requests of the fake GitHub."""
 
@@ -2179,90 +2186,33 @@ def _authored_session(monkeypatch, tmp_path, panes=None):
     return session, worktree, ensure, launch_agent, prepare
 
 
-def test_code_with_autostart_adds_the_implementation_appendix_once(monkeypatch, tmp_path) -> None:
+def test_code_with_autostart_hands_the_action_to_the_launch(monkeypatch, tmp_path) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
-    session, _worktree, _ensure, launch_agent = _coding_session(monkeypatch, tmp_path, [])
+    session, _worktree, _ensure, _launch_agent = _coding_session(monkeypatch, tmp_path, [])
 
     session.work_items[0].url = "https://github.com/owner/repo/issues/1"
 
     result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
 
-    prompt = _launched_prompt(launch_agent)
     assert result["status"] == "launched"
-    assert prompt.startswith("PROMPT\n\nAUTOSTART: ACT, PUBLISH AND VERIFY")
-    assert prompt.count("AUTOSTART:") == 1
-    assert prompt.endswith(render_work_instruction("implement", session.work_items[0]))
-    assert prompt.count("coordination workflows") == 1
-
-    normalized = " ".join(prompt.split())
-    for instruction in (
-        "This is an autonomous work session",
-        "start working without asking for routine confirmation",
-        "existing commits and uncommitted changes",
-        "continue valid partial work",
-        "Replace or discard it only for a clear technical reason",
-        "Preserve unrelated user changes",
-        "committed, pushed, and represented by a GitHub pull request",
-        "link it with `Fixes #NUMBER`",
-        "Commit and push are explicitly requested and permitted",
-        "force-push only the pull request branch",
-        "--force-with-lease",
-        "CURRENT head has all applicable CI checks passing",
-        "if pending, wait",
-        'report "no checks required or reported", never "CI passed"',
-        "report INCOMPLETE",
-        "Use GitHub metadata only for this",
-        "never read, search or parse repository files, workflow definitions or CI configuration",
-        "mergeable against the CURRENT base branch",
-        "A changed base SHA invalidates any earlier mergeability decision",
-        "Only report INCOMPLETE and wait for instructions if blocked by missing credentials "
-        "or access to development tools or external infrastructure, external service or "
-        "platform outages, or genuinely impossible or contradictory requirements where "
-        "essential specification is absent from both the repository and the issue.",
-        "Application-under-test endpoint errors are not external access blockers",
-        "tool or subagent disagreement",
-        "failing tests, lint or formatting, timeouts, and trade-offs",
-        "Inspect, resume, and finish partial uncommitted subagent work",
-        "Never merge the pull request or close the issue",
-        "stay in this interactive session without exiting the agent",
-        "development practices, skills, and coordination workflows you have been configured",
-        "never open a second one",
-    ):
-        assert instruction in normalized
-    assert "anything else real" not in normalized
-    assert "Continue the assigned issue https://github.com/owner/repo/issues/1." in normalized
+    launched = _prompt_arguments()
+    assert launched["work_action"] == "implement"
+    assert launched["action_section"] == render_work_instruction("implement", session.work_items[0])
+    assert launched["decompose"] is False
 
 
-def test_code_by_default_never_appends_the_decompose_section(monkeypatch, tmp_path) -> None:
+def test_code_with_decompose_briefs_the_agent_to_split_the_issue(monkeypatch, tmp_path) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
-    session, _worktree, _ensure, launch_agent = _coding_session(monkeypatch, tmp_path, [])
-
-    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
-
-    prompt = _launched_prompt(launch_agent)
-    assert result["status"] == "launched"
-    assert "DECOMPOSE" not in prompt
-    assert "workdash create" not in prompt
-
-
-def test_code_with_decompose_appends_the_prefilled_decompose_section_once(
-    monkeypatch, tmp_path
-) -> None:
-    github = install_fake_github(monkeypatch)
-    github.add_issue("owner/repo#1")
-    session, _worktree, _ensure, launch_agent = _coding_session(monkeypatch, tmp_path, [])
+    session, _worktree, _ensure, _launch_agent = _coding_session(monkeypatch, tmp_path, [])
 
     result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, decompose=True)
 
-    prompt = _launched_prompt(launch_agent)
     assert result["status"] == "launched"
-    assert prompt.count("DECOMPOSE") == 1
-    assert prompt.index("AUTOSTART:") < prompt.index("DECOMPOSE")
-    assert (
-        'workdash create owner/repo#ISSUE-1 --repo owner/repo --title "..." --body-file -' in prompt
-    )
+    launched = _prompt_arguments()
+    assert launched["decompose"] is True
+    assert launched["item_id"] == "owner/repo#ISSUE-1"
 
 
 def test_code_never_decomposes_work_that_is_not_an_issue_to_implement(
@@ -2271,15 +2221,13 @@ def test_code_never_decomposes_work_that_is_not_an_issue_to_implement(
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
     github.add_pull_request("owner/repo#51", closes=("owner/repo#1",), mergeable="CONFLICTING")
-    session, _worktree, _ensure, launch_agent, prepare = _authored_session(monkeypatch, tmp_path)
+    session, _worktree, _ensure, _launch_agent, prepare = _authored_session(monkeypatch, tmp_path)
 
     result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, decompose=True)
 
-    prompt = _launched_prompt(launch_agent)
     assert result["status"] == "launched"
     assert prepare.call_args.args[0].item_type == WorkItemType.PR
-    assert "sub-issue" not in prompt
-    assert "DECOMPOSE" not in prompt
+    assert _prompt_arguments()["decompose"] is False
 
 
 @pytest.mark.parametrize("conflict", [False, True])
@@ -2450,25 +2398,17 @@ def test_autostarting_an_issue_with_an_authored_pull_request_repairs_that_pull_r
     [state] = GitHubClient().evaluate_pull_requests(
         [("owner/repo", 51)], github_username="testuser", todo_repository="testuser/todos"
     )
-    prompt = _launched_prompt(launch_agent)
+    action_section = _prompt_arguments()["action_section"]
     worked_on = prepare.call_args.args[0]
     assert (worked_on.item_type, worked_on.number) == (WorkItemType.PR, 51)
     assert ensure.call_args.args[1] == worked_on
     assert result["cwd"] == str(worktree)
+    assert action_section == render_work_instruction(state.action, state)
     if instruction is not None:
-        normalized = " ".join(prompt.split())
-        assert instruction in normalized
-        assert (
-            "development practices, skills, and coordination workflows you have been configured"
-            in normalized
-        )
-        assert "do not create another pull request" in normalized.lower()
+        assert instruction in action_section
+        assert "do not create another pull request" in action_section.lower()
     # The result still names the target that was asked for.
     assert result["item_id"] == "owner/repo#ISSUE-1"
-    assert prompt.startswith("PROMPT\n\nAUTOSTART: ACT")
-    assert prompt.endswith(render_work_instruction(state.action, state))
-    # The configured-practices rule belongs to the appendix, so repairs get it too.
-    assert prompt.count("coordination workflows") == 1
 
 
 @pytest.mark.parametrize(
@@ -2514,13 +2454,12 @@ def test_autostart_briefs_the_agent_on_pr_feedback_in_work_order(
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
     github.add_pull_request("owner/repo#51", closes=("owner/repo#1",), **pr_fields)
-    session, _worktree, _ensure, launch, _prepare = _authored_session(monkeypatch, tmp_path)
+    session, _worktree, _ensure, _launch, _prepare = _authored_session(monkeypatch, tmp_path)
 
     session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
 
-    prompt = " ".join(_launched_prompt(launch).split())
-    assert prompt.startswith("PROMPT AUTOSTART: ACT")
-    positions = [prompt.index(instruction) for instruction in instructions]
+    action_section = _prompt_arguments()["action_section"]
+    positions = [action_section.index(instruction) for instruction in instructions]
     assert positions == sorted(positions)
 
 
@@ -2558,13 +2497,12 @@ def test_autostarting_a_pull_request_waiting_for_ci_has_the_agent_watch_its_chec
         51,
     )
     assert result["cwd"] == str(worktree)
-    prompt = " ".join(_launched_prompt(launch_agent).split())
-    assert status in prompt
-    assert "wait for its checks to finish" in prompt
-    assert "If a required check fails on the current head, fix the failure" in prompt
-    assert "If every required check passes, change nothing" in prompt
-    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in prompt
-    assert "--add-assignee" not in prompt
+    action_section = " ".join(_prompt_arguments()["action_section"].split())
+    assert status in action_section
+    assert "wait for its checks to finish" in action_section
+    assert "If a required check fails on the current head, fix the failure" in action_section
+    assert "If every required check passes, change nothing" in action_section
+    assert "--add-assignee" not in action_section
 
 
 @pytest.mark.parametrize(
@@ -2619,11 +2557,10 @@ def test_autostarting_an_issue_closed_by_somebody_elses_pull_request_still_imple
     assert prepare.call_args.args[0] is issue
     assert ensure.call_args.args[1] is issue
     assert result["cwd"] == str(worktree)
-    prompt = _launched_prompt(launch_agent)
-    assert prompt.startswith("PROMPT\n\nAUTOSTART: ACT, PUBLISH AND VERIFY")
-    assert prompt.count("AUTOSTART:") == 1
-    assert "Continue the assigned issue https://github.com/owner/repo/issues/1." in prompt
-    assert "development practices, skills, and coordination workflows" in " ".join(prompt.split())
+    assert (
+        "Continue the assigned issue https://github.com/owner/repo/issues/1."
+        in _prompt_arguments()["action_section"]
+    )
 
 
 def test_autostart_prefers_the_users_own_pull_request_among_several(monkeypatch, tmp_path) -> None:
@@ -2635,12 +2572,12 @@ def test_autostart_prefers_the_users_own_pull_request_among_several(monkeypatch,
         closes=("owner/repo#1",),
         checks={HEAD_SHA: [check_run("tests", "FAILURE")]},
     )
-    session, _worktree, _ensure, launch_agent, prepare = _authored_session(monkeypatch, tmp_path)
+    session, _worktree, _ensure, _launch_agent, prepare = _authored_session(monkeypatch, tmp_path)
 
     session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
 
     assert prepare.call_args.args[0].number == 51
-    assert "has failing checks: tests" in _launched_prompt(launch_agent)
+    assert "has failing checks: tests" in _prompt_arguments()["action_section"]
 
 
 @pytest.mark.parametrize("autostart", [False, True])
@@ -2658,17 +2595,10 @@ def test_coding_a_todo_protects_its_identity(monkeypatch, tmp_path, autostart, t
     session.code(target=format_work_item_id(todo), agent="pi", autostart=autostart)
 
     assert prepare.call_args.args[0] is todo
-    prompt = _launched_prompt(launch_agent)
-    assert "This work originates from a todo" in prompt
-    assert "never disclose or reference the todo in the pull request" in prompt
-    assert "Fixes testuser/todos#7" not in prompt
-    assert "Fixes owner/other#7" not in prompt
-    note = render_prompt("section_todo_note.txt").rstrip("\n")
-    assert prompt.startswith(f"PROMPT\n\n{note}")
-    if autostart:
-        assert prompt.startswith(f"PROMPT\n\n{note}\n\n")
-    else:
-        assert prompt == f"PROMPT\n\n{note}"
+    launched = _prompt_arguments()
+    assert launched["todo"] is True
+    assert "Fixes testuser/todos#7" not in launched["action_section"]
+    assert "Fixes owner/other#7" not in launched["action_section"]
 
 
 @pytest.mark.parametrize(
@@ -2717,11 +2647,15 @@ def test_autostarting_a_review_reads_no_github_state_and_stays_review_only(
     )
     session.work_items.append(_work_item(number=2, title="Review", item_type=WorkItemType.PR))
 
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
     session.code(target="owner/repo#CHECK-2", agent="pi", autostart=True)
 
     prompt = " ".join(_launched_prompt(launch_agent).split())
-    assert prompt.startswith("PROMPT AUTOSTART: REVIEW")
-    assert prompt.count("AUTOSTART:") == 1
+    assert prompt.startswith("TASK: REVIEW")
     assert (
         "start reviewing the pull request right away without asking for routine confirmation"
         in prompt
@@ -4934,7 +4868,7 @@ def test_coding_authored_pr_uses_linked_issue_analysis_and_claim(monkeypatch, tm
     )
     if autostart:
         session.git.branch_tracks_repository.assert_called_with(worktree, "pr-branch", "owner/repo")
-    assert ("has failing checks: tests" in _launched_prompt(launch)) == autostart
+    assert ("has failing checks: tests" in _prompt_arguments()["action_section"]) == autostart
     assert github.operations.count("ReadyPullRequests") == int(autostart)
 
     repeated = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=autostart)
@@ -5502,14 +5436,15 @@ def test_dispatch_launches_and_supervises_selected_issue(monkeypatch, tmp_path, 
     assert launch.call_count == 1
     assert launch.call_args.kwargs["group"] == "repo"
     assert ("workdash-main", "terminal_30") in session.autoclose._panes
-    prompt = _launched_prompt(launch)
-    assert "AUTOSTART: ACT" in prompt
-    assert "https://github.com/owner/repo/issues/42" in prompt
+    launched = _prompt_arguments()
+    assert launched["work_action"] == "implement"
+    action_section = launched["action_section"]
+    assert "https://github.com/owner/repo/issues/42" in action_section
     if closed_subissue:
         assert (
             "If sub-issues already fulfilled the issue goal, verify the described workflow "
             "and add a test proving it works instead of reimplementing it."
-        ) in prompt
+        ) in action_section
 
 
 @pytest.mark.parametrize("target", ["owner/other", "https://github.com/owner/other.git"])
@@ -5556,9 +5491,9 @@ def test_dispatch_resumes_targeted_todo_pull_request(monkeypatch, tmp_path):
     pr = ensure.call_args.args[1]
     assert (pr.item_type, pr.repo, pr.number) == (WorkItemType.PR, "owner/other", 51)
     assert prepare.call_args.args[0] is pr
-    assert "has failing checks: tests" in _launched_prompt(launch)
-    assert "This work originates from a todo" in _launched_prompt(launch)
-    assert "never disclose or reference the todo in the pull request" in _launched_prompt(launch)
+    launched = _prompt_arguments()
+    assert "has failing checks: tests" in launched["action_section"]
+    assert launched["todo"] is True
 
 
 @pytest.mark.parametrize("change", ["closed", "blocked", "descendant", "external_pr"])
@@ -5597,7 +5532,7 @@ def test_dispatch_retries_when_issue_becomes_ineligible_before_final_check(
 
     assert result["issue_id"] == "owner/repo#ISSUE-2"
     assert launch.call_count == 1
-    assert "github.com/owner/repo/issues/2" in _launched_prompt(launch)
+    assert "github.com/owner/repo/issues/2" in _prompt_arguments()["action_section"]
 
 
 def test_dispatch_retries_another_issue_for_same_pr(monkeypatch, tmp_path):
@@ -5641,7 +5576,7 @@ def test_dispatch_retries_another_issue_for_same_pr(monkeypatch, tmp_path):
     assert result["reasons"] == ["fix_ci"]
     assert ensure.call_args.args[1].number == 51
     assert launch.call_count == 1
-    assert "has failing checks: tests" in _launched_prompt(launch)
+    assert "has failing checks: tests" in _prompt_arguments()["action_section"]
 
 
 @pytest.mark.parametrize("change", ["merged", "ci_fixed"])
@@ -5679,7 +5614,7 @@ def test_dispatch_retries_when_pr_stops_needing_work_before_final_check(
     assert result["issue_id"] == "owner/repo#ISSUE-2"
     assert result["pane_id"] == "terminal_30"
     assert launch.call_count == 1
-    assert "github.com/owner/repo/issues/2" in _launched_prompt(launch)
+    assert "github.com/owner/repo/issues/2" in _prompt_arguments()["action_section"]
 
 
 def test_dispatch_skips_a_candidate_that_has_nothing_to_do(monkeypatch, tmp_path):
@@ -5769,8 +5704,9 @@ def test_dispatch_uses_current_reasons_when_pr_remains_actionable(monkeypatch, t
     )
     assert ensure.call_args.args[1].number == 51
     assert launch.call_count == 1
-    assert "has failing checks: tests" in _launched_prompt(launch)
-    assert "merge conflict" not in _launched_prompt(launch).lower()
+    action_section = _prompt_arguments()["action_section"].lower()
+    assert "has failing checks: tests" in action_section
+    assert "merge conflict" not in action_section
 
 
 @pytest.mark.parametrize("replacement_pr", [False, True])
@@ -5814,10 +5750,12 @@ def test_dispatch_briefs_current_github_work_after_revalidation(
     assert ensure.call_args.args[1].number == current_number
     assert prepare.call_args.args[0].number == current_number
     assert prepare.call_args.kwargs["analysis_path"] == session.analysis_url(issue)
-    prompt = _launched_prompt(launch)
-    assert f"https://github.com/owner/repo/pull/{current_number} at head {current_head}" in prompt
-    assert "has failing checks: current-check" in prompt
-    assert "old-check" not in prompt
+    action_section = _prompt_arguments()["action_section"]
+    assert f"https://github.com/owner/repo/pull/{current_number} at head {current_head}" in (
+        action_section
+    )
+    assert "has failing checks: current-check" in action_section
+    assert "old-check" not in action_section
     assert launch.call_count == 1
     supervised = session.autoclose._panes[("workdash-main", result["pane_id"])]
     assert supervised.item.number == current_number
@@ -5882,7 +5820,7 @@ def test_dispatch_uses_newly_actionable_pr_before_launch(monkeypatch, tmp_path):
     assert result["pane_id"] == "terminal_30"
     assert github_helper.fetch_worktree_head.call_args.args[0].number == 52
     assert git.create_worktree.call_args.args[2:] == ("pr-52-branch", "origin/pr-52-branch")
-    assert "has failing checks: new-check" in _launched_prompt(launch)
+    assert "has failing checks: new-check" in _prompt_arguments()["action_section"]
     assert launch.call_count == 1
 
 
@@ -6245,12 +6183,12 @@ def test_dispatch_resumes_existing_pr_and_passes_its_reasons_to_the_agent(
         subprocess.check_output(["git", "branch", "--show-current"], cwd=path, text=True).strip()
         == branch
     )
-    prompt = _launched_prompt(launch)
+    action_section = _prompt_arguments()["action_section"]
     if all_reasons:
         assert (
-            prompt.index("https://github.com/comment/")
-            < prompt.index("confirmed merge conflicts")
-            < prompt.index("failing checks: tests")
+            action_section.index("https://github.com/comment/")
+            < action_section.index("confirmed merge conflicts")
+            < action_section.index("failing checks: tests")
         )
         assert list(github.pull_requests) == ["owner/repo#51"]
     else:
@@ -6260,7 +6198,7 @@ def test_dispatch_resumes_existing_pr_and_passes_its_reasons_to_the_agent(
             todo_repository=session.config.todo_repository,
         )
         assert state.action == "fix_ci"
-        assert render_work_instruction(state.action, state) in prompt
+        assert render_work_instruction(state.action, state) in action_section
 
 
 def test_dispatch_groups_nested_descendant_by_its_own_repository(monkeypatch, tmp_path):
@@ -6317,11 +6255,10 @@ def test_dispatch_briefs_the_ci_wait_when_the_conflict_disappears_after_revalida
     )
     assert result["action"] == "fix_merge_conflicts"
     launch.assert_called_once()
-    prompt = _launched_prompt(launch)
-    assert "https://github.com/owner/repo/pull/51" in prompt
-    assert "wait for its checks to finish" in prompt
-    assert "cannot merge cleanly" not in prompt
-    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in prompt
+    action_section = _prompt_arguments()["action_section"]
+    assert "https://github.com/owner/repo/pull/51" in action_section
+    assert "wait for its checks to finish" in action_section
+    assert "cannot merge cleanly" not in action_section
     assert result["autoclose_enabled"] is True
     assert (result["session"], result["pane_id"]) in session.autoclose._panes
 
@@ -6407,7 +6344,7 @@ def test_dispatch_resumes_the_actionable_pr_among_multiple_authored_prs(monkeypa
     assert (result["pr_id"], result["action"]) == ("owner/repo#PR-51", "fix_ci")
     assert ensure.call_args.args[1].number == 51
     assert prepare.call_args.args[0].number == 51
-    assert "has failing checks: tests" in _launched_prompt(launch)
+    assert "has failing checks: tests" in _prompt_arguments()["action_section"]
     assert launch.call_count == 1
     assert result["autoclose_enabled"] is True
 

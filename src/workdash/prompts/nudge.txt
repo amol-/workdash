@@ -1,0 +1,3 @@
+{%include "autostart_implement.txt"%}
+
+${action_section}

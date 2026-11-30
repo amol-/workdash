@@ -70,7 +70,6 @@ Closes #42.
 </unresolvedReviewThreads>
 <updatedAt>2026-03-01T18:20:00Z</updatedAt>
 <url>https://github.com/workdash/workdash/pull/57</url>
-
 AUTOSTART: ACT, PUBLISH AND VERIFY
 This is an autonomous work session: inspect the issue or pull request, the
 checkout and branch, the existing commits and uncommitted changes, then

@@ -86,21 +86,17 @@ def test_autodispatch_supervises_reminders_blocking_and_recovery(monkeypatch, tm
             assert real_monotonic() < deadline
             time.sleep(0.01)
         pane_id = f"terminal_{state['panes'][0]['id']}"
-        prompt = state["agent_launches"][0][1]
-        assert prompt.startswith("PROMPT\n\n")
-        # The launch briefing ends with the decompose section; the supervisor's nudge
-        # re-renders only the autonomous work instruction, without it.
-        from workdash.work_instruction import render_decompose_instruction
-
-        decompose = render_decompose_instruction(item_id="owner/repo#ISSUE-42", repo="owner/repo")
-        assert prompt.endswith(decompose)
-        instruction = prompt.removeprefix("PROMPT\n\n").removesuffix(f"\n\n{decompose}")
-        assert instruction
+        assert state["agent_launches"][0][1] == "PROMPT"
         assert session.autodispatch_sessions()[0]["current_item"] == "owner/repo#ISSUE-42"
         for _ in range(40):
             state["clock"]["now"] += 30
             session.autoclose.poll_once()
+        # The supervisor's nudges re-send the autonomous work instruction, which carries
+        # the publishing rules but never the launch's decompose briefing.
+        instruction = state["sent"][0][1]
         assert state["sent"] == [(pane_id, instruction)] * 3
+        assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in instruction
+        assert "DECOMPOSE" not in instruction
         info = session.info()
         monkeypatch.setattr(
             "workdash.workdash.WorkdashControlClient",
