@@ -84,6 +84,36 @@ def is_linked_issues_query(command: list[str]) -> bool:
 # --------------------------------------------------------------------------
 
 
+@given("one open pull request closes issue 42 and another closes no issue")
+def _pull_requests_with_and_without_issue(work_items: list[WorkItem]) -> None:
+    unlinked = make_work_item(
+        item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=51, title="Update docs"
+    )
+    linked = replace(unlinked, number=52, title="Fix login", linked_issues=(("owner/repo", 42),))
+    work_items.extend([linked, unlinked])
+
+
+@when("the user opens the dashboard")
+def _open_dashboard_for_titles(scenario_state: dict[str, Any], work_items: list[WorkItem]) -> None:
+    async def inspect_table(app, pilot):
+        table = app.query_one("#work-items", DataTable)
+        scenario_state["pull_request_titles"] = {
+            number: table.get_cell(f"pr:owner/repo#{number}", "title").plain for number in (51, 52)
+        }
+
+    run_app(work_items=work_items, suggestion_markers={}, interactions=inspect_table)
+
+
+@then('the first pull request\'s title starts with "(IS 42) "')
+def _linked_pull_request_title_shows_issue(scenario_state: dict[str, Any]) -> None:
+    assert scenario_state["pull_request_titles"][52] == "(IS 42) Fix login"
+
+
+@then("the other pull request's title has no issue prefix")
+def _unlinked_pull_request_title_has_no_prefix(scenario_state: dict[str, Any]) -> None:
+    assert scenario_state["pull_request_titles"][51] == "Update docs"
+
+
 @given("work items in `team/old`, `team/current`, and `archive/project`")
 def _items_across_repositories(work_items: list[WorkItem]) -> None:
     work_items[:] = [

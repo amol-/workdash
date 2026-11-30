@@ -994,6 +994,8 @@ class WorkdashApp(App[None]):
         current = self._current_autodispatch
         linked = {(repo.lower(), number) for repo, number in item.linked_issues}
         linked.update((item.repo.lower(), number) for number in item.closing_issue_numbers)
+        if item.item_type == WorkItemType.PR and linked:
+            title = f"(IS {min(number for _, number in linked)}) {title}"
         if self._session is not None and (
             (item.item_type == WorkItemType.ISSUE and self._item_identity(item) in current)
             or (item.item_type == WorkItemType.PR and bool(linked & current_without_rows))

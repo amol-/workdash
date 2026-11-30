@@ -29,6 +29,13 @@ Feature: Triage work on the dashboard
     Then the pull request appears on the dashboard
     And the issue it closes does not appear on the dashboard
 
+  @id:F-TRIAGE-LIST-S021
+  Scenario: Recognize the issue a pull request addresses
+    Given one open pull request closes issue 42 and another closes no issue
+    When the user opens the dashboard
+    Then the first pull request's title starts with "(IS 42) "
+    And the other pull request's title has no issue prefix
+
   @id:F-TRIAGE-LIST-S020
   Scenario: Hide repositories from the dashboard
     Given work items in `team/old`, `team/current`, and `archive/project`
