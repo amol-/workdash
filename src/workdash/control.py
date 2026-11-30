@@ -923,8 +923,8 @@ class WorkdashSession:
             current GitHub state of the work, instead of proposing a plan first.
         :param bool autoclose: Let the server supervise the newly launched pane, nudging it
             from GitHub state and closing it when the work is done. Needs ``autostart``.
-        :param bool decompose: Also brief the agent to decompose the work into GitHub
-            sub-issues. Only autodispatch sets this; no client payload can.
+        :param bool decompose: Also brief the agent to decompose the issue it implements
+            into GitHub sub-issues. Only autodispatch sets this; no client payload can.
         """
 
         _validate_group(group)
@@ -1075,6 +1075,7 @@ class WorkdashSession:
                 merge_base=get_merge_base(repo_path, git=git),
                 github_client=self.backend.github_client,
                 linked_pr_context=linked_pr_context,
+                work_action=launch_reason if autostart else None,
             )
             if (
                 analysis_item is not None
@@ -1087,7 +1088,8 @@ class WorkdashSession:
                 prompt += "\n\n" + render_prompt("section_todo_note.txt").rstrip("\n")
             if autostart:
                 prompt = f"{prompt.rstrip()}\n\n{autostart_text}"
-            if decompose:
+            # Only an issue that this launch implements can still be split into sub-issues.
+            if decompose and item.item_type == WorkItemType.ISSUE and launch_reason == "implement":
                 prompt = (
                     f"{prompt.rstrip()}\n\n"
                     f"{render_decompose_instruction(item_id=item_id, repo=item.repo)}"

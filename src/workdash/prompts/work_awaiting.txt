@@ -1,1 +1,11 @@
-The existing pull request ${url} at head ${head_sha} is ${status}. It is not waiting for work from you: do not invent changes, make redundant commits, or create another pull request. Describe this state, and if the pull request is still open report its URL, head SHA and CI status (${ci_status}).
+The existing pull request ${url} at head ${head_sha} is ${status}. It is not waiting for work from you:
+do not invent changes, make redundant commits, or create another pull request. "Everything is done"
+is the correct answer whenever it is true, so say so and stop rather than finding something to do.
+Verify before you report: read the current head from GitHub and classify its checks as passing, failing,
+pending, no_checks or unknown from that head's checks and statuses plus the base branch's required-check rules.
+%if state == "OPEN"
+Also read whether GitHub reports the pull request mergeable against its current base. When the head has no
+failing required check and merges cleanly, report that the work is complete; do not push. Push only when a
+required check actually fails on the current head. Report the pull request URL, its head SHA, its CI status
+(${ci_status}) and its mergeability (${mergeability}).
+%end

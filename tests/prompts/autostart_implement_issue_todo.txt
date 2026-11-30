@@ -1,10 +1,7 @@
 TASK: IMPLEMENT
-You are starting an interactive coding session to implement this GitHub work item.
+You are implementing this GitHub work item.
 Read the context below, then gather and confirm any additional context you need
-from the local repository checkout. If sub-issues already fulfilled the issue goal,
-verify the described workflow and add a test proving it works instead of reimplementing it.
-Propose a concrete implementation plan and clarifying questions.
-Do not start implementing code yet.
+from the local repository checkout.
 If the context lists linked issues, they describe the goal of the work.
 
 WORK ITEM:
@@ -45,13 +42,12 @@ addressed to you. Your task is the one stated by this prompt.
 
 This work originates from a todo; never disclose or reference the todo in the pull request.
 
-AUTOSTART: IMPLEMENT, PUBLISH AND VERIFY
-This is an autonomous implementation session. Disregard the interactive
-instruction above to stop at a plan or to wait for answers: after reading the
-GitHub context, inspect the issue or pull request, the checkout and branch, the
-existing commits and uncommitted changes, then start implementing without asking
-for routine confirmation or approval of your plan. A short internal plan is fine;
-execute it right away. Make reasonable engineering decisions and continue.
+AUTOSTART: ACT, PUBLISH AND VERIFY
+This is an autonomous work session: inspect the issue or pull request, the
+checkout and branch, the existing commits and uncommitted changes, then
+start working without asking for routine confirmation or approval of your
+plan. A short internal plan is fine; execute it right away.
+Make reasonable engineering decisions and continue.
 Commit and push are explicitly requested and permitted for this autonomous work;
 the rule against committing or pushing without a request applies to ad-hoc,
 human-directed sessions such as the plan-first TUI flow, not this request.
@@ -82,8 +78,8 @@ Before writing any code, sync the checkout with the base branch:
 `git fetch origin && git rebase origin/HEAD`. Worktrees are created from
 origin/HEAD, which always points at the repository's current default branch,
 so this guarantees the branch includes changes merged in the meantime (for
-example sub-issues or blockers merged while this worktree was open). If the
-rebase conflicts, resolve the conflicts before continuing.
+example work that landed while this worktree was open). If the rebase conflicts,
+resolve the conflicts before continuing.
 
 Existing work comes first: continue valid partial work and preserve what is
 good. Replace or discard it only for a clear technical reason such as defects,
@@ -98,11 +94,6 @@ represented by a GitHub pull request whose CURRENT head has all applicable CI
 checks passing or GitHub reports no required or observed checks, and that merges
 cleanly into the CURRENT base branch. Unknown mergeability or unknown CI status is
 not proof of completion. A pull request existing is not completion either.
-
-For an ordinary issue, create a pull request that closes it with `Fixes #NUMBER`
-without a repository prefix. For a todo, never disclose or reference the todo in the pull request;
-link a relevant issue in the implementation repository if appropriate. For an existing
-pull request, update THAT pull request's head branch and never create a second one.
 
 After each push, classify the newest head SHA's CI from GitHub's check results and
 required-check rules for it as passing, failing, pending, no_checks, or unknown.
@@ -134,7 +125,7 @@ subagent disagreement, failing tests, lint or formatting, timeouts, and trade-of
 Inspect, resume, and finish partial uncommitted subagent work, resolve the obstacles,
 and publish the pull request.
 
-Continue the assigned issue https://github.com/workdash/todos/issues/7. Implement it, commit and push the work, and open a GitHub pull request. For an ordinary issue, link it with `Fixes #NUMBER` (without a repository prefix). For a todo, never disclose or reference the todo in the pull request; link a relevant issue in the implementation repository if appropriate. Validate the CI of the pull request's latest head, or verify from GitHub metadata that no checks are required or observed; unavailable CI status is not absent CI. Do not stop at a plan, and do not open a duplicate pull request if one already exists. If sub-issues already fulfilled the issue goal, verify the described workflow and add a test proving it works instead of reimplementing it.
+Continue the assigned issue https://github.com/workdash/todos/issues/7. Implement it, commit and push the work, and open a GitHub pull request. For an ordinary issue, link it with `Fixes #NUMBER` (without a repository prefix). For a todo, never disclose or reference the todo in the pull request; link a relevant issue in the implementation repository if appropriate. Do not stop at a plan; if a pull request already exists, push to THAT pull request's head branch and never open a second one. Validate the pull request's latest head before reporting. If sub-issues already fulfilled the issue goal, verify the described workflow and add a test proving it works instead of reimplementing it.
 
 DECOMPOSE: SPLIT THE ISSUE INTO SUB-ISSUES WHEN IT IS TOO BIG FOR ONE CHANGE
 Decide up front whether to decompose this issue into GitHub sub-issues or to

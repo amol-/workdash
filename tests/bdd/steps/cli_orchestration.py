@@ -707,7 +707,7 @@ def _reports_pull_request_checkout(scenario_state: dict[str, Any]) -> None:
 @then("the agent is asked to start implementing without routine confirmation")
 def _starts_implementation(scenario_state):
     [(_, prompt, _, _)] = scenario_state["agent_launches"]
-    assert "start implementing without asking for routine confirmation" in " ".join(prompt.split())
+    assert "start working without asking for routine confirmation" in " ".join(prompt.split())
 
 
 @then("the command confirms that it accepted the close")
