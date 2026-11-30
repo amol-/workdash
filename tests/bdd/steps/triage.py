@@ -84,6 +84,64 @@ def is_linked_issues_query(command: list[str]) -> bool:
 # --------------------------------------------------------------------------
 
 
+@given("the suggested pull request closes issue 43210 and another closes no issue")
+def _pull_requests_with_and_without_issue(work_items: list[WorkItem]) -> None:
+    unlinked = make_work_item(
+        item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=51, title="Update docs"
+    )
+    linked = replace(
+        unlinked,
+        number=12345,
+        repo="owner/long-repository",
+        title="Fix login",
+        linked_issues=(("owner/long-repository", 43210),),
+    )
+    work_items.extend([linked, unlinked])
+
+
+@when("the user opens the dashboard in a wide pane and then narrows it")
+def _open_dashboard_for_titles(scenario_state: dict[str, Any], work_items: list[WorkItem]) -> None:
+    async def inspect_table(app, pilot):
+        table = app.query_one("#work-items", DataTable)
+        scenario_state["linked_title"] = table.get_cell(
+            "pr:owner/long-repository#12345", "title"
+        ).plain
+        scenario_state["unlinked_title"] = table.get_cell("pr:owner/repo#51", "title").plain
+        await pilot.resize_terminal(52, 10)
+        await pilot.pause()
+        scenario_state["narrow_row"] = next(
+            strip.text
+            for strip in app.screen._compositor.render_strips()
+            if "PR 12345" in strip.text
+        )
+
+    run_app(
+        work_items=work_items,
+        suggestion_markers={(WorkItemType.PR, "owner/long-repository", 12345): "*"},
+        interactions=inspect_table,
+    )
+
+
+@then('in the wide pane the suggested pull request\'s title starts with "* (IS 43210) "')
+def _linked_pull_request_title_shows_issue(scenario_state: dict[str, Any]) -> None:
+    assert scenario_state["linked_title"] == "* (IS 43210) Fix login"
+
+
+@then("the other pull request's title has no issue prefix")
+def _unlinked_pull_request_title_has_no_prefix(scenario_state: dict[str, Any]) -> None:
+    assert scenario_state["unlinked_title"] == "Update docs"
+
+
+@then(
+    "in the narrow pane the suggested pull request still shows its star and the start of its title, "
+    "without the issue prefix"
+)
+def _narrow_pull_request_title_keeps_star_and_title(scenario_state: dict[str, Any]) -> None:
+    row = scenario_state["narrow_row"]
+    assert "* Fix log" in row
+    assert "(IS" not in row
+
+
 @given("work items in `team/old`, `team/current`, and `archive/project`")
 def _items_across_repositories(work_items: list[WorkItem]) -> None:
     work_items[:] = [

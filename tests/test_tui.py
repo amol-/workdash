@@ -50,6 +50,77 @@ _EDIT_TUI_CONFIG = replace(
 )
 
 
+@pytest.mark.parametrize(
+    ("linked_issues", "closing_issue_numbers", "expected_issue"),
+    [
+        ((("other/repo", 10), ("other/repo", 4)), (12, 8), 4),
+        ((("other/repo", 10), ("other/repo", 8)), (12, 5), 5),
+    ],
+)
+def test_dashboard_pr_title_uses_lowest_issue_number(
+    linked_issues: tuple[tuple[str, int], ...],
+    closing_issue_numbers: tuple[int, ...],
+    expected_issue: int,
+) -> None:
+    now = datetime.now(UTC)
+    pr = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=25,
+        title="Fix login",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/25",
+        linked_issues=linked_issues,
+        closing_issue_numbers=closing_issue_numbers,
+        state="MERGED",
+    )
+    app = WorkdashApp(
+        work_items=[pr],
+        suggestion_markers={(pr.item_type, pr.repo, pr.number): True},
+        now_utc=now,
+    )
+
+    async def exercise() -> None:
+        async with app.run_test():
+            table = app.query_one("#work-items", DataTable)
+            title = table.get_cell("pr:owner/repo#25", "title")
+            assert title.plain == f"* (IS {expected_issue}) Fix login (merged)"
+            assert title.style == "bold"
+
+    asyncio.run(exercise())
+
+
+def test_dashboard_suggested_pr_title_prefix_fits_after_resize() -> None:
+    now = datetime.now(UTC)
+    pr = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/long-repository",
+        number=12345,
+        title="Fix login",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/long-repository/pull/12345",
+        linked_issues=(("owner/long-repository", 43210),),
+    )
+    app = WorkdashApp(
+        work_items=[pr],
+        suggestion_markers={(pr.item_type, pr.repo, pr.number): "*"},
+        now_utc=now,
+    )
+
+    async def exercise() -> None:
+        async with app.run_test(size=(56, 10)) as pilot:
+            assert "* Fix login" in app.screen._compositor.render_strips()[1].text
+            await pilot.resize_terminal(57, 10)
+            await pilot.pause()
+            assert "* (IS 43210) F" in app.screen._compositor.render_strips()[1].text
+
+    asyncio.run(exercise())
+
+
 def test_dashboard_todo_type_and_search() -> None:
     from workdash.control import format_work_item_id
 
@@ -3690,7 +3761,7 @@ def test_autodispatch_retries_all_pr_rows_after_fetch_failure() -> None:
             assert [pr.title for pr in session.work_items] == ["New 2", "Old 3"]
             assert [str(table.get_row(f"pr:owner/repo#{n}")[2]) for n in (2, 3)] == [
                 "New 2",
-                "Old 3",
+                "(IS 1) Old 3",
             ]
             for _ in range(150):
                 await pilot.pause(0.02)
@@ -3933,8 +4004,8 @@ def test_autodispatch_refresh_displays_successes_and_retries_failed_rows() -> No
             table = app.query_one("#work-items", DataTable)
             assert {str(table.get_row_at(i)[2]) for i in range(3)} == {
                 "Updated 1",
-                "Old 2",
-                "Updated 3",
+                "(IS 1) Old 2",
+                "(IS 1) Updated 3",
             }
             assert "Cannot refresh owner/repo#2" in app._status_message
             failed = False
@@ -3943,8 +4014,8 @@ def test_autodispatch_refresh_displays_successes_and_retries_failed_rows() -> No
             await pilot.pause()
             assert {str(table.get_row_at(i)[2]) for i in range(3)} == {
                 "Updated 1",
-                "Updated 2",
-                "Updated 3",
+                "(IS 1) Updated 2",
+                "(IS 1) Updated 3",
             }
 
     asyncio.run(run())

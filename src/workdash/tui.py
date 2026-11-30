@@ -785,9 +785,12 @@ class WorkdashApp(App[None]):
                 if item.item_type == WorkItemType.ISSUE
             }
             current_without_rows = current - issue_rows
+            title_width = table.columns["title"].width
             for item in self._sorted_work_items:
                 key = self._row_keys[(item.item_type, item.repo, item.number)]
-                table.update_cell(key, "title", self._title_cell(item, current_without_rows))
+                table.update_cell(
+                    key, "title", self._title_cell(item, current_without_rows, title_width)
+                )
         self._pending_autodispatch.update(self._session.take_completed_autodispatch_items())
         if self._pending_autodispatch and not self._autodispatch_refreshing:
             self._autodispatch_refreshing = True
@@ -986,14 +989,24 @@ class WorkdashApp(App[None]):
             )
         )
 
-    def _title_cell(self, item: WorkItem, current_without_rows: set[tuple[str, int] | str]) -> Text:
-        title = self._title_with_suggestion_marker(item)
+    def _title_cell(
+        self, item: WorkItem, current_without_rows: set[tuple[str, int] | str], title_width: int
+    ) -> Text:
+        marker = (
+            "* " if self._suggestion_markers.get((item.item_type, item.repo, item.number)) else ""
+        )
+        title = item.title
         if item.state != "OPEN":
             title = f"{title} ({item.state.lower()})"
         bold = _to_utc(item.updated_at) >= self._now_utc - timedelta(hours=24)
         current = self._current_autodispatch
         linked = {(repo.lower(), number) for repo, number in item.linked_issues}
         linked.update((item.repo.lower(), number) for number in item.closing_issue_numbers)
+        if item.item_type == WorkItemType.PR and linked:
+            prefix = f"(IS {min(number for _, number in linked)}) "
+            if cell_len(f"{marker}{prefix}{item.title[:1]}") <= title_width:
+                title = f"{prefix}{title}"
+        title = f"{marker}{title}"
         if self._session is not None and (
             (item.item_type == WorkItemType.ISSUE and self._item_identity(item) in current)
             or (item.item_type == WorkItemType.PR and bool(linked & current_without_rows))
@@ -1060,10 +1073,6 @@ class WorkdashApp(App[None]):
     def _update_status(self, message: str) -> None:
         self._status_message = message
         self.query_one("#status-footer", Static).update(message)
-
-    def _title_with_suggestion_marker(self, item: WorkItem) -> str:
-        marker = self._suggestion_markers.get((item.item_type, item.repo, item.number))
-        return f"* {item.title}" if marker else item.title
 
     def _selected_autodispatch(self) -> list[dict[str, object]]:
         item = self._selected_item()
@@ -1167,11 +1176,12 @@ class WorkdashApp(App[None]):
             update_days = max(0, (self._now_utc - _to_utc(item.updated_at)).days)
             row_key = f"{item.item_type.value}:{item.repo}#{item.number}"
             self._row_keys[(item.item_type, item.repo, item.number)] = row_key
+            title = self._title_cell(item, current_without_rows, title_width)
             if _to_utc(item.updated_at) >= cutoff:
                 table.add_row(
                     _type_column(item, bold=True, todo_repository=self._todo_repository),
                     Text(_repo_column(item), style="bold"),
-                    self._title_cell(item, current_without_rows),
+                    title,
                     Text(f"{update_days}d", style="bold"),
                     key=row_key,
                 )
@@ -1179,7 +1189,7 @@ class WorkdashApp(App[None]):
                 table.add_row(
                     _type_column(item, bold=False, todo_repository=self._todo_repository),
                     _repo_column(item),
-                    self._title_cell(item, current_without_rows),
+                    title,
                     f"{update_days}d",
                     key=row_key,
                 )
