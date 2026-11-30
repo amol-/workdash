@@ -129,11 +129,17 @@ Feature: CLI orchestration commands
     Given a server-backed Workdash session is ready to answer
     And authored pull request `owner/repo#51` is already merged
     And authored pull request `owner/repo#52` was closed without merging
+    And authored pull request `owner/repo#53` is approved and waiting for a human to merge it
+    And authored pull request `owner/repo#54` is waiting for review
     When the user runs `workdash code owner/repo#PR-51 --agent pi --autostart`
     Then the command fails saying that pull request is already merged
     And no coding agent is launched and no worktree is prepared
     When the user runs `workdash code owner/repo#PR-52 --agent pi --autostart`
     Then the command fails saying that pull request was closed without merging
+    When the user runs `workdash code owner/repo#PR-53 --agent pi --autostart`
+    Then the command fails saying that pull request is approved and waiting for a human to merge it
+    When the user runs `workdash code owner/repo#PR-54 --agent pi --autostart`
+    Then the command fails saying that pull request is waiting for review
 
   @id:F-CLI-ORCHESTRATION-S047
   Scenario: Coding a pull request follows its newly linked issue

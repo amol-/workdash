@@ -68,7 +68,7 @@ from .repo_worktree import (
     worktree_branch,
 )
 from .review import review_pull_request
-from .work_instruction import autostart_briefing, render_decompose_instruction
+from .work_instruction import NOTHING_TO_DO, autostart_briefing, render_decompose_instruction
 from .work_state import ReadyWork, ScopedReadyWork
 
 logger = logging.getLogger(__name__)
@@ -991,12 +991,7 @@ class WorkdashSession:
                     f"GitHub lookup for {target!r} failed: {error}",
                     status=HTTPStatus.BAD_GATEWAY,
                 ) from error
-            if launch_reason in {"merged", "closed"}:
-                fact = (
-                    "is already merged."
-                    if launch_reason == "merged"
-                    else "was closed without merging; there is nothing to do."
-                )
+            if (fact := NOTHING_TO_DO.get(launch_reason)) is not None:
                 raise WorkdashControlError(
                     "nothing_to_do",
                     f"{item.url} {fact}",
@@ -1753,7 +1748,7 @@ class WorkdashSession:
                     ),
                 )
             except WorkdashControlError as error:
-                # The candidate's pull request can still merge or close after the ready check.
+                # The candidate's pull request can still stop needing work after the ready check.
                 if error.code != "nothing_to_do":
                     raise
                 continue

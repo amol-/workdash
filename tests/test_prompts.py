@@ -312,7 +312,6 @@ MULTI_REASON_STATE = replace(
     ci_status="failing",
     failing_checks=("unit-tests (ubuntu-latest)", "lint"),
 )
-AWAITING_MERGE_STATE = replace(PR_STATE, review_decision="APPROVED")
 
 
 class StubGitHub:
@@ -414,8 +413,6 @@ PROMPTS = {
         AUTHORED_PR, FIX_CONFLICTS_STATE, decompose=True
     ),
     "autostart_awaiting_ci": lambda: autostart(AUTHORED_PR, AWAITING_CI_STATE),
-    "autostart_awaiting_review": lambda: autostart(AUTHORED_PR, PR_STATE),
-    "autostart_awaiting_merge": lambda: autostart(AUTHORED_PR, AWAITING_MERGE_STATE),
     "nudge_implement": lambda: render_autonomous_work_instruction("implement", ISSUE),
     "nudge_address_review": lambda: render_autonomous_work_instruction(
         "address_review", ADDRESS_REVIEW_STATE

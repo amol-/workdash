@@ -2390,7 +2390,11 @@ def test_autostart_does_not_launch_where_the_redirected_pull_requests_agent_live
 ) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
-    github.add_pull_request("owner/repo#51", closes=("owner/repo#1",))
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        checks={HEAD_SHA: [check_run("tests", "FAILURE")]},
+    )
     pull_request_worktree = tmp_path / "owner_repo_51"
     pull_request_worktree.mkdir()
     panes = [{"id": 6, "title": "code_owner_repo_51", "pane_cwd": str(pull_request_worktree)}]
@@ -2523,31 +2527,23 @@ def test_autostart_briefs_the_agent_on_pr_feedback_in_work_order(
 @pytest.mark.parametrize(
     ("ci", "status"),
     [
-        ("pending", "without a final CI result (its current head's checks are still running)"),
-        ("passing", "waiting for human review (its current head's checks pass)"),
         (
-            "no_checks",
-            "waiting for human review (GitHub reports no required or observed checks for its current head)",
+            "pending",
+            "still without a final CI result (its current head's checks are still running)",
         ),
         (
             "unknown",
-            "without a final CI result (GitHub reports an unknown or unavailable CI status for its current head, which is neither passing nor proof that no checks exist)",
+            "still without a final CI result (GitHub reports an unknown or unavailable CI status for its current head, which is neither passing nor proof that no checks exist)",
         ),
     ],
-    ids=["pending", "passing", "no_checks", "unknown"],
+    ids=["pending", "unknown"],
 )
-def test_autostarting_a_pull_request_waiting_for_others_orders_no_work(
+def test_autostarting_a_pull_request_waiting_for_ci_has_the_agent_watch_its_checks(
     monkeypatch, tmp_path, ci, status
 ) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
-    checks = (
-        [check_run("tests", None, status="IN_PROGRESS")]
-        if ci == "pending"
-        else []
-        if ci == "no_checks"
-        else [check_run("tests")]
-    )
+    checks = [check_run("tests", None, status="IN_PROGRESS")] if ci == "pending" else []
     if ci == "unknown":
         github.ruleset_checks[("owner/repo", "main")] = ["build"]
     github.add_pull_request("owner/repo#51", closes=("owner/repo#1",), checks={HEAD_SHA: checks})
@@ -2564,23 +2560,31 @@ def test_autostarting_a_pull_request_waiting_for_others_orders_no_work(
     assert result["cwd"] == str(worktree)
     prompt = " ".join(_launched_prompt(launch_agent).split())
     assert status in prompt
-    assert "do not invent changes, make redundant commits, or create another pull request" in prompt
+    assert "wait for its checks to finish" in prompt
+    assert "If a required check fails on the current head, fix the failure" in prompt
+    assert "If every required check passes, change nothing" in prompt
     assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in prompt
     assert "--add-assignee" not in prompt
 
 
 @pytest.mark.parametrize(
-    ("state", "fact"),
+    ("pr_fields", "fact"),
     [
-        ("MERGED", "is already merged."),
-        ("CLOSED", "was closed without merging; there is nothing to do."),
+        ({"state": "MERGED"}, "is already merged."),
+        ({"state": "CLOSED"}, "was closed without merging; there is nothing to do."),
+        (
+            {"review_decision": "APPROVED"},
+            "is approved and waiting for a human to merge it; there is nothing to do.",
+        ),
+        ({}, "is waiting for review; there is nothing to do."),
     ],
+    ids=["merged", "closed", "awaiting-merge", "awaiting-review"],
 )
-def test_autostarting_a_pull_request_that_is_no_longer_open_starts_nothing(
-    monkeypatch, tmp_path, state, fact
+def test_autostarting_a_pull_request_with_nothing_to_do_starts_nothing(
+    monkeypatch, tmp_path, pr_fields, fact
 ) -> None:
     github = install_fake_github(monkeypatch)
-    github.add_pull_request("owner/repo#1", state=state)
+    github.add_pull_request("owner/repo#1", **pr_fields)
     session, _worktree, ensure, launch_agent = _coding_session(monkeypatch, tmp_path, [])
     session.config = replace(session.config, github_username="testuser")
     item = replace(
@@ -4989,7 +4993,7 @@ def test_coding_pr_ignores_removed_issue_link_without_changing_dashboard(
     monkeypatch, tmp_path, autostart
 ):
     github = install_fake_github(monkeypatch)
-    github.add_pull_request("owner/repo#51")
+    github.add_pull_request("owner/repo#51", checks={HEAD_SHA: [check_run("tests", "FAILURE")]})
     session, _, _, _, _ = _authored_session(monkeypatch, tmp_path)
     pr = replace(
         _work_item(number=2, title="PR", item_type=WorkItemType.PR),
@@ -5066,7 +5070,11 @@ def test_coding_somebody_elses_pr_uses_pr_analysis_not_the_linked_issue_analysis
 def test_issue_redirect_preserves_issue_analysis(monkeypatch, tmp_path):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
-    github.add_pull_request("owner/repo#51", closes=("owner/repo#1",))
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        checks={HEAD_SHA: [check_run("tests", "FAILURE")]},
+    )
     session, _worktree, _ensure, _launch, prepare = _authored_session(monkeypatch, tmp_path)
     issue = session.work_items[0]
     issue.analysis = "issue analysis"
@@ -6062,7 +6070,11 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
 def test_issue_coding_does_not_launch_when_pr_head_is_unavailable(monkeypatch, tmp_path):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
-    github.add_pull_request("owner/repo#51", closes=("owner/repo#1",))
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        checks={HEAD_SHA: [check_run("tests", "FAILURE")]},
+    )
     session, _worktree, ensure, launch, _ = _authored_session(monkeypatch, tmp_path)
     helper = MagicMock()
     helper.fetch_worktree_head.side_effect = RuntimeError("head unavailable")
@@ -6275,12 +6287,17 @@ def test_dispatch_groups_nested_descendant_by_its_own_repository(monkeypatch, tm
     assert (item.repo, item.number) == ("owner/child", 7)
 
 
-def test_dispatch_briefs_review_wait_when_conflict_disappears_after_revalidation(
+def test_dispatch_briefs_the_ci_wait_when_the_conflict_disappears_after_revalidation(
     monkeypatch, tmp_path
 ):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
-    pr = github.add_pull_request("owner/repo#51", closes=("owner/repo#1",), mergeable="CONFLICTING")
+    pr = github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        mergeable="CONFLICTING",
+        checks={HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]},
+    )
     session, _, _, launch, _ = _authored_session(monkeypatch, tmp_path)
     ready = session._ready
 
@@ -6302,7 +6319,7 @@ def test_dispatch_briefs_review_wait_when_conflict_disappears_after_revalidation
     launch.assert_called_once()
     prompt = _launched_prompt(launch)
     assert "https://github.com/owner/repo/pull/51" in prompt
-    assert "waiting for human review" in prompt
+    assert "wait for its checks to finish" in prompt
     assert "cannot merge cleanly" not in prompt
     assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in prompt
     assert result["autoclose_enabled"] is True

@@ -697,6 +697,20 @@ def _closed_authored_pull_request(pull_request: str, scenario_state: dict[str, A
     scenario_state["github"].add_pull_request(pull_request, state="CLOSED")
 
 
+@given(
+    parsers.parse(
+        "authored pull request `{pull_request}` is approved and waiting for a human to merge it"
+    )
+)
+def _approved_authored_pull_request(pull_request: str, scenario_state: dict[str, Any]) -> None:
+    scenario_state["github"].add_pull_request(pull_request, review_decision="APPROVED")
+
+
+@given(parsers.parse("authored pull request `{pull_request}` is waiting for review"))
+def _reviewed_authored_pull_request(pull_request: str, scenario_state: dict[str, Any]) -> None:
+    scenario_state["github"].add_pull_request(pull_request)
+
+
 @when(parsers.parse("the user runs `workdash code {target} --agent pi --autostart`"))
 def _start_autonomous_code(target, scenario_state, monkeypatch, capsys):
     scenario_state["real_launch_context"] = True

@@ -103,13 +103,6 @@ Filter review feedback through "simple is robust": when subagents or reviewers r
 theoretical corner cases that do not matter in practice or that bloat the design,
 use your executive judgment to reject them and keep the solution minimal.
 
-Before writing any code, sync the checkout with the base branch:
-`git fetch origin && git rebase origin/HEAD`. Worktrees are created from
-origin/HEAD, which always points at the repository's current default branch,
-so this guarantees the branch includes changes merged in the meantime (for
-example work that landed while this worktree was open). If the rebase conflicts,
-resolve the conflicts before continuing.
-
 Existing work comes first: continue valid partial work and preserve what is
 good. Replace or discard it only for a clear technical reason such as defects,
 wrong behavior, or code below the repository's quality standards, never merely
@@ -154,12 +147,8 @@ subagent disagreement, failing tests, lint or formatting, timeouts, and trade-of
 Inspect, resume, and finish partial uncommitted subagent work, resolve the obstacles,
 and publish the pull request.
 
-The existing pull request https://github.com/workdash/workdash/pull/57 at head 7c2d9e4 is still without a final CI result (its current head's checks are still running). It is not waiting for work from you:
-do not invent changes, make redundant commits, or create another pull request. "Everything is done"
-is the correct answer whenever it is true, so say so and stop rather than finding something to do.
-Verify before you report: read the current head from GitHub and classify its checks as passing, failing,
-pending, no_checks or unknown from that head's checks and statuses plus the base branch's required-check rules.
-Also read whether GitHub reports the pull request mergeable against its current base. When the head has no
-failing required check and merges cleanly, report that the work is complete; do not push. Push only when a
-required check actually fails on the current head. Report the pull request URL, its head SHA, its CI status
-(pending) and its mergeability (mergeable).
+The existing pull request https://github.com/workdash/workdash/pull/57 at head 7c2d9e4 is still without a final CI result (its current head's checks are still running), so wait for its checks to finish.
+If a required check fails on the current head, fix the failure, run the relevant tests, commit and push to
+this pull request's existing head branch, then verify the checks on the new head SHA. If every required
+check passes, change nothing and report the pull request URL, its head SHA, its CI status (pending)
+and its mergeability (mergeable). Never create another pull request.
