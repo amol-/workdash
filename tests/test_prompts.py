@@ -312,9 +312,6 @@ MULTI_REASON_STATE = replace(
     ci_status="failing",
     failing_checks=("unit-tests (ubuntu-latest)", "lint"),
 )
-AWAITING_MERGE_STATE = replace(PR_STATE, review_decision="APPROVED")
-MERGED_STATE = replace(PR_STATE, state="MERGED", merged_at=datetime(2026, 3, 1, 19, 0, tzinfo=UTC))
-CLOSED_STATE = replace(PR_STATE, state="CLOSED")
 
 
 class StubGitHub:
@@ -327,8 +324,14 @@ class StubGitHub:
         return self._state
 
 
-def launch(item: WorkItem, *, analysis_path: str | None = None, linked_pr_context=None) -> str:
-    """The prompt an interactive coding session starts with."""
+def launch(
+    item: WorkItem,
+    *,
+    analysis_path: str | None = None,
+    linked_pr_context=None,
+    work_action: str | None = None,
+) -> str:
+    """The prompt a coding session starts with."""
 
     return build_launch_agent_prompt(
         item=item,
@@ -337,6 +340,7 @@ def launch(item: WorkItem, *, analysis_path: str | None = None, linked_pr_contex
         analysis_path=analysis_path,
         merge_base=MERGE_BASE,
         linked_pr_context=linked_pr_context,
+        work_action=work_action,
     )
 
 
@@ -350,8 +354,8 @@ def autostart(
     """The prompt an autostarted session starts with, as ``Control.code`` builds it.
 
     :param bool decompose: Append the decompose briefing, which only ``dispatch_once``
-        asks for. It dispatches issues alone, so review and waiting briefings never
-        carry that appendix.
+        asks for. Only an issue that is being implemented can be split, so review,
+        waiting and pull request briefings never carry that appendix.
     """
 
     # The sub-issue parent and the todo note are resolved before the briefing can
@@ -360,13 +364,13 @@ def autostart(
     analysis_item = (
         item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
     )
-    item, briefing, _ = autostart_briefing(
+    item, briefing, action = autostart_briefing(
         item,
         github_username="octocat",
         todo_repository=TODO_REPOSITORY,
         github_client=StubGitHub(state),
     )
-    prompt = launch(item, analysis_path=analysis_path)
+    prompt = launch(item, analysis_path=analysis_path, work_action=action)
     if (
         analysis_item is not None
         and analysis_item.item_type == WorkItemType.ISSUE
@@ -377,7 +381,7 @@ def autostart(
     ):
         prompt += "\n\n" + render_prompt("section_todo_note.txt").rstrip("\n")
     prompt = f"{prompt.rstrip()}\n\n{briefing}"
-    if decompose:
+    if decompose and item.item_type == WorkItemType.ISSUE and action == "implement":
         prompt = (
             f"{prompt.rstrip()}\n\n{render_decompose_instruction(item_id=item_id, repo=item.repo)}"
         )
@@ -409,10 +413,6 @@ PROMPTS = {
         AUTHORED_PR, FIX_CONFLICTS_STATE, decompose=True
     ),
     "autostart_awaiting_ci": lambda: autostart(AUTHORED_PR, AWAITING_CI_STATE),
-    "autostart_awaiting_review": lambda: autostart(AUTHORED_PR, PR_STATE),
-    "autostart_awaiting_merge": lambda: autostart(AUTHORED_PR, AWAITING_MERGE_STATE),
-    "autostart_merged": lambda: autostart(AUTHORED_PR, MERGED_STATE),
-    "autostart_closed": lambda: autostart(AUTHORED_PR, CLOSED_STATE),
     "nudge_implement": lambda: render_autonomous_work_instruction("implement", ISSUE),
     "nudge_address_review": lambda: render_autonomous_work_instruction(
         "address_review", ADDRESS_REVIEW_STATE

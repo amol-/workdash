@@ -68,7 +68,7 @@ from .repo_worktree import (
     worktree_branch,
 )
 from .review import review_pull_request
-from .work_instruction import autostart_briefing, render_decompose_instruction
+from .work_instruction import NOTHING_TO_DO, autostart_briefing, render_decompose_instruction
 from .work_state import ReadyWork, ScopedReadyWork
 
 logger = logging.getLogger(__name__)
@@ -924,8 +924,8 @@ class WorkdashSession:
             current GitHub state of the work, instead of proposing a plan first.
         :param bool autoclose: Let the server supervise the newly launched pane, nudging it
             from GitHub state and closing it when the work is done. Needs ``autostart``.
-        :param bool decompose: Also brief the agent to decompose the work into GitHub
-            sub-issues. Only autodispatch sets this; no client payload can.
+        :param bool decompose: Also brief the agent to decompose the issue it implements
+            into GitHub sub-issues. Only autodispatch sets this; no client payload can.
         """
 
         _validate_group(group)
@@ -991,6 +991,12 @@ class WorkdashSession:
                     f"GitHub lookup for {target!r} failed: {error}",
                     status=HTTPStatus.BAD_GATEWAY,
                 ) from error
+            if (fact := NOTHING_TO_DO.get(launch_reason)) is not None:
+                raise WorkdashControlError(
+                    "nothing_to_do",
+                    f"{item.url} {fact}",
+                    status=HTTPStatus.CONFLICT,
+                )
         selected_head = None
         if item.kind == WorkItemKind.AUTHORED_PR:
             selected_head = self.backend.github_client.fetch_worktree_head(item)
@@ -1065,6 +1071,7 @@ class WorkdashSession:
                 merge_base=get_merge_base(repo_path, git=git),
                 github_client=self.backend.github_client,
                 linked_pr_context=linked_pr_context,
+                work_action=launch_reason if autostart else None,
             )
             if (
                 analysis_item is not None
@@ -1077,7 +1084,8 @@ class WorkdashSession:
                 prompt += "\n\n" + render_prompt("section_todo_note.txt").rstrip("\n")
             if autostart:
                 prompt = f"{prompt.rstrip()}\n\n{autostart_text}"
-            if decompose:
+            # Only an issue that this launch implements can still be split into sub-issues.
+            if decompose and item.item_type == WorkItemType.ISSUE and launch_reason == "implement":
                 prompt = (
                     f"{prompt.rstrip()}\n\n"
                     f"{render_decompose_instruction(item_id=item_id, repo=item.repo)}"
@@ -1726,16 +1734,24 @@ class WorkdashSession:
                 if on_ready:
                     on_ready()
 
-            launch = self.code(
-                target=candidate_id,
-                agent=agent,
-                group=selected_group,
-                autostart=True,
-                autoclose=True,
-                decompose=decompose,
-                include_launch_reason=True,
-                **({"before_launch": notify_before_launch} if before_launch or on_ready else {}),
-            )
+            try:
+                launch = self.code(
+                    target=candidate_id,
+                    agent=agent,
+                    group=selected_group,
+                    autostart=True,
+                    autoclose=True,
+                    decompose=decompose,
+                    include_launch_reason=True,
+                    **(
+                        {"before_launch": notify_before_launch} if before_launch or on_ready else {}
+                    ),
+                )
+            except WorkdashControlError as error:
+                # The candidate's pull request can still stop needing work after the ready check.
+                if error.code != "nothing_to_do":
+                    raise
+                continue
             if launch["status"] == "already_running":
                 continue
             return {**_ready_work_payload(candidate), **launch, "group": selected_group}

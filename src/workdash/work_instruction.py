@@ -7,15 +7,17 @@ from .models import REVIEW_KINDS, WorkItem, WorkItemType
 from .prompt_templates import render_prompt
 from .work_state import PullRequestWorkState
 
-# Pull requests needing nothing from the agent: what they wait for, and what the CI status
-# of an open one means. CI is never failing there, which would be work to do.
-_AWAITING = {
-    "awaiting_ci": "still without a final CI result",
-    "awaiting_review": "waiting for human review",
-    "awaiting_merge": "approved and waiting for a human to merge it",
-    "merged": "already merged",
-    "closed": "closed",
+# Pull requests whose next step belongs to Automerge or to a human, with what each one
+# waits for. Autostart launches no agent for them, and autodispatch skips them.
+NOTHING_TO_DO = {
+    "merged": "is already merged.",
+    "closed": "was closed without merging; there is nothing to do.",
+    "awaiting_merge": "is approved and waiting for a human to merge it; there is nothing to do.",
+    "awaiting_review": "is waiting for review; there is nothing to do.",
 }
+# A pull request without a final CI result still gets an agent that waits for the checks
+# and repairs what fails: what it waits for, and what each incomplete CI status means.
+_AWAITING = {"awaiting_ci": "still without a final CI result"}
 _CI = {
     "passing": "its current head's checks pass",
     "pending": "its current head's checks are still running",
@@ -36,7 +38,8 @@ def autostart_briefing(
 
     An issue that an open pull request already closes is worked on through that
     pull request, so its checkout is the one to use. Somebody else's pull request
-    stays a review, and needs no GitHub lookup.
+    stays a review, and needs no GitHub lookup. A pull request in ``NOTHING_TO_DO``
+    leaves nothing to launch an agent for, so it gets no text.
 
     :param WorkItem item: The explicit coding target.
     """
@@ -56,9 +59,8 @@ def autostart_briefing(
 
     if state is None:
         return item, render_autonomous_work_instruction("implement", item), "implement"
-    # Nothing to implement or repair, so the briefing carries no order to start working.
-    if state.action in _AWAITING:
-        return item, render_work_instruction(state.action, state), state.action
+    if state.action in NOTHING_TO_DO:
+        return item, "", state.action
     return item, render_autonomous_work_instruction(state.action, state), state.action
 
 
@@ -85,6 +87,7 @@ def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) 
     fields = {
         "url": work.item.url,
         "head_sha": work.head_sha,
+        "mergeability": work.mergeability,
         "base_ref": work.base_ref,
         "base_sha": work.base_head_sha or "unknown",
         "ci_status": work.ci_status,
@@ -95,9 +98,7 @@ def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) 
         ),
     }
     if action in _AWAITING:
-        fields["status"] = _AWAITING[action]
-        if work.state == "OPEN":
-            fields["status"] += f" ({_CI[work.ci_status]})"
+        fields["status"] = f"{_AWAITING[action]} ({_CI[work.ci_status]})"
     template_name = "work_awaiting.txt" if action in _AWAITING else f"work_{action}.txt"
     also = (
         []

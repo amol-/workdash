@@ -687,12 +687,48 @@ def _pr_worktree(scenario_state, tmp_path):
     scenario_state["pr_worktree_paths"] = {51: path}
 
 
+@given(parsers.parse("authored pull request `{pull_request}` is already merged"))
+def _merged_authored_pull_request(pull_request: str, scenario_state: dict[str, Any]) -> None:
+    scenario_state["github"].add_pull_request(pull_request, state="MERGED")
+
+
+@given(parsers.parse("authored pull request `{pull_request}` was closed without merging"))
+def _closed_authored_pull_request(pull_request: str, scenario_state: dict[str, Any]) -> None:
+    scenario_state["github"].add_pull_request(pull_request, state="CLOSED")
+
+
+@given(
+    parsers.parse(
+        "authored pull request `{pull_request}` is approved and waiting for a human to merge it"
+    )
+)
+def _approved_authored_pull_request(pull_request: str, scenario_state: dict[str, Any]) -> None:
+    scenario_state["github"].add_pull_request(pull_request, review_decision="APPROVED")
+
+
+@given(parsers.parse("authored pull request `{pull_request}` is waiting for review"))
+def _reviewed_authored_pull_request(pull_request: str, scenario_state: dict[str, Any]) -> None:
+    scenario_state["github"].add_pull_request(pull_request)
+
+
 @when(parsers.parse("the user runs `workdash code {target} --agent pi --autostart`"))
 def _start_autonomous_code(target, scenario_state, monkeypatch, capsys):
     scenario_state["real_launch_context"] = True
     _run_workdash(
         ["code", target, "--agent", "pi", "--autostart"], scenario_state, monkeypatch, capsys
     )
+
+
+@then(parsers.parse("the command fails saying that pull request {outcome}"))
+def _fails_saying_pull_request_outcome(outcome: str, scenario_state: dict[str, Any]) -> None:
+    assert scenario_state["exit_code"] == 1
+    assert outcome in scenario_state["stderr"]
+
+
+@then("no coding agent is launched and no worktree is prepared")
+def _nothing_launched_or_prepared(scenario_state: dict[str, Any]) -> None:
+    assert scenario_state.get("agent_launches", []) == []
+    assert scenario_state.get("ensure_calls", []) == []
 
 
 @then(parsers.parse("the command reports that pi launched in a pane for `{item_id}`"))
@@ -712,7 +748,7 @@ def _reports_pull_request_checkout(scenario_state: dict[str, Any]) -> None:
 @then("the agent is asked to start implementing without routine confirmation")
 def _starts_implementation(scenario_state):
     [(_, prompt, _, _)] = scenario_state["agent_launches"]
-    assert "start implementing without asking for routine confirmation" in " ".join(prompt.split())
+    assert "start working without asking for routine confirmation" in " ".join(prompt.split())
 
 
 @then("the command confirms that it accepted the close")

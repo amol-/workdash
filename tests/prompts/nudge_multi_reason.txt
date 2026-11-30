@@ -1,10 +1,9 @@
-AUTOSTART: IMPLEMENT, PUBLISH AND VERIFY
-This is an autonomous implementation session. Disregard the interactive
-instruction above to stop at a plan or to wait for answers: after reading the
-GitHub context, inspect the issue or pull request, the checkout and branch, the
-existing commits and uncommitted changes, then start implementing without asking
-for routine confirmation or approval of your plan. A short internal plan is fine;
-execute it right away. Make reasonable engineering decisions and continue.
+AUTOSTART: ACT, PUBLISH AND VERIFY
+This is an autonomous work session: inspect the issue or pull request, the
+checkout and branch, the existing commits and uncommitted changes, then
+start working without asking for routine confirmation or approval of your
+plan. A short internal plan is fine; execute it right away.
+Make reasonable engineering decisions and continue.
 Commit and push are explicitly requested and permitted for this autonomous work;
 the rule against committing or pushing without a request applies to ad-hoc,
 human-directed sessions such as the plan-first TUI flow, not this request.
@@ -44,11 +43,6 @@ represented by a GitHub pull request whose CURRENT head has all applicable CI
 checks passing or GitHub reports no required or observed checks, and that merges
 cleanly into the CURRENT base branch. Unknown mergeability or unknown CI status is
 not proof of completion. A pull request existing is not completion either.
-
-For an ordinary issue, create a pull request that closes it with `Fixes #NUMBER`
-without a repository prefix. For a todo, never disclose or reference the todo in the pull request;
-link a relevant issue in the implementation repository if appropriate. For an existing
-pull request, update THAT pull request's head branch and never create a second one.
 
 After each push, classify the newest head SHA's CI from GitHub's check results and
 required-check rules for it as passing, failing, pending, no_checks, or unknown.

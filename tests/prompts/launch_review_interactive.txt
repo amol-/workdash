@@ -1,4 +1,4 @@
-TASK: REVIEW - do not implement
+TASK: REVIEW
 You are starting an interactive coding session to review this GitHub pull request.
 Read the context below, then gather and confirm any additional context you need
 from the local repository checkout.

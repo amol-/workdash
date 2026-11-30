@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from gh_work_state_fake import install_fake_github
+from gh_work_state_fake import HEAD_SHA, check_run, install_fake_github
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.work_instruction import (
     autostart_briefing,
@@ -64,7 +64,7 @@ def test_implement_is_a_self_contained_kickoff_without_the_autostart_policy() ->
     assert "Continue the assigned issue https://github.com/owner/repo/issues/7." in text
     assert "Fixes #NUMBER" in text
     assert "without a repository prefix" in text
-    assert "no checks are required or observed" in text
+    assert "Validate the pull request's latest head before reporting." in text
     assert "coordination workflows" not in text
 
 
@@ -133,32 +133,28 @@ def test_conflicts_with_failing_checks_put_the_conflicts_first() -> None:
             _state(ci_status="unknown"),
             "still without a final CI result (GitHub reports an unknown or unavailable CI status",
         ),
-        (
-            _state(),
-            "waiting for human review (its current head's checks pass)",
-        ),
-        (
-            _state(ci_status="no_checks"),
-            "waiting for human review (GitHub reports no required or observed checks",
-        ),
-        (
-            _state(review_decision="APPROVED"),
-            "approved and waiting for a human to merge it (its current head's checks pass)",
-        ),
-        (_state(state="MERGED", feedback=(REVIEW,)), "already merged. It is not"),
-        (_state(state="CLOSED", ci_status="failing"), "closed. It is not"),
     ],
+    ids=["pending", "unknown"],
 )
-def test_a_pull_request_waiting_for_others_is_described_without_inventing_work(
+def test_a_pull_request_waiting_for_ci_tells_the_agent_to_watch_and_repair_the_checks(
     state, status
 ) -> None:
-    text = render_work_instruction(state.action, state)
+    text = " ".join(render_work_instruction(state.action, state).split())
 
-    assert f"is {status}" in text
-    assert "It is not waiting for work from you" in text
-    assert "create another pull request" in text
+    assert f"at head c0ffee2 is {status}" in text
+    assert "so wait for its checks to finish" in text
+    assert (
+        "If a required check fails on the current head, fix the failure, run the relevant tests, "
+        "commit and push to this pull request's existing head branch, then verify the checks on "
+        "the new head SHA." in text
+    )
+    assert (
+        "If every required check passes, change nothing and report the pull request URL, its head "
+        f"SHA, its CI status ({state.ci_status}) and its mergeability (mergeable)." in text
+    )
+    assert "Never create another pull request." in text
     # An absent or unavailable CI result is never described as passing.
-    if state.ci_status in {"no_checks", "unknown"}:
+    if state.ci_status == "unknown":
         assert "checks pass" not in text
 
 
@@ -197,6 +193,51 @@ def test_an_action_that_disagrees_with_the_work_is_refused() -> None:
         render_work_instruction("fix_ci", _state(mergeability="conflicting"))
     with pytest.raises(ValueError, match="does not match"):
         render_work_instruction("fix_ci", _item(WorkItemType.ISSUE, 7))
+
+
+def test_autostart_tells_the_agent_to_watch_the_checks_of_a_pull_request(monkeypatch) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_pull_request(
+        "owner/repo#51", checks={HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]}
+    )
+
+    _, text, action = autostart_briefing(
+        _item(WorkItemType.PR, 51),
+        github_username="testuser",
+        todo_repository="testuser/todos",
+    )
+    briefing = " ".join(text.split())
+
+    assert action == "awaiting_ci"
+    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in briefing
+    assert "wait for its checks to finish" in briefing
+    assert "If a required check fails on the current head, fix the failure" in briefing
+    assert "If every required check passes, change nothing" in briefing
+
+
+@pytest.mark.parametrize(
+    ("pr_fields", "action"),
+    [
+        ({"state": "MERGED"}, "merged"),
+        ({"state": "CLOSED"}, "closed"),
+        ({"review_decision": "APPROVED"}, "awaiting_merge"),
+        ({}, "awaiting_review"),
+    ],
+    ids=["merged", "closed", "awaiting-merge", "awaiting-review"],
+)
+def test_a_briefing_is_empty_for_a_pull_request_with_nothing_to_do(
+    monkeypatch, pr_fields, action
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_pull_request("owner/repo#51", **pr_fields)
+
+    _, text, reported = autostart_briefing(
+        _item(WorkItemType.PR, 51),
+        github_username="testuser",
+        todo_repository="testuser/todos",
+    )
+
+    assert (reported, text) == (action, "")
 
 
 def test_a_briefing_does_not_redirect_an_issue_to_a_merged_pull_request(monkeypatch) -> None:

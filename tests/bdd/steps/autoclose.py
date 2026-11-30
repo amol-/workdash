@@ -126,16 +126,24 @@ def _reviewer_requests_changes(ref: str, scenario_state: dict[str, Any]) -> None
     )
 
 
-@given(parsers.parse("issue `{issue}` has an open pull request `{pull_request}`"))
+@when(parsers.parse("pull request `{ref}` becomes ready to merge with all changes published"))
+def _pull_request_becomes_ready_to_merge(ref: str, scenario_state: dict[str, Any]) -> None:
+    scenario_state["github"].pull_requests[ref]["checks"] = {HEAD_SHA: [check_run("tests")]}
+
+
 @given(
     parsers.parse(
-        "issue `{issue}` has an open pull request `{pull_request}` ready to merge with all changes published"
+        "issue `{issue}` has an open pull request `{pull_request}` whose checks are still running"
     )
 )
 def _issue_has_pull_request(issue: str, pull_request: str, scenario_state: dict[str, Any]) -> None:
     github = scenario_state["github"]
     github.add_issue(issue)
-    github.add_pull_request(pull_request, closes=(issue,))
+    github.add_pull_request(
+        pull_request,
+        closes=(issue,),
+        checks={HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]},
+    )
 
 
 @when(parsers.parse("the user runs `workdash code {item_id} --agent pi --autoclose`"))

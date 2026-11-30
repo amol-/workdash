@@ -124,6 +124,23 @@ Feature: CLI orchestration commands
     Then the command reports that pi launched in a pane for `owner/repo#ISSUE-42`
     And the command shows the existing pull request checkout as the pane's working directory
 
+  @id:F-CLI-ORCHESTRATION-S048
+  Scenario: Autostart starts nothing for a pull request that is already done
+    Given a server-backed Workdash session is ready to answer
+    And authored pull request `owner/repo#51` is already merged
+    And authored pull request `owner/repo#52` was closed without merging
+    And authored pull request `owner/repo#53` is approved and waiting for a human to merge it
+    And authored pull request `owner/repo#54` is waiting for review
+    When the user runs `workdash code owner/repo#PR-51 --agent pi --autostart`
+    Then the command fails saying that pull request is already merged
+    And no coding agent is launched and no worktree is prepared
+    When the user runs `workdash code owner/repo#PR-52 --agent pi --autostart`
+    Then the command fails saying that pull request was closed without merging
+    When the user runs `workdash code owner/repo#PR-53 --agent pi --autostart`
+    Then the command fails saying that pull request is approved and waiting for a human to merge it
+    When the user runs `workdash code owner/repo#PR-54 --agent pi --autostart`
+    Then the command fails saying that pull request is waiting for review
+
   @id:F-CLI-ORCHESTRATION-S047
   Scenario: Coding a pull request follows its newly linked issue
     Given a server-backed Workdash session has loaded dashboard items
@@ -157,18 +174,19 @@ Feature: CLI orchestration commands
     Then the command reports that the review started and where to find its document
 
   @id:F-CLI-ORCHESTRATION-S044 @id:F-CODING-AUTOCLOSE-S010
-  Scenario: Close an idle coding pane when the work is already ready to merge
+  Scenario: Close an idle coding pane when its work is ready to merge
     Given a server-backed Workdash session is ready to answer
-    And issue `owner/repo#42` has an open pull request `owner/repo#51` ready to merge with all changes published
+    And issue `owner/repo#42` has an open pull request `owner/repo#51` whose checks are still running
     When the user runs `workdash code owner/repo#ISSUE-42 --agent pi --autoclose`
     Then Workdash reports the new agent pane with autoclose enabled
-    When the agent goes idle
+    When pull request `owner/repo#51` becomes ready to merge with all changes published
+    And the agent goes idle
     Then the supervised pane is closed
 
   @id:F-CODING-AUTOCLOSE-S005
   Scenario: Close an active coding pane when its pull request merges
     Given a server-backed Workdash session is ready to answer
-    And issue `owner/repo#42` has an open pull request `owner/repo#51`
+    And issue `owner/repo#42` has an open pull request `owner/repo#51` whose checks are still running
     When the user runs `workdash code owner/repo#ISSUE-42 --agent pi --autoclose`
     And pull request `owner/repo#51` merges while the agent is still producing output
     Then the supervised pane is closed
@@ -176,7 +194,7 @@ Feature: CLI orchestration commands
   @id:F-CODING-AUTOCLOSE-S006 @id:F-CODING-AUTOCLOSE-S008
   Scenario: Keep an idle agent working as failing checks and review feedback arrive
     Given a server-backed Workdash session is ready to answer
-    And issue `owner/repo#42` has an open pull request `owner/repo#51`
+    And issue `owner/repo#42` has an open pull request `owner/repo#51` whose checks are still running
     When the user runs `workdash code owner/repo#ISSUE-42 --agent pi --autoclose`
     And pull request `owner/repo#51` develops a failing check `tests`
     And the agent goes idle
