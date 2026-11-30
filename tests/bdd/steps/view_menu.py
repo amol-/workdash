@@ -6,14 +6,13 @@ import shlex
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
 
 from pytest_bdd import given, parsers, then, when
 
-from test_zellij_integration import live_zellij_session
+from test_zellij_integration import _shared_socket_dir, live_zellij_session
 from view_fake import ISSUE_URL, issue_routes
 
 
@@ -129,13 +128,13 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
     root = Path(__file__).resolve().parents[3]
     resources = ExitStack()
     request.addfinalizer(resources.close)
-    sockets = resources.enter_context(tempfile.TemporaryDirectory(prefix="wd-zellij-"))
+    sockets = resources.enter_context(_shared_socket_dir())
     for env_key, value in {
         "HOME": str(home),
         "XDG_CACHE_HOME": str(home / ".cache"),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "ZELLIJ_CONFIG_FILE": str(zellij_config),
-        "ZELLIJ_SOCKET_DIR": sockets,
+        "ZELLIJ_SOCKET_DIR": sockets.name,
         "WORKDASH_HOST": f"127.0.0.1:{port}",
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "PYTHONPATH": os.pathsep.join(map(str, (root / "src", root / "tests"))),
