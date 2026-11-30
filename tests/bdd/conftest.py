@@ -42,6 +42,9 @@ from .steps import (
     dispatch as _dispatch,
 )
 from .steps import (
+    edit as _edit,
+)
+from .steps import (
     ready as _ready,
 )
 from .steps import review as _review
@@ -93,6 +96,7 @@ for _step_module in (
     _ready,
     _review,
     _dispatch,
+    _edit,
     _view,
     _view_menu,
     _viewer_links,

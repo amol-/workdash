@@ -23,6 +23,21 @@ from ipaddress import ip_network
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .editors import DETECTABLE_EDITORS as _DETECTABLE_EDITORS
+from .editors import (
+    MAX_EDITORS,
+    RESERVED_EDITOR_NAMES,
+    EditorConfig,
+    autodetect_editors,
+    configured_editor_names,
+    editor_problem,
+    editors_to_json,
+    parse_editors,
+    render_editor_command,
+)
+from .editors import (
+    tui_edit_choices as _tui_edit_choices,
+)
 from .git import is_repository_name
 from .repo_resolver import validate_repository_selectors
 
@@ -49,7 +64,7 @@ _DETECTABLE_AGENTS = {
     "vibe": ("vibe -p", "vibe --trust"),
 }
 # Names that mean something else inside Workdash (the analyze dialog's cached analysis and
-# the code dialog's editor launch).
+# the edit menu's editor launches).
 _RESERVED_AGENT_NAMES = frozenset({"cached", "vscode"})
 # The TUI dialogs number agent entries with single keys, so a section holds at most
 # nine agents. The code menu's edit, branchdiff, terminal and review entries take letters.
@@ -111,6 +126,7 @@ class WorkdashConfig:
     open_needs_pane: bool = False
     analysis_viewer: dict = field(default_factory=dict)
     agents: dict[str, AgentConfig] = field(default_factory=dict)
+    editors: dict[str, EditorConfig] = field(default_factory=dict)
     repositories: tuple[str, ...] = ()
     workdir: str = ""
     todo_repository: str = ""
@@ -161,6 +177,21 @@ class WorkdashConfig:
         invalid.extend(
             f"agents.{name}: reserved name" for name in self.agents if name in _RESERVED_AGENT_NAMES
         )
+        invalid.extend(
+            f"editors.{name}: reserved name"
+            for name in self.editors
+            if name in RESERVED_EDITOR_NAMES
+        )
+        invalid.extend(
+            f"editors.{name}: {problem}"
+            for name, editor in self.editors.items()
+            if (problem := editor_problem(editor)) is not None
+        )
+        if len(configured_editor_names(self.editors)) > MAX_EDITORS:
+            invalid.append(
+                f"editors: at most {MAX_EDITORS} editors keep the edit menu's branchdiff "
+                "entry on a single-character key"
+            )
         if missing or invalid:
             raise WorkdashConfigValidationError(missing, invalid)
         return self
@@ -172,6 +203,22 @@ class WorkdashConfig:
 
     def configured_code_agents(self) -> list[str]:
         return [name for name, agent in self.agents.items() if _is_configured_command(agent.launch)]
+
+    def configured_editors(self) -> list[str]:
+        return configured_editor_names(self.editors)
+
+    def tui_edit_choices(self):
+        return _tui_edit_choices(self.editors)
+
+    def editor_command_tokens(self, editor: str, worktree: str) -> list[str]:
+        try:
+            template = self.editors[editor].command
+        except KeyError as error:
+            raise ValueError(f"Unsupported editor: {editor!r}") from error
+        try:
+            return render_editor_command(template, worktree)
+        except ValueError as error:
+            raise WorkdashConfigValidationError([], [f"editors.{editor}: {error}"]) from error
 
     def tui_analyze_choices(self) -> list[WorkdashAgentChoice]:
         return _numbered_agent_choices(
@@ -210,6 +257,7 @@ def _config_to_json(config: WorkdashConfig) -> str:
                     name: {"analyze": agent.analyze, "launch": agent.launch}
                     for name, agent in config.agents.items()
                 },
+                "editors": editors_to_json(config.editors),
                 "repositories": list(config.repositories),
                 "excluded_repositories": config.excluded_repositories,
                 "workdir": config.workdir,
@@ -318,6 +366,7 @@ def _config_from_json(raw: dict) -> WorkdashConfig:
             for name, entry in agents_raw.items()
             if isinstance(entry, dict)
         },
+        editors=parse_editors(raw.get("editors")),
         repositories=repositories,
         workdir=raw.get("workdir", "") or raw.get("source_directory", ""),
         todo_repository=raw.get("todo_repository", ""),
@@ -373,6 +422,8 @@ def _config_command_fields(config: WorkdashConfig) -> tuple[tuple[str, object], 
     for name, agent in config.agents.items():
         fields.append((f"agents.{name}.analyze", agent.analyze))
         fields.append((f"agents.{name}.launch", agent.launch))
+    for name, editor in config.editors.items():
+        fields.append((f"editors.{name}.command", editor.command))
     return tuple(fields)
 
 
@@ -736,6 +787,38 @@ def configure(
             print("At least one agent is required.")
     print(f"To add or edit agents later, edit 'agents' in {path}.")
 
+    # Editors are configured separately from agents: existing entries are kept
+    # as they are, and only a missing section is filled in from detection.
+    editors = config.editors
+    if not editors:
+        editors = {}
+        detected = autodetect_editors(which_fn)
+        for name, (command, default_needs_pane) in detected.items():
+            print(f"Detected '{name}' on PATH, using command: {command}")
+            hint = "Y/n" if default_needs_pane else "y/N"
+            response = (
+                input_fn(f"Does the {name} editor require its own Zellij pane? [{hint}] ")
+                .strip()
+                .lower()
+            )
+            while response not in ("", "y", "yes", "n", "no"):
+                response = input_fn("Please answer yes or no: ").strip().lower()
+            needs_pane = (
+                response not in ("n", "no")
+                if default_needs_pane
+                else response
+                in (
+                    "y",
+                    "yes",
+                )
+            )
+            editors[name] = EditorConfig(command=command, needs_pane=needs_pane)
+        if not editors:
+            print(
+                f"No supported editor found on PATH (looked for {', '.join(_DETECTABLE_EDITORS)})."
+            )
+    print(f"To add or edit editors later, edit 'editors' in {path}.")
+
     repositories = config.repositories
     github_username = config.github_username
     while not github_username:
@@ -792,6 +875,7 @@ def configure(
         open_needs_pane=open_needs_pane,
         analysis_viewer=analysis_viewer,
         agents=agents,
+        editors=editors,
         repositories=repositories,
         workdir=workdir,
         todo_repository=todo_repository,

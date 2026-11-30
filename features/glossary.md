@@ -36,7 +36,10 @@ Canonical product vocabulary used by the feature files.
 - Coding session: An interactive session with a supported coding agent, launched in the item's worktree and preloaded with work item context.
 - Agent: A named command-line tool the user configures to analyze work items (its analyze command), to code on them (its launch command), or both. The task prompt is appended as the last argument of its command. The configuration wizard detects Claude, ChatGPT Codex, pi, and Mistral Vibe automatically.
 - Analysis agent: An agent with an analyze command.
-- Supported coding agent: An agent with a launch command, or VSCode Copilot, which the TUI offers as an editor launch.
+- Supported coding agent: An agent with a launch command.
+- Editor: A named command the user configures under `editors` to open a work item's worktree for manual editing. Its command is a template where `{worktree}` is replaced by the item's worktree path, and its `needs_pane` flag says whether it must open in a Zellij pane (a terminal editor) or can launch directly (a GUI editor).
+- Edit menu: The TUI menu opened with `e` for the selected work item, listing the configured editors and the branchdiff viewer.
+- Branchdiff: The built-in editor entry that opens a side-by-side diff of the selected pull request's branch against its base branch in a Zellij pane.
 - Terminal-backed work action: A work action that opens a shell or terminal-hosted coding agent for a work item.
 - CLI orchestration command: A non-interactive command that lets a user or automation client inspect or control the active server-backed Workdash session.
 - Workdash server: The JSON API server started by `workdash` in the same process as the TUI.

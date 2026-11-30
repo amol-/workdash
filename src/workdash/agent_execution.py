@@ -3,6 +3,7 @@
 import os
 import shlex
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -42,20 +43,31 @@ class AgentExecution:
             group=group,
         )
 
-    def launch_vscode(self, repo_path: str, prompt: str) -> None:
-        """Open VSCode on the repository and start a Copilot chat session."""
-        if not isinstance(repo_path, str) or not repo_path.strip():
-            raise ValueError("Repository path must be a non-empty string.")
-        if not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("Prompt must be a non-empty string.")
-        launcher._run_launch_command(
-            ["code", "--new-window", repo_path],
-            context="Failed to open VSCode",
-        )
-        launcher._run_launch_command(
-            ["code", "chat", prompt, "--reuse-window"],
-            context="Failed to start Copilot chat",
-        )
+    def launch_editor(self, command_tokens: list[str], *, cwd: str | None = None) -> None:
+        """Launch a non-pane editor directly, without a Zellij pane.
+
+        The editor is spawned detached with its stdio redirected to /dev/null, so a
+        foreground editor (e.g. ``vim``) never blocks the caller until it exits.
+        """
+        if not command_tokens or any(
+            not isinstance(token, str) or not token.strip() for token in command_tokens
+        ):
+            raise ValueError("Editor command tokens must be a non-empty list of non-empty strings.")
+        try:
+            subprocess.Popen(
+                command_tokens,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError as error:
+            raise RuntimeError(
+                f"Failed to launch editor: required command '{command_tokens[0]}' is not on PATH."
+            ) from error
+        except OSError as error:
+            raise RuntimeError(f"Failed to launch editor: {error}") from error
 
     def run_in_pane(
         self,

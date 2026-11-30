@@ -269,11 +269,13 @@ def open_markdown(
 
 
 def _run_launch_command(
-    command: list[str], *, context: str = "", timeout: float | None = None
+    command: list[str], *, context: str = "", timeout: float | None = None, cwd: str | None = None
 ) -> subprocess.CompletedProcess:
     prefix = f"{context}: " if context else ""
     try:
-        return subprocess.run(command, check=True, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(
+            command, check=True, capture_output=True, text=True, timeout=timeout, cwd=cwd
+        )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(f"{prefix}command timed out after {error.timeout:g}s") from error
     except FileNotFoundError as error:
@@ -1206,7 +1208,7 @@ class Zellij:
             zellij_session=target_session or None,
             cwd=repo_path,
             name=pane_title,
-            checked_executable=command[0] if work_action in {"terminal", "diff"} else None,
+            checked_executable=command[0] if work_action in {"terminal", "diff", "edit"} else None,
             tab_id=self._group_tab_id(
                 _resolve_zellij_binary(), target_session, group, context=context
             ),

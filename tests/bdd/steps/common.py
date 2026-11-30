@@ -27,6 +27,7 @@ from pane_launch_fake import install_pane_launch
 from workdash.backend import compute_suggestion_markers
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession, format_work_item_id
+from workdash.editors import EditorConfig
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
@@ -86,7 +87,10 @@ def work_items() -> list[WorkItem]:
     return []
 
 
-def make_valid_config(agents: dict[str, AgentConfig] | None = None) -> WorkdashConfig:
+def make_valid_config(
+    agents: dict[str, AgentConfig] | None = None,
+    editors: dict[str, EditorConfig] | None = None,
+) -> WorkdashConfig:
     return WorkdashConfig(
         github_username="testuser",
         open_command="xdg-open",
@@ -101,6 +105,7 @@ def make_valid_config(agents: dict[str, AgentConfig] | None = None) -> WorkdashC
             "codex": AgentConfig(analyze="codex exec", launch="codex"),
             "pi": AgentConfig(launch="pi"),
         },
+        editors=editors or {},
         repositories=("owner/repo",),
         workdir="/tmp/workdash-bdd",
         todo_repository="testuser/todos",
@@ -139,6 +144,7 @@ def run_app(
     open_markdown_callback=None,
     refresh_callback=None,
     launch_callback=None,
+    edit_callback=None,
     review_callback=None,
     worktree_callback=None,
     terminal_callback=None,
@@ -166,10 +172,12 @@ def run_app(
         open_markdown_callback=open_markdown_callback,
         refresh_callback=refresh_callback,
         launch_callback=launch_callback,
+        edit_callback=edit_callback,
         review_callback=review_callback,
         worktree_callback=worktree_callback,
         analyze_choices=config.tui_analyze_choices(),
         code_choices=config.tui_code_choices(),
+        edit_choices=config.tui_edit_choices(),
         terminal_callback=terminal_callback,
         include_callback=include_callback,
         todo_callback=todo_callback,

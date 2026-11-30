@@ -2118,6 +2118,66 @@ def test_main_code_json_outputs_server_response(
     assert json.loads(capsys.readouterr().out) == response
 
 
+def test_main_edit_sends_the_editor_to_the_server_and_prints_the_result(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    response = {
+        "status": "launched",
+        "item_id": "owner/repo#ISSUE-1",
+        "session": "workdash-main",
+        "editor": "vim",
+        "cwd": "/tmp/owner_repo_1",
+        "pane_title": "edit_owner_repo_1",
+        "pane_id": "terminal_23",
+    }
+
+    class FakeControlClient:
+        def __init__(self, host="127.0.0.1") -> None:
+            assert host == "127.0.0.1"
+
+        def request(self, endpoint: str, payload: dict[str, object] | None = None):
+            assert endpoint == "edit"
+            assert payload == {"target": "owner/repo#ISSUE-1", "editor": "vim"}
+            return response
+
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", FakeControlClient)
+
+    assert workdash_module.main(["edit", "owner/repo#ISSUE-1", "--editor", "vim"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        "Status: launched",
+        "Item: owner/repo#ISSUE-1",
+        "Editor: vim",
+        "Session: workdash-main",
+        "Cwd: /tmp/owner_repo_1",
+        "Pane title: edit_owner_repo_1",
+        "Pane id: terminal_23",
+    ]
+
+
+def test_main_edit_reports_server_error(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    class FakeControlClient:
+        def __init__(self, host="127.0.0.1") -> None:
+            assert host == "127.0.0.1"
+
+        def request(self, endpoint: str, payload: dict[str, object] | None = None):
+            assert endpoint == "edit"
+            assert payload == {"target": "owner/repo#ISSUE-1", "editor": "emacs"}
+            raise workdash_module.WorkdashControlError(
+                "unknown_editor",
+                "Editor 'emacs' is not configured.",
+            )
+
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", FakeControlClient)
+
+    assert workdash_module.main(["edit", "owner/repo#ISSUE-1", "--editor", "emacs"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Error: Editor 'emacs' is not configured.\n"
+
+
 def test_main_code_reports_server_error_before_local_worktree(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -2758,7 +2818,6 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
 ) -> None:
     captured_callback: dict[str, object] = {}
     agent_calls: list[tuple[str, str, list[str] | None, str | None]] = []
-    vscode_calls: list[tuple[str, str]] = []
     item = WorkItem(
         kind=WorkItemKind.TRACKED_ISSUE,
         item_type=WorkItemType.ISSUE,
@@ -2831,11 +2890,6 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
         control_module.launcher.zellij, "load_zellij_panes", lambda _session: list(panes)
     )
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda _wd, _item, **kwargs: None)
-    monkeypatch.setattr(
-        control_module.agent_execution.executor,
-        "launch_vscode",
-        lambda repo, prompt: vscode_calls.append((repo, prompt)),
-    )
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-main")
 
@@ -2856,7 +2910,6 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
     assert [(call["autostart"], call["autoclose"]) for call in code_calls] == [(False, False)]
     assert agent_calls == [("/tmp/wt", "PROMPT", expected_tokens, "workdash-main")]
     assert (result["status"], result["pane_id"]) == ("launched", "terminal_4")
-    assert vscode_calls == []
 
 
 def test_main_launch_callback_raises_on_unknown_tool(
@@ -3051,6 +3104,7 @@ def test_main_show_config_json_reports_agents_and_default_server(monkeypatch, ca
     assert workdash_module.main(["show-config", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "agents": {"analyze": ["codex"], "code": ["codex", "pi"]},
+        "editors": [],
         "server": {"host": "127.0.0.1", "port": 8765},
     }
 

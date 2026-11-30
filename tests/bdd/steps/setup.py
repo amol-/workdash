@@ -23,6 +23,7 @@ import pytest
 from pytest_bdd import given, parsers, then, when
 
 from workdash import config, launcher, workdash
+from workdash.editors import EditorConfig
 
 
 @pytest.fixture
@@ -119,6 +120,22 @@ def vibe_is_installed(setup_cli):
     script = setup_cli["bin"] / "vibe"
     script.write_text("#!/bin/sh\nexit 1\n")
     script.chmod(0o755)
+
+
+@given("VSCode and vim are installed")
+def editors_are_installed(setup_cli):
+    for command in ("code", "vim"):
+        script = setup_cli["bin"] / command
+        script.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{command} test version"\n')
+        script.chmod(0o755)
+
+
+@given("the user already has a complete configuration with agents and a custom editor")
+def complete_settings_with_editor(setup_cli):
+    _save_existing_settings(
+        setup_cli,
+        editors={"emacs": {"command": "emacs {worktree}", "needs_pane": True}},
+    )
 
 
 @given("no supported agent is installed")
@@ -325,6 +342,7 @@ def keeps_settings_after_viewer_repair(setup_cli, settings_before_viewer_repair)
     assert setup_cli["prompts"] == ["Analysis viewer [workdash view]: "]
     saved = json.loads(setup_cli["path"].read_text())
     del saved["analysis_viewer"]
+    del saved["editors"]
     assert saved == settings_before_viewer_repair
 
 
@@ -356,6 +374,39 @@ def rejects_todo(setup_cli):
 def reports_cancellation(setup_cli):
     assert "Configuration cancelled." in setup_cli["output"]
     assert not setup_cli["path"].exists()
+
+
+@then(parsers.parse("the wizard saves `{name}` as an editor that does not need a pane"))
+def saves_editor_without_pane(setup_cli, name):
+    editor = config.load_config(setup_cli["path"]).editors[name]
+    assert editor == EditorConfig(
+        command="code --new-window {worktree}" if name == "code" else f"{name} {{worktree}}",
+        needs_pane=False,
+    )
+
+
+@then(parsers.parse("the wizard saves `{name}` as an editor that needs a pane"))
+def saves_editor_with_pane(setup_cli, name):
+    editor = config.load_config(setup_cli["path"]).editors[name]
+    assert editor == EditorConfig(
+        command="vim {worktree}" if name == "vim" else f"{name} {{worktree}}",
+        needs_pane=True,
+    )
+
+
+@then("the wizard explains that editors can be edited in `~/.config/workdash/config.json`")
+def explains_manual_editor_editing(setup_cli):
+    assert (
+        f"To add or edit editors later, edit 'editors' in {setup_cli['path']}."
+        in setup_cli["output"]
+    )
+
+
+@then("the saved editors are unchanged")
+def keeps_editors(setup_cli):
+    assert config.load_config(setup_cli["path"]).editors == {
+        "emacs": EditorConfig(command="emacs {worktree}", needs_pane=True)
+    }
 
 
 @when("the user runs `workdash` to open the dashboard")

@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from workdash.editors import EditorConfig
 from workdash.git import GitHelper
 from workdash.github_client import GitHubClient, todo_target_from_body
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, display_repo
@@ -1843,7 +1844,7 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
     monkeypatch.setattr(control, "GitHelper", git_factory)
     monkeypatch.setattr(launcher, "collect_launch_github_context", lambda item: {})
     launch = MagicMock()
-    monkeypatch.setattr(control.agent_execution.executor, "launch_vscode", launch)
+    monkeypatch.setattr(control.agent_execution.executor, "launch_editor", launch)
     item = make_pr()
     item.kind = WorkItemKind.TRACKED_PR
     analysis_file = tmp_path / "analysis.md"
@@ -1852,7 +1853,11 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
     backend.github_client = github
     backend.analyze_item.return_value = str(analysis_file)
     session = control.WorkdashSession(
-        config=WorkdashConfig(workdir=str(tmp_path), agents={"pi": AgentConfig(analyze="pi")}),
+        config=WorkdashConfig(
+            workdir=str(tmp_path),
+            agents={"pi": AgentConfig(analyze="pi")},
+            editors={"code": EditorConfig(command="code --new-window {worktree}")},
+        ),
         backend=backend,
         work_items=[item],
         suggestion_markers={},
@@ -1861,11 +1866,12 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
     monkeypatch.setattr(
         subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected process")
     )
-    result = session.code(target="owner/repo#CHECK-42", agent="vscode", allow_vscode=True)
+    result = session.edit(target="owner/repo#CHECK-42", editor="code")
     path = result["cwd"]
     assert result["status"] == "launched"
     assert git.clones == [("fork/repo", tmp_path / "fork_repo")]
-    assert "git diff base123..HEAD" in launch.call_args.args[1]
+    assert launch.call_args.args[0] == ["code", "--new-window", str(path)]
+    assert launch.call_args.kwargs["cwd"] == str(path)
     assert git.fetches == ["origin", "upstream"]
     session.zellij_session = "workdash-main"
     analysis = session.analyze(target="owner/repo#CHECK-42", agent="pi", prefer_cache=False)

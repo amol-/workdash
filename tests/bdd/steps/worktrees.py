@@ -341,7 +341,7 @@ def _open_from_code_menu(choice, scenario_state, tmp_path, monkeypatch):
         session=session,
         interactions=interactions,
         launch_callback=lambda item, agent: session.code(
-            target=format_work_item_id(item), agent=agent, allow_vscode=True
+            target=format_work_item_id(item), agent=agent
         ),
         terminal_callback=lambda item: session.terminal(target=format_work_item_id(item)),
         focus_callback=scenario_state.setdefault("focused_panes", []).append,

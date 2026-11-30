@@ -20,6 +20,7 @@ from textual.widgets import DataTable, Input, Static
 from .backend import IncludeResult, compute_suggestion_markers
 from .config import WorkdashAgentChoice
 from .control import format_short_item_label, format_work_item_id
+from .editors import BRANCHDIFF_EDITOR, EditorChoice
 from .launcher import (
     ANSI_ESCAPE_RE,
     launch_branchdiff_context,
@@ -320,21 +321,64 @@ class CodeDialog(ModalScreen[str | None]):
             if not self._choices:
                 yield Static("No coding agents configured.", classes="code-line")
             yield Static("")
-            yield Static("(e) edit (VSCode Copilot)", classes="code-line")
-            yield Static("(d) branchdiff", classes="code-line")
             yield Static("(t) terminal", classes="code-line")
             yield Static("(r) auto review", classes="code-line")
             yield Static("(Esc) Cancel", classes="code-line")
 
     def on_key(self, event) -> None:
-        if event.key in {"e", "d", "t", "r"}:
+        if event.key in {"t", "r"}:
             event.stop()
-            self.dismiss({"e": ":edit", "d": ":diff", "t": ":terminal", "r": ":review"}[event.key])
+            self.dismiss({"t": ":terminal", "r": ":review"}[event.key])
             return
         choice = self._choices_by_key.get(event.key)
         if choice is not None:
             event.stop()
             self.dismiss(choice.agent)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class EditDialog(ModalScreen[str | None]):
+    """Modal dialog for choosing an editor for the selected item."""
+
+    DEFAULT_CSS = """
+        #edit-shell {
+            align: center middle;
+            width: 50;
+            height: auto;
+            max-height: 21;
+            border: solid $accent;
+            background: $surface;
+            padding: 1 2;
+        }
+        .edit-line {
+            width: 100%;
+        }
+        """
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, *, choices: Sequence[EditorChoice]) -> None:
+        super().__init__()
+        self._choices = tuple(choices)
+        self._choices_by_key = {choice.key: choice for choice in self._choices}
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="edit-shell"):
+            yield Static("Edit menu:", classes="edit-line")
+            yield Static("")
+            for choice in self._choices:
+                yield Static(f"({choice.key}) {choice.label}", classes="edit-line", markup=False)
+            if not self._choices:
+                yield Static("No editors configured.", classes="edit-line")
+            yield Static("")
+            yield Static("(Esc) Cancel", classes="edit-line")
+
+    def on_key(self, event) -> None:
+        choice = self._choices_by_key.get(event.key)
+        if choice is not None:
+            event.stop()
+            self.dismiss(choice.name)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -546,7 +590,8 @@ class WorkdashApp(App[None]):
         """
     SEARCH_HINT_TEXT = "(/)search"
     COMMAND_HINT_TEXT = (
-        f"{SEARCH_HINT_TEXT} (v)iew (r)efresh (a)nalyze (c)ode (d)ispatch (i)nclude (w)todo (q)uit"
+        f"{SEARCH_HINT_TEXT} (v)iew (r)efresh (a)nalyze (c)ode (e)dit "
+        "(d)ispatch (i)nclude (w)todo (q)uit"
     )
     BINDINGS = [
         ("/", "search_items", "Search"),
@@ -554,6 +599,7 @@ class WorkdashApp(App[None]):
         ("r", "refresh_items", "Refresh"),
         ("a", "analyze_item", "Analyze"),
         ("c", "launch_code", "Code"),
+        ("e", "launch_edit", "Edit"),
         ("d", "dispatch_item", "Dispatch"),
         ("m", "toggle_automerge", "Merge"),
         ("s", "stop_blocked", "Stop blocked"),
@@ -587,6 +633,8 @@ class WorkdashApp(App[None]):
         worktree_callback: Callable[[WorkItem], str] | None = None,
         analyze_choices: Sequence[WorkdashAgentChoice] | None = None,
         code_choices: Sequence[WorkdashAgentChoice] | None = None,
+        edit_choices: Sequence[EditorChoice] | None = None,
+        edit_callback: Callable[[WorkItem, str], dict[str, object]] | None = None,
         terminal_callback: Callable[[WorkItem], dict[str, object]] | None = None,
         include_callback: (
             Callable[[str, set[tuple[WorkItemType, str, int]]], IncludeResult] | None
@@ -618,6 +666,8 @@ class WorkdashApp(App[None]):
         self._worktree_callback = worktree_callback
         self._analyze_choices = tuple(analyze_choices or ())
         self._code_choices = tuple(code_choices or ())
+        self._edit_choices = tuple(edit_choices or ())
+        self._edit_callback = edit_callback
         self._terminal_callback = terminal_callback
         self._include_callback = include_callback
         self._todo_callback = todo_callback
@@ -1485,20 +1535,52 @@ class WorkdashApp(App[None]):
         def _on_dialog_result(choice: str | None) -> None:
             if choice is None:
                 return
-            if choice == ":diff":
-                self._run_after_dialog(lambda: self.action_show_branchdiff(selected_item))
-            elif choice == ":terminal":
+            if choice == ":terminal":
                 self._run_after_dialog(lambda: self.action_open_terminal(selected_item))
             elif choice == ":review":
                 self._run_after_dialog(lambda: self._choose_review_agent(selected_item))
             else:
-                self._run_after_dialog(
-                    lambda: self._perform_launch(
-                        selected_item, "vscode" if choice == ":edit" else choice
-                    )
-                )
+                self._run_after_dialog(lambda: self._perform_launch(selected_item, choice))
 
         await self.push_screen(CodeDialog(choices=self._code_choices), callback=_on_dialog_result)
+
+    async def action_launch_edit(self) -> None:
+        selected_item = self._selected_item()
+        if selected_item is None:
+            self._update_status("Edit launch skipped.")
+            return
+
+        def _on_dialog_result(choice: str | None) -> None:
+            if choice is None:
+                return
+            if choice == BRANCHDIFF_EDITOR:
+                self._run_after_dialog(lambda: self.action_show_branchdiff(selected_item))
+            else:
+                self._run_after_dialog(lambda: self._perform_edit(selected_item, choice))
+
+        await self.push_screen(EditDialog(choices=self._edit_choices), callback=_on_dialog_result)
+
+    async def _perform_edit(self, item: WorkItem, editor: str) -> None:
+        """Open the chosen editor after the user picks from the edit dialog."""
+
+        if self._edit_callback is None:
+            self._update_status("Edit launch skipped.")
+            return
+        tool_label = next(
+            (choice.label for choice in self._edit_choices if choice.name == editor), editor
+        )
+        try:
+            await self._run_with_busy_screen(
+                message=f"Opening {tool_label}...",
+                callback=lambda: self._edit_callback(item, editor),
+            )
+        except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
+            self._update_status(f"Edit failed: {error}")
+            self.notify(f"Edit failed: {error}", severity="error", timeout=10, markup=False)
+            return
+        self._update_status(
+            f"Opened {tool_label} for {item.item_type.value} {item.repo}#{item.number}."
+        )
 
     async def _perform_launch(self, item: WorkItem, choice: str) -> None:
         """Execute coding tool launch after the user picks from the dialog."""
@@ -1506,9 +1588,7 @@ class WorkdashApp(App[None]):
         if self._launch_callback is None:
             self._update_status("Code launch skipped.")
             return
-        tool_label = (
-            "VSCode" if choice == "vscode" else self._choice_tool_label(self._code_choices, choice)
-        )
+        tool_label = self._choice_tool_label(self._code_choices, choice)
         try:
             result = await self._run_with_busy_screen(
                 message=f"Launching {tool_label}...",

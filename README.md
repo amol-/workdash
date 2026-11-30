@@ -83,7 +83,8 @@ request; one row is marked `*` as the suggested next pick. Keys:
 | `v` | View menu for the selected item: `v` reads it as Markdown in a pane, `o` opens its GitHub URL in your viewer. |
 | `r` | Refresh the list from GitHub. |
 | `a` | Analyze the selected item with a configured agent; the result opens in the analysis viewer (cached while the item is unchanged). |
-| `c` | Code menu: launch a coding agent in the item's dedicated worktree, or choose VSCode, a branch diff, a terminal, or an autonomous review. |
+| `c` | Code menu: launch a coding agent in the item's dedicated worktree, or choose a terminal or an autonomous review. |
+| `e` | Edit menu: open a configured editor (or a branch diff) on the item's worktree. |
 | `d` | Start an autodispatch session on the selected issue: the agent implements it, reviews the resulting PR, and loops until done. |
 | `m` | Toggle automerge for a running autodispatch session. |
 | `w` | Capture a todo (created as an issue in your todo repository). |
@@ -105,6 +106,7 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash analyze ITEM [--agent NAME]` | Analyze an item; result is cached and viewable. |
 | `workdash review ITEM [--agent NAME]` | Start an autonomous review of an open PR. |
 | `workdash code ITEM [--agent NAME] [--autostart] [--autoclose]` | Launch a coding agent in the item's worktree. |
+| `workdash edit ITEM [--editor NAME]` | Open a configured editor in the item's worktree. |
 | `workdash terminal ITEM` | Open a shell in the item's worktree. |
 | `workdash todo TEXT [--target REPO] [--body BODY]` | Capture a todo; `workdash todo --close ITEM` closes one. |
 | `workdash create PARENT --repo REPO --title TITLE --body-file PATH` | Create an issue (`none` parent) or a native sub-issue of `owner/repo#N`; `--body-file -` reads stdin. |
@@ -162,6 +164,7 @@ values.
 | `open_needs_pane` | Whether the viewer needs its own terminal pane. | `true` / `false` |
 | `analysis_viewer` | Viewer for analyses. | `{"command": ..., "format": "markdown"\|"html", "needs_pane": bool}`; default `workdash view` |
 | `agents` | Agent tools for analysis and coding. | Map of name → `{"analyze": cmd, "launch": cmd}`; the first entry is the default |
+| `editors` | Editors for the edit menu and `workdash edit`. | Map of name → `{"command": cmd, "needs_pane": bool}`; `{worktree}` in the command is the item's worktree path |
 | `listens` | Extra LAN listeners for the control API. | List of `"HOST@IP1,IP2"` entries (trusted clients only) |
 
 Example with customized values:
@@ -179,6 +182,10 @@ Example with customized values:
   "agents": {
     "claude": {"analyze": "claude -p", "launch": "claude"},
     "codex": {"analyze": "codex exec", "launch": "codex"}
+  },
+  "editors": {
+    "vscode": {"command": "code --new-window {worktree}", "needs_pane": false},
+    "vim": {"command": "vim .", "needs_pane": true}
   },
   "listens": ["192.168.1.20@192.168.1.30,192.168.1.0/24"]
 }
