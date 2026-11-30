@@ -164,6 +164,7 @@ values.
 | `open_needs_pane` | Whether the viewer needs its own terminal pane. | `true` / `false` |
 | `analysis_viewer` | Viewer for analyses. | `{"command": ..., "format": "markdown"\|"html", "needs_pane": bool}`; default `workdash view` |
 | `agents` | Agent tools for analysis and coding. | Map of name → `{"analyze": cmd, "launch": cmd}`; the first entry is the default |
+| `editors` | Editors for the edit menu and `workdash edit`. | Map of name → `{"command": cmd, "needs_pane": bool}`; `{worktree}` in the command is the item's worktree path |
 | `listens` | Extra LAN listeners for the control API. | List of `"HOST@IP1,IP2"` entries (trusted clients only) |
 
 Example with customized values:
@@ -181,6 +182,10 @@ Example with customized values:
   "agents": {
     "claude": {"analyze": "claude -p", "launch": "claude"},
     "codex": {"analyze": "codex exec", "launch": "codex"}
+  },
+  "editors": {
+    "vscode": {"command": "code --new-window {worktree}", "needs_pane": false},
+    "vim": {"command": "vim .", "needs_pane": true}
   },
   "listens": ["192.168.1.20@192.168.1.30,192.168.1.0/24"]
 }

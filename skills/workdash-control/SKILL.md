@@ -315,8 +315,21 @@ Check `status` in the result:
 visible yet: check `workdash info` instead of retrying in a loop. `agent_exited`
 means the agent quit right after launch (e.g. a missing binary): read the pane it
 names, fix the cause, then retry. If Zellij cannot report its panes, `code`
-starts nothing and fails. VSCode Copilot is only offered by the TUI and holds no
+starts nothing and fails. Editors opened with `workdash edit` never hold the
 claim.
+
+## Edit in an editor
+
+`workdash edit ITEM` opens a configured editor on the item's worktree, the same
+worktree `code` uses. `--editor NAME` picks one; without it the first configured
+editor is used, or the built-in branchdiff when no editors are configured.
+Editors with `needs_pane: true` open in a pane of the active Zellij session;
+others launch directly without requiring Zellij. A pane editor with no active
+Zellij session fails with a 409 `zellij_session_required`.
+
+```bash
+workdash edit owner/repo#42 --editor vscode --json
+```
 
 ## Talk to panes
 
