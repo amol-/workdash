@@ -2062,7 +2062,7 @@ def test_load_config_ignores_non_dict_editor_entries(tmp_path):
     assert load_config(config_path).editors == {}
 
 
-@pytest.mark.parametrize("name", ["vscode", "branchdiff"])
+@pytest.mark.parametrize("name", ["branchdiff"])
 def test_require_valid_rejects_reserved_editor_names(name: str):
     from workdash.editors import EditorConfig
 

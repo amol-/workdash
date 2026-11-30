@@ -12,10 +12,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 # The built-in branchdiff entry of the edit menu; also reserved so a
-# user-configured editor cannot shadow it. 'vscode' stays reserved here too,
-# matching the agents namespace.
+# user-configured editor cannot shadow it.
 BRANCHDIFF_EDITOR = "branchdiff"
-RESERVED_EDITOR_NAMES = frozenset({"vscode", BRANCHDIFF_EDITOR})
+RESERVED_EDITOR_NAMES = frozenset({BRANCHDIFF_EDITOR})
 # The edit menu numbers entries with single keys and branchdiff always keeps the
 # last one, so at most this many configured editors are listed.
 MAX_EDITORS = 8
