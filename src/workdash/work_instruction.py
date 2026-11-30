@@ -7,15 +7,17 @@ from typing import Any
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemType
 from .prompt_templates import render_prompt
-from .work_state import PullRequestWorkState
+from .work_state import PullRequestWorkState, WorkAction
 
 # Pull requests whose next step belongs to Automerge or to a human, with what each one
 # waits for. Autostart launches no agent for them, and autodispatch skips them.
 NOTHING_TO_DO = {
-    "merged": "is already merged.",
-    "closed": "was closed without merging; there is nothing to do.",
-    "awaiting_merge": "is approved and waiting for a human to merge it; there is nothing to do.",
-    "awaiting_review": "is waiting for review; there is nothing to do.",
+    WorkAction.MERGED: "is already merged.",
+    WorkAction.CLOSED: "was closed without merging; there is nothing to do.",
+    WorkAction.AWAITING_MERGE: (
+        "is approved and waiting for a human to merge it; there is nothing to do."
+    ),
+    WorkAction.AWAITING_REVIEW: "is waiting for review; there is nothing to do.",
 }
 # A pull request without a final CI result still gets an agent that waits for the checks
 # and repairs what fails: what each CI status means.
@@ -35,7 +37,7 @@ def autostart_briefing(
     github_username: str,
     todo_repository: str,
     github_client=None,
-) -> tuple[WorkItem, WorkItem | PullRequestWorkState | None, str]:
+) -> tuple[WorkItem, WorkItem | PullRequestWorkState | None, WorkAction]:
     """Return the item an autostarted agent works on, the work its action reads, and that action.
 
     An issue that an open pull request already closes is worked on through that
@@ -48,7 +50,7 @@ def autostart_briefing(
     """
 
     if item.kind in REVIEW_KINDS:
-        return item, None, "review"
+        return item, None, WorkAction.REVIEW
 
     github = github_client if github_client is not None else GitHubClient()
     state = github.work_pull_request(
@@ -61,7 +63,7 @@ def autostart_briefing(
             item = state.item
 
     if state is None:
-        return item, item, "implement"
+        return item, item, WorkAction.IMPLEMENT
     if state.action in NOTHING_TO_DO:
         return item, None, state.action
     return item, state, state.action
@@ -90,8 +92,8 @@ def work_prompt_fields(work: WorkItem | PullRequestWorkState) -> dict[str, Any]:
             f"{feedback.kind.replace('_', ' ')} by {feedback.author} ({feedback.url})"
             for feedback in work.feedback
         ),
-        "also_fix_merge_conflicts": "fix_merge_conflicts" in also,
-        "also_fix_ci": "fix_ci" in also,
+        "also_fix_merge_conflicts": WorkAction.FIX_MERGE_CONFLICTS in also,
+        "also_fix_ci": WorkAction.FIX_CI in also,
     }
 
 

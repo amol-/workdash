@@ -1,12 +1,13 @@
 from datetime import UTC, datetime
 
 import pytest
+from kajiki import TextTemplate
 
 from gh_work_state_fake import HEAD_SHA, check_run, install_fake_github
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.prompt_templates import render_prompt
 from workdash.work_instruction import autostart_briefing, work_prompt_fields
-from workdash.work_state import PullRequestWorkState, ReviewFeedback
+from workdash.work_state import PullRequestWorkState, ReviewFeedback, WorkAction
 
 NOW = datetime(2026, 3, 1, tzinfo=UTC)
 
@@ -98,6 +99,18 @@ def test_pull_request_actions_carry_the_state_data(state, phrases) -> None:
     for phrase in phrases:
         assert phrase in text
     assert "Also" not in text
+
+
+def test_a_work_action_renders_and_reads_as_its_plain_value_in_a_prompt() -> None:
+    state = _state(ci_status="failing", failing_checks=("tests",))
+
+    text = _instruction(WorkAction.FIX_CI, state)
+
+    # The template compares the enum member to the action's string value.
+    assert text == _instruction("fix_ci", state)
+    assert "has failing checks: tests." in text
+    # A prompt renders the action as its value, not as the enum member's name.
+    assert TextTemplate("${action}")({"action": WorkAction.FIX_CI}).render() == "fix_ci"
 
 
 def test_several_reasons_are_all_included_with_the_most_urgent_first() -> None:
