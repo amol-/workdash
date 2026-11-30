@@ -19,13 +19,8 @@ from workdash.analyzer import Analyzer
 from workdash.control import format_work_item_id
 from workdash.launcher import build_launch_agent_prompt
 from workdash.models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType
-from workdash.prompt_templates import render_prompt
 from workdash.review import build_review_prompt
-from workdash.work_instruction import (
-    autostart_briefing,
-    render_autonomous_work_instruction,
-    render_decompose_instruction,
-)
+from workdash.work_instruction import autostart_briefing, render_autonomous_work_instruction
 from workdash.work_state import PullRequestWorkState, ReviewFeedback
 
 GOLDENS_DIR = Path(__file__).parent / "prompts"
@@ -353,9 +348,9 @@ def autostart(
 ) -> str:
     """The prompt an autostarted session starts with, as ``Control.code`` builds it.
 
-    :param bool decompose: Append the decompose briefing, which only ``dispatch_once``
-        asks for. Only an issue that is being implemented can be split, so review,
-        waiting and pull request briefings never carry that appendix.
+    :param bool decompose: Also brief the agent to split its issue into sub-issues,
+        which only ``dispatch_once`` asks for. Only an issue that is being implemented
+        can be split, so review, waiting and pull request briefings never carry it.
     """
 
     # The sub-issue parent and the todo note are resolved before the briefing can
@@ -364,28 +359,31 @@ def autostart(
     analysis_item = (
         item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
     )
-    item, briefing, action = autostart_briefing(
+    item, work, action = autostart_briefing(
         item,
         github_username="octocat",
         todo_repository=TODO_REPOSITORY,
         github_client=StubGitHub(state),
     )
-    prompt = launch(item, analysis_path=analysis_path, work_action=action)
-    if (
-        analysis_item is not None
-        and analysis_item.item_type == WorkItemType.ISSUE
-        and (
-            analysis_item.todo_target is not None
-            or analysis_item.repo.lower() == TODO_REPOSITORY.lower()
-        )
-    ):
-        prompt += "\n\n" + render_prompt("section_todo_note.txt").rstrip("\n")
-    prompt = f"{prompt.rstrip()}\n\n{briefing}"
-    if decompose and item.item_type == WorkItemType.ISSUE and action == "implement":
-        prompt = (
-            f"{prompt.rstrip()}\n\n{render_decompose_instruction(item_id=item_id, repo=item.repo)}"
-        )
-    return prompt
+    return build_launch_agent_prompt(
+        item=item,
+        github_context=LAUNCH_CONTEXTS[item.url],
+        repo_path=CHECKOUT,
+        analysis_path=analysis_path,
+        merge_base=MERGE_BASE,
+        work_action=action,
+        work=work,
+        todo=(
+            analysis_item is not None
+            and analysis_item.item_type == WorkItemType.ISSUE
+            and (
+                analysis_item.todo_target is not None
+                or analysis_item.repo.lower() == TODO_REPOSITORY.lower()
+            )
+        ),
+        decompose=decompose and item.item_type == WorkItemType.ISSUE and action == "implement",
+        item_id=item_id,
+    )
 
 
 PROMPTS = {

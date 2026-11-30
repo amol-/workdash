@@ -22,6 +22,7 @@ from workdash.launcher import (
     prepare_launch_agent_prompt,
 )
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.work_state import PullRequestWorkState
 from zellij_pane_launch import mark_pane_started, pane_launch
 
 
@@ -47,6 +48,26 @@ def make_work_item(
         created_at=datetime(2026, 2, 20, 10, 0, 0, tzinfo=UTC),
         updated_at=datetime(2026, 2, 21, 10, 0, 0, tzinfo=UTC),
         url="https://github.com/owner/repo/pull/42",
+    )
+
+
+def make_work_state(item: WorkItem) -> PullRequestWorkState:
+    """The pull request work state whose fields the action paragraphs read."""
+
+    return PullRequestWorkState(
+        item=item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="c0ffee2",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base1",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="pending",
+        failing_checks=(),
+        feedback=(),
     )
 
 
@@ -1444,11 +1465,13 @@ def test_build_launch_agent_prompt_tells_an_authored_pr_to_build_on_its_partial_
 def test_build_launch_agent_prompt_states_the_work_action_as_the_task(
     work_action: str, kind: WorkItemKind, item_type: WorkItemType, header: list[str]
 ) -> None:
+    item = make_work_item(item_type, kind=kind)
     prompt = build_launch_agent_prompt(
-        item=make_work_item(item_type, kind=kind),
+        item=item,
         repo_path="/tmp/repo",
         github_context={"state": "OPEN"},
         work_action=work_action,
+        work=item if work_action == "implement" else make_work_state(item),
     )
 
     assert prompt.splitlines()[:2] == header
@@ -1482,11 +1505,12 @@ def test_build_launch_agent_prompt_omits_the_merge_base_section_without_one() ->
     assert "- git merge-base" not in prompt
     assert "git diff" not in prompt
     # The merge base section is the only difference it makes to the prompt.
-    assert prompt.splitlines() == [
+    without_section = " ".join(
         line
         for line in with_merge_base.splitlines()
         if "git merge-base" not in line and "git diff" not in line
-    ]
+    )
+    assert prompt.split() == without_section.split()
 
 
 def test_build_launch_agent_prompt_uses_issue_template_for_issues() -> None:
@@ -1541,6 +1565,71 @@ def test_build_launch_agent_prompt_names_the_target_as_the_checkout_of_a_targete
     assert "- url: https://github.com/testuser/todos/issues/110" in prompt
     assert "confirm this checkout corresponds to owner/repo" in prompt
     assert "- repo: owner/repo" not in prompt
+
+
+def test_build_launch_agent_prompt_decompose_briefing_prefills_the_create_commands() -> None:
+    item = make_work_item(WorkItemType.ISSUE)
+    prompt = build_launch_agent_prompt(
+        item=item,
+        repo_path="/tmp/repo",
+        github_context={"state": "OPEN"},
+        work_action="implement",
+        work=item,
+        decompose=True,
+        item_id="owner/repo#ISSUE-42",
+    )
+
+    assert (
+        'workdash create owner/repo#ISSUE-42 --repo owner/repo --title "..." --body-file -'
+        in prompt
+    )
+    assert 'workdash create none --repo owner/repo --title "..." --body-file -' in prompt
+    assert "{" not in prompt
+    assert "}" not in prompt
+    assert prompt.index("Continue the assigned issue") < prompt.index("DECOMPOSE")
+
+
+def test_build_launch_agent_prompt_decompose_briefing_never_closes_the_parent() -> None:
+    item = make_work_item(WorkItemType.ISSUE)
+    prompt = build_launch_agent_prompt(
+        item=item,
+        repo_path="/tmp/repo",
+        github_context={"state": "OPEN"},
+        work_action="implement",
+        work=item,
+        decompose=True,
+        item_id="owner/repo#ISSUE-42",
+    )
+
+    normalized = " ".join(prompt.split())
+    for phrase in (
+        "Decide up front whether to decompose this issue into GitHub sub-issues or to "
+        "implement it directly",
+        "each sub-issue must ship a new user-facing capability or feature, or a new internal "
+        "component or capability that the rest of the system can leverage",
+        "Never split for purely internal technical reasons",
+        "small enough to ship as one pull request",
+        "check the existing sub-issues of owner/repo#ISSUE-42",
+        "Never close owner/repo#ISSUE-42 just because you decomposed it: the parent issue "
+        "stays open while its sub-deliverables are open",
+        "Do not handle obscure corner cases",
+    ):
+        assert phrase in normalized
+
+
+def test_build_launch_agent_prompt_omits_the_decompose_briefing_unless_asked() -> None:
+    item = make_work_item(WorkItemType.ISSUE)
+    prompt = build_launch_agent_prompt(
+        item=item,
+        repo_path="/tmp/repo",
+        github_context={"state": "OPEN"},
+        work_action="implement",
+        work=item,
+    )
+
+    assert "Continue the assigned issue https://github.com/owner/repo/pull/42." in prompt
+    assert "DECOMPOSE" not in prompt
+    assert "workdash create" not in prompt
 
 
 def test_prepare_launch_agent_prompt_collects_gh_context_and_builds_prompt(

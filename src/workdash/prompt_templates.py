@@ -11,7 +11,10 @@ _PROMPTS_DIR = Path(__file__).parent / "prompts"
 def render_prompt(name: str, **values: Any) -> str:
     """Render a prompt template from the ``prompts`` directory.
 
-    :param str name: The template file name, for example ``work_implement.txt``.
+    Blank lines above a ``%`` tag are swallowed, so a blank line that must reach the
+    prompt sits directly below ``%end`` or ``%if``.
+
+    :param str name: The template file name, for example ``launch_issue.txt``.
     :param values: The values of the ``${...}`` slots the template reads.
     """
 

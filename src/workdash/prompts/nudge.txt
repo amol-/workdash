@@ -1,0 +1,3 @@
+{%include "autostart_implement.txt"%}
+
+{%include "action_block.txt"%}

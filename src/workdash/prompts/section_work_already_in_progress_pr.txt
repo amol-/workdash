@@ -1,4 +1,0 @@
-WORK ALREADY IN PROGRESS:
-This work already has an open pull request of yours (${url}), and the
-checkout holds its partial implementation. Review those existing changes
-first and build on them instead of starting the work over.

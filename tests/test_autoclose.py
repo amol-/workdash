@@ -99,9 +99,8 @@ class Supervision:
             ),
         )
         monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
-        monkeypatch.setattr(
-            control_module, "prepare_launch_agent_prompt", lambda *args, **kwargs: "PROMPT"
-        )
+        self.prepare = MagicMock(return_value="PROMPT")
+        monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", self.prepare)
         monkeypatch.setattr(control_module.agent_execution.executor, "launch", self._launch)
         monkeypatch.setattr(control_module, "_LAUNCH_VISIBILITY_INTERVAL_SECONDS", 0)
 
@@ -253,9 +252,7 @@ def test_awaiting_launch_carries_publishing_rules_and_a_failing_ci_nudges_it(
     monkeypatch.setattr(control_module.agent_execution.executor, "launch", launch)
 
     supervision.launch(autoclose=True)
-    briefing = launch.call_args.args[1]
-    assert "still without a final CI result" in briefing
-    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in briefing
+    assert supervision.prepare.call_args.kwargs["work_action"] == "awaiting_ci"
     supervision.poll(5)
     assert not supervision.sent
 
@@ -984,7 +981,10 @@ def test_no_pull_request_blocks_after_three_full_windows_and_input_resumes(monke
     activity.pane = ("workdash-main", "terminal_21")
     supervision.session._autodispatch[activity.id] = activity
 
-    instruction = launch.call_args.args[1].removeprefix("PROMPT\n\n")
+    from workdash.work_instruction import render_autonomous_work_instruction
+
+    instruction = render_autonomous_work_instruction("implement", supervision.session.work_items[0])
+    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in instruction
     assert "Make reasonable engineering decisions and continue" in instruction
     assert "make the decision yourself" in instruction
     assert "satisfies the requirements" in instruction

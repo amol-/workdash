@@ -27,6 +27,8 @@ from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
+from .work_instruction import work_prompt_fields
+from .work_state import PullRequestWorkState
 
 _BROWSER_OPEN_COMMANDS = ("xdg-open", "open")
 _ITEM_DOCUMENT_COMMAND = ("workdash", "view")
@@ -697,12 +699,24 @@ def build_launch_agent_prompt(
     merge_base: str | None = None,
     linked_pr_context: dict[str, Any] | None = None,
     work_action: str | None = None,
+    work: WorkItem | PullRequestWorkState | None = None,
+    todo: bool = False,
+    decompose: bool = False,
+    item_id: str = "",
 ) -> str:
     """Build the launch prompt for a coding agent.
 
     :param str work_action: The autonomous action the agent must carry out, which
         states the task in the header. ``None`` starts an interactive session that
         proposes a plan before changing code.
+    :param work: The work whose fields the action paragraph reads. ``None`` starts a
+        review, which the review template states instead.
+    :param bool todo: Whether the work originates from a todo, which the prompt must
+        not disclose in the pull request.
+    :param bool decompose: Whether the agent is also briefed to split the issue into
+        sub-issues.
+    :param str item_id: The work item sub-issues are created for; only read when
+        ``decompose`` is set.
     """
 
     if not isinstance(repo_path, str) or not repo_path.strip():
@@ -719,52 +733,42 @@ def build_launch_agent_prompt(
     task, purpose = _TASK_LINES[work_action]
 
     context = render_github_context(github_context, item.item_type)
-    partial_work_section = ""
-    if item.item_type == WorkItemType.ISSUE and linked_pr_context is not None:
-        partial_work_section = "\n" + render_prompt("section_work_already_in_progress_issue.txt")
+    linked_pr = item.item_type == WorkItemType.ISSUE and linked_pr_context is not None
+    if linked_pr:
         context += (
             "\n<linkedPullRequest>\n"
             f"{render_github_context(linked_pr_context, WorkItemType.PR)}\n"
             "</linkedPullRequest>"
         )
-    elif item.kind == WorkItemKind.AUTHORED_PR:
-        partial_work_section = "\n" + render_prompt(
-            "section_work_already_in_progress_pr.txt", url=item.url
-        )
 
-    analysis_section = ""
-    if analysis_path:
-        analysis_section = "\n" + render_prompt(
-            "section_previous_analysis.txt", analysis_path=analysis_path
-        )
-
-    merge_base_section = ""
-    if merge_base:
-        # The section ends the line it is placed on, so its own newline goes.
-        merge_base_section = "\n" + render_prompt(
-            "section_merge_base.txt", merge_base=merge_base
-        ).rstrip("\n")
-
-    return render_prompt(
-        template_name,
-        task=task,
-        purpose=purpose,
-        interactive=interactive,
-        item_type=item.item_type.value,
-        kind=item.kind.value,
-        repo=item.repo,
+    values = {
+        "task": task,
+        "purpose": purpose,
+        "interactive": interactive,
+        "action": work_action,
+        "autostart": not interactive,
+        "item_type": item.item_type.value,
+        "kind": item.kind.value,
+        "repo": item.repo,
         # The checkout holds the code being worked on, which for a targeted todo
         # is the target and not the repository the todo issue itself lives in.
-        code_repo=display_repo(item),
-        number=item.number,
-        title=item.title,
-        url=item.url,
-        repo_path=repo_path,
-        partial_work_section=partial_work_section,
-        analysis_section=analysis_section,
-        merge_base_section=merge_base_section,
-        github_context=context,
-    )
+        "code_repo": display_repo(item),
+        "number": item.number,
+        "title": item.title,
+        "url": item.url,
+        "repo_path": repo_path,
+        "merge_base": merge_base,
+        "linked_pr": linked_pr,
+        "authored_pr": item.kind == WorkItemKind.AUTHORED_PR,
+        "analysis_path": analysis_path,
+        "todo": todo,
+        "decompose": decompose,
+        "item_id": item_id,
+        "github_context": context,
+    }
+    # The action paragraph's url is the url of the work, which is the item's own.
+    values.update(work_prompt_fields(work) if work is not None else {})
+    return render_prompt(template_name, **values)
 
 
 def prepare_launch_agent_prompt(
@@ -776,6 +780,10 @@ def prepare_launch_agent_prompt(
     *,
     linked_pr_context: dict[str, Any] | None = None,
     work_action: str | None = None,
+    work: WorkItem | PullRequestWorkState | None = None,
+    todo: bool = False,
+    decompose: bool = False,
+    item_id: str = "",
 ) -> str:
     """Collect GitHub context and return the launch prompt text for a coding agent."""
 
@@ -791,6 +799,10 @@ def prepare_launch_agent_prompt(
         merge_base=merge_base,
         linked_pr_context=linked_pr_context,
         work_action=work_action,
+        work=work,
+        todo=todo,
+        decompose=decompose,
+        item_id=item_id,
     )
 
 

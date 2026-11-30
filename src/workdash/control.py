@@ -57,7 +57,6 @@ from .models import (
     display_repo,
     format_type_label,
 )
-from .prompt_templates import render_prompt
 from .repo_resolver import dashboard_items, validate_repository_selectors
 from .repo_worktree import (
     analysis_worktree,
@@ -68,7 +67,7 @@ from .repo_worktree import (
     worktree_branch,
 )
 from .review import review_pull_request
-from .work_instruction import NOTHING_TO_DO, autostart_briefing, render_decompose_instruction
+from .work_instruction import NOTHING_TO_DO, autostart_briefing
 from .work_state import ReadyWork, ScopedReadyWork
 
 logger = logging.getLogger(__name__)
@@ -977,9 +976,12 @@ class WorkdashSession:
             and (claimed := existing_claim(item, item_id)) is not None
         ):
             return claimed
+        # The autonomous action and the work its paragraph reads; an interactive
+        # launch carries neither.
+        work = None
         if autostart:
             try:
-                item, autostart_text, launch_reason = autostart_briefing(
+                item, work, launch_reason = autostart_briefing(
                     item,
                     github_client=self.backend.github_client,
                     github_username=self.config.github_username,
@@ -1060,6 +1062,14 @@ class WorkdashSession:
             if before_launch is not None:
                 before_launch()
             launch_key = _normalized_path(repo_path)
+            from_todo = (
+                analysis_item is not None
+                and analysis_item.item_type == WorkItemType.ISSUE
+                and (
+                    analysis_item.todo_target is not None
+                    or analysis_item.repo.lower() == self.config.todo_repository.lower()
+                )
+            )
             prompt = prepare_launch_agent_prompt(
                 item,
                 repo_path,
@@ -1072,24 +1082,17 @@ class WorkdashSession:
                 github_client=self.backend.github_client,
                 linked_pr_context=linked_pr_context,
                 work_action=launch_reason if autostart else None,
+                work=work,
+                todo=from_todo,
+                # Only an issue that this launch implements can still be split into sub-issues.
+                decompose=(
+                    autostart
+                    and decompose
+                    and item.item_type == WorkItemType.ISSUE
+                    and launch_reason == "implement"
+                ),
+                item_id=item_id,
             )
-            if (
-                analysis_item is not None
-                and analysis_item.item_type == WorkItemType.ISSUE
-                and (
-                    analysis_item.todo_target is not None
-                    or analysis_item.repo.lower() == self.config.todo_repository.lower()
-                )
-            ):
-                prompt += "\n\n" + render_prompt("section_todo_note.txt").rstrip("\n")
-            if autostart:
-                prompt = f"{prompt.rstrip()}\n\n{autostart_text}"
-            # Only an issue that this launch implements can still be split into sub-issues.
-            if decompose and item.item_type == WorkItemType.ISSUE and launch_reason == "implement":
-                prompt = (
-                    f"{prompt.rstrip()}\n\n"
-                    f"{render_decompose_instruction(item_id=item_id, repo=item.repo)}"
-                )
             command_tokens = self.config.code_agent_launch_command_tokens(selected_agent)
             self._unconfirmed_launches[launch_key] = (
                 time.monotonic() + _UNCONFIRMED_LAUNCH_TTL_SECONDS

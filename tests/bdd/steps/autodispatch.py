@@ -13,6 +13,7 @@ from textual.widgets import DataTable, Static
 from webob import Request
 
 import workdash.control as control_module
+import workdash.launcher as launcher_module
 from gh_work_state_fake import install_fake_github
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession, _make_turbogears_app
@@ -406,8 +407,9 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
     monkeypatch.setattr(control_module, "ensure_worktree", lambda *args, **kwargs: str(worktree))
     monkeypatch.setattr(control_module, "get_merge_base", lambda *args, **kwargs: None)
     monkeypatch.setattr(
-        control_module, "prepare_launch_agent_prompt", lambda *args, **kwargs: "PROMPT"
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
     )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
     monkeypatch.setattr(session.autoclose, "supervise", lambda **kwargs: None)
     scenario_state["github"] = github
     scenario_state["dashboard_session"] = session

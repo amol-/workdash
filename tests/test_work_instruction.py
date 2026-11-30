@@ -1,15 +1,13 @@
 from datetime import UTC, datetime
 
 import pytest
+from kajiki import TextTemplate
 
 from gh_work_state_fake import HEAD_SHA, check_run, install_fake_github
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.work_instruction import (
-    autostart_briefing,
-    render_decompose_instruction,
-    render_work_instruction,
-)
-from workdash.work_state import PullRequestWorkState, ReviewFeedback
+from workdash.prompt_templates import render_prompt
+from workdash.work_instruction import autostart_briefing, work_prompt_fields
+from workdash.work_state import PullRequestWorkState, ReviewFeedback, WorkAction
 
 NOW = datetime(2026, 3, 1, tzinfo=UTC)
 
@@ -58,8 +56,15 @@ def _state(
 REVIEW = ReviewFeedback("review_thread", "reviewer", "https://github.com/review/1", NOW)
 
 
+def _instruction(action: str, work: WorkItem | PullRequestWorkState) -> str:
+    """The paragraphs the action block renders for the action and the work it reads."""
+
+    text = render_prompt("action_block.txt", action=action, **work_prompt_fields(work))
+    return " ".join(text.split())
+
+
 def test_implement_is_a_self_contained_kickoff_without_the_autostart_policy() -> None:
-    text = render_work_instruction("implement", _item(WorkItemType.ISSUE, 7))
+    text = _instruction("implement", _item(WorkItemType.ISSUE, 7))
 
     assert "Continue the assigned issue https://github.com/owner/repo/issues/7." in text
     assert "Fixes #NUMBER" in text
@@ -89,11 +94,23 @@ def test_implement_is_a_self_contained_kickoff_without_the_autostart_policy() ->
     ],
 )
 def test_pull_request_actions_carry_the_state_data(state, phrases) -> None:
-    text = render_work_instruction(state.action, state)
+    text = _instruction(state.action, state)
 
     for phrase in phrases:
         assert phrase in text
     assert "Also" not in text
+
+
+def test_a_work_action_renders_and_reads_as_its_plain_value_in_a_prompt() -> None:
+    state = _state(ci_status="failing", failing_checks=("tests",))
+
+    text = _instruction(WorkAction.FIX_CI, state)
+
+    # The template compares the enum member to the action's string value.
+    assert text == _instruction("fix_ci", state)
+    assert "has failing checks: tests." in text
+    # A prompt renders the action as its value, not as the enum member's name.
+    assert TextTemplate("${action}")({"action": WorkAction.FIX_CI}).render() == "fix_ci"
 
 
 def test_several_reasons_are_all_included_with_the_most_urgent_first() -> None:
@@ -104,7 +121,7 @@ def test_several_reasons_are_all_included_with_the_most_urgent_first() -> None:
         feedback=(REVIEW,),
     )
 
-    text = render_work_instruction(state.action, state)
+    text = _instruction(state.action, state)
 
     assert state.action == "address_review"
     assert (
@@ -117,7 +134,7 @@ def test_several_reasons_are_all_included_with_the_most_urgent_first() -> None:
 def test_conflicts_with_failing_checks_put_the_conflicts_first() -> None:
     state = _state(mergeability="conflicting", ci_status="failing", failing_checks=("tests",))
 
-    text = render_work_instruction(state.action, state)
+    text = _instruction(state.action, state)
 
     assert text.index("cannot merge cleanly") < text.index("Also investigate and fix")
 
@@ -139,7 +156,7 @@ def test_conflicts_with_failing_checks_put_the_conflicts_first() -> None:
 def test_a_pull_request_waiting_for_ci_tells_the_agent_to_watch_and_repair_the_checks(
     state, status
 ) -> None:
-    text = " ".join(render_work_instruction(state.action, state).split())
+    text = _instruction(state.action, state)
 
     assert f"at head c0ffee2 is {status}" in text
     assert "so wait for its checks to finish" in text
@@ -161,7 +178,7 @@ def test_a_pull_request_waiting_for_ci_tells_the_agent_to_watch_and_repair_the_c
 def test_the_merge_conflict_instruction_integrates_safely_and_never_merges() -> None:
     state = _state(mergeability="conflicting")
 
-    text = " ".join(render_work_instruction(state.action, state).split())
+    text = _instruction(state.action, state)
 
     assert "Do not create another pull request, merge the pull request into the base" in text
     assert "force-push any branch other than this pull request's branch" in text
@@ -182,17 +199,10 @@ def test_the_merge_conflict_instruction_integrates_safely_and_never_merges() -> 
 def test_the_instruction_does_not_assume_when_the_session_started(work) -> None:
     action = "implement" if isinstance(work, WorkItem) else work.action
 
-    text = render_work_instruction(action, work).lower()
+    text = _instruction(action, work).lower()
 
     for phrase in ("idle", "just started", "since you started"):
         assert phrase not in text
-
-
-def test_an_action_that_disagrees_with_the_work_is_refused() -> None:
-    with pytest.raises(ValueError, match="does not match"):
-        render_work_instruction("fix_ci", _state(mergeability="conflicting"))
-    with pytest.raises(ValueError, match="does not match"):
-        render_work_instruction("fix_ci", _item(WorkItemType.ISSUE, 7))
 
 
 def test_autostart_tells_the_agent_to_watch_the_checks_of_a_pull_request(monkeypatch) -> None:
@@ -201,15 +211,14 @@ def test_autostart_tells_the_agent_to_watch_the_checks_of_a_pull_request(monkeyp
         "owner/repo#51", checks={HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]}
     )
 
-    _, text, action = autostart_briefing(
+    _, work, action = autostart_briefing(
         _item(WorkItemType.PR, 51),
         github_username="testuser",
         todo_repository="testuser/todos",
     )
-    briefing = " ".join(text.split())
+    briefing = _instruction(action, work)
 
     assert action == "awaiting_ci"
-    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in briefing
     assert "wait for its checks to finish" in briefing
     assert "If a required check fails on the current head, fix the failure" in briefing
     assert "If every required check passes, change nothing" in briefing
@@ -231,13 +240,13 @@ def test_a_briefing_is_empty_for_a_pull_request_with_nothing_to_do(
     github = install_fake_github(monkeypatch)
     github.add_pull_request("owner/repo#51", **pr_fields)
 
-    _, text, reported = autostart_briefing(
+    _, work, reported = autostart_briefing(
         _item(WorkItemType.PR, 51),
         github_username="testuser",
         todo_repository="testuser/todos",
     )
 
-    assert (reported, text) == (action, "")
+    assert (reported, work) == (action, None)
 
 
 def test_a_briefing_does_not_redirect_an_issue_to_a_merged_pull_request(monkeypatch) -> None:
@@ -248,11 +257,12 @@ def test_a_briefing_does_not_redirect_an_issue_to_a_merged_pull_request(monkeypa
         "owner/repo#51", closes=("owner/repo#42",), state="MERGED", mergeable="UNKNOWN"
     )
 
-    item, text, _ = autostart_briefing(
+    item, work, action = autostart_briefing(
         _item(WorkItemType.ISSUE, 42),
         github_username="testuser",
         todo_repository="testuser/todos",
     )
+    text = _instruction(action, work)
 
     assert (item.item_type, item.number) == (WorkItemType.ISSUE, 42)
     assert "Continue the assigned issue https://github.com/owner/repo/issues/42." in text
@@ -265,18 +275,19 @@ def test_implementation_instruction_proves_a_parent_goal_already_met_by_subissue
     github.add_issue("owner/repo#7")
     github.add_issue("owner/repo#8", parent="owner/repo#7", state="CLOSED")
 
-    target, text, action = autostart_briefing(
+    target, work, action = autostart_briefing(
         _item(WorkItemType.ISSUE, 7),
         github_username="testuser",
         todo_repository="testuser/todos",
     )
+    text = _instruction(action, work)
 
     assert (target.number, action) == (7, "implement")
     assert "Continue the assigned issue https://github.com/owner/repo/issues/7." in text
     assert (
         "If sub-issues already fulfilled the issue goal, verify the described workflow and add a "
         "test proving it works instead of reimplementing it."
-    ) in " ".join(text.split())
+    ) in text
 
 
 @pytest.mark.parametrize("pr_state", ["OPEN", "MERGED"])
@@ -318,7 +329,7 @@ def test_issue_pull_request_lookup_reports_target_failure(monkeypatch):
 
 
 def test_review_instructions_require_fix_or_explanation_and_resolution() -> None:
-    text = render_work_instruction("address_review", _state(feedback=(REVIEW,)))
+    text = _instruction("address_review", _state(feedback=(REVIEW,)))
     assert "Implement the valid changes" in text
     assert "reply in the relevant GitHub review thread" in text
     assert "resolve every inline review thread after fixing it or replying" in text
@@ -333,37 +344,7 @@ def test_autonomous_implementation_distinguishes_todos_from_ordinary_issues() ->
     from workdash.work_instruction import render_autonomous_work_instruction
 
     text = render_autonomous_work_instruction("implement", _item(WorkItemType.ISSUE, 42))
+    assert text.startswith("AUTOSTART: ACT, PUBLISH AND VERIFY")
     assert "Fixes #NUMBER" in text
     assert "Fixes OWNER/REPO#NUMBER" not in text
     assert "never disclose or reference the todo in the pull request" in text
-
-
-def test_decompose_instruction_prefills_the_create_commands_and_leaves_no_stray_braces() -> None:
-    text = render_decompose_instruction(item_id="owner/repo#ISSUE-42", repo="owner/repo")
-
-    assert (
-        'workdash create owner/repo#ISSUE-42 --repo owner/repo --title "..." --body-file -' in text
-    )
-    assert 'workdash create none --repo owner/repo --title "..." --body-file -' in text
-    assert "{" not in text
-    assert "}" not in text
-
-
-def test_decompose_instruction_teaches_when_to_split_and_never_to_close_the_parent() -> None:
-    text = render_decompose_instruction(item_id="owner/repo#ISSUE-42", repo="owner/repo")
-
-    normalized = " ".join(text.split())
-    for phrase in (
-        "Decide up front whether to decompose this issue into GitHub sub-issues or to "
-        "implement it directly",
-        "each sub-issue must ship a new user-facing capability or feature, or a new internal "
-        "component or capability that the rest of the system can leverage",
-        "Never split for purely internal technical reasons",
-        "small enough to ship as one pull request",
-        "check the existing sub-issues of owner/repo#ISSUE-42",
-        "repository's best practices and configured conventions",
-        "Never close owner/repo#ISSUE-42 just because you decomposed it: the parent issue "
-        "stays open while its sub-deliverables are open",
-        "Do not handle obscure corner cases",
-    ):
-        assert phrase in normalized

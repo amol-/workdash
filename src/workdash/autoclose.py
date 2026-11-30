@@ -26,7 +26,7 @@ from .launcher import (
 from .log_diagnostics import safe_error
 from .models import REVIEW_KINDS, WorkItem, WorkItemType
 from .work_instruction import render_autonomous_work_instruction
-from .work_state import PullRequestWorkState
+from .work_state import PullRequestWorkState, WorkAction
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +41,13 @@ RETRY_SECONDS = (120.0, 300.0, 900.0)
 # needs. A known pull request is only asked for its state, which every check can afford.
 RESOLVE_SECONDS = 5 * 60.0
 # The only actions worth sending; every other action describes waiting for others.
-_WORK_ACTIONS = {"implement", "fix_ci", "fix_merge_conflicts", "address_review"}
-_COMPLETED_ACTIONS = {"awaiting_review", "awaiting_merge"}
+_WORK_ACTIONS = {
+    WorkAction.IMPLEMENT,
+    WorkAction.FIX_CI,
+    WorkAction.FIX_MERGE_CONFLICTS,
+    WorkAction.ADDRESS_REVIEW,
+}
+_COMPLETED_ACTIONS = {WorkAction.AWAITING_REVIEW, WorkAction.AWAITING_MERGE}
 
 
 class AutocloseSupervisor:
@@ -217,7 +222,7 @@ class AutocloseSupervisor:
 
         entry.decide_at = time.monotonic() + RESOLVE_SECONDS
         state = self._work_state(entry)
-        action = state.action if state is not None else "implement"
+        action = state.action if state is not None else WorkAction.IMPLEMENT
         if state is None:
             if (
                 entry.item.item_type != WorkItemType.PR
@@ -417,7 +422,7 @@ def _finished(state: PullRequestWorkState) -> bool:
     )
 
 
-def _state_fingerprint(action: str, state: PullRequestWorkState | None) -> str:
+def _state_fingerprint(action: WorkAction, state: PullRequestWorkState | None) -> str:
     """Identify the GitHub state an instruction was rendered from."""
 
     if state is None:

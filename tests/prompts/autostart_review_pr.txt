@@ -50,7 +50,6 @@ Keep it.
 <unresolvedReviewThreads></unresolvedReviewThreads>
 <updatedAt>2026-03-01T12:40:00Z</updatedAt>
 <url>https://github.com/northwind/parcel/pull/151</url>
-
 AUTOSTART: REVIEW
 This is an autonomous review session: inspect the local checkout, then start
 reviewing the pull request right away without asking for routine confirmation or

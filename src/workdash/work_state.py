@@ -4,8 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 
 from .models import WorkItem, display_repo
+
+
+class WorkAction(StrEnum):
+    """The next step the work needs, which is the task an agent is briefed to carry out."""
+
+    IMPLEMENT = "implement"
+    REVIEW = "review"
+    ADDRESS_REVIEW = "address_review"
+    FIX_CI = "fix_ci"
+    FIX_MERGE_CONFLICTS = "fix_merge_conflicts"
+    AWAITING_CI = "awaiting_ci"
+    AWAITING_REVIEW = "awaiting_review"
+    AWAITING_MERGE = "awaiting_merge"
+    MERGED = "merged"
+    CLOSED = "closed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,30 +56,32 @@ class PullRequestWorkState:
     review_threads_complete: bool = True
 
     @property
-    def reasons(self) -> tuple[str, ...]:
+    def reasons(self) -> tuple[WorkAction, ...]:
         """The work the current head needs, most urgent first."""
 
         return tuple(
             reason
             for reason, applies in (
-                ("address_review", bool(self.feedback)),
-                ("fix_merge_conflicts", self.mergeability == "conflicting"),
-                ("fix_ci", self.ci_status == "failing"),
+                (WorkAction.ADDRESS_REVIEW, bool(self.feedback)),
+                (WorkAction.FIX_MERGE_CONFLICTS, self.mergeability == "conflicting"),
+                (WorkAction.FIX_CI, self.ci_status == "failing"),
             )
             if applies
         )
 
     @property
-    def action(self) -> str:
+    def action(self) -> WorkAction:
         """The next step: the most urgent reason, or what the pull request waits for."""
 
         if self.state != "OPEN":
-            return self.state.lower()
+            return WorkAction(self.state.lower())
         if self.reasons:
             return self.reasons[0]
         if self.ci_status in {"pending", "unknown"}:
-            return "awaiting_ci"
-        return "awaiting_merge" if self.review_decision == "APPROVED" else "awaiting_review"
+            return WorkAction.AWAITING_CI
+        if self.review_decision == "APPROVED":
+            return WorkAction.AWAITING_MERGE
+        return WorkAction.AWAITING_REVIEW
 
     @property
     def ready(self) -> bool:
@@ -100,11 +118,11 @@ class ReadyWork:
     pull_request: PullRequestWorkState | None = None
 
     @property
-    def reasons(self) -> tuple[str, ...]:
-        return self.pull_request.reasons if self.pull_request else ("implement",)
+    def reasons(self) -> tuple[WorkAction, ...]:
+        return self.pull_request.reasons if self.pull_request else (WorkAction.IMPLEMENT,)
 
     @property
-    def action(self) -> str:
+    def action(self) -> WorkAction:
         return self.reasons[0]
 
     @property

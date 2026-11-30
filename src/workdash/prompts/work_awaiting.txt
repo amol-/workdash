@@ -1,5 +1,0 @@
-The existing pull request ${url} at head ${head_sha} is ${status}, so wait for its checks to finish.
-If a required check fails on the current head, fix the failure, run the relevant tests, commit and push to
-this pull request's existing head branch, then verify the checks on the new head SHA. If every required
-check passes, change nothing and report the pull request URL, its head SHA, its CI status (${ci_status})
-and its mergeability (${mergeability}). Never create another pull request.
