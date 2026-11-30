@@ -41,6 +41,7 @@ from .editors import BRANCHDIFF_EDITOR
 from .git import GitHelper, is_repository_name, is_todo_target
 from .github_client import parse_github_item_url
 from .launcher import (
+    ZellijPaneLaunch,
     _zellij_pane_name_for_work_action,
     is_live_zellij_pane,
     is_zellij_shell_pane,
@@ -1167,9 +1168,9 @@ class WorkdashSession:
         selected_editor = editor or (editors[0] if editors else BRANCHDIFF_EDITOR)
         # Pane-requiring editors need the active Zellij session before any worktree
         # is prepared, so a missing session is always a clear 409, never a clone error.
-        needs_pane = selected_editor == BRANCHDIFF_EDITOR or (
-            selected_editor in self.config.editors
-            and self.config.editors[selected_editor].needs_pane
+        # selected_editor is either the built-in branchdiff or a configured editor.
+        needs_pane = (
+            selected_editor == BRANCHDIFF_EDITOR or self.config.editors[selected_editor].needs_pane
         )
         if needs_pane and not self.zellij_session and not os.getenv("ZELLIJ", "").strip():
             subject = (
@@ -1207,47 +1208,32 @@ class WorkdashSession:
                     todo_repository=self.config.todo_repository,
                 )
             repo_path = str(repo_path)
+        launch: ZellijPaneLaunch | None
         if selected_editor == BRANCHDIFF_EDITOR:
             launch = launcher.launch_branchdiff_context(
                 repo_path, item, github_client=self.backend.github_client
             )
-            return {
-                "status": "launched",
-                "item_id": item_id,
-                "session": launch.session or self.zellij_session,
-                "editor": selected_editor,
-                "cwd": launch.cwd,
-                "pane_title": launch.pane_title,
-                "pane_id": launch.pane_id,
-            }
-        editor_config = self.config.editors[selected_editor]
-        command_tokens = self.config.editor_command_tokens(selected_editor, repo_path)
-        if editor_config.needs_pane:
-            launch = launcher.zellij.launch_pane(
-                repo_path,
-                command_tokens,
-                context=f"Failed to launch editor {selected_editor} in zellij",
-                work_action="edit",
-                zellij_session=self.zellij_session,
-            )
-            return {
-                "status": "launched",
-                "item_id": item_id,
-                "session": launch.session or self.zellij_session,
-                "editor": selected_editor,
-                "cwd": launch.cwd,
-                "pane_title": launch.pane_title,
-                "pane_id": launch.pane_id,
-            }
-        agent_execution.executor.launch_editor(command_tokens, cwd=repo_path)
+        else:
+            command_tokens = self.config.editor_command_tokens(selected_editor, repo_path)
+            if self.config.editors[selected_editor].needs_pane:
+                launch = launcher.zellij.launch_pane(
+                    repo_path,
+                    command_tokens,
+                    context=f"Failed to launch editor {selected_editor} in zellij",
+                    work_action="edit",
+                    zellij_session=self.zellij_session,
+                )
+            else:
+                agent_execution.executor.launch_editor(command_tokens, cwd=repo_path)
+                launch = None
         return {
             "status": "launched",
             "item_id": item_id,
-            "session": self.zellij_session,
+            "session": (launch.session if launch is not None else None) or self.zellij_session,
             "editor": selected_editor,
-            "cwd": repo_path,
-            "pane_title": None,
-            "pane_id": None,
+            "cwd": launch.cwd if launch is not None else repo_path,
+            "pane_title": launch.pane_title if launch is not None else None,
+            "pane_id": launch.pane_id if launch is not None else None,
         }
 
     def _linked_issue_for_pr(self, item: WorkItem, target: str) -> WorkItem | None:
