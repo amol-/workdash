@@ -86,8 +86,37 @@ def test_dashboard_pr_title_uses_lowest_issue_number(
         async with app.run_test():
             table = app.query_one("#work-items", DataTable)
             title = table.get_cell("pr:owner/repo#25", "title")
-            assert title.plain == f"(IS {expected_issue}) * Fix login (merged)"
+            assert title.plain == f"* (IS {expected_issue}) Fix login (merged)"
             assert title.style == "bold"
+
+    asyncio.run(exercise())
+
+
+def test_dashboard_suggested_pr_title_prefix_fits_after_resize() -> None:
+    now = datetime.now(UTC)
+    pr = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/long-repository",
+        number=12345,
+        title="Fix login",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/long-repository/pull/12345",
+        linked_issues=(("owner/long-repository", 43210),),
+    )
+    app = WorkdashApp(
+        work_items=[pr],
+        suggestion_markers={(pr.item_type, pr.repo, pr.number): "*"},
+        now_utc=now,
+    )
+
+    async def exercise() -> None:
+        async with app.run_test(size=(56, 10)) as pilot:
+            assert "* Fix login" in app.screen._compositor.render_strips()[1].text
+            await pilot.resize_terminal(57, 10)
+            await pilot.pause()
+            assert "* (IS 43210) F" in app.screen._compositor.render_strips()[1].text
 
     asyncio.run(exercise())
 
