@@ -238,9 +238,12 @@ def saves_detected_claude(setup_cli):
 
 @then("the wizard reports detecting Mistral Vibe and saves its prompt and session commands")
 def saves_detected_vibe(setup_cli):
-    assert "Detected 'vibe' on PATH, using analyze: vibe -p, launch: vibe" in setup_cli["output"]
+    assert (
+        "Detected 'vibe' on PATH, using analyze: vibe -p, launch: vibe --trust"
+        in setup_cli["output"]
+    )
     agent = config.load_config(setup_cli["path"]).agents["vibe"]
-    assert (agent.analyze, agent.launch) == ("vibe -p", "vibe")
+    assert (agent.analyze, agent.launch) == ("vibe -p", "vibe --trust")
 
 
 @then("the wizard explains that an agent is required")
