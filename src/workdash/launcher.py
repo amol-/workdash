@@ -26,8 +26,8 @@ from .config import LOCAL_BIN_PATH
 from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
+from .prompt_templates import render_prompt
 
-_PROMPTS_DIR = Path(__file__).parent / "prompts"
 _BROWSER_OPEN_COMMANDS = ("xdg-open", "open")
 _ITEM_DOCUMENT_COMMAND = ("workdash", "view")
 _BROWSER_OPEN_TIMEOUT_SECONDS = 4
@@ -61,10 +61,6 @@ class ZellijPaneLaunch:
     pane_id: str | None
     pane_title: str
     cwd: str
-
-
-def _load_prompt_template(name: str) -> str:
-    return (_PROMPTS_DIR / name).read_text(encoding="utf-8")
 
 
 def _resolve_browser_open_command() -> str:
@@ -690,44 +686,32 @@ def build_launch_agent_prompt(
     context = render_github_context(github_context, item.item_type)
     partial_work_section = ""
     if item.item_type == WorkItemType.ISSUE and linked_pr_context is not None:
-        partial_work_section = (
-            "\nWORK ALREADY IN PROGRESS:\n"
-            "An open pull request of yours already addresses this issue. Review its context\n"
-            "below and build on the work already done instead of starting over. Check which\n"
-            "changes are present locally; do not assume this checkout contains its commits.\n"
-        )
+        partial_work_section = "\n" + render_prompt("section_work_already_in_progress_issue.txt")
         context += (
             "\n<linkedPullRequest>\n"
             f"{render_github_context(linked_pr_context, WorkItemType.PR)}\n"
             "</linkedPullRequest>"
         )
     elif item.kind == WorkItemKind.AUTHORED_PR:
-        partial_work_section = (
-            "\nWORK ALREADY IN PROGRESS:\n"
-            f"This work already has an open pull request of yours ({item.url}), and the\n"
-            "checkout holds its partial implementation. Review those existing changes\n"
-            "first and build on them instead of starting the work over.\n"
+        partial_work_section = "\n" + render_prompt(
+            "section_work_already_in_progress_pr.txt", url=item.url
         )
 
     analysis_section = ""
     if analysis_path:
-        analysis_section = (
-            "\nPREVIOUS ANALYSIS:\n"
-            f"A previous analysis of this work item is available at: {analysis_path}\n"
-            "Read it before proceeding — it contains summary, context, and recommendations\n"
-            "that will help you get started faster.\n"
+        analysis_section = "\n" + render_prompt(
+            "section_previous_analysis.txt", analysis_path=analysis_path
         )
 
-    merge_base_line = ""
+    merge_base_section = ""
     if merge_base:
-        merge_base_line = (
-            f"\n- git merge-base: {merge_base}"
-            "\n- use this as the diff target to see only this branch's changes:"
-            f" git diff {merge_base}..HEAD"
-        )
+        # The section ends the line it is placed on, so its own newline goes.
+        merge_base_section = "\n" + render_prompt(
+            "section_merge_base.txt", merge_base=merge_base
+        ).rstrip("\n")
 
-    template = _load_prompt_template(template_name)
-    return template.format(
+    return render_prompt(
+        template_name,
         item_type=item.item_type.value,
         kind=item.kind.value,
         repo=item.repo,
@@ -740,7 +724,7 @@ def build_launch_agent_prompt(
         repo_path=repo_path,
         partial_work_section=partial_work_section,
         analysis_section=analysis_section,
-        merge_base_section=merge_base_line,
+        merge_base_section=merge_base_section,
         github_context=context,
     )
 

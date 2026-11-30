@@ -5,21 +5,15 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
-from pathlib import Path
 from typing import Any
 
 from . import agent_execution
 from .agent_context import render_github_context
 from .github_client import GitHubClient
 from .models import WorkItem, WorkItemType
+from .prompt_templates import render_prompt
 
 logger = logging.getLogger(__name__)
-
-_PROMPTS_DIR = Path(__file__).parent / "prompts"
-
-
-def _load_prompt_template(name: str) -> str:
-    return (_PROMPTS_DIR / name).read_text(encoding="utf-8")
 
 
 class Analyzer:
@@ -69,7 +63,6 @@ class Analyzer:
         template_name = (
             "analyze_issue.txt" if item.item_type == WorkItemType.ISSUE else "analyze_pr.txt"
         )
-        template = _load_prompt_template(template_name)
         format_kwargs: dict[str, Any] = {
             "item_type": item.item_type.value,
             "kind": item.kind.value,
@@ -84,7 +77,7 @@ class Analyzer:
         }
         if item.item_type != WorkItemType.ISSUE:
             format_kwargs["diff_path"] = diff_path or ""
-        return template.format(**format_kwargs)
+        return render_prompt(template_name, **format_kwargs)
 
     def analyze(
         self,

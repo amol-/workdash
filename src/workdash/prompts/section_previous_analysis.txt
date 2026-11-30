@@ -1,0 +1,4 @@
+PREVIOUS ANALYSIS:
+A previous analysis of this work item is available at: ${analysis_path}
+Read it before proceeding — it contains summary, context, and recommendations
+that will help you get started faster.

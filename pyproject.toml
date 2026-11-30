@@ -28,6 +28,7 @@ classifiers = [
   "Topic :: Terminals",
 ]
 dependencies = [
+  "kajiki>=1.0.3",
   "markdown>=3.6",
   "nh3>=0.3.0",
   "TurboGears2>=2.5.0",

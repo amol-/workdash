@@ -1,0 +1,2 @@
+- git merge-base: ${merge_base}
+- use this as the diff target to see only this branch's changes: git diff ${merge_base}..HEAD

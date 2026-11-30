@@ -1,0 +1,1 @@
+Also resolve the confirmed merge conflicts into ${base_ref} (base head ${base_sha}) using the repository's established merge or rebase workflow and verify the pull request merges cleanly.
