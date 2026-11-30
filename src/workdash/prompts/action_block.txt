@@ -1,23 +1,29 @@
 %if action == "fix_ci"
-{%include "work_fix_ci.txt"%}
+The existing pull request ${url} at head ${head_sha} has failing checks: ${failing_checks}. Inspect the failure logs, fix the underlying problems, run the relevant tests, commit and push the changes to this pull request's existing head branch, then verify the checks on the new head SHA. Do not create another pull request or stop before reporting the result.
 %else
 %if action == "fix_merge_conflicts"
-{%include "work_fix_merge_conflicts.txt"%}
+The existing pull request ${url} cannot merge cleanly into ${base_ref} (base head ${base_sha}) from its head ${head_sha} because GitHub reports merge conflicts. Fetch the current base branch, integrate its changes into THIS pull request's existing head branch using the repository's established merge or rebase workflow, resolve the conflicting files carefully while preserving both intended changes, and run the relevant tests. Commit and push the resolution to the SAME pull request branch, then confirm GitHub reports it conflict-free against the current base and check the CI of the NEW head SHA. Do not create another pull request, merge the pull request into the base, discard unrelated changes, or force-push any branch other than this pull request's branch. Follow repository restrictions and prefer --force-with-lease if a force-push is needed.
 %else
 %if action == "address_review"
-{%include "work_address_review.txt"%}
+The existing pull request ${url} has actionable review feedback: ${feedback}. Review the full body of each changes-requested review and every inline thread. Implement the valid changes; for suggestions you reject, reply in the relevant GitHub review thread with a concrete technical explanation. Push any required fixes to THIS pull request's existing branch, resolve every inline review thread after fixing it or replying, and request re-review from each reviewer whose changes-requested review you addressed. If a re-review request fails, report the blocker. Then verify the current head's CI and conflict-free mergeability. Do not create another pull request.
 %else
 %if action == "awaiting_ci"
-{%include "work_awaiting.txt"%}
+The existing pull request ${url} at head ${head_sha} is ${status}, so wait for its checks to finish.
+If a required check fails on the current head, fix the failure, run the relevant tests, commit and push to
+this pull request's existing head branch, then verify the checks on the new head SHA. If every required
+check passes, change nothing and report the pull request URL, its head SHA, its CI status (${ci_status})
+and its mergeability (${mergeability}). Never create another pull request.
 %else
-{%include "work_implement.txt"%}
+Continue the assigned issue ${url}. Implement it, commit and push the work, and open a GitHub pull request. For an ordinary issue, link it with `Fixes #NUMBER` (without a repository prefix). For a todo, never disclose or reference the todo in the pull request; link a relevant issue in the implementation repository if appropriate. Do not stop at a plan; if a pull request already exists, push to THAT pull request's head branch and never open a second one. Validate the pull request's latest head before reporting. If sub-issues already fulfilled the issue goal, verify the described workflow and add a test proving it works instead of reimplementing it.
 %end
 %end
 %end
 %end
 %if also_fix_merge_conflicts
-{%include "work_also_fix_merge_conflicts.txt"%}
+
+Also resolve the confirmed merge conflicts into ${base_ref} (base head ${base_sha}) using the repository's established merge or rebase workflow and verify the pull request merges cleanly.
 %end
 %if also_fix_ci
-{%include "work_also_fix_ci.txt"%}
+
+Also investigate and fix these failing checks: ${failing_checks}.
 %end

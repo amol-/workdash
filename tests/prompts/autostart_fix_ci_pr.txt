@@ -70,6 +70,7 @@ Closes #42.
 </unresolvedReviewThreads>
 <updatedAt>2026-03-01T18:20:00Z</updatedAt>
 <url>https://github.com/workdash/workdash/pull/57</url>
+
 AUTOSTART: ACT, PUBLISH AND VERIFY
 This is an autonomous work session: inspect the issue or pull request, the
 checkout and branch, the existing commits and uncommitted changes, then
@@ -147,5 +148,4 @@ Inspect, resume, and finish partial uncommitted subagent work, resolve the obsta
 and publish the pull request.
 
 The existing pull request https://github.com/workdash/workdash/pull/57 at head 7c2d9e4 has failing checks: unit-tests (ubuntu-latest), lint. Inspect the failure logs, fix the underlying problems, run the relevant tests, commit and push the changes to this pull request's existing head branch, then verify the checks on the new head SHA. Do not create another pull request or stop before reporting the result.
-
 
