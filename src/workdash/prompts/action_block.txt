@@ -1,0 +1,23 @@
+%if action == "fix_ci"
+{%include "work_fix_ci.txt"%}
+%else
+%if action == "fix_merge_conflicts"
+{%include "work_fix_merge_conflicts.txt"%}
+%else
+%if action == "address_review"
+{%include "work_address_review.txt"%}
+%else
+%if action == "awaiting_ci"
+{%include "work_awaiting.txt"%}
+%else
+{%include "work_implement.txt"%}
+%end
+%end
+%end
+%end
+%if also_fix_merge_conflicts
+{%include "work_also_fix_merge_conflicts.txt"%}
+%end
+%if also_fix_ci
+{%include "work_also_fix_ci.txt"%}
+%end

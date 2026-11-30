@@ -126,6 +126,8 @@ Inspect, resume, and finish partial uncommitted subagent work, resolve the obsta
 and publish the pull request.
 
 Continue the assigned issue https://github.com/workdash/workdash/issues/42. Implement it, commit and push the work, and open a GitHub pull request. For an ordinary issue, link it with `Fixes #NUMBER` (without a repository prefix). For a todo, never disclose or reference the todo in the pull request; link a relevant issue in the implementation repository if appropriate. Do not stop at a plan; if a pull request already exists, push to THAT pull request's head branch and never open a second one. Validate the pull request's latest head before reporting. If sub-issues already fulfilled the issue goal, verify the described workflow and add a test proving it works instead of reimplementing it.
+
+
 DECOMPOSE: SPLIT THE ISSUE INTO SUB-ISSUES WHEN IT IS TOO BIG FOR ONE CHANGE
 Decide up front whether to decompose this issue into GitHub sub-issues or to
 implement it directly. Decompose only when the issue is too big to ship as one

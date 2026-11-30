@@ -252,9 +252,7 @@ def test_awaiting_launch_carries_publishing_rules_and_a_failing_ci_nudges_it(
     monkeypatch.setattr(control_module.agent_execution.executor, "launch", launch)
 
     supervision.launch(autoclose=True)
-    assert (
-        "still without a final CI result" in supervision.prepare.call_args.kwargs["action_section"]
-    )
+    assert supervision.prepare.call_args.kwargs["work_action"] == "awaiting_ci"
     supervision.poll(5)
     assert not supervision.sent
 

@@ -976,12 +976,12 @@ class WorkdashSession:
             and (claimed := existing_claim(item, item_id)) is not None
         ):
             return claimed
-        # The autonomous action the template places after the publishing rules; an
-        # interactive launch carries none.
-        action_section = ""
+        # The autonomous action and the work its paragraph reads; an interactive
+        # launch carries neither.
+        work = None
         if autostart:
             try:
-                item, action_section, launch_reason = autostart_briefing(
+                item, work, launch_reason = autostart_briefing(
                     item,
                     github_client=self.backend.github_client,
                     github_username=self.config.github_username,
@@ -1082,7 +1082,7 @@ class WorkdashSession:
                 github_client=self.backend.github_client,
                 linked_pr_context=linked_pr_context,
                 work_action=launch_reason if autostart else None,
-                action_section=action_section,
+                work=work,
                 todo=from_todo,
                 # Only an issue that this launch implements can still be split into sub-issues.
                 decompose=(

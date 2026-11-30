@@ -27,6 +27,8 @@ from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
+from .work_instruction import work_prompt_fields
+from .work_state import PullRequestWorkState
 
 _BROWSER_OPEN_COMMANDS = ("xdg-open", "open")
 _ITEM_DOCUMENT_COMMAND = ("workdash", "view")
@@ -697,7 +699,7 @@ def build_launch_agent_prompt(
     merge_base: str | None = None,
     linked_pr_context: dict[str, Any] | None = None,
     work_action: str | None = None,
-    action_section: str = "",
+    work: WorkItem | PullRequestWorkState | None = None,
     todo: bool = False,
     decompose: bool = False,
     item_id: str = "",
@@ -707,8 +709,8 @@ def build_launch_agent_prompt(
     :param str work_action: The autonomous action the agent must carry out, which
         states the task in the header. ``None`` starts an interactive session that
         proposes a plan before changing code.
-    :param str action_section: The instruction for that action, which the template
-        places after the autonomous publishing rules.
+    :param work: The work whose fields the action paragraph reads. ``None`` starts a
+        review, which the review template states instead.
     :param bool todo: Whether the work originates from a todo, which the prompt must
         not disclose in the pull request.
     :param bool decompose: Whether the agent is also briefed to split the issue into
@@ -739,32 +741,34 @@ def build_launch_agent_prompt(
             "</linkedPullRequest>"
         )
 
-    return render_prompt(
-        template_name,
-        task=task,
-        purpose=purpose,
-        interactive=interactive,
-        autostart=not interactive,
-        item_type=item.item_type.value,
-        kind=item.kind.value,
-        repo=item.repo,
+    values = {
+        "task": task,
+        "purpose": purpose,
+        "interactive": interactive,
+        "action": work_action,
+        "autostart": not interactive,
+        "item_type": item.item_type.value,
+        "kind": item.kind.value,
+        "repo": item.repo,
         # The checkout holds the code being worked on, which for a targeted todo
         # is the target and not the repository the todo issue itself lives in.
-        code_repo=display_repo(item),
-        number=item.number,
-        title=item.title,
-        url=item.url,
-        repo_path=repo_path,
-        merge_base=merge_base,
-        linked_pr=linked_pr,
-        authored_pr=item.kind == WorkItemKind.AUTHORED_PR,
-        analysis_path=analysis_path,
-        todo=todo,
-        action_section=action_section,
-        decompose=decompose,
-        item_id=item_id,
-        github_context=context,
-    )
+        "code_repo": display_repo(item),
+        "number": item.number,
+        "title": item.title,
+        "url": item.url,
+        "repo_path": repo_path,
+        "merge_base": merge_base,
+        "linked_pr": linked_pr,
+        "authored_pr": item.kind == WorkItemKind.AUTHORED_PR,
+        "analysis_path": analysis_path,
+        "todo": todo,
+        "decompose": decompose,
+        "item_id": item_id,
+        "github_context": context,
+    }
+    # The action paragraph's url is the url of the work, which is the item's own.
+    values.update(work_prompt_fields(work) if work is not None else {})
+    return render_prompt(template_name, **values)
 
 
 def prepare_launch_agent_prompt(
@@ -776,7 +780,7 @@ def prepare_launch_agent_prompt(
     *,
     linked_pr_context: dict[str, Any] | None = None,
     work_action: str | None = None,
-    action_section: str = "",
+    work: WorkItem | PullRequestWorkState | None = None,
     todo: bool = False,
     decompose: bool = False,
     item_id: str = "",
@@ -795,7 +799,7 @@ def prepare_launch_agent_prompt(
         merge_base=merge_base,
         linked_pr_context=linked_pr_context,
         work_action=work_action,
-        action_section=action_section,
+        work=work,
         todo=todo,
         decompose=decompose,
         item_id=item_id,

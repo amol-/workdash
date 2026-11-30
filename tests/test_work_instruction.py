@@ -4,7 +4,8 @@ import pytest
 
 from gh_work_state_fake import HEAD_SHA, check_run, install_fake_github
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.work_instruction import autostart_briefing, render_work_instruction
+from workdash.prompt_templates import render_prompt
+from workdash.work_instruction import autostart_briefing, work_prompt_fields
 from workdash.work_state import PullRequestWorkState, ReviewFeedback
 
 NOW = datetime(2026, 3, 1, tzinfo=UTC)
@@ -54,8 +55,15 @@ def _state(
 REVIEW = ReviewFeedback("review_thread", "reviewer", "https://github.com/review/1", NOW)
 
 
+def _instruction(action: str, work: WorkItem | PullRequestWorkState) -> str:
+    """The paragraphs the action block renders for the action and the work it reads."""
+
+    text = render_prompt("action_block.txt", action=action, **work_prompt_fields(work))
+    return " ".join(text.split())
+
+
 def test_implement_is_a_self_contained_kickoff_without_the_autostart_policy() -> None:
-    text = render_work_instruction("implement", _item(WorkItemType.ISSUE, 7))
+    text = _instruction("implement", _item(WorkItemType.ISSUE, 7))
 
     assert "Continue the assigned issue https://github.com/owner/repo/issues/7." in text
     assert "Fixes #NUMBER" in text
@@ -85,7 +93,7 @@ def test_implement_is_a_self_contained_kickoff_without_the_autostart_policy() ->
     ],
 )
 def test_pull_request_actions_carry_the_state_data(state, phrases) -> None:
-    text = render_work_instruction(state.action, state)
+    text = _instruction(state.action, state)
 
     for phrase in phrases:
         assert phrase in text
@@ -100,7 +108,7 @@ def test_several_reasons_are_all_included_with_the_most_urgent_first() -> None:
         feedback=(REVIEW,),
     )
 
-    text = render_work_instruction(state.action, state)
+    text = _instruction(state.action, state)
 
     assert state.action == "address_review"
     assert (
@@ -113,7 +121,7 @@ def test_several_reasons_are_all_included_with_the_most_urgent_first() -> None:
 def test_conflicts_with_failing_checks_put_the_conflicts_first() -> None:
     state = _state(mergeability="conflicting", ci_status="failing", failing_checks=("tests",))
 
-    text = render_work_instruction(state.action, state)
+    text = _instruction(state.action, state)
 
     assert text.index("cannot merge cleanly") < text.index("Also investigate and fix")
 
@@ -135,7 +143,7 @@ def test_conflicts_with_failing_checks_put_the_conflicts_first() -> None:
 def test_a_pull_request_waiting_for_ci_tells_the_agent_to_watch_and_repair_the_checks(
     state, status
 ) -> None:
-    text = " ".join(render_work_instruction(state.action, state).split())
+    text = _instruction(state.action, state)
 
     assert f"at head c0ffee2 is {status}" in text
     assert "so wait for its checks to finish" in text
@@ -157,7 +165,7 @@ def test_a_pull_request_waiting_for_ci_tells_the_agent_to_watch_and_repair_the_c
 def test_the_merge_conflict_instruction_integrates_safely_and_never_merges() -> None:
     state = _state(mergeability="conflicting")
 
-    text = " ".join(render_work_instruction(state.action, state).split())
+    text = _instruction(state.action, state)
 
     assert "Do not create another pull request, merge the pull request into the base" in text
     assert "force-push any branch other than this pull request's branch" in text
@@ -178,17 +186,10 @@ def test_the_merge_conflict_instruction_integrates_safely_and_never_merges() -> 
 def test_the_instruction_does_not_assume_when_the_session_started(work) -> None:
     action = "implement" if isinstance(work, WorkItem) else work.action
 
-    text = render_work_instruction(action, work).lower()
+    text = _instruction(action, work).lower()
 
     for phrase in ("idle", "just started", "since you started"):
         assert phrase not in text
-
-
-def test_an_action_that_disagrees_with_the_work_is_refused() -> None:
-    with pytest.raises(ValueError, match="does not match"):
-        render_work_instruction("fix_ci", _state(mergeability="conflicting"))
-    with pytest.raises(ValueError, match="does not match"):
-        render_work_instruction("fix_ci", _item(WorkItemType.ISSUE, 7))
 
 
 def test_autostart_tells_the_agent_to_watch_the_checks_of_a_pull_request(monkeypatch) -> None:
@@ -197,12 +198,12 @@ def test_autostart_tells_the_agent_to_watch_the_checks_of_a_pull_request(monkeyp
         "owner/repo#51", checks={HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]}
     )
 
-    _, text, action = autostart_briefing(
+    _, work, action = autostart_briefing(
         _item(WorkItemType.PR, 51),
         github_username="testuser",
         todo_repository="testuser/todos",
     )
-    briefing = " ".join(text.split())
+    briefing = _instruction(action, work)
 
     assert action == "awaiting_ci"
     assert "wait for its checks to finish" in briefing
@@ -226,13 +227,13 @@ def test_a_briefing_is_empty_for_a_pull_request_with_nothing_to_do(
     github = install_fake_github(monkeypatch)
     github.add_pull_request("owner/repo#51", **pr_fields)
 
-    _, text, reported = autostart_briefing(
+    _, work, reported = autostart_briefing(
         _item(WorkItemType.PR, 51),
         github_username="testuser",
         todo_repository="testuser/todos",
     )
 
-    assert (reported, text) == (action, "")
+    assert (reported, work) == (action, None)
 
 
 def test_a_briefing_does_not_redirect_an_issue_to_a_merged_pull_request(monkeypatch) -> None:
@@ -243,11 +244,12 @@ def test_a_briefing_does_not_redirect_an_issue_to_a_merged_pull_request(monkeypa
         "owner/repo#51", closes=("owner/repo#42",), state="MERGED", mergeable="UNKNOWN"
     )
 
-    item, text, _ = autostart_briefing(
+    item, work, action = autostart_briefing(
         _item(WorkItemType.ISSUE, 42),
         github_username="testuser",
         todo_repository="testuser/todos",
     )
+    text = _instruction(action, work)
 
     assert (item.item_type, item.number) == (WorkItemType.ISSUE, 42)
     assert "Continue the assigned issue https://github.com/owner/repo/issues/42." in text
@@ -260,18 +262,19 @@ def test_implementation_instruction_proves_a_parent_goal_already_met_by_subissue
     github.add_issue("owner/repo#7")
     github.add_issue("owner/repo#8", parent="owner/repo#7", state="CLOSED")
 
-    target, text, action = autostart_briefing(
+    target, work, action = autostart_briefing(
         _item(WorkItemType.ISSUE, 7),
         github_username="testuser",
         todo_repository="testuser/todos",
     )
+    text = _instruction(action, work)
 
     assert (target.number, action) == (7, "implement")
     assert "Continue the assigned issue https://github.com/owner/repo/issues/7." in text
     assert (
         "If sub-issues already fulfilled the issue goal, verify the described workflow and add a "
         "test proving it works instead of reimplementing it."
-    ) in " ".join(text.split())
+    ) in text
 
 
 @pytest.mark.parametrize("pr_state", ["OPEN", "MERGED"])
@@ -313,7 +316,7 @@ def test_issue_pull_request_lookup_reports_target_failure(monkeypatch):
 
 
 def test_review_instructions_require_fix_or_explanation_and_resolution() -> None:
-    text = render_work_instruction("address_review", _state(feedback=(REVIEW,)))
+    text = _instruction("address_review", _state(feedback=(REVIEW,)))
     assert "Implement the valid changes" in text
     assert "reply in the relevant GitHub review thread" in text
     assert "resolve every inline review thread after fixing it or replying" in text

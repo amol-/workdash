@@ -359,7 +359,7 @@ def autostart(
     analysis_item = (
         item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
     )
-    item, action_section, action = autostart_briefing(
+    item, work, action = autostart_briefing(
         item,
         github_username="octocat",
         todo_repository=TODO_REPOSITORY,
@@ -372,7 +372,7 @@ def autostart(
         analysis_path=analysis_path,
         merge_base=MERGE_BASE,
         work_action=action,
-        action_section=action_section,
+        work=work,
         todo=(
             analysis_item is not None
             and analysis_item.item_type == WorkItemType.ISSUE

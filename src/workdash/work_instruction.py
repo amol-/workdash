@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemType
 from .prompt_templates import render_prompt
@@ -16,10 +18,10 @@ NOTHING_TO_DO = {
     "awaiting_review": "is waiting for review; there is nothing to do.",
 }
 # A pull request without a final CI result still gets an agent that waits for the checks
-# and repairs what fails: what it waits for, and what each incomplete CI status means.
-_AWAITING = {"awaiting_ci": "still without a final CI result"}
+# and repairs what fails: what each CI status means.
 _CI = {
     "passing": "its current head's checks pass",
+    "failing": "its current head's checks fail",
     "pending": "its current head's checks are still running",
     "no_checks": "GitHub reports no required or observed checks for its current head",
     "unknown": "GitHub reports an unknown or unavailable CI status for its current head, "
@@ -33,20 +35,20 @@ def autostart_briefing(
     github_username: str,
     todo_repository: str,
     github_client=None,
-) -> tuple[WorkItem, str, str]:
-    """Return the item an autostarted agent works on, its action, and that action's instruction.
+) -> tuple[WorkItem, WorkItem | PullRequestWorkState | None, str]:
+    """Return the item an autostarted agent works on, the work its action reads, and that action.
 
     An issue that an open pull request already closes is worked on through that
     pull request, so its checkout is the one to use. Somebody else's pull request
     stays a review, which the review templates brief, and needs no GitHub lookup. A
     pull request in ``NOTHING_TO_DO`` leaves nothing to launch an agent for, so it
-    gets no instruction.
+    has no work and no action paragraph.
 
     :param WorkItem item: The explicit coding target.
     """
 
     if item.kind in REVIEW_KINDS:
-        return item, "", "review"
+        return item, None, "review"
 
     github = github_client if github_client is not None else GitHubClient()
     state = github.work_pull_request(
@@ -59,34 +61,26 @@ def autostart_briefing(
             item = state.item
 
     if state is None:
-        return item, render_work_instruction("implement", item), "implement"
+        return item, item, "implement"
     if state.action in NOTHING_TO_DO:
-        return item, "", state.action
-    return item, render_work_instruction(state.action, state), state.action
+        return item, None, state.action
+    return item, state, state.action
 
 
-def render_autonomous_work_instruction(action: str, work: WorkItem | PullRequestWorkState) -> str:
-    """Render actionable work with its autonomous publishing rules."""
+def work_prompt_fields(work: WorkItem | PullRequestWorkState) -> dict[str, Any]:
+    """The values the action paragraphs read, from the work's current GitHub state.
 
-    return render_prompt("nudge.txt", action_section=render_work_instruction(action, work)).strip()
-
-
-def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) -> str:
-    """Render the instruction for a work action, independent of how the agent got it.
-
-    :param str action: ``implement`` for an issue ``WorkItem``, otherwise the action
-        of a pull request's work state, which also lists its other reasons as
-        ``Also`` clauses.
-    :param work: The issue to implement, or the pull request state to act on.
+    The paragraphs after the action's own one cover the pull request's other
+    reasons, so they are flagged rather than rendered here.
     """
 
-    if action != ("implement" if isinstance(work, WorkItem) else work.action):
-        raise ValueError(f"Action {action!r} does not match the work it is rendered for.")
-    if action == "implement":
-        return render_prompt("work_implement.txt", url=work.url).strip()
-    fields = {
+    if isinstance(work, WorkItem):
+        return {"url": work.url, "also_fix_merge_conflicts": False, "also_fix_ci": False}
+    also = work.reasons[1:]
+    return {
         "url": work.item.url,
         "head_sha": work.head_sha,
+        "status": f"still without a final CI result ({_CI[work.ci_status]})",
         "mergeability": work.mergeability,
         "base_ref": work.base_ref,
         "base_sha": work.base_head_sha or "unknown",
@@ -96,16 +90,12 @@ def render_work_instruction(action: str, work: WorkItem | PullRequestWorkState) 
             f"{feedback.kind.replace('_', ' ')} by {feedback.author} ({feedback.url})"
             for feedback in work.feedback
         ),
+        "also_fix_merge_conflicts": "fix_merge_conflicts" in also,
+        "also_fix_ci": "fix_ci" in also,
     }
-    if action in _AWAITING:
-        fields["status"] = f"{_AWAITING[action]} ({_CI[work.ci_status]})"
-    template_name = "work_awaiting.txt" if action in _AWAITING else f"work_{action}.txt"
-    also = (
-        []
-        if action in _AWAITING
-        else [
-            render_prompt(f"work_also_{reason}.txt", **fields).strip()
-            for reason in work.reasons[1:]
-        ]
-    )
-    return " ".join([render_prompt(template_name, **fields).strip(), *also])
+
+
+def render_autonomous_work_instruction(action: str, work: WorkItem | PullRequestWorkState) -> str:
+    """Render actionable work with its autonomous publishing rules."""
+
+    return render_prompt("nudge.txt", action=action, **work_prompt_fields(work)).strip()

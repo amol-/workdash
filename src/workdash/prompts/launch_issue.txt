@@ -48,7 +48,7 @@ ${github_context}
 %end
 %if autostart
 {%include "autostart_implement.txt"%}
-${action_section}
+{%include "action_block.txt"%}
 %end
 %if decompose
 {%include "autodispatch_decompose.txt"%}
