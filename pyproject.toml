@@ -47,6 +47,7 @@ workdash = "workdash:main"
 test = [
   "pytest>=8",
   "pytest-bdd>=9.0.1",
+  "pytest-xdist>=3",
 ]
 
 [tool.setuptools]
