@@ -124,6 +124,17 @@ Feature: CLI orchestration commands
     Then the command reports that pi launched in a pane for `owner/repo#ISSUE-42`
     And the command shows the existing pull request checkout as the pane's working directory
 
+  @id:F-CLI-ORCHESTRATION-S048
+  Scenario: Autostart starts nothing for a pull request that is already done
+    Given a server-backed Workdash session is ready to answer
+    And authored pull request `owner/repo#51` is already merged
+    And authored pull request `owner/repo#52` was closed without merging
+    When the user runs `workdash code owner/repo#PR-51 --agent pi --autostart`
+    Then the command fails saying that pull request is already merged
+    And no coding agent is launched and no worktree is prepared
+    When the user runs `workdash code owner/repo#PR-52 --agent pi --autostart`
+    Then the command fails saying that pull request was closed without merging
+
   @id:F-CLI-ORCHESTRATION-S047
   Scenario: Coding a pull request follows its newly linked issue
     Given a server-backed Workdash session has loaded dashboard items

@@ -13,8 +13,6 @@ _AWAITING = {
     "awaiting_ci": "still without a final CI result",
     "awaiting_review": "waiting for human review",
     "awaiting_merge": "approved and waiting for a human to merge it",
-    "merged": "already merged",
-    "closed": "closed",
 }
 _CI = {
     "passing": "its current head's checks pass",
@@ -36,7 +34,8 @@ def autostart_briefing(
 
     An issue that an open pull request already closes is worked on through that
     pull request, so its checkout is the one to use. Somebody else's pull request
-    stays a review, and needs no GitHub lookup.
+    stays a review, and needs no GitHub lookup. A pull request that already merged
+    or closed leaves nothing to launch an agent for, so it gets no text.
 
     :param WorkItem item: The explicit coding target.
     """
@@ -56,6 +55,8 @@ def autostart_briefing(
 
     if state is None:
         return item, render_autonomous_work_instruction("implement", item), "implement"
+    if state.action in {"merged", "closed"}:
+        return item, "", state.action
     return item, render_autonomous_work_instruction(state.action, state), state.action
 
 

@@ -145,8 +145,6 @@ def test_conflicts_with_failing_checks_put_the_conflicts_first() -> None:
             _state(review_decision="APPROVED"),
             "approved and waiting for a human to merge it (its current head's checks pass)",
         ),
-        (_state(state="MERGED", feedback=(REVIEW,)), "already merged. It is not"),
-        (_state(state="CLOSED", ci_status="failing"), "closed. It is not"),
     ],
 )
 def test_a_pull_request_waiting_for_others_is_described_without_inventing_work(
@@ -199,28 +197,21 @@ def test_an_action_that_disagrees_with_the_work_is_refused() -> None:
         render_work_instruction("fix_ci", _item(WorkItemType.ISSUE, 7))
 
 
-def test_autostart_verifies_completion_for_a_pull_request_that_waits_or_merged(monkeypatch) -> None:
+def test_autostart_verifies_completion_for_a_pull_request_that_waits(monkeypatch) -> None:
     github = install_fake_github(monkeypatch)
     github.add_pull_request("owner/repo#51")
-    github.add_pull_request("owner/repo#52", state="MERGED", mergeable="UNKNOWN")
 
-    def briefing(number: int) -> str:
-        _, text, _ = autostart_briefing(
-            _item(WorkItemType.PR, number),
-            github_username="testuser",
-            todo_repository="testuser/todos",
-        )
-        return " ".join(text.split())
+    _, text, _ = autostart_briefing(
+        _item(WorkItemType.PR, 51),
+        github_username="testuser",
+        todo_repository="testuser/todos",
+    )
+    briefing = " ".join(text.split())
 
-    waiting, merged = briefing(51), briefing(52)
-
-    assert "classify its checks as passing, failing, pending, no_checks or unknown" in waiting
-    assert "Push only when a required check actually fails on the current head" in waiting
-    assert '"Everything is done" is the correct answer whenever it is true' in waiting
-    assert "Also read whether GitHub reports the pull request mergeable" in waiting
-    assert "already merged" in merged
-    assert "Also read whether GitHub reports the pull request mergeable" not in merged
-    assert "Push only when a required check actually fails" not in merged
+    assert "classify its checks as passing, failing, pending, no_checks or unknown" in briefing
+    assert "Push only when a required check actually fails on the current head" in briefing
+    assert '"Everything is done" is the correct answer whenever it is true' in briefing
+    assert "Also read whether GitHub reports the pull request mergeable" in briefing
 
 
 def test_a_briefing_does_not_redirect_an_issue_to_a_merged_pull_request(monkeypatch) -> None:

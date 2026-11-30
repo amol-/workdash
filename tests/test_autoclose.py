@@ -422,17 +422,6 @@ def test_a_pull_request_that_merged_before_the_launch_does_not_close_the_pane(
     assert not supervision.closed
 
 
-def test_explicit_pull_request_already_merged_at_launch_is_left_alone(monkeypatch, tmp_path):
-    supervision = Supervision(monkeypatch, tmp_path)
-    supervision.github.add_pull_request(
-        "owner/repo#51", state="MERGED", merged=(datetime.now(UTC) - timedelta(hours=1)).isoformat()
-    )
-    supervision.launch("owner/repo#PR-51", autoclose=True)
-    supervision.poll(5)
-    assert not supervision.sent
-    assert not supervision.closed
-
-
 @pytest.mark.parametrize("target", ["owner/repo#ISSUE-42", "owner/repo#PR-51"])
 @pytest.mark.parametrize("seconds_after_launch", [-1, 0, 1])
 @pytest.mark.parametrize("known_before_merge", [False, True])

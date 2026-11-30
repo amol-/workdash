@@ -2569,6 +2569,37 @@ def test_autostarting_a_pull_request_waiting_for_others_orders_no_work(
     assert "--add-assignee" not in prompt
 
 
+@pytest.mark.parametrize(
+    ("state", "fact"),
+    [
+        ("MERGED", "is already merged."),
+        ("CLOSED", "was closed without merging; there is nothing to do."),
+    ],
+)
+def test_autostarting_a_pull_request_that_is_no_longer_open_starts_nothing(
+    monkeypatch, tmp_path, state, fact
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_pull_request("owner/repo#1", state=state)
+    session, _worktree, ensure, launch_agent = _coding_session(monkeypatch, tmp_path, [])
+    session.config = replace(session.config, github_username="testuser")
+    item = replace(
+        _work_item(number=1, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+        url="https://github.com/owner/repo/pull/1",
+    )
+    session.work_items = [item]
+    monkeypatch.setattr(control_module, "existing_worktree_path", lambda _wd, _item, **kwargs: None)
+
+    with pytest.raises(WorkdashControlError) as raised:
+        session.code(target="owner/repo#PR-1", agent="pi", autostart=True)
+
+    assert (raised.value.code, raised.value.status) == ("nothing_to_do", HTTPStatus.CONFLICT)
+    assert str(raised.value) == f"{item.url} {fact}"
+    ensure.assert_not_called()
+    launch_agent.assert_not_called()
+
+
 def test_autostarting_an_issue_closed_by_somebody_elses_pull_request_still_implements_it(
     monkeypatch, tmp_path
 ) -> None:
@@ -5641,6 +5672,58 @@ def test_dispatch_retries_when_pr_stops_needing_work_before_final_check(
     assert result["pane_id"] == "terminal_30"
     assert launch.call_count == 1
     assert "github.com/owner/repo/issues/2" in _launched_prompt(launch)
+
+
+def test_dispatch_skips_a_candidate_that_has_nothing_to_do(monkeypatch, tmp_path):
+    from workdash.work_state import ReadyWork, ScopedReadyWork
+
+    session, *_ = _coding_session(monkeypatch, tmp_path, [])
+    candidates = [_work_item(number=1, title="Issue"), _work_item(number=2, title="Next")]
+    monkeypatch.setattr(
+        session,
+        "_ready",
+        lambda *args, **kwargs: ScopedReadyWork([ReadyWork(item) for item in candidates]),
+    )
+    # The first candidate's pull request merged after the ready check that found it.
+    code = MagicMock(
+        side_effect=[
+            WorkdashControlError(
+                "nothing_to_do",
+                "https://github.com/owner/repo/pull/51 is already merged.",
+                status=HTTPStatus.CONFLICT,
+            ),
+            {"status": "launched", "item_id": "owner/repo#ISSUE-2", "pane_id": "terminal_30"},
+        ]
+    )
+    monkeypatch.setattr(session, "code", code)
+
+    result = session.dispatch_once(scope="owner/repo", agent="pi")
+
+    assert [entry.kwargs["target"] for entry in code.call_args_list] == [
+        "owner/repo#ISSUE-1",
+        "owner/repo#ISSUE-2",
+    ]
+    assert (result["status"], result["issue_id"]) == ("launched", "owner/repo#ISSUE-2")
+
+
+def test_dispatch_propagates_any_other_launch_failure(monkeypatch, tmp_path):
+    from workdash.work_state import ReadyWork, ScopedReadyWork
+
+    session, *_ = _coding_session(monkeypatch, tmp_path, [])
+    candidate = ReadyWork(_work_item(number=1, title="Issue"))
+    monkeypatch.setattr(session, "_ready", lambda *args, **kwargs: ScopedReadyWork([candidate]))
+    monkeypatch.setattr(
+        session,
+        "code",
+        MagicMock(
+            side_effect=WorkdashControlError(
+                "github_error", "GitHub is unavailable.", status=HTTPStatus.BAD_GATEWAY
+            )
+        ),
+    )
+
+    with pytest.raises(WorkdashControlError, match="GitHub is unavailable"):
+        session.dispatch_once(scope="owner/repo", agent="pi")
 
 
 def test_dispatch_uses_current_reasons_when_pr_remains_actionable(monkeypatch, tmp_path):

@@ -991,6 +991,17 @@ class WorkdashSession:
                     f"GitHub lookup for {target!r} failed: {error}",
                     status=HTTPStatus.BAD_GATEWAY,
                 ) from error
+            if launch_reason in {"merged", "closed"}:
+                fact = (
+                    "is already merged."
+                    if launch_reason == "merged"
+                    else "was closed without merging; there is nothing to do."
+                )
+                raise WorkdashControlError(
+                    "nothing_to_do",
+                    f"{item.url} {fact}",
+                    status=HTTPStatus.CONFLICT,
+                )
         selected_head = None
         if item.kind == WorkItemKind.AUTHORED_PR:
             selected_head = self.backend.github_client.fetch_worktree_head(item)
@@ -1728,16 +1739,24 @@ class WorkdashSession:
                 if on_ready:
                     on_ready()
 
-            launch = self.code(
-                target=candidate_id,
-                agent=agent,
-                group=selected_group,
-                autostart=True,
-                autoclose=True,
-                decompose=decompose,
-                include_launch_reason=True,
-                **({"before_launch": notify_before_launch} if before_launch or on_ready else {}),
-            )
+            try:
+                launch = self.code(
+                    target=candidate_id,
+                    agent=agent,
+                    group=selected_group,
+                    autostart=True,
+                    autoclose=True,
+                    decompose=decompose,
+                    include_launch_reason=True,
+                    **(
+                        {"before_launch": notify_before_launch} if before_launch or on_ready else {}
+                    ),
+                )
+            except WorkdashControlError as error:
+                # The candidate's pull request can still merge or close after the ready check.
+                if error.code != "nothing_to_do":
+                    raise
+                continue
             if launch["status"] == "already_running":
                 continue
             return {**_ready_work_payload(candidate), **launch, "group": selected_group}
