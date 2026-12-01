@@ -719,19 +719,23 @@ def test_list_actionable_review_prs_raises_clear_search_error(monkeypatch, relat
         GitHubClient().list_actionable_review_prs("testuser", [])
 
 
+@pytest.mark.parametrize("overflow", [False, True], ids=["full-page", "tracked-overflow"])
 def test_list_actionable_review_prs_batches_and_filters_by_reviewer(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, overflow: bool
 ) -> None:
     batches = []
 
     def fake_run(command, **kwargs):
         if command[:3] == ["gh", "search", "prs"]:
             rows = (
-                [_review_search_pr(n) for n in (*range(1, 12), 11)]
+                [_review_search_pr(n) for n in range(1, 101)]
                 if command[3] == "--reviewed-by"
                 else []
             )
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(rows), stderr="")
+        if command[:2] == ["gh", "api"] and command[2].startswith("search/issues?"):
+            assert parse_qs(urlsplit(command[2]).query)["page"] == ["2"]
+            return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
         assert command[:4] == ["gh", "api", "graphql", "-f"]
         query = command[4]
         pulls = re.findall(
@@ -752,9 +756,10 @@ def test_list_actionable_review_prs_batches_and_filters_by_reviewer(
             ("DISMISSED", "2026-02-05T01:00:00+01:00"),
             ("COMMENTED", "2026-02-06T00:00:00Z"),
         ]
+        reviews_by_number = {"100": submitted_reviews, "101": submitted_reviews[:1]}
         data = {}
         for (alias, number), states in zip(pulls, filters, strict=True):
-            reviews = submitted_reviews if number == "11" else []
+            reviews = reviews_by_number.get(number, [])
             nodes = [
                 {"submittedAt": submitted_at}
                 for state, submitted_at in reviews
@@ -764,11 +769,29 @@ def test_list_actionable_review_prs_batches_and_filters_by_reviewer(
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"data": data}), stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    items, suppressed = GitHubClient().list_actionable_review_prs("configured-user", [])
+    tracked = (
+        [
+            WorkItem(
+                kind=WorkItemKind.TRACKED_PR,
+                item_type=WorkItemType.PR,
+                repo="owner/repo",
+                number=101,
+                title="PR 101",
+                url="https://github.com/owner/repo/pull/101",
+                created_at=datetime(2026, 2, 1, tzinfo=UTC),
+                updated_at=datetime(2026, 2, 5, tzinfo=UTC),
+            )
+        ]
+        if overflow
+        else []
+    )
+    items, suppressed = GitHubClient().list_actionable_review_prs("configured-user", tracked)
 
-    assert items == []
-    assert suppressed == {(WorkItemType.PR, "owner/repo", 11)}
-    assert batches == [list(range(1, 11)), [11]]
+    assert [(item.kind, item.number) for item in items] == (
+        [(WorkItemKind.REVIEW_REQUESTED_PR, 101)] if overflow else []
+    )
+    assert suppressed == {(WorkItemType.PR, "owner/repo", 100)}
+    assert batches == ([list(range(1, 101)), [101]] if overflow else [list(range(1, 101))])
 
 
 @pytest.mark.parametrize(

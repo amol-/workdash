@@ -237,6 +237,7 @@ def parse_github_item_url(url: str) -> ParsedGitHubItemURL | None:
 # GitHub returns at most 100 results per page, which matches the 100 most
 # recently updated discovered items the backend keeps.
 _ITEMS_FETCH_LIMIT = 100
+_REVIEW_STATUS_PRS_PER_QUERY = _ITEMS_FETCH_LIMIT
 _PR_JSON_FIELDS = "id,number,title,url,createdAt,updatedAt,isDraft,repository"
 # `gh search prs` cannot report the CI result, review decision, or pending
 # review requests shown next to authored PRs.
@@ -3019,8 +3020,8 @@ class GitHubClient:
         login = reviewer_login.casefold()
         reviews: dict[tuple[str, int], datetime | None] = {}
         pending: set[tuple[str, int]] = set()
-        for start in range(0, len(pull_requests), _PULL_REQUESTS_PER_QUERY):
-            batch = pull_requests[start : start + _PULL_REQUESTS_PER_QUERY]
+        for start in range(0, len(pull_requests), _REVIEW_STATUS_PRS_PER_QUERY):
+            batch = pull_requests[start : start + _REVIEW_STATUS_PRS_PER_QUERY]
             subjects_by_alias = {
                 f"p{index}": f"{repo}#{number}" for index, (repo, number) in enumerate(batch)
             }
