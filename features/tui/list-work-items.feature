@@ -1,6 +1,8 @@
 @feature:F-TRIAGE-LIST
 Feature: Triage work on the dashboard
 
+  A comment-only review leaves a tracked pull request as VR unless a direct review is pending.
+
   @id:F-TRIAGE-LIST-S001
   Scenario: Pick up the suggested work from one dashboard
     Given the user has an authored pull request, a review request, an assigned issue, and other tracked work
@@ -15,11 +17,27 @@ Feature: Triage work on the dashboard
     Then the leaf issue shows its updated title and closed status without the working highlight
 
   @id:F-TRIAGE-LIST-S012
-  Scenario: Find a pull request again after reviewing it voluntarily
-    Given the dashboard lists a pull request as VR
-    And the user has since reviewed that pull request on GitHub
+  Scenario Outline: Clear a reviewed pull request from the dashboard until there is more to review
+    Given the dashboard lists a pull request from a tracked repository as VR
+    And the user has since <verdict> on GitHub
+    And <follow-up>
     When the user presses "r" to reload the reviewed pull request
-    Then the same pull request is listed as RV
+    Then the pull request is <result>
+
+    Examples:
+      | verdict                   | follow-up                                                                | result       |
+      | approved the pull request | the pull request was last updated at review time                        | absent       |
+      | requested changes         | the pull request was last updated at review time                        | absent       |
+      | approved the pull request | the pull request was updated after the review                           | listed as RV |
+      | requested changes         | the pull request was updated after the review                           | listed as RV |
+      | approved the pull request | the author re-requested the user's review without a later update        | listed as RV |
+
+  @id:F-TRIAGE-LIST-S022
+  Scenario: Find an older pull request that needs another review
+    Given a pull request outside the user's tracked repositories has a new commit after their review
+    And many more recently updated pull requests have not changed since the user's reviews
+    When the user presses "r" to refresh the review queue
+    Then the older pull request is listed for review and the unchanged pull requests stay hidden
 
   @id:F-TRIAGE-LIST-S013
   Scenario: Return to work using the pull request instead of its issue

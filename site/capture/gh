@@ -40,12 +40,13 @@ def respond():
         "--json",
         "id,number,title,url,createdAt,updatedAt,isDraft,repository",
     ]
+    review_search_suffix = ["--sort", "updated", "--order", "desc", *search_suffix]
     pull = next(iter(state["pull_requests"].values()), None)
     if args == ["search", "prs", "--author", "demo", *search_suffix]:
         print(json.dumps([search_pull(node) for node in fixtures["authored_prs"]]))
-    elif args == ["search", "prs", "user-review-requested:demo", *search_suffix]:
+    elif args == ["search", "prs", "user-review-requested:demo", *review_search_suffix]:
         print(json.dumps([search_pull(node) for node in fixtures["review_requested_prs"]]))
-    elif args == ["search", "prs", "--reviewed-by", "demo", *search_suffix]:
+    elif args == ["search", "prs", "--reviewed-by", "demo", *review_search_suffix]:
         print("[]")
     elif args[:2] == ["issue", "view"] and args[2] == str(issue_number):
         print(json.dumps(issue_view()))

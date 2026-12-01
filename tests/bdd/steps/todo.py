@@ -164,12 +164,7 @@ def _todo_captured_in_earlier_session(
     monkeypatch.setattr(
         GitHubClient, "list_open_authored_prs", lambda self, login, progress_callback=None: []
     )
-    monkeypatch.setattr(
-        GitHubClient,
-        "list_open_review_requested_prs",
-        lambda self, login, progress_callback=None: [],
-    )
-    monkeypatch.setattr(GitHubClient, "list_open_reviewed_prs", lambda self, login: [])
+    monkeypatch.setattr(GitHubClient, "list_actionable_review_prs", lambda *a, **kw: ([], set()))
     monkeypatch.setattr(
         GitHubClient, "list_open_assigned_issues", lambda self, login, progress_callback=None: []
     )

@@ -1,9 +1,13 @@
 import json
+import re
 import subprocess
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+import workdash.github_client as github_client_module
 from gh_create_fake import fake_gh_create_run as _fake_gh_create_run
 from gh_work_state_fake import install_fake_github, todo_body
 from workdash.github_client import (
@@ -12,7 +16,7 @@ from workdash.github_client import (
     TransientFetchError,
     parse_github_item_url,
 )
-from workdash.models import WorkItemKind, WorkItemType
+from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 
 @pytest.mark.parametrize(
@@ -647,104 +651,244 @@ def test_list_open_authored_prs_raises_error_for_invalid_payload_entry(
         GitHubClient().list_open_authored_prs("testuser")
 
 
-def test_list_open_review_requested_prs_searches_direct_requests_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured_commands: list[list[str]] = []
+def _review_search_pr(number, *, repo="owner/repo", updated_at="2026-02-05T00:00:00Z"):
+    return {
+        "id": f"P{number}",
+        "repository": {"nameWithOwner": repo},
+        "number": number,
+        "title": f"PR {number}",
+        "url": f"https://github.com/{repo}/pull/{number}",
+        "createdAt": "2026-02-01T00:00:00Z",
+        "updatedAt": updated_at,
+        "isDraft": False,
+    }
 
-    def fake_run(*args, **kwargs):
-        command = args[0]
-        captured_commands.append(command)
-        if command[:3] == ["gh", "search", "prs"]:
-            return subprocess.CompletedProcess(
-                args=command,
-                returncode=0,
-                stdout=(
-                    '[{"id":"R1","number":42,"title":"needs review","url":"https://example.com/pull/42",'
-                    '"createdAt":"2026-02-05T00:00:00Z","updatedAt":"2026-02-06T00:00:00Z","isDraft":false,'
-                    '"repository":{"name":"repo","nameWithOwner":"owner/repo"}}]'
-                ),
-                stderr="",
-            )
-        raise AssertionError(f"Unexpected command: {command}")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    result = GitHubClient().list_open_review_requested_prs("testuser")
-
-    assert captured_commands == [
-        [
-            "gh",
-            "search",
-            "prs",
-            "user-review-requested:testuser",
-            "--state",
-            "open",
-            "--limit",
-            "100",
-            "--json",
-            "id,number,title,url,createdAt,updatedAt,isDraft,repository",
+def test_list_actionable_review_prs_keeps_direct_requests_without_a_lookup(monkeypatch):
+    row = _review_search_pr(42)
+    gh = MagicMock(
+        side_effect=[
+            subprocess.CompletedProcess([], 0, stdout=json.dumps([row]), stderr=""),
+            subprocess.CompletedProcess([], 0, stdout=json.dumps([row]), stderr=""),
         ]
+    )
+    monkeypatch.setattr(subprocess, "run", gh)
+    progress = []
+
+    items, suppressed = GitHubClient().list_actionable_review_prs(
+        "octocat", [], progress_callback=progress.append
+    )
+
+    assert [(item.kind, item.repo, item.number, item.updated_at) for item in items] == [
+        (WorkItemKind.REVIEW_REQUESTED_PR, "owner/repo", 42, datetime(2026, 2, 5, tzinfo=UTC))
     ]
-    assert result == [
-        {
-            "id": "R1",
-            "repo": "owner/repo",
-            "number": 42,
-            "title": "needs review",
-            "url": "https://example.com/pull/42",
-            "created_at": "2026-02-05T00:00:00Z",
-            "updated_at": "2026-02-06T00:00:00Z",
-            "is_draft": False,
-            # The review selectors do not ask for CI state, review decision, or
-            # pending review requests.
-            "ci_state": None,
-            "review_decision": None,
-            "review_requested": False,
-            "has_unresolved_comments": False,
-        }
+    assert suppressed == set()
+    search_options = [
+        "--state",
+        "open",
+        "--limit",
+        "100",
+        "--json",
+        "id,number,title,url,createdAt,updatedAt,isDraft,repository",
+    ]
+    recent_first = ["--sort", "updated", "--order", "desc"]
+    assert [call.args[0] for call in gh.call_args_list] == [
+        ["gh", "search", "prs", "user-review-requested:octocat", *recent_first, *search_options],
+        ["gh", "search", "prs", "--reviewed-by", "octocat", *recent_first, *search_options],
+    ]
+    assert progress == [
+        "Fetching open review-requested pull requests...",
+        "Fetched 1 open review-requested pull request(s).",
+        "Fetching open reviewed pull requests...",
+        "Fetched 1 open reviewed pull request(s).",
     ]
 
 
-def test_list_open_review_requested_prs_accepts_custom_reviewer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
+@pytest.mark.parametrize("relationship", ["review-requested", "reviewed"])
+def test_list_actionable_review_prs_raises_clear_search_error(monkeypatch, relationship):
+    def run(command, **kwargs):
+        if command[3] == "--reviewed-by" or relationship == "review-requested":
+            raise subprocess.CalledProcessError(1, command, stderr="authentication failed")
+        return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
 
-    def fake_run(*args, **kwargs):
-        captured["command"] = args[0]
-        return subprocess.CompletedProcess(
-            args=args[0],
-            returncode=0,
-            stdout="[]",
-            stderr="",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    result = GitHubClient().list_open_review_requested_prs(reviewer_login="octocat")
-
-    assert result == []
-    assert captured["command"][3] == "user-review-requested:octocat"
-
-
-def test_list_open_review_requested_prs_raises_clear_error_when_gh_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fake_run(*args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=1,
-            cmd=args[0],
-            stderr="authentication failed",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", run)
 
     with pytest.raises(
-        RuntimeError,
-        match="Failed to list open review-requested PRs for 'testuser' via gh",
+        RuntimeError, match=f"Failed to list open {relationship} PRs for 'testuser' via gh"
     ):
-        GitHubClient().list_open_review_requested_prs("testuser")
+        GitHubClient().list_actionable_review_prs("testuser", [])
+
+
+@pytest.mark.parametrize("overflow", [False, True], ids=["full-page", "tracked-overflow"])
+def test_list_actionable_review_prs_batches_and_filters_by_reviewer(
+    monkeypatch: pytest.MonkeyPatch, overflow: bool
+) -> None:
+    batches = []
+
+    def fake_run(command, **kwargs):
+        if command[:3] == ["gh", "search", "prs"]:
+            rows = (
+                [_review_search_pr(n) for n in range(1, 101)]
+                if command[3] == "--reviewed-by"
+                else []
+            )
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(rows), stderr="")
+        if command[:2] == ["gh", "api"] and command[2].startswith("search/issues?"):
+            assert parse_qs(urlsplit(command[2]).query)["page"] == ["2"]
+            return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
+        assert command[:4] == ["gh", "api", "graphql", "-f"]
+        query = command[4]
+        pulls = re.findall(
+            r'(p\d+): repository\(owner: "owner", name: "repo"\) '
+            r"\{ pullRequest\(number: (\d+)\)",
+            query,
+        )
+        batches.append([int(number) for _, number in pulls])
+        filters = re.findall(
+            r'reviews\(author: "configured-user", states: \[([^\]]+)\], '
+            r"last: 1\) \{ nodes \{ submittedAt \} \}",
+            query,
+        )
+        assert len(filters) == len(pulls)
+        # GitHub keeps the dismissed approval's original submission time.
+        submitted_reviews = [
+            ("APPROVED", "2026-02-04T00:00:00Z"),
+            ("DISMISSED", "2026-02-05T01:00:00+01:00"),
+            ("COMMENTED", "2026-02-06T00:00:00Z"),
+        ]
+        reviews_by_number = {"100": submitted_reviews, "101": submitted_reviews[:1]}
+        data = {}
+        for (alias, number), states in zip(pulls, filters, strict=True):
+            reviews = reviews_by_number.get(number, [])
+            nodes = [
+                {"submittedAt": submitted_at}
+                for state, submitted_at in reviews
+                if state in states.split(", ")
+            ][-1:]
+            data[alias] = {"pullRequest": {"reviews": {"nodes": nodes}}}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"data": data}), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    tracked = (
+        [
+            WorkItem(
+                kind=WorkItemKind.TRACKED_PR,
+                item_type=WorkItemType.PR,
+                repo="owner/repo",
+                number=101,
+                title="PR 101",
+                url="https://github.com/owner/repo/pull/101",
+                created_at=datetime(2026, 2, 1, tzinfo=UTC),
+                updated_at=datetime(2026, 2, 5, tzinfo=UTC),
+            )
+        ]
+        if overflow
+        else []
+    )
+    items, suppressed = GitHubClient().list_actionable_review_prs("configured-user", tracked)
+
+    assert [(item.kind, item.number) for item in items] == (
+        [(WorkItemKind.REVIEW_REQUESTED_PR, 101)] if overflow else []
+    )
+    assert suppressed == {(WorkItemType.PR, "owner/repo", 100)}
+    assert batches == ([list(range(1, 101)), [101]] if overflow else [list(range(1, 101))])
+
+
+@pytest.mark.parametrize(
+    ("error_type", "message", "path", "unavailable"),
+    [
+        (
+            "NOT_FOUND",
+            "Could not resolve to a PullRequest with the number of 1.",
+            ["p0", "pullRequest"],
+            {"pullRequest": None},
+        ),
+        (
+            "FORBIDDEN",
+            "Resource protected by organization SAML enforcement.",
+            ["p0"],
+            None,
+        ),
+    ],
+)
+def test_list_actionable_review_prs_keeps_available_pr_from_partial_response(
+    monkeypatch, error_type, message, path, unavailable
+):
+    payload = {
+        "data": {
+            "p0": unavailable,
+            "p1": {
+                "pullRequest": {"reviews": {"nodes": [{"submittedAt": "2026-02-05T00:00:00Z"}]}}
+            },
+        },
+        "errors": [{"type": error_type, "message": message, "path": path}],
+    }
+    gh = MagicMock(
+        side_effect=subprocess.CalledProcessError(
+            1, ["gh", "api", "graphql"], output=json.dumps(payload), stderr=f"gh: {message}"
+        )
+    )
+
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "search", "prs"]:
+            rows = (
+                [
+                    _review_search_pr(1),
+                    _review_search_pr(2, repo="other/repo", updated_at="2026-02-06T00:00:00Z"),
+                ]
+                if command[3] == "--reviewed-by"
+                else []
+            )
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(rows), stderr="")
+        return gh(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    items, suppressed = GitHubClient().list_actionable_review_prs("testuser", [])
+
+    assert [(item.repo, item.number) for item in items] == [("other/repo", 2)]
+    assert suppressed == set()
+    gh.assert_called_once()
+
+
+def test_list_actionable_review_prs_reports_whole_query_failure(monkeypatch):
+    gh = MagicMock(
+        side_effect=subprocess.CalledProcessError(
+            1,
+            ["gh", "api", "graphql"],
+            output=json.dumps({"errors": [{"message": "Bad credentials"}]}),
+            stderr="gh: Bad credentials",
+        )
+    )
+
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "search", "prs"]:
+            rows = [_review_search_pr(1)] if command[3] == "--reviewed-by" else []
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(rows), stderr="")
+        return gh(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match=r"latest reviews for owner/repo#1.*Bad credentials"):
+        GitHubClient().list_actionable_review_prs("testuser", [])
+
+
+@pytest.mark.parametrize(
+    ("nodes", "error"),
+    [(None, "Invalid gh payload"), ([{"submittedAt": "2026-02-05"}], "timezone offset")],
+)
+def test_list_actionable_review_prs_rejects_malformed_results(monkeypatch, nodes, error):
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "search", "prs"]:
+            payload = [_review_search_pr(1)] if command[3] == "--reviewed-by" else []
+        else:
+            payload = {"data": {"p0": {"pullRequest": {"reviews": {"nodes": nodes}}}}}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match=error):
+        GitHubClient().list_actionable_review_prs("testuser", [])
 
 
 def test_fetch_linked_issues_reads_every_pull_request_in_one_graphql_call(
@@ -1009,101 +1153,105 @@ def test_fetch_linked_issues_for_pull_request_raises_the_reason_github_denied_it
     assert str(raised.value) == skip_error
 
 
-def test_list_open_reviewed_prs_returns_open_prs_reviewed_by_user(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
+def test_list_actionable_review_prs_fetches_older_reviewed_search_hits(monkeypatch):
+    pages = []
 
-    def fake_run(*args, **kwargs):
-        command = args[0]
-        captured["command"] = command
-        return subprocess.CompletedProcess(
-            args=command,
-            returncode=0,
-            stdout=(
-                '[{"id":"RV1","number":73,"title":"already reviewed","url":"https://example.com/pull/73",'
-                '"createdAt":"2026-03-01T00:00:00Z","updatedAt":"2026-03-02T00:00:00Z","isDraft":false,'
-                '"repository":{"name":"repo","nameWithOwner":"owner/repo"}}]'
-            ),
-            stderr="",
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "search", "prs"]:
+            if command[3] == "--reviewed-by":
+                payload = [_review_search_pr(n) for n in range(1, 101)]
+            else:
+                payload = [_review_search_pr(999, updated_at="2026-02-02T00:00:00Z")]
+        elif command[:2] == ["gh", "api"] and urlsplit(command[2]).path == "search/issues":
+            params = parse_qs(urlsplit(command[2]).query)
+            assert params == {
+                "q": ["reviewed-by:configured-user state:open type:pr"],
+                "sort": ["updated"],
+                "order": ["desc"],
+                "per_page": ["100"],
+                "page": ["2"],
+            }
+            assert "--jq" in command
+            pages.append(params["page"][0])
+            payload = [_review_search_pr(101, updated_at="2026-02-04T00:00:00Z")]
+        else:
+            assert command[:4] == ["gh", "api", "graphql", "-f"]
+            data = {}
+            for alias, number in re.findall(
+                r"(p\d+): repository[^}]+pullRequest\(number: (\d+)\)", command[4]
+            ):
+                submitted_at = "2026-02-05T00:00:00Z" if number == "1" else "2026-02-03T00:00:00Z"
+                data[alias] = {
+                    "pullRequest": {"reviews": {"nodes": [{"submittedAt": submitted_at}]}}
+                }
+            payload = {"data": data}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    items, suppressed = GitHubClient().list_actionable_review_prs("configured-user", [])
+
+    assert [item.number for item in items] == [999, *range(2, 102)]
+    assert pages == ["2"]
+    assert suppressed == {(WorkItemType.PR, "owner/repo", 1)}
+
+
+@pytest.mark.parametrize("possibly_truncated", [False, True])
+def test_list_actionable_review_prs_checks_tracked_prs_when_reviewed_search_fills(
+    monkeypatch, possibly_truncated
+):
+    monkeypatch.setattr(github_client_module, "_ITEMS_FETCH_LIMIT", 2)
+    checked = []
+
+    def run(command, **kwargs):
+        if command[3] == "user-review-requested:configured-user":
+            payload = [_review_search_pr(4)]
+        elif command[3:5] == ["--reviewed-by", "configured-user"]:
+            payload = [_review_search_pr(5)]
+            if possibly_truncated:
+                payload.append(_review_search_pr(6))
+        elif command[2].startswith("search/issues?"):
+            payload = []
+        else:
+            assert command[:4] == ["gh", "api", "graphql", "-f"]
+            assert "reviewRequests" not in command[4]
+            times = {1: "2026-02-04T00:00:00Z", 2: "2026-02-05T00:00:00Z"}
+            data = {}
+            for alias, number in re.findall(
+                r"(p\d+): repository[^}]+pullRequest\(number: (\d+)\)", command[4]
+            ):
+                n = int(number)
+                checked.append(n)
+                nodes = [{"submittedAt": times[n]}] if n in times else []
+                data[alias] = {"pullRequest": {"reviews": {"nodes": nodes}}}
+            payload = {"data": data}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    tracked = [
+        WorkItem(
+            kind=WorkItemKind.TRACKED_PR,
+            item_type=WorkItemType.PR,
+            repo="owner/repo",
+            number=n,
+            title=f"PR {n}",
+            url=f"https://github.com/owner/repo/pull/{n}",
+            created_at=datetime(2026, 2, 1, tzinfo=UTC),
+            updated_at=datetime(2026, 2, 5, tzinfo=UTC),
         )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    result = GitHubClient().list_open_reviewed_prs("testuser")
-
-    assert captured["command"] == [
-        "gh",
-        "search",
-        "prs",
-        "--reviewed-by",
-        "testuser",
-        "--state",
-        "open",
-        "--limit",
-        "100",
-        "--json",
-        "id,number,title,url,createdAt,updatedAt,isDraft,repository",
+        for n in range(1, 5)
     ]
-    assert result == [
-        {
-            "id": "RV1",
-            "repo": "owner/repo",
-            "number": 73,
-            "title": "already reviewed",
-            "url": "https://example.com/pull/73",
-            "created_at": "2026-03-01T00:00:00Z",
-            "updated_at": "2026-03-02T00:00:00Z",
-            "is_draft": False,
-            # The review selectors do not ask for CI state, review decision, or
-            # pending review requests.
-            "ci_state": None,
-            "review_decision": None,
-            "review_requested": False,
-            "has_unresolved_comments": False,
-        }
-    ]
 
+    items, suppressed = GitHubClient().list_actionable_review_prs("configured-user", tracked)
 
-def test_list_open_reviewed_prs_accepts_custom_reviewer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-
-    def fake_run(*args, **kwargs):
-        captured["command"] = args[0]
-        return subprocess.CompletedProcess(
-            args=args[0],
-            returncode=0,
-            stdout="[]",
-            stderr="",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    result = GitHubClient().list_open_reviewed_prs(reviewer_login="octocat")
-
-    assert result == []
-    assert captured["command"][4] == "octocat"
-
-
-def test_list_open_reviewed_prs_raises_clear_error_when_gh_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fake_run(*args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=1,
-            cmd=args[0],
-            stderr="authentication failed",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    with pytest.raises(
-        RuntimeError,
-        match="Failed to list open reviewed PRs for 'testuser' via gh",
-    ):
-        GitHubClient().list_open_reviewed_prs("testuser")
+    if possibly_truncated:
+        assert [item.number for item in items] == [4, 1]
+        assert suppressed == {(WorkItemType.PR, "owner/repo", 2)}
+        assert checked == [5, 6, 1, 2, 3]
+    else:
+        assert [item.number for item in items] == [4]
+        assert suppressed == set()
+        assert checked == [5]
+    assert all(item.kind == WorkItemKind.REVIEW_REQUESTED_PR for item in items)
 
 
 def _tracked_pr_node(

@@ -3857,12 +3857,11 @@ def test_loaded_linked_pr_tracks_autodispatch_stop() -> None:
         }
     ]
     for method in (
-        "list_open_review_requested_prs",
-        "list_open_reviewed_prs",
         "list_recent_tracked_items",
         "list_open_todo_issues",
     ):
         getattr(github, method).return_value = []
+    github.list_actionable_review_prs.return_value = ([], set())
     github.fetch_linked_issues.return_value = {("owner/repo", 99): [("owner/repo", 1)]}
     github.fetch_linked_issues_for_pull_request.return_value = [("owner/repo", 1)]
     cache, store = MagicMock(), MagicMock()
@@ -4203,13 +4202,12 @@ def test_include_closed_todo_is_pruned_on_refresh(tmp_path, duplicate: bool) -> 
     github = MagicMock(spec=GitHubClient)
     for name in (
         "list_open_authored_prs",
-        "list_open_review_requested_prs",
-        "list_open_reviewed_prs",
         "list_open_assigned_issues",
         "list_recent_tracked_items",
         "list_open_todo_issues",
     ):
         getattr(github, name).return_value = []
+    github.list_actionable_review_prs.return_value = ([], set())
     github.fetch_item_by_url.side_effect = [None] if duplicate else [item, None]
     store = IncludedItemsStore(tmp_path / "included.json")
     config = WorkdashConfig(todo_repository="owner/todos")

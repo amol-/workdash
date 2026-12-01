@@ -1,3 +1,5 @@
+import json
+import re
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -65,55 +67,17 @@ def test_load_items_parses_selectors_fetches_merges_and_applies_cached_analyses(
                 }
             ]
 
-        def list_open_review_requested_prs(self, login):
-            captured["review_requested_called"] = True
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            captured["tracked_pull_requests"] = [item.number for item in tracked_pull_requests]
             return [
-                {
-                    "id": "REVIEW-DUPLICATE-PR",
-                    "repo": "owner/repo",
-                    "number": 10,
-                    "title": "Duplicate review requested PR row",
-                    "url": included_prs[10].url,
-                    "created_at": "2026-02-01T00:00:00Z",
-                    "updated_at": "2026-02-01T01:00:00Z",
-                    "is_draft": False,
-                },
-                {
-                    "id": "REVIEW-2",
-                    "repo": "owner/repo",
-                    "number": 12,
-                    "title": "Review requested PR",
-                    "url": included_prs[12].url,
-                    "created_at": "2026-02-03T00:00:00Z",
-                    "updated_at": "2026-02-03T01:00:00Z",
-                    "is_draft": False,
-                },
-            ]
-
-        def list_open_reviewed_prs(self, login):
-            captured["reviewed_called"] = True
-            return [
-                {
-                    "id": "REVIEWED-DUPLICATE-PR",
-                    "repo": "owner/repo",
-                    "number": 12,
-                    "title": "Duplicate reviewed PR row",
-                    "url": included_prs[12].url,
-                    "created_at": "2026-02-03T00:00:00Z",
-                    "updated_at": "2026-02-03T01:00:00Z",
-                    "is_draft": False,
-                },
-                {
-                    "id": "REVIEWED-3",
-                    "repo": "owner/repo",
-                    "number": 13,
-                    "title": "Open reviewed PR",
-                    "url": "https://example.com/pull/13",
-                    "created_at": "2026-02-04T00:00:00Z",
-                    "updated_at": "2026-02-04T01:00:00Z",
-                    "is_draft": False,
-                },
-            ]
+                make_work_item(
+                    item_type=WorkItemType.PR,
+                    kind=WorkItemKind.REVIEW_REQUESTED_PR,
+                    number=number,
+                    created_at=datetime(2026, 2, number - 9, tzinfo=UTC),
+                )
+                for number in (10, 12, 13)
+            ], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
             captured["assigned_called"] = True
@@ -206,8 +170,7 @@ def test_load_items_parses_selectors_fetches_merges_and_applies_cached_analyses(
     work_items, suggestion_markers = backend.load_items(progress_callback=lambda _: None)
 
     assert captured["authored_called"] is True
-    assert captured["review_requested_called"] is True
-    assert captured["reviewed_called"] is True
+    assert captured["tracked_pull_requests"] == [10, 12]
     assert captured["assigned_called"] is True
     assert captured["tracked_search_scope"] == "user:owner"
     assert captured["tracked_progress_callback"] is True
@@ -224,6 +187,267 @@ def test_load_items_parses_selectors_fetches_merges_and_applies_cached_analyses(
     assert work_items[3].analysis == "cached analysis"
     assert work_items[3].analyzed_at is None
     assert suggestion_markers == {(WorkItemType.PR, "owner/repo", 10): "*"}
+
+
+def test_load_items_only_suppresses_tracked_copies_of_reviewed_prs(tmp_path: Path) -> None:
+    client = MagicMock(spec=GitHubClient)
+    store = IncludedItemsStore(tmp_path / "included.json")
+    included = _make_fetched_item(12)
+    store.save([included.url])
+    client.fetch_item_by_url.return_value = included
+    client.fetch_linked_issues.return_value = {}
+    client.list_open_assigned_issues.return_value = []
+    client.list_open_todo_issues.return_value = []
+    base = {
+        "repo": "owner/repo",
+        "title": "Reviewed PR",
+        "created_at": "2026-04-01T00:00:00Z",
+        "updated_at": "2026-04-02T00:00:00Z",
+    }
+    reviewed = [
+        dict(base, number=n, url=f"https://github.com/owner/repo/pull/{n}") for n in (10, 12, 13)
+    ]
+    client.list_actionable_review_prs.return_value = (
+        [],
+        {(WorkItemType.PR, "owner/repo", 10), (WorkItemType.PR, "owner/repo", 12)},
+    )
+    client.list_open_authored_prs.return_value = [
+        dict(
+            reviewed[0],
+            ci_state=None,
+            review_decision=None,
+            review_requested=False,
+            has_unresolved_comments=False,
+        )
+    ]
+    client.list_recent_tracked_items.return_value = [
+        *(dict(pr, is_pull_request=True) for pr in reviewed),
+        dict(reviewed[-1], is_pull_request=False, url="https://github.com/owner/repo/issues/13"),
+        dict(
+            reviewed[-1],
+            repo="owner/other",
+            is_pull_request=True,
+            url="https://github.com/owner/other/pull/13",
+        ),
+    ]
+    backend = WorkdashBackend(
+        github_client=client,
+        config=WorkdashConfig(github_username="configured-user", repositories=("owner/*",)),
+        included_items_store=store,
+        cache_root=tmp_path / "cache",
+    )
+
+    work_items, _ = backend.load_items()
+
+    assert {(item.repo, item.kind, item.number, item.included) for item in work_items} == {
+        ("owner/repo", WorkItemKind.AUTHORED_PR, 10, False),
+        ("owner/repo", WorkItemKind.TRACKED_PR, 12, True),
+        ("owner/repo", WorkItemKind.TRACKED_PR, 13, False),
+        ("owner/repo", WorkItemKind.TRACKED_ISSUE, 13, False),
+        ("owner/other", WorkItemKind.TRACKED_PR, 13, False),
+    }
+
+
+@pytest.mark.parametrize("search_is_full", [False, True])
+def test_load_items_recovers_direct_review_requests_outside_full_search(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, search_is_full: bool
+) -> None:
+    reviewed_at = "2026-04-03T00:00:00Z"
+
+    def pr(number, updated_at=reviewed_at):
+        return {
+            "id": f"P{number}",
+            "repository": {"nameWithOwner": "owner/repo"},
+            "number": number,
+            "title": f"PR {number}",
+            "url": f"https://github.com/owner/repo/pull/{number}",
+            "createdAt": "2026-04-01T00:00:00Z",
+            "updatedAt": updated_at,
+            "isDraft": False,
+        }
+
+    def run_gh(command, **kwargs):
+        if command[3] == "user-review-requested:configured-user":
+            limit = int(command[command.index("--limit") + 1])
+            rows = limit if search_is_full else limit - 1
+            payload = [pr(4)] + [pr(n + 100, "2026-04-02T00:00:00Z") for n in range(rows - 1)]
+        elif command[3:5] == ["--reviewed-by", "configured-user"]:
+            payload = [pr(1), pr(2), pr(4)]
+        else:
+            assert command[:4] == ["gh", "api", "graphql", "-f"]
+            query = command[4]
+            assert ("reviewRequests" in query) is search_is_full
+            matching_user = {
+                "requestedReviewer": {"__typename": "User", "login": "Configured-User"}
+            }
+            matching_team = {"requestedReviewer": {"__typename": "Team"}}
+            another_user = {"requestedReviewer": {"__typename": "User", "login": "another-user"}}
+            requests = {1: [matching_user], 2: [matching_team, another_user], 3: [matching_user]}
+            data = {}
+            for alias, number in re.findall(
+                r"(p\d+): repository[^}]+pullRequest\(number: (\d+)\)", query
+            ):
+                n = int(number)
+                node = {"reviews": {"nodes": [{"submittedAt": reviewed_at}] if n != 3 else []}}
+                if "reviewRequests" in query:
+                    node["reviewRequests"] = {"nodes": requests[n]}
+                data[alias] = {"pullRequest": node}
+            payload = {"data": data}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    gh = MagicMock(side_effect=run_gh)
+    monkeypatch.setattr(subprocess, "run", gh)
+    client = GitHubClient()
+    for name in ("list_open_authored_prs", "list_open_assigned_issues", "list_open_todo_issues"):
+        monkeypatch.setattr(client, name, MagicMock(return_value=[]))
+    monkeypatch.setattr(client, "fetch_linked_issues", MagicMock(return_value={}))
+    monkeypatch.setattr(
+        client,
+        "list_recent_tracked_items",
+        MagicMock(
+            return_value=[
+                {
+                    "repo": "owner/repo",
+                    "is_pull_request": True,
+                    "number": n,
+                    "title": pr(n)["title"],
+                    "url": pr(n)["url"],
+                    "created_at": pr(n)["createdAt"],
+                    "updated_at": reviewed_at,
+                }
+                for n in (2, 3, 4)
+            ]
+        ),
+    )
+    backend = WorkdashBackend(
+        github_client=client,
+        config=WorkdashConfig(github_username="configured-user", repositories=("owner/repo",)),
+        included_items_store=IncludedItemsStore(tmp_path / "included.json"),
+        cache_root=tmp_path / "cache",
+    )
+
+    items, _ = backend.load_items()
+
+    review = WorkItemKind.REVIEW_REQUESTED_PR
+    assert {item.number: item.kind for item in items if item.number < 100} == (
+        {1: review, 3: review, 4: review}
+        if search_is_full
+        else {3: WorkItemKind.TRACKED_PR, 4: review}
+    )
+    assert gh.call_count == 3  # Two searches and one batch, regardless of fullness.
+
+
+@pytest.mark.parametrize("first_page", ["full", "duplicate", "suppressed", "tied"])
+def test_load_items_pages_reviews_only_until_discovered_rows_fill_the_cap(
+    monkeypatch, tmp_path, first_page
+):
+    monkeypatch.setattr(github_client_module, "_ITEMS_FETCH_LIMIT", 4)
+    newer = "2026-04-04T00:00:00Z"
+    cutoff = "2026-04-03T00:00:00Z"
+    older = "2026-04-02T00:00:00Z"
+    pages = []
+
+    def record(number, updated_at=newer, *, path="pull"):
+        return {
+            "id": f"item-{number}",
+            "repo": "owner/repo",
+            "number": number,
+            "title": f"Item {number}",
+            "url": f"https://github.com/owner/repo/{path}/{number}",
+            "created_at": older,
+            "updated_at": updated_at,
+        }
+
+    def search_pr(number, updated_at=newer):
+        item = record(number, updated_at)
+        return {
+            "id": item["id"],
+            "repository": {"nameWithOwner": item["repo"]},
+            "number": number,
+            "title": item["title"],
+            "url": item["url"],
+            "createdAt": item["created_at"],
+            "updatedAt": updated_at,
+            "isDraft": False,
+        }
+
+    def run_gh(command, **kwargs):
+        if command[3] == "user-review-requested:configured-user":
+            payload = []
+        elif command[3:5] == ["--reviewed-by", "configured-user"]:
+            payload = [search_pr(n) for n in (1, 2, 3)] + [search_pr(4, cutoff)]
+        elif command[2].startswith("search/issues?"):
+            pages.append(command[2])
+            payload = [search_pr(5, cutoff)]
+        else:
+            assert command[:4] == ["gh", "api", "graphql", "-f"]
+            times = {"3": newer, "4": cutoff, "6": newer}
+            payload = {
+                "data": {
+                    alias: {
+                        "pullRequest": {
+                            "reviews": {"nodes": [{"submittedAt": times.get(number, older)}]}
+                        }
+                    }
+                    for alias, number in re.findall(
+                        r"(p\d+): repository[^}]+pullRequest\(number: (\d+)\)", command[4]
+                    )
+                }
+            }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run_gh)
+    client = GitHubClient()
+    authored = [record(3)]  # A suppressed tracked copy must not hide this row.
+    if first_page == "duplicate":
+        authored.append(record(1, older))  # This copy takes precedence over the newer review.
+    for pr in authored:
+        pr.update(
+            ci_state=None,
+            review_decision=None,
+            review_requested=False,
+            has_unresolved_comments=False,
+        )
+    assigned = [record(n, path="issues") for n in range(1, _MAX_WORK_ITEMS - 2)]
+    if first_page == "suppressed":
+        assigned.pop()
+    if first_page == "tied":
+        assigned[-1]["updated_at"] = cutoff
+    tracked = [dict(record(n), is_pull_request=True) for n in (3, 6)]
+    monkeypatch.setattr(client, "list_open_authored_prs", MagicMock(return_value=authored))
+    monkeypatch.setattr(client, "list_open_assigned_issues", MagicMock(return_value=assigned))
+    monkeypatch.setattr(client, "list_recent_tracked_items", MagicMock(return_value=tracked))
+    todo = dict(record(201, path="issues"), repo="owner/todos", target=None)
+    monkeypatch.setattr(client, "list_open_todo_issues", MagicMock(return_value=[todo]))
+    included = _make_fetched_item(202)
+    included.updated_at = datetime.fromisoformat(newer)
+    monkeypatch.setattr(client, "fetch_item_by_url", MagicMock(return_value=included))
+    store = IncludedItemsStore(tmp_path / "included.json")
+    store.save([included.url])
+    monkeypatch.setattr(client, "fetch_linked_issues", MagicMock(return_value={}))
+    backend = WorkdashBackend(
+        github_client=client,
+        config=WorkdashConfig(github_username="configured-user", repositories=("owner/repo",)),
+        included_items_store=store,
+        cache_root=tmp_path / "cache",
+    )
+
+    items, _ = backend.load_items()
+
+    assert len(items) == _MAX_WORK_ITEMS + 2
+    assert any(item.number == 201 for item in items)
+    assert included in items
+    expected_prs = {2: WorkItemKind.REVIEW_REQUESTED_PR, 3: WorkItemKind.AUTHORED_PR}
+    if first_page != "duplicate":
+        expected_prs[1] = WorkItemKind.REVIEW_REQUESTED_PR
+    if first_page != "full":
+        expected_prs[5] = WorkItemKind.REVIEW_REQUESTED_PR
+    assert {
+        item.number: item.kind
+        for item in items
+        if item.item_type == WorkItemType.PR and not item.included
+    } == expected_prs
+    assert len(pages) == (0 if first_page == "full" else 1)
 
 
 def test_load_items_keeps_only_the_most_recently_updated_items(
@@ -253,11 +477,8 @@ def test_load_items_keeps_only_the_most_recently_updated_items(
         def list_open_authored_prs(self, login, progress_callback=None):
             return []
 
-        def list_open_review_requested_prs(self, login, progress_callback=None):
-            return []
-
-        def list_open_reviewed_prs(self, login):
-            return []
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
             return []
@@ -328,11 +549,8 @@ def test_load_items_keeps_a_hand_picked_item_older_than_every_discovered_item(
         def list_open_authored_prs(self, login, progress_callback=None):
             return []
 
-        def list_open_review_requested_prs(self, login, progress_callback=None):
-            return []
-
-        def list_open_reviewed_prs(self, login):
-            return []
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
             return []
@@ -379,11 +597,8 @@ def test_load_items_keeps_the_todo_target_when_the_same_issue_is_also_assigned(
         def list_open_authored_prs(self, login, progress_callback=None):
             return []
 
-        def list_open_review_requested_prs(self, login, progress_callback=None):
-            return []
-
-        def list_open_reviewed_prs(self, login):
-            return []
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
             return [dict(issue_payload)]
@@ -427,12 +642,7 @@ def test_load_items_survives_a_todo_repository_that_does_not_exist_yet(
     monkeypatch.setattr(
         GitHubClient, "list_open_authored_prs", lambda self, login, progress_callback=None: []
     )
-    monkeypatch.setattr(
-        GitHubClient,
-        "list_open_review_requested_prs",
-        lambda self, login, progress_callback=None: [],
-    )
-    monkeypatch.setattr(GitHubClient, "list_open_reviewed_prs", lambda self, login: [])
+    monkeypatch.setattr(GitHubClient, "list_actionable_review_prs", lambda *a, **kw: ([], set()))
     monkeypatch.setattr(
         GitHubClient,
         "list_open_assigned_issues",
@@ -517,11 +727,8 @@ def test_load_items_hides_every_issue_a_pull_request_closes(
                 }
             ]
 
-        def list_open_review_requested_prs(self, login, progress_callback=None):
-            return []
-
-        def list_open_reviewed_prs(self, login):
-            return []
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
             return [
@@ -613,11 +820,8 @@ def test_load_items_hides_an_included_issue_that_a_listed_pull_request_closes(
                 }
             ]
 
-        def list_open_review_requested_prs(self, login, progress_callback=None):
-            return []
-
-        def list_open_reviewed_prs(self, login):
-            return []
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
             return []
@@ -695,12 +899,6 @@ def test_analyze_item_uses_cache_then_falls_back_to_analyzer_and_saves() -> None
             self, login, progress_callback=None
         ):  # pragma: no cover - unused here
             raise AssertionError("list_open_authored_prs should not be called")
-
-        def list_open_review_requested_prs(self, login):  # pragma: no cover - unused here
-            raise AssertionError("list_open_review_requested_prs should not be called")
-
-        def list_open_reviewed_prs(self, login):  # pragma: no cover - unused here
-            raise AssertionError("list_open_reviewed_prs should not be called")
 
         def list_open_assigned_issues(
             self, login, progress_callback=None
@@ -798,12 +996,6 @@ def test_analyze_item_tool_claude_bypasses_cache() -> None:
             self, login, progress_callback=None
         ):  # pragma: no cover - unused here
             raise AssertionError("list_open_authored_prs should not be called")
-
-        def list_open_review_requested_prs(self, login):  # pragma: no cover - unused here
-            raise AssertionError("list_open_review_requested_prs should not be called")
-
-        def list_open_reviewed_prs(self, login):  # pragma: no cover - unused here
-            raise AssertionError("list_open_reviewed_prs should not be called")
 
         def list_open_assigned_issues(
             self, login, progress_callback=None
@@ -1154,13 +1346,12 @@ def test_native_sub_issue_totals_survive_dedup(tmp_path):
     client = MagicMock(spec=GitHubClient)
     for name in (
         "list_open_authored_prs",
-        "list_open_review_requested_prs",
-        "list_open_reviewed_prs",
         "list_open_assigned_issues",
         "list_recent_tracked_items",
         "list_open_todo_issues",
     ):
         getattr(client, name).return_value = []
+    client.list_actionable_review_prs.return_value = ([], set())
     issue = {
         "id": "I1",
         "repo": "owner/repo",
@@ -1204,13 +1395,12 @@ def test_load_items_handles_unavailable_included_pull_request(monkeypatch, tmp_p
     client = MagicMock(spec=GitHubClient)
     for name in (
         "list_open_authored_prs",
-        "list_open_review_requested_prs",
-        "list_open_reviewed_prs",
         "list_open_assigned_issues",
         "list_recent_tracked_items",
         "list_open_todo_issues",
     ):
         getattr(client, name).return_value = []
+    client.list_actionable_review_prs.return_value = ([], set())
     client.fetch_item_by_url.side_effect = GitHubClient().fetch_item_by_url
     client.fetch_linked_issues.return_value = {}
     backend, store = _make_include_backend(tmp_path, client)
@@ -1432,14 +1622,13 @@ def test_refresh_warns_when_sub_issue_lookup_fails(monkeypatch, tmp_path, source
     }
     for name in (
         "list_open_authored_prs",
-        "list_open_review_requested_prs",
-        "list_open_reviewed_prs",
         "list_open_assigned_issues",
         "list_recent_tracked_items",
         "list_open_todo_issues",
     ):
         if name != methods[source]:
             monkeypatch.setattr(GitHubClient, name, lambda *args, **kwargs: [])
+    monkeypatch.setattr(GitHubClient, "list_actionable_review_prs", lambda *a, **kw: ([], set()))
     backend, store = _make_include_backend(tmp_path, GitHubClient())
     backend.config = WorkdashConfig(repositories=("owner/repo",), todo_repository="owner/repo")
     if source == "included":

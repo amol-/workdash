@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from .analysis_cache import AnalysisCache
@@ -17,7 +18,6 @@ from .github_client import (
     normalize_assigned_issues,
     normalize_authored_pull_requests,
     normalize_recent_tracked_items,
-    normalize_review_requested_pull_requests,
     normalize_todo_issues,
     parse_github_item_url,
 )
@@ -117,18 +117,6 @@ class WorkdashBackend:
         )
         report_progress(f"Fetched {len(authored_pull_requests)} open authored pull request(s).")
 
-        report_progress("Fetching open review-requested pull requests...")
-        review_requested_pull_requests = self.github_client.list_open_review_requested_prs(
-            github_username
-        )
-        report_progress(
-            f"Fetched {len(review_requested_pull_requests)} open review-requested pull request(s)."
-        )
-
-        report_progress("Fetching open reviewed pull requests...")
-        reviewed_pull_requests = self.github_client.list_open_reviewed_prs(github_username)
-        report_progress(f"Fetched {len(reviewed_pull_requests)} open reviewed pull request(s).")
-
         report_progress("Fetching open assigned issues...")
         assigned_issues = self.github_client.list_open_assigned_issues(
             github_username, progress_callback=report_progress
@@ -146,22 +134,42 @@ class WorkdashBackend:
             self.config.todo_repository, progress_callback=report_progress
         )
         report_progress(f"Fetched {len(todo_issues)} open todo issue(s).")
-        merged_review_items = merge_normalized_work_items(
-            normalize_review_requested_pull_requests(review_requested_pull_requests),
-            normalize_review_requested_pull_requests(reviewed_pull_requests),
+        authored_items = normalize_authored_pull_requests(authored_pull_requests)
+        assigned_items = normalize_assigned_issues(assigned_issues)
+        tracked_items = normalize_recent_tracked_items(recent_tracked_items)
+
+        def merge_discovered_items(
+            review_items: list[WorkItem], suppressed_reviews: set[ItemIdentity]
+        ) -> list[WorkItem]:
+            merged = merge_normalized_work_items(authored_items, review_items)
+            merged = merge_normalized_work_items(merged, assigned_items)
+            return merge_normalized_work_items(
+                merged,
+                [
+                    item
+                    for item in tracked_items
+                    if (item.item_type, item.repo, item.number) not in suppressed_reviews
+                ],
+            )
+
+        def discovered_cap_reached(
+            review_items: list[WorkItem], suppressed_reviews: set[ItemIdentity], cutoff: datetime
+        ) -> bool:
+            return (
+                sum(
+                    item.updated_at > cutoff
+                    for item in merge_discovered_items(review_items, suppressed_reviews)
+                )
+                >= _MAX_WORK_ITEMS
+            )
+
+        review_items, suppressed_reviews = self.github_client.list_actionable_review_prs(
+            github_username,
+            [item for item in tracked_items if item.item_type == WorkItemType.PR],
+            discovered_cap_reached=discovered_cap_reached,
+            progress_callback=report_progress,
         )
-        merged_items = merge_normalized_work_items(
-            normalize_authored_pull_requests(authored_pull_requests),
-            merged_review_items,
-        )
-        merged_items = merge_normalized_work_items(
-            merged_items,
-            normalize_assigned_issues(assigned_issues),
-        )
-        merged_items = merge_normalized_work_items(
-            merged_items,
-            normalize_recent_tracked_items(recent_tracked_items),
-        )
+        merged_items = merge_discovered_items(review_items, suppressed_reviews)
         # Tracked repositories can hold years of open work, so only the most
         # recently updated discovered items are kept. Todo and included items
         # are merged after the cap because the user asked for those by hand and
