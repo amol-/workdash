@@ -12,7 +12,7 @@ from pathlib import Path
 
 from pytest_bdd import given, parsers, then, when
 
-from test_zellij_integration import _shared_socket_dir, live_zellij_session
+from test_zellij_integration import ZELLIJ_TEST_CONFIG, _shared_socket_dir, live_zellij_session
 from view_fake import ISSUE_URL, issue_routes
 
 
@@ -44,7 +44,7 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     zellij_config = tmp_path / "zellij.kdl"
-    zellij_config.write_text("show_release_notes false\nshow_startup_tips false\n")
+    zellij_config.write_text(ZELLIJ_TEST_CONFIG)
     browser_log = tmp_path / "browser-url"
     browser = bin_dir / "test-browser"
     needs_pane = scenario_state.get("browser_needs_pane", False)
@@ -133,14 +133,13 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
         "HOME": str(home),
         "XDG_CACHE_HOME": str(home / ".cache"),
         "XDG_CONFIG_HOME": str(home / ".config"),
-        "ZELLIJ_CONFIG_FILE": str(zellij_config),
         "ZELLIJ_SOCKET_DIR": sockets.name,
         "WORKDASH_HOST": f"127.0.0.1:{port}",
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "PYTHONPATH": os.pathsep.join(map(str, (root / "src", root / "tests"))),
     }.items():
         monkeypatch.setenv(env_key, value)
-    name = resources.enter_context(live_zellij_session(monkeypatch))
+    name = resources.enter_context(live_zellij_session(monkeypatch, config=zellij_config))
 
     def run_action(*args, timeout=5):
         return subprocess.run(

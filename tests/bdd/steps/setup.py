@@ -200,6 +200,30 @@ def no_github_cli(setup_cli, monkeypatch):
     _missing_dependency(setup_cli, monkeypatch, "gh")
 
 
+@given("neither Zellij nor GitHub CLI is installed")
+def no_dependencies(setup_cli, monkeypatch):
+    _missing_dependency(setup_cli, monkeypatch, "zellij")
+    _missing_dependency(setup_cli, monkeypatch, "gh")
+
+
+@when("the user runs `workdash --dependencies`")
+def install_dependencies(setup_cli):
+    status, setup_cli["output"] = setup_cli["run"](["--dependencies"])
+    assert status == 0, setup_cli["output"]
+
+
+@then("Workdash reports usable local installations of Zellij and GitHub CLI")
+def reports_installed_dependencies(setup_cli):
+    reports_installation(setup_cli, "Zellij")
+    reports_installation(setup_cli, "GitHub CLI")
+
+
+@then("Workdash exits without prompting or saving a configuration")
+def exits_without_configuring(setup_cli):
+    assert setup_cli["prompts"] == []
+    assert not setup_cli["path"].exists()
+
+
 @when(parsers.re(r"the user runs `workdash(?P<flags> --configure|)` and answers the wizard:"))
 def answer_wizard(setup_cli, flags, datatable):
     status, setup_cli["output"] = setup_cli["run"](flags.split(), datatable[1:])
@@ -448,6 +472,8 @@ def _missing_dependency(setup_cli, monkeypatch, command, *, real_zellij=False):
             member.size = len(payload)
             release.addfile(member, io.BytesIO(payload))
 
+    previous_urlopen = urllib.request.urlopen
+
     def release_response(url, *, timeout):
         if command == "gh" and url == metadata_url:
             suffix, _ = config._gh_release_asset_patterns()
@@ -456,8 +482,9 @@ def _missing_dependency(setup_cli, monkeypatch, command, *, real_zellij=False):
                     {"assets": [{"name": f"gh_fixture{suffix}", "browser_download_url": asset_url}]}
                 ).encode()
             )
-        assert url == (asset_url if command == "gh" else config._zellij_release_url())
-        return io.BytesIO(archive.getvalue())
+        if url == (asset_url if command == "gh" else config._zellij_release_url()):
+            return io.BytesIO(archive.getvalue())
+        return previous_urlopen(url, timeout=timeout)
 
     monkeypatch.setattr(urllib.request, "urlopen", release_response)
 
@@ -483,9 +510,12 @@ def _save_existing_settings(setup_cli, **updates):
 @when("the user runs `workdash` to open the dashboard again")
 def relaunch_dashboard(setup_cli, tmp_path, request):
     from test_zellij_integration import (
+        _SHELL_READY,
+        ZELLIJ_TEST_CONFIG,
         _cleanup_sessions,
         _free_dashboard_address,
         _shared_socket_dir,
+        _wait_for_initial_pty_output,
     )
 
     if setup_cli["bin"].joinpath("zellij").exists():
@@ -524,8 +554,12 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
     workdash_entrypoint.chmod(0o755)
     sockets = _shared_socket_dir()
     request.addfinalizer(sockets.cleanup)
+    zellij_config = tmp_path / "config" / "zellij" / "config.kdl"
+    zellij_config.parent.mkdir(parents=True)
+    zellij_config.write_text(ZELLIJ_TEST_CONFIG)
     env = {
         **os.environ,
+        "PS1": _SHELL_READY,
         "PATH": str(setup_cli["bin"]),
         "PYTHONPATH": str(Path(workdash.__file__).resolve().parents[1]),
         "TERM": "xterm-256color",
@@ -546,6 +580,7 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
             os._exit(127)
     session = f"workdash-{env['WORKDASH_HOST'].rsplit(':', maxsplit=1)[1]}"
     request.addfinalizer(lambda: _cleanup_sessions(zellij, env, [(session, pid, fd)]))
+    _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
     setup_cli["dashboard"] = (zellij, env, fd, session)
 
 

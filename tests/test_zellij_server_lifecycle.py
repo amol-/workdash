@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from test_zellij_integration import (
+    ZELLIJ_TEST_CONFIG,
     _cleanup_sessions,
     _kill_and_verify_owned_processes,
     _live_processes,
@@ -293,7 +294,8 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
     name = _session_name_for_address(f"127.0.0.1:{port}")
     config = tmp_path / "config.kdl"
     config.write_text(
-        "session_serialization false\ndisable_session_metadata true\nserialization_interval 1\n"
+        ZELLIJ_TEST_CONFIG
+        + "session_serialization false\ndisable_session_metadata true\nserialization_interval 1\n"
     )
     with _private_socket_dir() as sockets:
         env = os.environ.copy()

@@ -1,0 +1,105 @@
+name: Update Zellij
+
+on:
+  schedule:
+    - cron: '27 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: zellij-update
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Check latest stable release
+        id: release
+        run: |
+          curl --fail --silent --show-error --retry 3 \
+            https://api.github.com/repos/zellij-org/zellij/releases/latest > "$RUNNER_TEMP/zellij-release.json"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          release = json.loads((Path(os.environ['RUNNER_TEMP']) / 'zellij-release.json').read_text())
+          version = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
+          tag = release['tag_name']
+          if release['draft'] or release['prerelease'] or not re.fullmatch(f'v{version}', tag):
+              raise SystemExit(f'Not a stable Zellij release: {tag!r}')
+
+          pin = Path('src/workdash/config.py')
+          source = pin.read_text()
+          [current] = re.findall(rf'^ZELLIJ_VERSION = "({version})"$', source, flags=re.MULTILINE)
+          latest = tag[1:]
+          if tuple(map(int, latest.split('.'))) <= tuple(map(int, current.split('.'))):
+              print(f'No update: latest Zellij is {latest}, pinned is {current}')
+              raise SystemExit(0)
+
+          pin.write_text(source.replace(f'ZELLIJ_VERSION = "{current}"\n', f'ZELLIJ_VERSION = "{latest}"\n'))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'version={latest}', file=output)
+          PY
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        if: steps.release.outputs.version != ''
+        with:
+          client-id: ${{ vars.ZELLIJ_UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ZELLIJ_UPDATER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open a pin-only pull request
+        if: steps.release.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          branch="deps/zellij-v$VERSION"
+          ref="refs/heads/$branch"
+          count=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=all -f head="$GITHUB_REPOSITORY_OWNER:$branch" --jq 'length')
+          if [[ "$count" != 0 ]]; then
+            echo "A proposal for Zellij $VERSION already exists."
+            exit 0
+          fi
+
+          git config user.name 'Workdash Zellij updater'
+          git config user.email 'workdash-zellij-updater@users.noreply.github.com'
+          git add src/workdash/config.py
+          git commit -m "Update Zellij to $VERSION"
+          gh auth setup-git
+          if git ls-remote --exit-code origin "$ref"; then
+            # Resume an interrupted proposal without replacing an existing branch.
+            git fetch --depth=2 origin "$ref"
+            [[ "$(git show FETCH_HEAD | git patch-id --stable | cut -d' ' -f1)" == \
+               "$(git show HEAD | git patch-id --stable | cut -d' ' -f1)" ]] || {
+              echo "Existing branch $branch does not match the proposed update." >&2
+              exit 1
+            }
+          else
+            status=$?
+            [[ "$status" == 2 ]] || exit "$status"
+            git push origin "HEAD:$ref"
+          fi
+
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$branch" \
+            --title "Update Zellij to $VERSION" \
+            --body "Pin [Zellij $VERSION](https://github.com/zellij-org/zellij/releases/tag/v$VERSION). The standard test workflow installs and verifies the proposed version."

@@ -19,6 +19,7 @@ from .config import (
     WorkdashConfig,
     WorkdashConfigValidationError,
     configure,
+    install_dependencies,
     load_config,
 )
 from .control import (
@@ -51,6 +52,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.debug:
         logging.basicConfig(level=logging.DEBUG)
 
+    if options.dependencies:
+        try:
+            install_dependencies(CONFIG_PATH)
+        except KeyboardInterrupt:
+            print("Dependency installation cancelled.", file=sys.stderr, flush=True)
+            return 130
+        except (RuntimeError, OSError, EOFError) as error:
+            print(f"Error: {error}", file=sys.stderr, flush=True)
+            return 1
+        return 0
     if options.configure:
         return _run_configure()
 
@@ -200,6 +211,7 @@ class CLIOptions:
     debug: bool
     refresh: bool
     configure: bool
+    dependencies: bool
     json_output: bool
     persistent_pane: bool = False
     command: str | None = None
@@ -915,6 +927,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         action="store_true",
         help="Interactively set up or update the configuration file.",
     )
+    parser.add_argument(
+        "--dependencies",
+        action="store_true",
+        help="Install missing Zellij and GitHub CLI without running setup.",
+    )
     parser.add_argument("--persistent-pane", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--host",
@@ -1317,6 +1334,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         "write",
         "close",
     }
+    if namespace.dependencies and (
+        namespace.configure or namespace.command is not None or host is not None
+    ):
+        parser.error("--dependencies cannot be combined with --configure, a subcommand, or --host")
     if host is not None and (
         namespace.command not in client_commands | {None} or namespace.configure
     ):
@@ -1328,7 +1349,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
             parser.error("--host cannot be combined with WORKDASH_HOST; set only one of them")
         os.environ["WORKDASH_HOST"] = host
         host = None
-    if namespace.command in client_commands | {"show-config", None} and not namespace.configure:
+    if namespace.command in client_commands | {"show-config", None} and not (
+        namespace.configure or namespace.dependencies
+    ):
         try:
             server_address(None if namespace.command not in client_commands else host)
         except ValueError as error:
@@ -1339,6 +1362,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         debug=namespace.debug,
         refresh=namespace.refresh,
         configure=namespace.configure,
+        dependencies=namespace.dependencies,
         json_output=namespace.json_output,
         persistent_pane=namespace.persistent_pane,
         command=namespace.command,

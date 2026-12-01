@@ -17,6 +17,7 @@ import pytest
 
 from workdash import launcher, workdash
 from workdash.config import (
+    ZELLIJ_VERSION,
     AgentConfig,
     WorkdashAgentChoice,
     WorkdashConfig,
@@ -1621,7 +1622,7 @@ def test_installers_use_falsy_github_client(tmp_path, monkeypatch: pytest.Monkey
     [(False, False), (False, True), (True, False)],
     ids=["explicit-file", "explicit-symlink", "automatic-file"],
 )
-def test_configure_upgrades_zellij_from_latest_platform_archive(
+def test_configure_repairs_zellij_from_pinned_platform_archive(
     tmp_path, monkeypatch: pytest.MonkeyPatch, create_only: bool, symlinked: bool
 ):
     archive_bytes = BytesIO()
@@ -1658,7 +1659,7 @@ def test_configure_upgrades_zellij_from_latest_platform_archive(
     assert destination.read_bytes() == payload
     assert destination.stat().st_mode & 0o777 == 0o751
     assert client.download_release.call_args.args[0] == (
-        "https://github.com/zellij-org/zellij/releases/latest/download/"
+        f"https://github.com/zellij-org/zellij/releases/download/v{ZELLIJ_VERSION}/"
         "zellij-aarch64-apple-darwin.tar.gz"
     )
 
@@ -1821,9 +1822,54 @@ def test_failed_automatic_installer_write_leaves_previous_install_usable(
     assert list(destination.parent.iterdir()) == [destination]
 
 
+@pytest.mark.parametrize("on_path", [True, False])
+def test_dependencies_keep_existing_executables(tmp_path, monkeypatch, capsys, on_path):
+    config_path = tmp_path / "settings" / "config.json"
+    private_bin = config_path.parent / "bin"
+    private_bin.mkdir(parents=True)
+    config_path.write_text("not JSON")
+    system_bin = tmp_path / "system-bin"
+    system_bin.mkdir()
+    for binary in ("zellij", "gh"):
+        for directory in (system_bin, private_bin) if on_path else (private_bin,):
+            executable = directory / binary
+            executable.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{binary} test"\n')
+            executable.chmod(0o755)
+    monkeypatch.setattr(workdash, "CONFIG_PATH", config_path)
+    monkeypatch.setenv("PATH", str(system_bin))
+    monkeypatch.setenv("WORKDASH_HOST", "not an address")
+    monkeypatch.setattr(urllib.request, "urlopen", MagicMock(side_effect=AssertionError))
+
+    for _ in range(2):
+        assert workdash.main(["--dependencies"]) == 0
+        output = capsys.readouterr().out
+        selected = system_bin if on_path else private_bin
+        assert all(str(selected / tool) in output for tool in ("zellij", "gh"))
+    assert config_path.read_text() == "not JSON"
+    assert os.environ["PATH"] == str(system_bin)
+
+
+def test_dependencies_reports_download_failure(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(workdash, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(urllib.request, "urlopen", MagicMock(side_effect=OSError("offline")))
+
+    assert workdash.main(["--dependencies"]) == 1
+    assert "Error: Failed to download" in capsys.readouterr().err
+    assert not (tmp_path / "bin").exists()
+
+
+@pytest.mark.parametrize("args", [["--configure"], ["list"], ["--host", "127.0.0.1"]])
+def test_dependencies_rejects_other_modes(args, capsys):
+    with pytest.raises(SystemExit) as exc:
+        workdash.main(["--dependencies", *args])
+    assert exc.value.code == 2
+    assert "--dependencies cannot be combined" in capsys.readouterr().err
+
+
 def test_install_zellij_binary_uses_socket_timeout(tmp_path, monkeypatch):
     url = (
-        "https://github.com/zellij-org/zellij/releases/latest/download/"
+        f"https://github.com/zellij-org/zellij/releases/download/v{ZELLIJ_VERSION}/"
         "zellij-x86_64-unknown-linux-musl.tar.gz"
     )
     response = MagicMock()
