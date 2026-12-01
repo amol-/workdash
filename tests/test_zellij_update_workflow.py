@@ -14,6 +14,25 @@ _PIN = "src/workdash/config.py"
 _SOURCE = '# The updater must not change this line.\nZELLIJ_VERSION = "1.9.2"\n'
 
 
+def test_github_only_mints_and_uses_app_token_for_new_releases():
+    workflow = _WORKFLOW.read_text()
+    [app] = re.findall(
+        r"^      - uses: actions/create-github-app-token@[^\n]+\n((?:^ {8}[^\n]+\n)+)",
+        workflow,
+        re.MULTILINE,
+    )
+    [proposal] = re.findall(
+        r"^      - name: Open a pin-only pull request\n((?:^ {8}[^\n]+\n)+)", workflow, re.MULTILINE
+    )
+    guard = "        if: steps.release.outputs.version != ''"
+    assert guard in app.splitlines()
+    assert guard in proposal.splitlines()
+    assert "        id: app" in app.splitlines()
+    assert "          GH_TOKEN: ${{ steps.app.outputs.token }}" in proposal.splitlines()
+    assert "          VERSION: ${{ steps.release.outputs.version }}" in proposal.splitlines()
+    assert "          persist-credentials: false" in workflow.splitlines()
+
+
 @pytest.fixture
 def updater(tmp_path):
     bin_dir = tmp_path / "bin"

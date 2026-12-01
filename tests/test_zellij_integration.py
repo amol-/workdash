@@ -196,12 +196,24 @@ def _session_processes(zellij, env, sessions, *, pane_groups=None, deadline=None
             if not flag or executable not in {os.path.abspath(zellij), os.path.realpath(zellij)}:
                 continue
         socket = Path(socket_arg)
-        if (
-            socket.name in sessions
-            and socket.is_absolute()
-            and socket.resolve().parent.is_relative_to(socket_dir)
-        ):
-            servers[socket.name] = pid
+        if not socket.is_absolute() or not socket.resolve().parent.is_relative_to(socket_dir):
+            continue
+        name = socket.name
+        if name not in sessions and sys.platform == "linux":
+            # Newer Zellij names sockets by an opaque ID, but starts each server
+            # with ZELLIJ_SESSION_NAME set to the name used by its client.
+            with suppress(FileNotFoundError, ProcessLookupError, PermissionError):
+                server_env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+                name = next(
+                    (
+                        session
+                        for session in sessions
+                        if b"ZELLIJ_SESSION_NAME=" + os.fsencode(session) in server_env
+                    ),
+                    name,
+                )
+        if name in sessions:
+            servers[name] = pid
 
     owned = {}
     for name, clients in sessions.items():
