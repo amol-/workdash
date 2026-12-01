@@ -12,7 +12,7 @@ from pathlib import Path
 
 from pytest_bdd import given, parsers, then, when
 
-from test_zellij_integration import _shared_socket_dir, live_zellij_session
+from test_zellij_integration import ZELLIJ_TEST_CONFIG, _shared_socket_dir, live_zellij_session
 from view_fake import ISSUE_URL, issue_routes
 
 
@@ -44,7 +44,7 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     zellij_config = tmp_path / "zellij.kdl"
-    zellij_config.write_text("show_release_notes false\nshow_startup_tips false\n")
+    zellij_config.write_text(ZELLIJ_TEST_CONFIG)
     browser_log = tmp_path / "browser-url"
     browser = bin_dir / "test-browser"
     needs_pane = scenario_state.get("browser_needs_pane", False)
@@ -111,14 +111,19 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
         "api graphql -f query={ repository(": {"data": {"repository": {"issues": {"nodes": []}}}},
     }
     gh = bin_dir / "gh"
+    # Dashboard startup calls gh repeatedly; don't import the Python test suite for each call.
+    responses = "".join(
+        f"  {shlex.quote(prefix)}*) printf '%s\\n' {shlex.quote(json.dumps(routes[prefix]))} ;;\n"
+        for prefix in sorted(routes, key=len, reverse=True)
+    )
     gh.write_text(
-        f"#!{sys.executable}\n"
-        "import subprocess, sys\n"
-        "from view_fake import fake_gh_view_run\n"
-        "try:\n"
-        f"    print(fake_gh_view_run({routes!r})(sys.argv).stdout)\n"
-        "except subprocess.CalledProcessError as error:\n"
-        "    sys.exit(error.stderr)\n"
+        "#!/bin/sh\n"
+        'case " $* " in *" --slurp "*) echo "unknown flag: --slurp" >&2; exit 1 ;; esac\n'
+        'case "$*" in\n'
+        '  "api graphql -f query=query ProjectIssue"*|"api graphql -f query=query IssueBlockers"*)\n'
+        '    echo "HTTP 403" >&2; exit 1 ;;\n'
+        f"{responses}"
+        '  *) echo "Unexpected gh call: $*" >&2; exit 1 ;;\nesac\n'
     )
     gh.chmod(0o755)
 
@@ -133,14 +138,13 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
         "HOME": str(home),
         "XDG_CACHE_HOME": str(home / ".cache"),
         "XDG_CONFIG_HOME": str(home / ".config"),
-        "ZELLIJ_CONFIG_FILE": str(zellij_config),
         "ZELLIJ_SOCKET_DIR": sockets.name,
         "WORKDASH_HOST": f"127.0.0.1:{port}",
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "PYTHONPATH": os.pathsep.join(map(str, (root / "src", root / "tests"))),
+        "PYTHONPATH": str(root / "src"),
     }.items():
         monkeypatch.setenv(env_key, value)
-    name = resources.enter_context(live_zellij_session(monkeypatch))
+    name = resources.enter_context(live_zellij_session(monkeypatch, config=zellij_config))
 
     def run_action(*args, timeout=5):
         return subprocess.run(
@@ -179,24 +183,35 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
         raise AssertionError(f"Session {name}: expected {expected}; last list-panes: {last}")
 
-    def screen_containing(expected, *args, without=None):
-        screen = ""
-        deadline = time.monotonic() + 12
-        while time.monotonic() < deadline:
+    def screen_containing(expected, *args, without=None, timeout=12, phase="view menu"):
+        screen = error = ""
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                screen = action("dump-screen", *args)
-            except AssertionError as error:
-                screen = str(error)
-            if expected in screen and (without is None or without not in screen):
-                return screen
-            time.sleep(0.1)
-        raise AssertionError(f"Expected {expected!r} on screen with {without!r} absent: {screen}")
+                result = run_action("dump-screen", *args, timeout=min(5, remaining))
+            except subprocess.TimeoutExpired as exc:
+                error = f"dump-screen timed out: stdout={exc.stdout!r}; stderr={exc.stderr!r}"
+            else:
+                if result.returncode == 0:
+                    screen = result.stdout
+                    error = ""
+                    if expected in screen and (without is None or without not in screen):
+                        return screen
+                else:
+                    error = f"dump-screen exited {result.returncode}: {result.stderr}"
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+        raise AssertionError(
+            f"Session {name}: {phase} did not show {expected!r} with {without!r} absent "
+            f"within {timeout}s; last action error: {error or 'none'}; last screen:\n{screen}"
+        )
 
     (dashboard,) = wait_for_terminals("one startup terminal", lambda panes: len(panes) == 1)
     dashboard_id = f"terminal_{dashboard['id']}"
     action("write-chars", "--pane-id", dashboard_id, "workdash")
     action("send-keys", "--pane-id", dashboard_id, "Enter")
-    screen = screen_containing("(v)iew", "--pane-id", dashboard_id)
+    screen = screen_containing(
+        "(v)iew", "--pane-id", dashboard_id, timeout=15, phase="dashboard startup"
+    )
     title = scenario_state["title"]
     assert title in screen, screen
     if scenario_state.get("select_second"):

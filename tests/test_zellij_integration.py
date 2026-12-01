@@ -24,6 +24,9 @@ from unittest.mock import Mock
 
 import pytest
 
+ZELLIJ_TEST_CONFIG = "show_setup_screen false\nshow_release_notes false\nshow_startup_tips false\n"
+_SHELL_READY = "workdash-test-ready> "
+
 
 def _temporary_home(tmp_path) -> str:
     """Isolate Zellij and give dashboard harnesses an existing config file."""
@@ -193,12 +196,24 @@ def _session_processes(zellij, env, sessions, *, pane_groups=None, deadline=None
             if not flag or executable not in {os.path.abspath(zellij), os.path.realpath(zellij)}:
                 continue
         socket = Path(socket_arg)
-        if (
-            socket.name in sessions
-            and socket.is_absolute()
-            and socket.resolve().parent.is_relative_to(socket_dir)
-        ):
-            servers[socket.name] = pid
+        if not socket.is_absolute() or not socket.resolve().parent.is_relative_to(socket_dir):
+            continue
+        name = socket.name
+        if name not in sessions and sys.platform == "linux":
+            # Newer Zellij names sockets by an opaque ID, but starts each server
+            # with ZELLIJ_SESSION_NAME set to the name used by its client.
+            with suppress(FileNotFoundError, ProcessLookupError, PermissionError):
+                server_env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+                name = next(
+                    (
+                        session
+                        for session in sessions
+                        if b"ZELLIJ_SESSION_NAME=" + os.fsencode(session) in server_env
+                    ),
+                    name,
+                )
+        if name in sessions:
+            servers[name] = pid
 
     owned = {}
     for name, clients in sessions.items():
@@ -508,7 +523,7 @@ def test_two_server_dashboards_use_their_own_real_zellij_sessions(tmp_path, zell
     shell.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(harness))}\n")
     shell.chmod(0o755)
     config = tmp_path / "config.kdl"
-    config.write_text("")
+    config.write_text(ZELLIJ_TEST_CONFIG)
     sessions = []
     ports = []
     zellij_env = os.environ.copy()
@@ -593,22 +608,16 @@ def test_launch_pane_and_wait_blocks_until_the_pane_command_exits_in_its_group_t
     env = os.environ.copy()
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         env.pop(key, None)
-    env.update(TERM="xterm-256color", SHELL="/bin/sh")
+    config = tmp_path / "zellij.kdl"
+    config.write_text(ZELLIJ_TEST_CONFIG)
+    env["ZELLIJ_CONFIG_FILE"] = str(config)
+    env.update(TERM="xterm-256color", SHELL="/bin/sh", PS1=_SHELL_READY)
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         os.execve(zellij, [zellij, "--session", name], env)
     try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            try:
-                if zellij_client.load_zellij_panes(name):
-                    break
-            except RuntimeError:
-                pass
-            time.sleep(0.1)
-        else:
-            pytest.fail("Zellij did not start")
+        _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
 
         reported = []
 
@@ -668,19 +677,41 @@ def test_launch_pane_and_wait_blocks_until_the_pane_command_exits_in_its_group_t
         _cleanup_sessions(zellij, env, [(name, pid, fd)])
 
 
+def _wait_for_initial_pty_output(fd, marker, *, timeout):
+    # A socket can appear before Zellij can handle actions from other clients.
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not select.select([fd], [], [], remaining)[0]:
+            break
+        try:
+            output.extend(os.read(fd, 65536))
+        except BlockingIOError:
+            continue
+        except OSError:
+            break
+        if marker in output:
+            return
+    pytest.fail(f"Zellij did not render {marker!r}; PTY: {output[-4000:]!r}")
+
+
 @contextmanager
-def _start_live_zellij_session(session_env):
+def _start_live_zellij_session(session_env, config):
     """Start one uniquely-named session in the given Zellij env and clean it up.
 
     Cleanup deletes only this session and its owned pane processes; it never
     touches other sessions sharing the socket dir.
     """
-    from workdash.launcher import zellij as zellij_client
-
     zellij = shutil.which("zellij")
     if zellij is None:
         pytest.skip("Zellij is not installed")
     session_env.setenv("SHELL", "/bin/sh")
+    session_env.setenv("PS1", _SHELL_READY)
+    if config is None:
+        config = Path(os.environ["XDG_CACHE_HOME"]) / "config.kdl"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(ZELLIJ_TEST_CONFIG)
+    session_env.setenv("ZELLIJ_CONFIG_FILE", str(config))
     env = {**os.environ, "TERM": "xterm-256color"}
     name = f"workdash-pane-test-{uuid.uuid4().hex[:8]}"
     pid, fd = pty.fork()
@@ -688,34 +719,25 @@ def _start_live_zellij_session(session_env):
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         os.execve(zellij, [zellij, "--session", name], env)
     try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            try:
-                if zellij_client.load_zellij_panes(name):
-                    break
-            except RuntimeError:
-                pass
-            time.sleep(0.1)
-        else:
-            pytest.fail("Zellij did not start")
+        _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
         yield name
     finally:
         _cleanup_sessions(zellij, env, [(name, pid, fd)])
 
 
 @contextmanager
-def live_zellij_session(monkeypatch):
+def live_zellij_session(monkeypatch, *, config=None):
     """A uniquely-named session on the shared per-session Zellij server."""
     with _shared_zellij_env(monkeypatch) as session_env:
-        with _start_live_zellij_session(session_env) as name:
+        with _start_live_zellij_session(session_env, config) as name:
             yield name
 
 
 @contextmanager
-def private_live_zellij_session(monkeypatch):
+def private_live_zellij_session(monkeypatch, *, config=None):
     """A uniquely-named session on a private per-test Zellij server."""
     with _private_zellij_env(monkeypatch) as session_env:
-        with _start_live_zellij_session(session_env) as name:
+        with _start_live_zellij_session(session_env, config) as name:
             yield name
 
 
@@ -828,11 +850,12 @@ def _dashboard_startup_environment(tmp_path, sockets):
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         env.pop(key, None)
     config = tmp_path / "zellij.kdl"
-    config.write_text("show_release_notes false\nshow_startup_tips false\n")
+    config.write_text(ZELLIJ_TEST_CONFIG)
     env.update(
         TERM="xterm-256color",
         HOME=_temporary_home(tmp_path),
         SHELL="/bin/sh",
+        PS1=_SHELL_READY,
         PATH=f"{tmp_path}:{env['PATH']}",
         ZELLIJ_SOCKET_DIR=sockets,
         ZELLIJ_CONFIG_FILE=str(config),
@@ -945,6 +968,7 @@ def dashboard_restart(tmp_path, sockets):
 
     def launch_dashboard():
         start()
+        _wait_for_initial_pty_output(clients[-1][1], _SHELL_READY.encode(), timeout=15)
         dashboard, panes = dashboard_pane("--persistent-pane")
         shell = next(p for p in panes if p["tab_name"] == dashboard["tab_name"] and p != dashboard)
         return f"terminal_{dashboard['id']}", f"terminal_{shell['id']}"
@@ -1028,7 +1052,7 @@ def test_analysis_viewer_renders_and_closes_full_size_floating_pane(tmp_path, mo
     monkeypatch.setenv("ZELLIJ_SOCKET_DIR", sockets.name)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     config = tmp_path / "config.kdl"
-    config.write_text("")
+    config.write_text(ZELLIJ_TEST_CONFIG)
     monkeypatch.setenv("ZELLIJ_CONFIG_FILE", str(config))
     name = f"workdash-viewer-{uuid.uuid4().hex[:8]}"
     bin_dir = tmp_path / "bin"
@@ -1050,7 +1074,7 @@ def test_analysis_viewer_renders_and_closes_full_size_floating_pane(tmp_path, mo
     env = os.environ.copy()
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         env.pop(key, None)
-    env.update(TERM="xterm-256color", SHELL="/bin/sh", PATH="/usr/bin:/bin")
+    env.update(TERM="xterm-256color", SHELL="/bin/sh", PS1=_SHELL_READY, PATH="/usr/bin:/bin")
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
@@ -1089,6 +1113,7 @@ def test_analysis_viewer_renders_and_closes_full_size_floating_pane(tmp_path, mo
         )
 
     try:
+        _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
         initial = wait_for(lambda panes: any(not p["is_plugin"] for p in panes))
         initial_ids = {p["id"] for p in initial if not p["is_plugin"]}
         launcher.open_markdown(
@@ -1169,7 +1194,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
     monkeypatch.setenv("ZELLIJ_SOCKET_DIR", sockets.name)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     config = tmp_path / "config.kdl"
-    config.write_text("")
+    config.write_text(ZELLIJ_TEST_CONFIG)
     monkeypatch.setenv("ZELLIJ_CONFIG_FILE", str(config))
     name = f"workdash-analysis-focus-{uuid.uuid4().hex[:8]}"
     document = tmp_path / "analysis.md"
@@ -1177,7 +1202,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
     env = os.environ.copy()
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         env.pop(key, None)
-    env.update(TERM="xterm-256color", SHELL="/bin/sh")
+    env.update(TERM="xterm-256color", SHELL="/bin/sh", PS1=_SHELL_READY)
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
@@ -1215,9 +1240,23 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
             f"Zellij pane state not reached (client status: {status}): {result}; PTY: {output!r}"
         )
 
+    def assert_focus_routes_input(pane_id, marker):
+        prefix, suffix = marker.rsplit("_", 1)
+        sent = action("write-chars", f"printf '{prefix}_%s\\n' {suffix}\n")
+        assert sent.returncode == 0, sent
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            screen = action("dump-screen", "--pane-id", pane_id)
+            if screen.returncode == 0 and marker in screen.stdout.splitlines():
+                return
+            time.sleep(0.1)
+        pytest.fail(f"{pane_id} did not receive {marker!r}; last screen: {screen!r}")
+
     try:
+        _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
         initial = wait_for(lambda panes: any(not p["is_plugin"] for p in panes))
         original = next(p for p in initial if not p["is_plugin"])
+        original_id = f"terminal_{original['id']}"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -1256,13 +1295,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
                 )
             ):
                 assert request()
-                marker = f"CACHED_FOCUS_{index}"
-                assert action("write-chars", f"echo {marker}\n").returncode == 0
-                time.sleep(0.2)
-                assert (
-                    marker
-                    in action("dump-screen", "--pane-id", f"terminal_{original['id']}").stdout
-                )
+                assert_focus_routes_input(original_id, f"CACHED_FOCUS_{index}")
         finally:
             server.stop()
 
@@ -1334,15 +1367,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
                                 f"panes: {panes.stdout!r} {panes.stderr!r}; "
                                 f"screen: {screen.stdout!r} {screen.stderr!r}"
                             )
-                        marker = f"RUNNING_FOCUS_{index}"
-                        assert action("write-chars", f"echo {marker}\n").returncode == 0
-                        time.sleep(0.2)
-                        assert (
-                            marker
-                            in action(
-                                "dump-screen", "--pane-id", f"terminal_{original['id']}"
-                            ).stdout
-                        )
+                        assert_focus_routes_input(original_id, f"RUNNING_FOCUS_{index}")
                     finally:
                         release.touch()
                     assert future.result(timeout=15)
@@ -1350,13 +1375,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
                         backend.analysis_cache.build_analysis_path(item).read_text().strip()
                         == "Fresh analysis result"
                     )
-                    marker = f"FINISHED_FOCUS_{index}"
-                    assert action("write-chars", f"echo {marker}\n").returncode == 0
-                    time.sleep(0.2)
-                    assert (
-                        marker
-                        in action("dump-screen", "--pane-id", f"terminal_{original['id']}").stdout
-                    )
+                    assert_focus_routes_input(original_id, f"FINISHED_FOCUS_{index}")
         finally:
             server.stop()
 
@@ -1415,7 +1434,7 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         env.pop(key, None)
     config = tmp_path / "config.kdl"
-    config.write_text("")
+    config.write_text(ZELLIJ_TEST_CONFIG)
     env.update(
         TERM="xterm-256color",
         HOME=_temporary_home(tmp_path),
@@ -1423,25 +1442,14 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
         WORKDASH_HOST=address,
         ZELLIJ_CONFIG_FILE=str(config),
         ZELLIJ_SOCKET_DIR=sockets.name,
+        PS1=_SHELL_READY,
     )
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         os.execve(zellij, [zellij, "--session", name], env)
     try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            result = subprocess.run(
-                [zellij, "list-sessions", "--no-formatting"],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if name in result.stdout:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail("Zellij session did not start")
+        _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
         current = env.copy()
         if selected == "unset":
             del current["WORKDASH_HOST"]
@@ -1473,7 +1481,7 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, choice, repe
 
     sockets = _shared_socket_dir()
     config = tmp_path / "config.kdl"
-    config.write_text("show_release_notes false\nshow_startup_tips false\n")
+    config.write_text(ZELLIJ_TEST_CONFIG)
     zellij = shutil.which("zellij")
     name = f"dashboard-focus-{uuid.uuid4().hex[:8]}"
     document = tmp_path / "analysis.md"
@@ -1600,13 +1608,13 @@ def running_dashboard_return(
         "raise SystemExit(cli.main())\n"
     )
     shell.write_text(
-        f'#!/bin/sh\nif [ "$ZELLIJ_PANE_ID" = {1 if duplicate_tab else 0} ]; then exec {shlex.quote(sys.executable)} '
+        f'#!/bin/sh\necho FIRST_PANE_STARTED\nif [ "$ZELLIJ_PANE_ID" = {1 if duplicate_tab else 0} ]; then exec {shlex.quote(sys.executable)} '
         f"{shlex.quote(str(dashboard))}; fi\necho DASHBOARD_PANE_$ZELLIJ_PANE_ID\nexec /bin/sh\n"
     )
     shell.chmod(0o755)
     sockets = _shared_socket_dir()
     config = tmp_path / "config.kdl"
-    config.write_text("show_release_notes false\nshow_startup_tips false\n")
+    config.write_text(ZELLIJ_TEST_CONFIG)
     home = _temporary_home(tmp_path)
     (tmp_path / "home" / ".config" / "workdash" / "config.json").write_text(
         json.dumps(
@@ -1737,15 +1745,17 @@ def running_dashboard_return(
         sessions.append((name, child, returning_fd))
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            clients = action("list-clients").stdout.splitlines()[1:]
-            new_clients = [
-                line.split() for line in clients if last_detach or line.split()[0] != client_id
-            ]
-            if len(new_clients) == 1 and (last_detach or new_clients[0][1] == work_pane):
-                returning_client = new_clients[0][0]
-                return returning_output
+            result = action("list-clients", check=False)
+            if result.returncode == 0:
+                rows = result.stdout.splitlines()[1:]
+                new_clients = [
+                    row.split() for row in rows if last_detach or row.split()[0] != client_id
+                ]
+                if len(new_clients) == 1 and (last_detach or new_clients[0][1] == work_pane):
+                    returning_client = new_clients[0][0]
+                    return returning_output
             time.sleep(0.01)
-        pytest.fail(f"new client did not attach: {clients}; CLI PTY: {returning_output[-3000:]!r}")
+        pytest.fail(f"new client did not attach: {result!r}; CLI PTY: {returning_output[-3000:]!r}")
 
     def send_input_before_focus():
         deadline = time.monotonic() + 5
@@ -1805,6 +1815,10 @@ def running_dashboard_return(
     try:
         pid, fd = start_terminal(output, zellij, "--session", name)
         sessions.append((name, pid, fd))
+        deadline = time.monotonic() + 15
+        while b"FIRST_PANE_STARTED" not in output:
+            assert time.monotonic() < deadline, f"initial pane did not start: {output[-4000:]!r}"
+            time.sleep(0.1)
         panes = wait_for(lambda ps: any(not p["is_plugin"] for p in ps))
         if duplicate_tab:
             action("rename-tab", "renamed")
@@ -1837,7 +1851,9 @@ def running_dashboard_return(
         work_pane = f"terminal_{other['id']}"
         dashboard_pane = f"terminal_{pane['id']}"
         client_id = wait_for_client_on_pane(work_pane)
-        os.write(fd, b"\n")
+        # Let Zellij handle the original client's input before another client attaches.
+        os.write(fd, b"printf 'ORIGINAL_CLIENT_%s\\n' READY\n")
+        wait_for_screen(work_pane, "ORIGINAL_CLIENT_READY", seconds=5, whole_line=True)
         yield {
             "leave_draft": leave_draft,
             "detach": detach,

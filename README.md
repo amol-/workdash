@@ -65,6 +65,9 @@ the working directory for per-item worktrees, the repositories to track
 (`<username>/*` by default), and the todo repository. Re-run it at any time
 with `workdash --configure`.
 
+To prepare tools without running the wizard or signing in, run `workdash --dependencies`.
+It leaves existing executables alone and installs missing `gh` and the pinned Zellij release under `~/.config/workdash/bin`.
+
 ## Using workdash
 
 ```bash

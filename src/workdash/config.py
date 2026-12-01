@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 CONFIG_PATH = Path.home() / ".config" / "workdash" / "config.json"
 LOCAL_BIN_PATH = CONFIG_PATH.parent / "bin"
 ZELLIJ_INSTALL_PATH = LOCAL_BIN_PATH / "zellij"
+ZELLIJ_VERSION = "0.45.1"
 GH_INSTALL_PATH = LOCAL_BIN_PATH / "gh"
 GH_LATEST_RELEASE_API_URL = "https://api.github.com/repos/cli/cli/releases/latest"
 GH_LATEST_RELEASE_PAGE_URL = "https://github.com/cli/cli/releases/latest"
@@ -505,7 +506,10 @@ def _zellij_release_target() -> str:
 
 def _zellij_release_url() -> str:
     target = _zellij_release_target()
-    return f"https://github.com/zellij-org/zellij/releases/latest/download/zellij-{target}.tar.gz"
+    return (
+        f"https://github.com/zellij-org/zellij/releases/download/v{ZELLIJ_VERSION}/"
+        f"zellij-{target}.tar.gz"
+    )
 
 
 def _write_executable(destination: Path, binary: bytes, *, atomic: bool) -> str:
@@ -543,7 +547,7 @@ def install_zellij_binary(
     github_client: GitHubClient | None = None,
     atomic: bool = False,
 ) -> str:
-    """Download and install the latest Zellij release binary.
+    """Download and install the pinned Zellij release binary.
 
     :param Path destination: Path where the executable should be installed.
     """
@@ -655,6 +659,12 @@ def install_gh_binary(
     return _write_executable(destination, binary, atomic=atomic)
 
 
+def install_dependencies(path: Path = CONFIG_PATH) -> None:
+    """Install missing Zellij and GitHub CLI without reading Workdash settings."""
+
+    _install_dependencies(path.parent / "bin", which_fn=shutil.which, atomic=True, keep_local=True)
+
+
 def configure(
     path: Path = CONFIG_PATH,
     *,
@@ -677,41 +687,14 @@ def configure(
     config = _config_from_json(raw)
     if not isinstance(config.listens, (list, tuple)):
         raise WorkdashConfigValidationError([], [f"listens: expected a list; edit {path}"])
-    install_zellij = install_zellij_fn or (
-        lambda: install_zellij_binary(
-            path.parent / "bin" / "zellij", github_client=github_client, atomic=create_only
-        )
+    _install_dependencies(
+        path.parent / "bin",
+        which_fn=which_fn,
+        atomic=create_only,
+        github_client=github_client,
+        install_zellij_fn=install_zellij_fn,
+        install_gh_fn=install_gh_fn,
     )
-    install_gh = install_gh_fn or (
-        lambda: install_gh_binary(
-            path.parent / "bin" / "gh", github_client=github_client, atomic=create_only
-        )
-    )
-
-    detected_zellij = which_fn("zellij")
-    if detected_zellij:
-        print(f"Detected 'zellij' on PATH: {detected_zellij}")
-    else:
-        print(
-            f"Zellij is not on PATH. Installing a local Zellij binary from {_zellij_release_url()}."
-        )
-        print("To use a global Zellij instead, install it separately and make sure it is on PATH.")
-        installed_zellij = install_zellij()
-        print(f"Installed Zellij to: {installed_zellij}")
-
-    detected_gh = which_fn("gh")
-    if detected_gh:
-        print(f"Detected 'gh' on PATH: {detected_gh}")
-    else:
-        print(
-            f"GitHub CLI is not on PATH. Installing a local GitHub CLI binary from "
-            f"{GH_LATEST_RELEASE_PAGE_URL}."
-        )
-        print(
-            "To use a global GitHub CLI instead, install it separately and make sure it is on PATH."
-        )
-        installed_gh = install_gh()
-        print(f"Installed GitHub CLI to: {installed_gh}")
 
     open_command = config.open_command
     suggested_open_command = _default_open_command()
@@ -891,6 +874,55 @@ def configure(
         f'entries to "excluded_repositories" in {path}.'
     )
     return new_config
+
+
+def _install_dependencies(
+    bin_dir: Path,
+    *,
+    which_fn: Callable[[str], str | None],
+    atomic: bool,
+    github_client: GitHubClient | None = None,
+    install_zellij_fn: Callable[[], str] | None = None,
+    install_gh_fn: Callable[[], str] | None = None,
+    keep_local: bool = False,
+) -> None:
+    install_zellij = install_zellij_fn or (
+        lambda: install_zellij_binary(
+            bin_dir / "zellij", github_client=github_client, atomic=atomic
+        )
+    )
+    install_gh = install_gh_fn or (
+        lambda: install_gh_binary(bin_dir / "gh", github_client=github_client, atomic=atomic)
+    )
+
+    detected_zellij = which_fn("zellij")
+    if detected_zellij:
+        print(f"Detected 'zellij' on PATH: {detected_zellij}")
+    elif keep_local and shutil.which(str(bin_dir / "zellij")):
+        print(f"Detected local Zellij: {bin_dir / 'zellij'}")
+    else:
+        print(
+            f"Zellij is not on PATH. Installing a local Zellij binary from {_zellij_release_url()}."
+        )
+        print("To use a global Zellij instead, install it separately and make sure it is on PATH.")
+        installed_zellij = install_zellij()
+        print(f"Installed Zellij to: {installed_zellij}")
+
+    detected_gh = which_fn("gh")
+    if detected_gh:
+        print(f"Detected 'gh' on PATH: {detected_gh}")
+    elif keep_local and shutil.which(str(bin_dir / "gh")):
+        print(f"Detected local GitHub CLI: {bin_dir / 'gh'}")
+    else:
+        print(
+            f"GitHub CLI is not on PATH. Installing a local GitHub CLI binary from "
+            f"{GH_LATEST_RELEASE_PAGE_URL}."
+        )
+        print(
+            "To use a global GitHub CLI instead, install it separately and make sure it is on PATH."
+        )
+        installed_gh = install_gh()
+        print(f"Installed GitHub CLI to: {installed_gh}")
 
 
 def _prompt_agents(

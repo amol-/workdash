@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from test_zellij_integration import (
+    ZELLIJ_TEST_CONFIG,
     _cleanup_sessions,
     _kill_and_verify_owned_processes,
     _live_processes,
@@ -172,6 +173,9 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
     else:
         expected = nullcontext()
 
+    require_delete = case in {"ctrl-c-verify", "late-child", "two-initial-ps-timeouts"}
+    config = tmp_path / "zellij.kdl"
+    config.write_text(ZELLIJ_TEST_CONFIG + "serialization_interval 1\n")
     original_handler = signal.getsignal(signal.SIGINT)
     prior_handler = (
         previous_interrupt_handler if case == "ctrl-c-verify" else signal.default_int_handler
@@ -180,7 +184,7 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
         with (
             expected as cleanup_error,
             monkeypatch.context() as fault,
-            live_zellij_session(monkeypatch) as name,
+            live_zellij_session(monkeypatch, config=config) as name,
         ):
             socket_dir = os.environ["ZELLIJ_SOCKET_DIR"]
             assert socket_dir != previous_socket_dir
@@ -226,6 +230,14 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
             server_pid = live[pane_pid].parent
             assert server_pid > 1
             fallback = {(pid, live[pid].started): name for pid in (server_pid, pane_pid, child_pid)}
+            if require_delete:
+                # Force-delete can kill the server but report failure before its first cache write.
+                cache = Path(os.environ["XDG_CACHE_HOME"])
+                while not any(cache.rglob("session-layout.kdl")):
+                    assert time.monotonic() < deadline, (
+                        f"Zellij did not serialize {name} in {cache}"
+                    )
+                    time.sleep(0.05)
             if case == "debug-server":
                 argv = Path(f"/proc/{server_pid}/cmdline").read_bytes().split(b"\0")
                 assert b"--debug" in argv[3:]
@@ -293,7 +305,8 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
     name = _session_name_for_address(f"127.0.0.1:{port}")
     config = tmp_path / "config.kdl"
     config.write_text(
-        "session_serialization false\ndisable_session_metadata true\nserialization_interval 1\n"
+        ZELLIJ_TEST_CONFIG
+        + "session_serialization false\ndisable_session_metadata true\nserialization_interval 1\n"
     )
     with _private_socket_dir() as sockets:
         env = os.environ.copy()
@@ -447,12 +460,23 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
             )
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
-                layouts = list((tmp_path / "cache").rglob("session-layout.kdl"))
-                if any('name="later-work"' in layout.read_text() for layout in layouts):
+                tabs = run("--session", name, "action", "list-tabs")
+                if tabs.returncode == 0 and "later-work" in tabs.stdout:
                     break
                 time.sleep(0.1)
             else:
-                pytest.fail("tab added after recovery was not serialized")
+                pytest.fail(f"tab added after recovery did not go live: {tabs!r}")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                layouts = {
+                    layout: layout.read_text()
+                    for layout in (tmp_path / "cache").rglob("session-layout.kdl")
+                }
+                if any('name="later-work"' in contents for contents in layouts.values()):
+                    break
+                time.sleep(0.1)
+            else:
+                pytest.fail(f"live tab was not serialized: {tabs!r}\ncached layouts: {layouts!r}")
             stop_for_resurrection()
             start([str(script)])
             deadline = time.monotonic() + 20

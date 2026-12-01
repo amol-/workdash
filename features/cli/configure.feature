@@ -168,3 +168,11 @@ Feature: Configure Workdash from the command line
     When the user completes `workdash --configure`
     Then the wizard saves the configuration without prompting
     And the saved editors are unchanged
+
+  @id:F-SETUP-CONFIGURE-S037
+  Scenario: Prepare dependencies without configuring Workdash
+    Given the user has no Workdash configuration
+    And neither Zellij nor GitHub CLI is installed
+    When the user runs `workdash --dependencies`
+    Then Workdash reports usable local installations of Zellij and GitHub CLI
+    And Workdash exits without prompting or saving a configuration

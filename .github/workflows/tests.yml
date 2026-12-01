@@ -26,5 +26,18 @@ jobs:
       - name: Install package and test dependencies
         run: pip install -e '.[test]'
 
+      - name: Install and verify pinned Zellij
+        run: |
+          tools_home=$(mktemp -d "$RUNNER_TEMP/workdash-tools.XXXXXX")
+          HOME="$tools_home" PATH='' "$(command -v workdash)" --dependencies
+          bin="$tools_home/.config/workdash/bin"
+          export PATH="$bin:$PATH"
+          expected=$(python -c 'from workdash.config import ZELLIJ_VERSION; print(ZELLIJ_VERSION)')
+          actual=$(zellij --version)
+          echo "Selected $(command -v zellij): $actual (expected zellij $expected)"
+          test "$(command -v zellij)" = "$bin/zellij"
+          test "$actual" = "zellij $expected"
+          echo "$bin" >> "$GITHUB_PATH"
+
       - name: Run pytest
         run: pytest -n auto

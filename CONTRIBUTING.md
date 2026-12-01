@@ -32,6 +32,32 @@ and publishes the distribution to PyPI through PyPI Trusted Publishing.
 PyPI must be configured with a trusted publisher for this repository and the
 `.github/workflows/release.yml` workflow before the first publish can succeed.
 
+## Zellij updates
+
+The **Update Zellij** workflow checks upstream release pages daily and can be
+run manually on the default branch. It proposes each stable release newer than
+that branch's pin, even if several arrive between checks. Each version gets at
+most one pin-only PR; regular PR checks install and test that pin. The workflow
+does not merge PRs. For this rollout, `0.46.1` is the first eligible proposal;
+versions through `0.46.0` are not backfilled. This cutoff does not affect what
+Workdash installs.
+
+Install a GitHub App on this repository only, with repository permissions
+**Contents: Read and write** and **Pull requests: Read and write**. Set the
+Actions variable `ZELLIJ_UPDATER_APP_CLIENT_ID` to its client ID and the Actions
+secret `ZELLIJ_UPDATER_APP_PRIVATE_KEY` to its PEM private key. The workflow
+uses a repository-scoped installation token to push the branch and open the PR
+so ordinary `pull_request` CI runs without the default token's approval gate.
+
+After merging the workflow, run **Update Zellij** on `main` from the Actions
+page. If `v0.46.1` is still the newest eligible release, check for one PR
+changing only the pin to `0.46.1`, and confirm both Testing jobs report that
+version and pass with real Zellij. Run the updater again to verify it does not
+open a second PR. If a push succeeded but PR creation failed, rerun the
+workflow: it reuses a branch only if it verifies the expected pin-only commit
+against the branch's original base. Unexpected branches are reported and left
+untouched; failures for one release do not block later proposals.
+
 ## Reporting bugs
 
 Open an issue at <https://github.com/amol-/workdash/issues> with:
