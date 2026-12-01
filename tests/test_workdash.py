@@ -4023,3 +4023,48 @@ def test_main_create_reports_unreachable_server_without_github_fallback(
         in captured.err
     )
     refuse_connection.assert_called_once()
+
+
+def test_main_block_posts_only_references_to_the_selected_host(monkeypatch, capsys):
+    result = {
+        "issue": {"id": "owner/repo#ISSUE-44", "url": "https://github.com/owner/repo/issues/44"},
+        "blocked_by": {"id": "other/lib#ISSUE-43", "url": "https://github.com/other/lib/issues/43"},
+        "status": "created",
+    }
+    requests = []
+
+    def reply(request, timeout=None):
+        requests.append((request.get_method(), request.full_url, json.loads(request.data)))
+        response = io.BytesIO(json.dumps({"ok": True, "result": result}).encode())
+        response.geturl = lambda: request.full_url
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", reply)
+    no_github = MagicMock(side_effect=AssertionError("block must not use local GitHub access"))
+    monkeypatch.setattr(workdash_module, "GitHubClient", no_github)
+    monkeypatch.setattr(subprocess, "run", no_github)
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
+    issue, blocker = "owner/repo#44", "https://github.com/other/lib/issues/43"
+
+    assert (
+        workdash_module.main(["block", issue, "--by", blocker, "--host", "dashboard.lan", "--json"])
+        == 0
+    )
+
+    assert requests == [
+        ("POST", "http://dashboard.lan:8765/api/v0/block", {"issue": issue, "blocked_by": blocker})
+    ]
+    assert json.loads(capsys.readouterr().out) == result
+    no_github.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [["--by", "owner/repo#43"], ["owner/repo#44"]])
+def test_main_block_requires_both_issue_references(monkeypatch, args):
+    client = MagicMock(side_effect=AssertionError("invalid arguments must not contact the server"))
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", client)
+
+    with pytest.raises(SystemExit) as error:
+        workdash_module.main(["block", *args])
+
+    assert error.value.code == 2
+    client.assert_not_called()

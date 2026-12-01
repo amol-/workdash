@@ -86,7 +86,9 @@ def _run_workdash(
         cmd = args[0]
         if real_worktree and cmd[0] == "git":
             return github_run(*args, **kwargs)
-        if cmd[:2] == ["gh", "api"] and scenario_state.get("github_lookup_installed"):
+        if scenario_state.get("github_lookup_installed") and (
+            cmd[:2] == ["gh", "api"] or cmd[:3] == ["gh", "issue", "edit"]
+        ):
             return github_run(*args, **kwargs)
         if cmd[:3] == ["gh", "issue", "view"] and scenario_state.get("real_launch_context"):
             return github_run(*args, **kwargs)
@@ -149,6 +151,8 @@ def _run_workdash(
                     )
                 if endpoint == "ready":
                     return scenario_state["api_session"].ready(scope=payload["scope"])
+                if endpoint == "block":
+                    return scenario_state["api_session"].block_issue(**payload)
                 if endpoint == "pane/content":
                     return scenario_state["api_session"].pane_content(
                         pane_id=payload["pane_id"],

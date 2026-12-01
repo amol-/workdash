@@ -55,3 +55,4 @@ Feature: Run and monitor autodispatch from the command line
     Given an autodispatch server with one ready issue
     When the user runs `workdash autodispatch owner/repo`
     Then the launched agent is briefed to decompose the dispatched issue into GitHub sub-issues via `workdash create` with the exact command prefilled for it
+    And the briefing explains how to keep reused work in scope or hand it off explicitly

@@ -23,6 +23,7 @@ from .steps import (
 )
 from .steps import autodispatch as _autodispatch
 from .steps import birdview as _birdview
+from .steps import block as _block
 from .steps import (
     branchdiff as _branchdiff,
 )
@@ -82,6 +83,7 @@ for _step_module in (
     _autoclose,
     _autodispatch,
     _birdview,
+    _block,
     _branchdiff,
     _cli_orchestration,
     _triage,

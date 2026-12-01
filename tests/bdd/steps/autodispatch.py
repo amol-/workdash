@@ -139,6 +139,14 @@ def briefed_to_decompose(scenario_state):
     )
 
 
+@then("the briefing explains how to keep reused work in scope or hand it off explicitly")
+def briefed_to_keep_reused_work_in_scope(scenario_state):
+    prompt = " ".join(scenario_state["agent_launches"][0][1].split())
+    assert "attach it to owner/repo#ISSUE-1 as a native GitHub sub-issue" in prompt
+    assert "hand it off explicitly" in prompt
+    assert "A blocker link alone does not bring an issue into scope." in prompt
+
+
 @then(parsers.parse("`workdash info` shows the {ordinal} issue developing in group `project`"))
 def developing_in_project(scenario_state, capsys, ordinal):
     session = scenario_state["dashboard_session"]

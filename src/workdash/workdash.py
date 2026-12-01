@@ -73,6 +73,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "close",
         "terminal",
         "create",
+        "block",
     }:
         return _run_server_backed_command(commands, options)
     if options.command == "view":
@@ -215,6 +216,7 @@ class CLIOptions:
     repo: str | None = None
     title: str | None = None
     body_file: str | None = None
+    blocked_by: str | None = None
     close_todo: str | None = None
     full: bool = False
     raw: bool = False
@@ -526,6 +528,23 @@ class WorkdashCommands:
             _print_create_result(result)
         return 0
 
+    def block_cli(self, *, issue: str, blocked_by: str, json_output: bool) -> int:
+        """Record an issue prerequisite through the Workdash server."""
+
+        try:
+            result = self._client.request("block", {"issue": issue, "blocked_by": blocked_by})
+        except WorkdashControlError as error:
+            _print_control_error(error)
+            return 1
+        if json_output:
+            print(json.dumps(result, ensure_ascii=True, indent=2))
+        else:
+            issue_label = format_short_item_label(result["issue"]["url"])
+            blocker_label = format_short_item_label(result["blocked_by"]["url"])
+            suffix = " (already exists)" if result["status"] == "already_exists" else ""
+            print(f"{issue_label} is blocked by {blocker_label}{suffix}")
+        return 0
+
     def read_pane(self, *, pane_id: str, full: bool, json_output: bool) -> int:
         """Read pane content through the local Workdash server."""
 
@@ -834,6 +853,12 @@ def _run_server_backed_command(commands: WorkdashCommands, options: CLIOptions) 
             body_file=options.body_file or "",
             json_output=options.json_output,
         )
+    if options.command == "block":
+        return commands.block_cli(
+            issue=options.target or "",
+            blocked_by=options.blocked_by or "",
+            json_output=options.json_output,
+        )
     raise AssertionError(f"Unsupported server-backed command: {options.command}")
 
 
@@ -1137,6 +1162,18 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         default=argparse.SUPPRESS,
         help="Emit machine-readable JSON.",
     )
+    block_parser = subparsers.add_parser("block", help="Record a native GitHub issue prerequisite.")
+    block_parser.add_argument("target", metavar="ISSUE", help="Issue that becomes blocked.")
+    block_parser.add_argument(
+        "--by", dest="blocked_by", metavar="BLOCKER", required=True, help="Prerequisite issue."
+    )
+    block_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit machine-readable JSON.",
+    )
     read_parser = subparsers.add_parser(
         "read",
         help="Read text from a live pane.",
@@ -1203,6 +1240,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         terminal_parser,
         todo_parser,
         create_parser,
+        block_parser,
         read_parser,
         write_parser,
         close_parser,
@@ -1274,6 +1312,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         "terminal",
         "todo",
         "create",
+        "block",
         "read",
         "write",
         "close",
@@ -1316,6 +1355,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         repo=getattr(namespace, "repo", None),
         title=getattr(namespace, "title", None),
         body_file=getattr(namespace, "body_file", None),
+        blocked_by=getattr(namespace, "blocked_by", None),
         close_todo=getattr(namespace, "close_todo", None),
         full=getattr(namespace, "full", False),
         raw=getattr(namespace, "raw", False),

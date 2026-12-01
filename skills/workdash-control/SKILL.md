@@ -184,8 +184,8 @@ cat task.md | workdash create owner/repo#42 --repo other/repo --title "..." --bo
 workdash create none --repo owner/repo --title "Root task" --body-file task.md --host dashboard.lan --json
 ```
 
-Use `workdash create` for **public/project work** and for explicit,
-dependency-aware decomposition: when you intentionally split a larger task
+Use `workdash create` for **public/project work** and to group deliverables:
+when you intentionally split a larger task
 into child issues that separate agents can pick up as independent PRs. Use
 `workdash todo` instead for private/personal captured ideas that belong in the
 configured todo repository. Do not automatically split every coding task into
@@ -212,6 +212,31 @@ The result reports the new Workdash item ID (`owner/repo#ISSUE-N`), repo,
 number, title, URL, and parent (`null` for a root); `--json` prints the same
 structure. An invalid, missing, or pull-request parent, or an unreachable
 server, is an error — there is no local GitHub fallback.
+
+## Sequence issues with prerequisites
+
+```bash
+# Issue 44 is blocked by issue 43, not the other way round:
+workdash block 'owner/repo#44' --by 'owner/repo#43'
+workdash block 'owner/repo#44' --by 'owner/repo#43' --json
+
+# Cross-repository prerequisite through a running remote server:
+workdash block 'owner/repo#ISSUE-44' --by 'other/repo#ISSUE-43' --host dashboard.lan --json
+```
+
+`create PARENT` groups work; `block ISSUE --by BLOCKER` orders independently
+executable tasks. Use `block` only for real prerequisites between siblings or
+other independent issues. Never automatically block a parent or its children
+on each other: hierarchy already keeps the parent out of `ready`, and children
+can run in parallel. `ready` and `dispatch` both exclude issues with open native
+blockers; closing the blocker can make the issue eligible again.
+
+Use issue references, Workdash issue IDs, or GitHub issue URLs. `--json` returns
+`issue` and `blocked_by` (each with its normalized `id` and `url`) and `status`:
+`created` means GitHub added the link; `already_exists` means GitHub already had
+that exact link. Only the running server talks to GitHub. If its `gh` lacks
+`--add-blocked-by` or GitHub rejects the link, report the error; don't try to
+write it another way.
 
 ## Start useful work
 
