@@ -7,28 +7,37 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+import yaml
 
 _GITHUB = Path(__file__).resolve().parents[1] / ".github"
 _UPDATER = _GITHUB / "scripts/update_zellij.py"
+_RELEASE_OUTPUT = "versions"
 _PIN = "src/workdash/config.py"
 _SOURCE = '# The updater must not change this line.\nZELLIJ_VERSION = "0.45.1"\n'
 
 
 def test_github_only_mints_and_uses_app_token_for_new_releases():
-    workflow = (_GITHUB / "workflows/update-zellij.yml").read_text()
-    discovery, app, proposal = workflow.partition("      - uses: actions/create-github-app-token")
-    app, proposal = proposal.split("      - name: Open pin-only pull requests")
-    guard = "        if: steps.release.outputs.versions != ''"
-    assert guard in app.splitlines()
-    assert guard in proposal.splitlines()
-    assert "          GH_TOKEN: ${{ github.token }}" in discovery.splitlines()
-    assert "        id: app" in app.splitlines()
-    assert "          permission-contents: write" in app.splitlines()
-    assert "          permission-pull-requests: write" in app.splitlines()
-    assert "          GH_TOKEN: ${{ steps.app.outputs.token }}" in proposal.splitlines()
-    assert "          VERSIONS: ${{ steps.release.outputs.versions }}" in proposal.splitlines()
-    assert "          persist-credentials: false" in discovery.splitlines()
-    assert "          fetch-depth: 0" in discovery.splitlines()
+    workflow = yaml.safe_load((_GITHUB / "workflows/update-zellij.yml").read_text())
+    steps = workflow["jobs"]["propose"]["steps"]
+    actions = {step["uses"].split("@")[0]: step for step in steps if "uses" in step}
+    commands = {step["run"].strip(): step for step in steps if "run" in step}
+    checkout = actions["actions/checkout"]
+    discovery = commands["python3 .github/scripts/update_zellij.py discover"]
+    app = actions["actions/create-github-app-token"]
+    proposal = commands["python3 .github/scripts/update_zellij.py propose"]
+    assert steps.index(checkout) < steps.index(discovery) < steps.index(app) < steps.index(proposal)
+
+    releases = f"steps.{discovery['id']}.outputs.{_RELEASE_OUTPUT}"
+    guard = f"{releases} != ''"
+    assert app["if"] == proposal["if"] == guard
+    assert discovery["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert proposal["env"]["VERSIONS"] == f"${{{{ {releases} }}}}"
+    assert proposal["env"]["GH_TOKEN"] == f"${{{{ steps.{app['id']}.outputs.token }}}}"
+    assert proposal["env"]["BASE"] == "${{ github.event.repository.default_branch }}"
+    assert app["with"]["permission-contents"] == "write"
+    assert app["with"]["permission-pull-requests"] == "write"
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["fetch-depth"] == 0
 
 
 @pytest.fixture
@@ -111,7 +120,9 @@ def updater(tmp_path):
 
         release = step("discover")
         assert release.returncode == 0, release.stderr
-        versions = output.read_text().strip().removeprefix("versions=")
+        versions = dict(line.split("=", 1) for line in output.read_text().splitlines())[
+            _RELEASE_OUTPUT
+        ]
         return step("propose", VERSIONS=versions, FAIL_CREATE=fail_create) if versions else release
 
     return run, git, pin

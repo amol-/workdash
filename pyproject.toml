@@ -49,6 +49,7 @@ test = [
   "pytest>=8",
   "pytest-bdd>=9.0.1",
   "pytest-xdist>=3",
+  "PyYAML>=6",
 ]
 
 [tool.setuptools]
