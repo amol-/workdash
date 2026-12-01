@@ -60,7 +60,7 @@ where = ["src"]
 workdash = ["prompts/*.txt"]
 
 [tool.pytest.ini_options]
-addopts = "-m 'not browser'"
+addopts = "-m 'not browser' -n auto"
 markers = [
   "browser: end-to-end tests requiring Chromium and Node.js",
   "private_zellij_server: tests that require a private per-test Zellij server",
