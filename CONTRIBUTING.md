@@ -34,10 +34,13 @@ PyPI must be configured with a trusted publisher for this repository and the
 
 ## Zellij updates
 
-The **Update Zellij** workflow checks the latest stable upstream release daily
-and can be dispatched manually on the default branch. Each newer version gets
-at most one pin-only PR; the regular PR checks install and test that pin. The
-workflow does not merge PRs or backfill releases superseded between checks.
+The **Update Zellij** workflow checks upstream release pages daily and can be
+run manually on the default branch. It proposes each stable release newer than
+that branch's pin, even if several arrive between checks. Each version gets at
+most one pin-only PR; regular PR checks install and test that pin. The workflow
+does not merge PRs. For this rollout, `0.46.1` is the first eligible proposal;
+versions through `0.46.0` are not backfilled. This cutoff does not affect what
+Workdash installs.
 
 Install a GitHub App on this repository only, with repository permissions
 **Contents: Read and write** and **Pull requests: Read and write**. Set the
@@ -47,11 +50,13 @@ uses a repository-scoped installation token to push the branch and open the PR
 so ordinary `pull_request` CI runs without the default token's approval gate.
 
 After merging the workflow, run **Update Zellij** on `main` from the Actions
-page. If `v0.46.1` is still latest, check for one PR changing only the pin to
-`0.46.1`, and confirm both Testing jobs report that version and pass with real
-Zellij. Run the updater again to verify it does not open a second PR.
-If a run pushed a branch but failed to open its PR, inspect the branch and
-open the PR manually or delete the branch before rerunning.
+page. If `v0.46.1` is still the newest eligible release, check for one PR
+changing only the pin to `0.46.1`, and confirm both Testing jobs report that
+version and pass with real Zellij. Run the updater again to verify it does not
+open a second PR. If a push succeeded but PR creation failed, rerun the
+workflow: it reuses a branch only if it verifies the expected pin-only commit
+against the branch's original base. Unexpected branches are reported and left
+untouched; failures for one release do not block later proposals.
 
 ## Reporting bugs
 
