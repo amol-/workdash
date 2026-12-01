@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -66,7 +67,7 @@ def test_load_items_parses_selectors_fetches_merges_and_applies_cached_analyses(
                 }
             ]
 
-        def list_actionable_review_prs(self, login, tracked_pull_requests, progress_callback=None):
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
             captured["tracked_pull_requests"] = [item.number for item in tracked_pull_requests]
             return [
                 make_work_item(
@@ -251,8 +252,6 @@ def test_load_items_only_suppresses_tracked_copies_of_reviewed_prs(tmp_path: Pat
 def test_load_items_recovers_direct_review_requests_outside_full_search(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, search_is_full: bool
 ) -> None:
-    import json
-
     reviewed_at = "2026-04-03T00:00:00Z"
 
     def pr(number, updated_at=reviewed_at):
@@ -338,6 +337,119 @@ def test_load_items_recovers_direct_review_requests_outside_full_search(
     assert gh.call_count == 3  # Two searches and one batch, regardless of fullness.
 
 
+@pytest.mark.parametrize("first_page", ["full", "duplicate", "suppressed", "tied"])
+def test_load_items_pages_reviews_only_until_discovered_rows_fill_the_cap(
+    monkeypatch, tmp_path, first_page
+):
+    monkeypatch.setattr(github_client_module, "_ITEMS_FETCH_LIMIT", 4)
+    newer = "2026-04-04T00:00:00Z"
+    cutoff = "2026-04-03T00:00:00Z"
+    older = "2026-04-02T00:00:00Z"
+    pages = []
+
+    def record(number, updated_at=newer, *, path="pull"):
+        return {
+            "id": f"item-{number}",
+            "repo": "owner/repo",
+            "number": number,
+            "title": f"Item {number}",
+            "url": f"https://github.com/owner/repo/{path}/{number}",
+            "created_at": older,
+            "updated_at": updated_at,
+        }
+
+    def search_pr(number, updated_at=newer):
+        item = record(number, updated_at)
+        return {
+            "id": item["id"],
+            "repository": {"nameWithOwner": item["repo"]},
+            "number": number,
+            "title": item["title"],
+            "url": item["url"],
+            "createdAt": item["created_at"],
+            "updatedAt": updated_at,
+            "isDraft": False,
+        }
+
+    def run_gh(command, **kwargs):
+        if command[3] == "user-review-requested:configured-user":
+            payload = []
+        elif command[3:5] == ["--reviewed-by", "configured-user"]:
+            payload = [search_pr(n) for n in (1, 2, 3)] + [search_pr(4, cutoff)]
+        elif command[2].startswith("search/issues?"):
+            pages.append(command[2])
+            payload = [search_pr(5, cutoff)]
+        else:
+            assert command[:4] == ["gh", "api", "graphql", "-f"]
+            times = {"3": newer, "4": cutoff, "6": newer}
+            payload = {
+                "data": {
+                    alias: {
+                        "pullRequest": {
+                            "reviews": {"nodes": [{"submittedAt": times.get(number, older)}]}
+                        }
+                    }
+                    for alias, number in re.findall(
+                        r"(p\d+): repository[^}]+pullRequest\(number: (\d+)\)", command[4]
+                    )
+                }
+            }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run_gh)
+    client = GitHubClient()
+    authored = [record(3)]  # A suppressed tracked copy must not hide this row.
+    if first_page == "duplicate":
+        authored.append(record(1, older))  # This copy takes precedence over the newer review.
+    for pr in authored:
+        pr.update(
+            ci_state=None,
+            review_decision=None,
+            review_requested=False,
+            has_unresolved_comments=False,
+        )
+    assigned = [record(n, path="issues") for n in range(1, _MAX_WORK_ITEMS - 2)]
+    if first_page == "suppressed":
+        assigned.pop()
+    if first_page == "tied":
+        assigned[-1]["updated_at"] = cutoff
+    tracked = [dict(record(n), is_pull_request=True) for n in (3, 6)]
+    monkeypatch.setattr(client, "list_open_authored_prs", MagicMock(return_value=authored))
+    monkeypatch.setattr(client, "list_open_assigned_issues", MagicMock(return_value=assigned))
+    monkeypatch.setattr(client, "list_recent_tracked_items", MagicMock(return_value=tracked))
+    todo = dict(record(201, path="issues"), repo="owner/todos", target=None)
+    monkeypatch.setattr(client, "list_open_todo_issues", MagicMock(return_value=[todo]))
+    included = _make_fetched_item(202)
+    included.updated_at = datetime.fromisoformat(newer)
+    monkeypatch.setattr(client, "fetch_item_by_url", MagicMock(return_value=included))
+    store = IncludedItemsStore(tmp_path / "included.json")
+    store.save([included.url])
+    monkeypatch.setattr(client, "fetch_linked_issues", MagicMock(return_value={}))
+    backend = WorkdashBackend(
+        github_client=client,
+        config=WorkdashConfig(github_username="configured-user", repositories=("owner/repo",)),
+        included_items_store=store,
+        cache_root=tmp_path / "cache",
+    )
+
+    items, _ = backend.load_items()
+
+    assert len(items) == _MAX_WORK_ITEMS + 2
+    assert any(item.number == 201 for item in items)
+    assert included in items
+    expected_prs = {2: WorkItemKind.REVIEW_REQUESTED_PR, 3: WorkItemKind.AUTHORED_PR}
+    if first_page != "duplicate":
+        expected_prs[1] = WorkItemKind.REVIEW_REQUESTED_PR
+    if first_page != "full":
+        expected_prs[5] = WorkItemKind.REVIEW_REQUESTED_PR
+    assert {
+        item.number: item.kind
+        for item in items
+        if item.item_type == WorkItemType.PR and not item.included
+    } == expected_prs
+    assert len(pages) == (0 if first_page == "full" else 1)
+
+
 def test_load_items_keeps_only_the_most_recently_updated_items(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -365,7 +477,7 @@ def test_load_items_keeps_only_the_most_recently_updated_items(
         def list_open_authored_prs(self, login, progress_callback=None):
             return []
 
-        def list_actionable_review_prs(self, login, tracked_pull_requests, progress_callback=None):
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
             return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
@@ -437,7 +549,7 @@ def test_load_items_keeps_a_hand_picked_item_older_than_every_discovered_item(
         def list_open_authored_prs(self, login, progress_callback=None):
             return []
 
-        def list_actionable_review_prs(self, login, tracked_pull_requests, progress_callback=None):
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
             return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
@@ -485,7 +597,7 @@ def test_load_items_keeps_the_todo_target_when_the_same_issue_is_also_assigned(
         def list_open_authored_prs(self, login, progress_callback=None):
             return []
 
-        def list_actionable_review_prs(self, login, tracked_pull_requests, progress_callback=None):
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
             return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
@@ -615,7 +727,7 @@ def test_load_items_hides_every_issue_a_pull_request_closes(
                 }
             ]
 
-        def list_actionable_review_prs(self, login, tracked_pull_requests, progress_callback=None):
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
             return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):
@@ -708,7 +820,7 @@ def test_load_items_hides_an_included_issue_that_a_listed_pull_request_closes(
                 }
             ]
 
-        def list_actionable_review_prs(self, login, tracked_pull_requests, progress_callback=None):
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
             return [], set()
 
         def list_open_assigned_issues(self, login, progress_callback=None):

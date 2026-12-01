@@ -1153,10 +1153,7 @@ def test_fetch_linked_issues_for_pull_request_raises_the_reason_github_denied_it
     assert str(raised.value) == skip_error
 
 
-@pytest.mark.parametrize("first_pr_needs_review", [False, True])
-def test_list_actionable_review_prs_pages_until_dashboard_has_its_newest_reviews(
-    monkeypatch, first_pr_needs_review
-):
+def test_list_actionable_review_prs_fetches_older_reviewed_search_hits(monkeypatch):
     pages = []
 
     def run(command, **kwargs):
@@ -1176,21 +1173,14 @@ def test_list_actionable_review_prs_pages_until_dashboard_has_its_newest_reviews
             }
             assert "--jq" in command
             pages.append(params["page"][0])
-            assert len(pages) == 1
-            payload = [
-                _review_search_pr(n, updated_at="2026-02-04T00:00:00Z") for n in range(101, 201)
-            ]
+            payload = [_review_search_pr(101, updated_at="2026-02-04T00:00:00Z")]
         else:
             assert command[:4] == ["gh", "api", "graphql", "-f"]
             data = {}
             for alias, number in re.findall(
                 r"(p\d+): repository[^}]+pullRequest\(number: (\d+)\)", command[4]
             ):
-                submitted_at = (
-                    "2026-02-05T00:00:00Z"
-                    if number == "1" and not first_pr_needs_review
-                    else "2026-02-03T00:00:00Z"
-                )
+                submitted_at = "2026-02-05T00:00:00Z" if number == "1" else "2026-02-03T00:00:00Z"
                 data[alias] = {
                     "pullRequest": {"reviews": {"nodes": [{"submittedAt": submitted_at}]}}
                 }
@@ -1200,15 +1190,9 @@ def test_list_actionable_review_prs_pages_until_dashboard_has_its_newest_reviews
     monkeypatch.setattr(subprocess, "run", run)
     items, suppressed = GitHubClient().list_actionable_review_prs("configured-user", [])
 
-    newest = sorted(items, key=lambda item: item.updated_at, reverse=True)[:100]
-    if first_pr_needs_review:
-        assert [item.number for item in newest] == list(range(1, 101))
-        assert not pages
-        assert not suppressed
-    else:
-        assert [item.number for item in newest] == list(range(2, 102))
-        assert len(pages) == 1
-        assert suppressed == {(WorkItemType.PR, "owner/repo", 1)}
+    assert [item.number for item in items] == [999, *range(2, 102)]
+    assert pages == ["2"]
+    assert suppressed == {(WorkItemType.PR, "owner/repo", 1)}
 
 
 @pytest.mark.parametrize("possibly_truncated", [False, True])

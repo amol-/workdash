@@ -234,8 +234,7 @@ def parse_github_item_url(url: str) -> ParsedGitHubItemURL | None:
     )
 
 
-# GitHub returns at most 100 results per page, which matches the 100 most
-# recently updated discovered items the backend keeps.
+# GitHub returns at most 100 search results per page.
 _ITEMS_FETCH_LIMIT = 100
 _REVIEW_STATUS_PRS_PER_QUERY = _ITEMS_FETCH_LIMIT
 _PR_JSON_FIELDS = "id,number,title,url,createdAt,updatedAt,isDraft,repository"
@@ -1829,9 +1828,17 @@ class GitHubClient:
         reviewer_login: str,
         tracked_pull_requests: Sequence[WorkItem],
         *,
+        discovered_cap_reached: Callable[
+            [list[WorkItem], set[tuple[WorkItemType, str, int]], datetime], bool
+        ]
+        | None = None,
         progress_callback: Callable[[str], None] | None = None,
     ) -> tuple[list[WorkItem], set[tuple[WorkItemType, str, int]]]:
-        """Return PRs needing review and identities to suppress from tracked results."""
+        """Return PRs needing review and identities to suppress from tracked results.
+
+        :param discovered_cap_reached: Whether surviving discovered rows strictly newer
+            than the oldest hit on this page already fill the dashboard cap.
+        """
 
         report_progress = progress_callback or _noop_progress_callback
         recent_first = ["--sort", "updated", "--order", "desc"]
@@ -1896,11 +1903,10 @@ class GitHubClient:
 
             if len(reviewed_pull_requests) < _ITEMS_FETCH_LIMIT or page == last_page:
                 break
-            # Older requests or tracked rows may still be displaced by the next page.
-            oldest_on_page = parse_github_datetime(reviewed_pull_requests[-1]["updated_at"])
-            if (
-                sum(item.updated_at >= oldest_on_page for item in review_items)
-                >= _ITEMS_FETCH_LIMIT
+            if discovered_cap_reached is not None and discovered_cap_reached(
+                review_items,
+                suppressed_reviews,
+                parse_github_datetime(reviewed_pull_requests[-1]["updated_at"]),
             ):
                 break
             report_progress("Fetching more open reviewed pull requests...")
