@@ -74,10 +74,10 @@
           <div><dt>IS</dt><dd>Issue</dd></div>
           <div><dt>TD</dt><dd>Todo</dd></div>
           <div><dt>PR</dt><dd>Your pull request</dd></div>
-          <div><dt>RV</dt><dd>Requested or completed review</dd></div>
+          <div><dt>RV</dt><dd>Pull request that needs your review</dd></div>
           <div><dt>VR</dt><dd>Other pull request</dd></div>
         </dl>
-	<p>On your PRs, the first symbol reports CI and the second reports review.<br/>For example, <code><span style="color:green">✓✓</span> PR</code> means checks pass and the PR is approved. A bold cyan title marks an issue with sub-issues.</p>
+	<p>On your PRs, the first symbol reports CI and the second reports review.<br/>For example, <code><span style="color:green">✓✓</span> PR</code> means checks pass and the PR is approved. A pull request that closes an issue carries its number in the title, like <code>(IS 42)</code>. A bold cyan title marks an issue with sub-issues.</p>
         <div class="features" id="search">
           <div class="feature">
             <h3><span class="kbd">/</span> Find a task</h3>
@@ -101,6 +101,7 @@
           <div class="tour-text">
             <p class="lead">Read the issue, follow the discussion, and see what needs to change without leaving the terminal.</p>
             <p>Press <span class="kbd">v</span> twice to open the task in the built-in viewer. Follow a linked issue or document and press <span class="kbd">b</span> to return. To open the task on GitHub, press <span class="kbd">v</span>, then <span class="kbd">o</span>.</p>
+            <p>From the shell, <code>workdash view DOCUMENT</code> opens any file, URL, or GitHub item in the same viewer; <span class="kbd">c</span> and <span class="kbd">d</span> there launch work on the item it is about.</p>
           </div>
         </div>
       </div>
