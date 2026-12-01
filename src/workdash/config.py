@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 CONFIG_PATH = Path.home() / ".config" / "workdash" / "config.json"
 LOCAL_BIN_PATH = CONFIG_PATH.parent / "bin"
 ZELLIJ_INSTALL_PATH = LOCAL_BIN_PATH / "zellij"
-ZELLIJ_VERSION = "0.45.1"
+ZELLIJ_VERSION = "0.46.1"
 GH_INSTALL_PATH = LOCAL_BIN_PATH / "gh"
 GH_LATEST_RELEASE_API_URL = "https://api.github.com/repos/cli/cli/releases/latest"
 GH_LATEST_RELEASE_PAGE_URL = "https://github.com/cli/cli/releases/latest"
