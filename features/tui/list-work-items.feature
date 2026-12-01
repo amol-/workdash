@@ -32,6 +32,13 @@ Feature: Triage work on the dashboard
       | requested changes         | the pull request was updated after the review                           | listed as RV |
       | approved the pull request | the author re-requested the user's review without a later update        | listed as RV |
 
+  @id:F-TRIAGE-LIST-S022
+  Scenario: Find an older pull request that needs another review
+    Given a pull request outside the user's tracked repositories has a new commit after their review
+    And many more recently updated pull requests have not changed since the user's reviews
+    When the user presses "r" to refresh the review queue
+    Then the older pull request is listed for review and the unchanged pull requests stay hidden
+
   @id:F-TRIAGE-LIST-S013
   Scenario: Return to work using the pull request instead of its issue
     Given an open pull request closes an assigned issue

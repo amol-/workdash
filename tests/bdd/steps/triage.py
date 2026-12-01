@@ -406,12 +406,63 @@ def _review_was_requested_again(scenario_state: dict[str, Any]) -> None:
     scenario_state["review_requested_again"] = True
 
 
+@given("a pull request outside the user's tracked repositories has a new commit after their review")
+def _older_pr_has_followup(scenario_state, monkeypatch, tmp_path):
+    discover_reviews = GitHubClient.list_actionable_review_prs
+    _install_empty_github_fakes(monkeypatch)
+    monkeypatch.setattr(GitHubClient, "list_actionable_review_prs", discover_reviews)
+    monkeypatch.setattr(GitHubClient, "fetch_linked_issues", lambda *args, **kwargs: {})
+    scenario_state["review_backend"] = _make_backend(tmp_path)
+    scenario_state["initial_review_items"] = []
+
+
+@given("many more recently updated pull requests have not changed since the user's reviews")
+def _newer_prs_have_no_followup(monkeypatch):
+    def row(number, updated_at):
+        return {
+            "id": f"P{number}",
+            "number": number,
+            "title": f"PR {number}",
+            "url": f"https://github.com/other/project/pull/{number}",
+            "createdAt": "2026-04-01T10:00:00Z",
+            "updatedAt": updated_at,
+            "isDraft": False,
+            "repository": {"nameWithOwner": "other/project"},
+        }
+
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "search", "prs"]:
+            payload = (
+                [row(n, "2026-04-28T10:00:00Z") for n in range(1, 101)]
+                if command[3] == "--reviewed-by"
+                else []
+            )
+        elif command[2].startswith("search/issues?"):
+            assert "page=2" in command[2]
+            payload = [row(101, "2026-04-27T10:00:00Z")]
+        else:
+            assert command[:4] == ["gh", "api", "graphql", "-f"]
+            payload = {"data": {}}
+            for alias, number in re.findall(
+                r"(p\d+): repository[^}]+pullRequest\(number: (\d+)\)", command[4]
+            ):
+                submitted_at = "2026-04-26T10:00:00Z" if number == "101" else "2026-04-28T10:00:00Z"
+                payload["data"][alias] = {
+                    "pullRequest": {"reviews": {"nodes": [{"submittedAt": submitted_at}]}}
+                }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@when('the user presses "r" to refresh the review queue')
 @when('the user presses "r" to reload the reviewed pull request')
 def _refresh_reviewed_pr(scenario_state: dict[str, Any]) -> None:
     async def interactions(app, pilot):
         table = app.query_one("#work-items", DataTable)
-        assert table.row_count == 1
-        assert type_column_label(table.get_row_at(0)[0]) == "VR 909"
+        if "review_pr" in scenario_state:
+            assert table.row_count == 1
+            assert type_column_label(table.get_row_at(0)[0]) == "VR 909"
         await pilot.press("r")
         footer = app.query_one("#status-footer", Static)
         for _ in range(100):
@@ -439,6 +490,11 @@ def _reviewed_pr_is_absent(scenario_state: dict[str, Any]) -> None:
 @then("the pull request is listed as RV")
 def _reviewed_pr_is_rv(scenario_state: dict[str, Any]) -> None:
     assert scenario_state["reviewed_rows"] == ["RV 909"]
+
+
+@then("the older pull request is listed for review and the unchanged pull requests stay hidden")
+def _only_older_pr_needs_review(scenario_state):
+    assert scenario_state["reviewed_rows"] == ["RV 101"]
 
 
 # ----- S013: a pull request replaces the issue it closes -----

@@ -3,6 +3,7 @@ import re
 import subprocess
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -1129,6 +1130,64 @@ def test_fetch_linked_issues_for_pull_request_raises_the_reason_github_denied_it
     assert str(raised.value) == skip_error
 
 
+@pytest.mark.parametrize("first_pr_needs_review", [False, True])
+def test_list_actionable_review_prs_pages_until_dashboard_has_its_newest_reviews(
+    monkeypatch, first_pr_needs_review
+):
+    pages = []
+
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "search", "prs"]:
+            if command[3] == "--reviewed-by":
+                payload = [_review_search_pr(n) for n in range(1, 101)]
+            else:
+                payload = [_review_search_pr(999, updated_at="2026-02-02T00:00:00Z")]
+        elif command[:2] == ["gh", "api"] and urlsplit(command[2]).path == "search/issues":
+            params = parse_qs(urlsplit(command[2]).query)
+            assert params == {
+                "q": ["reviewed-by:configured-user state:open type:pr"],
+                "sort": ["updated"],
+                "order": ["desc"],
+                "per_page": ["100"],
+                "page": ["2"],
+            }
+            assert "--jq" in command
+            pages.append(params["page"][0])
+            assert len(pages) == 1
+            payload = [
+                _review_search_pr(n, updated_at="2026-02-04T00:00:00Z") for n in range(101, 201)
+            ]
+        else:
+            assert command[:4] == ["gh", "api", "graphql", "-f"]
+            data = {}
+            for alias, number in re.findall(
+                r"(p\d+): repository[^}]+pullRequest\(number: (\d+)\)", command[4]
+            ):
+                submitted_at = (
+                    "2026-02-05T00:00:00Z"
+                    if number == "1" and not first_pr_needs_review
+                    else "2026-02-03T00:00:00Z"
+                )
+                data[alias] = {
+                    "pullRequest": {"reviews": {"nodes": [{"submittedAt": submitted_at}]}}
+                }
+            payload = {"data": data}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    items, suppressed = GitHubClient().list_actionable_review_prs("configured-user", [])
+
+    newest = sorted(items, key=lambda item: item.updated_at, reverse=True)[:100]
+    if first_pr_needs_review:
+        assert [item.number for item in newest] == list(range(1, 101))
+        assert not pages
+        assert not suppressed
+    else:
+        assert [item.number for item in newest] == list(range(2, 102))
+        assert len(pages) == 1
+        assert suppressed == {(WorkItemType.PR, "owner/repo", 1)}
+
+
 @pytest.mark.parametrize("possibly_truncated", [False, True])
 def test_list_actionable_review_prs_checks_tracked_prs_when_reviewed_search_fills(
     monkeypatch, possibly_truncated
@@ -1143,6 +1202,8 @@ def test_list_actionable_review_prs_checks_tracked_prs_when_reviewed_search_fill
             payload = [_review_search_pr(5)]
             if possibly_truncated:
                 payload.append(_review_search_pr(6))
+        elif command[2].startswith("search/issues?"):
+            payload = []
         else:
             assert command[:4] == ["gh", "api", "graphql", "-f"]
             assert "reviewRequests" not in command[4]

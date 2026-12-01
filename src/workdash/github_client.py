@@ -1857,39 +1857,56 @@ class GitHubClient:
         review_items = [
             normalize_review_requested_pull_request(item) for item in requested_pull_requests
         ]
-        requested = {(item.repo, item.number) for item in review_items}
-        review_candidates: dict[tuple[str, int], WorkItem] = {}
-        for pr in reviewed_pull_requests:
-            item = normalize_review_requested_pull_request(pr)
-            key = (item.repo, item.number)
-            if key not in requested:
-                review_candidates.setdefault(key, item)
-
-        # Check tracked PRs that either search may have omitted.
-        if requests_may_be_truncated or reviews_may_be_truncated:
-            for item in tracked_pull_requests:
-                key = (item.repo, item.number)
-                if key not in requested:
-                    review_candidates.setdefault(key, item)
-
+        seen = {(item.repo, item.number) for item in review_items}
         suppressed_reviews: set[tuple[WorkItemType, str, int]] = set()
-        if review_candidates:
-            report_progress(
-                f"Checking latest reviews for {len(review_candidates)} pull request(s)..."
+        # GitHub Search only exposes the first 1,000 matches.
+        last_page = 1000 // _ITEMS_FETCH_LIMIT
+        for page in range(1, last_page + 1):
+            candidates = {}
+            for pr in reviewed_pull_requests:
+                item = normalize_review_requested_pull_request(pr)
+                key = (item.repo, item.number)
+                if key not in seen:
+                    candidates.setdefault(key, item)
+
+            # Check tracked PRs that either search may have omitted.
+            if page == 1 and (requests_may_be_truncated or reviews_may_be_truncated):
+                for item in tracked_pull_requests:
+                    key = (item.repo, item.number)
+                    if key not in seen:
+                        candidates.setdefault(key, item)
+
+            if candidates:
+                report_progress(f"Checking latest reviews for {len(candidates)} pull request(s)...")
+                latest_reviews, pending_requests = self._fetch_review_status(
+                    reviewer_login,
+                    list(candidates),
+                    check_pending_requests=requests_may_be_truncated,
+                )
+                seen.update(candidates)
+                for key, item in candidates.items():
+                    submitted_at = latest_reviews[key]
+                    if key in pending_requests or (
+                        submitted_at is not None and item.updated_at > submitted_at
+                    ):
+                        review_items.append(replace(item, kind=WorkItemKind.REVIEW_REQUESTED_PR))
+                    elif submitted_at is not None:
+                        suppressed_reviews.add((item.item_type, item.repo, item.number))
+
+            if len(reviewed_pull_requests) < _ITEMS_FETCH_LIMIT or page == last_page:
+                break
+            # Older requests or tracked rows may still be displaced by the next page.
+            oldest_on_page = parse_github_datetime(reviewed_pull_requests[-1]["updated_at"])
+            if (
+                sum(item.updated_at >= oldest_on_page for item in review_items)
+                >= _ITEMS_FETCH_LIMIT
+            ):
+                break
+            report_progress("Fetching more open reviewed pull requests...")
+            reviewed_pull_requests = self._search_reviewed_pull_requests_page(
+                reviewer_login, page + 1
             )
-            latest_reviews, pending_requests = self._fetch_review_status(
-                reviewer_login,
-                list(review_candidates),
-                check_pending_requests=requests_may_be_truncated,
-            )
-            for key, item in review_candidates.items():
-                submitted_at = latest_reviews[key]
-                if key in pending_requests or (
-                    submitted_at is not None and item.updated_at > submitted_at
-                ):
-                    review_items.append(replace(item, kind=WorkItemKind.REVIEW_REQUESTED_PR))
-                elif submitted_at is not None:
-                    suppressed_reviews.add((item.item_type, item.repo, item.number))
+            report_progress(f"Fetched {len(reviewed_pull_requests)} open reviewed pull request(s).")
         return review_items, suppressed_reviews
 
     def list_open_assigned_issues(
@@ -3049,6 +3066,42 @@ class GitHubClient:
                     ):
                         pending.add(pull_request)
         return reviews, pending
+
+    def _search_reviewed_pull_requests_page(
+        self, reviewer_login: str, page: int
+    ) -> list[AuthoredPullRequest]:
+        # gh search prs has no page flag; continue the same REST search directly.
+        params = urllib.parse.urlencode(
+            {
+                "q": f"reviewed-by:{reviewer_login} state:open type:pr",
+                "sort": "updated",
+                "order": "desc",
+                "per_page": _ITEMS_FETCH_LIMIT,
+                "page": page,
+            }
+        )
+        command = [
+            "gh",
+            "api",
+            f"search/issues?{params}",
+            "--jq",
+            ".items | map({id: .node_id, number, title, url: .html_url, "
+            "createdAt: .created_at, updatedAt: .updated_at, isDraft: .draft, "
+            'repository: {nameWithOwner: (.repository_url | split("/") | .[-2:] | join("/"))}})',
+        ]
+        failure = f"Failed to list open reviewed PRs for {reviewer_login!r} via gh (page {page})"
+        completed = _run_gh_command_with_retry(
+            command,
+            not_found_message=f"{failure}: gh CLI is not installed or not on PATH.",
+            failure_message_prefix=failure,
+        )
+        try:
+            payload = json.loads(completed.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"{failure}: {error.msg}") from error
+        return self._parse_open_pull_request_payload(
+            payload, context=f"reviewed for {reviewer_login!r} (page {page})"
+        )
 
     def _search_open_pull_requests(
         self, search_args: list[str], *, login: str, relationship: str
