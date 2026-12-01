@@ -335,42 +335,75 @@ _CHECK_PR_RECORD = {
 }
 
 
-@given("the dashboard lists a pull request as VR")
+@given("the dashboard lists a pull request from a tracked repository as VR")
 def _dashboard_lists_a_check_item(
     scenario_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    discover_reviews = GitHubClient.list_actionable_review_prs
     _install_empty_github_fakes(monkeypatch)
+    record = dict(_CHECK_PR_RECORD)
+    scenario_state["review_pr"] = record
     monkeypatch.setattr(
         GitHubClient,
         "list_recent_tracked_items",
-        lambda self, repositories, progress_callback=None: [dict(_CHECK_PR_RECORD)],
+        lambda self, repositories, progress_callback=None: [record],
     )
     monkeypatch.setattr(GitHubClient, "fetch_linked_issues", lambda *args, **kwargs: {})
     backend = _make_backend(tmp_path)
     scenario_state["review_backend"] = backend
     scenario_state["initial_review_items"], _ = backend.load_items()
+    monkeypatch.setattr(GitHubClient, "list_actionable_review_prs", discover_reviews)
 
 
-@given("the user has since reviewed that pull request on GitHub")
-def _user_has_reviewed_that_pull_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    # `gh search prs --reviewed-by` starts answering for the same pull request,
-    # and the merge order lets that stronger relationship win.
-    monkeypatch.setattr(
-        GitHubClient,
-        "list_open_reviewed_prs",
-        lambda self, login: [
-            {
-                "id": "REVIEWED-909",
-                "repo": "owner/repo",
-                "number": _CHECK_PR_NUMBER,
-                "title": "Somebody else's pull request",
-                "url": f"https://github.com/owner/repo/pull/{_CHECK_PR_NUMBER}",
-                "created_at": "2026-04-20T10:00:00Z",
-                "updated_at": "2026-04-28T10:00:00Z",
-                "is_draft": False,
-            }
-        ],
-    )
+@given(parsers.parse("the user has since {verdict} on GitHub"))
+def _user_has_reviewed_that_pull_request(
+    scenario_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch, verdict: str
+) -> None:
+    record = scenario_state["review_pr"]
+    submitted_at = record["updated_at"]
+    review_state = {
+        "approved the pull request": "APPROVED",
+        "requested changes": "CHANGES_REQUESTED",
+    }[verdict]
+
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "search", "prs"]:
+            if command[3] == "--reviewed-by" or scenario_state.get("review_requested_again"):
+                payload = [
+                    {
+                        "id": record["id"],
+                        "number": record["number"],
+                        "title": record["title"],
+                        "url": record["url"],
+                        "createdAt": record["created_at"],
+                        "updatedAt": record["updated_at"],
+                        "isDraft": False,
+                        "repository": {"nameWithOwner": record["repo"]},
+                    }
+                ]
+            else:
+                payload = []
+        else:
+            assert command[:4] == ["gh", "api", "graphql", "-f"]
+            assert f"pullRequest(number: {record['number']})" in command[4]
+            nodes = [{"submittedAt": submitted_at}] if review_state in command[4] else []
+            payload = {"data": {"p0": {"pullRequest": {"reviews": {"nodes": nodes}}}}}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@given(parsers.parse("the pull request was {last_update}"))
+def _pull_request_last_update(scenario_state: dict[str, Any], last_update: str) -> None:
+    if last_update == "updated after the review":
+        scenario_state["review_pr"]["updated_at"] = "2026-04-28T10:00:01Z"
+    else:
+        assert last_update == "last updated at review time"
+
+
+@given("the author re-requested the user's review without a later update")
+def _review_was_requested_again(scenario_state: dict[str, Any]) -> None:
+    scenario_state["review_requested_again"] = True
 
 
 @when('the user presses "r" to reload the reviewed pull request')
@@ -382,9 +415,11 @@ def _refresh_reviewed_pr(scenario_state: dict[str, Any]) -> None:
         await pilot.press("r")
         footer = app.query_one("#status-footer", Static)
         for _ in range(100):
-            if footer.render().plain == "Refreshed 1 item(s).":
+            if footer.render().plain.startswith("Refreshed "):
                 break
             await pilot.pause(0.01)
+        else:
+            pytest.fail(f"Dashboard did not refresh: {footer.render().plain}")
         scenario_state["reviewed_rows"] = [
             type_column_label(table.get_row_at(i)[0]) for i in range(table.row_count)
         ]
@@ -396,7 +431,12 @@ def _refresh_reviewed_pr(scenario_state: dict[str, Any]) -> None:
     )
 
 
-@then("the same pull request is listed as RV")
+@then("the pull request is absent")
+def _reviewed_pr_is_absent(scenario_state: dict[str, Any]) -> None:
+    assert scenario_state["reviewed_rows"] == []
+
+
+@then("the pull request is listed as RV")
 def _reviewed_pr_is_rv(scenario_state: dict[str, Any]) -> None:
     assert scenario_state["reviewed_rows"] == ["RV 909"]
 
@@ -735,17 +775,12 @@ def _reports_count(scenario_state: dict[str, Any], work_items: list[WorkItem]) -
 
 
 def _install_empty_github_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub every non-include GitHub client method to return empty lists."""
+    """Stub the dashboard sources to return no work items."""
 
     monkeypatch.setattr(
         GitHubClient, "list_open_authored_prs", lambda self, login, progress_callback=None: []
     )
-    monkeypatch.setattr(
-        GitHubClient,
-        "list_open_review_requested_prs",
-        lambda self, login, progress_callback=None: [],
-    )
-    monkeypatch.setattr(GitHubClient, "list_open_reviewed_prs", lambda self, login: [])
+    monkeypatch.setattr(GitHubClient, "list_actionable_review_prs", lambda *a, **kw: ([], set()))
     monkeypatch.setattr(
         GitHubClient, "list_open_assigned_issues", lambda self, login, progress_callback=None: []
     )

@@ -1823,29 +1823,74 @@ class GitHubClient:
             authored_pull_requests.append(item)
         return authored_pull_requests
 
-    def list_open_review_requested_prs(
+    def list_actionable_review_prs(
         self,
         reviewer_login: str,
-    ) -> list[ReviewRequestedPullRequest]:
-        """List open PRs where the given user is directly a requested reviewer."""
+        tracked_pull_requests: Sequence[WorkItem],
+        *,
+        progress_callback: Callable[[str], None] | None = None,
+    ) -> tuple[list[WorkItem], set[tuple[WorkItemType, str, int]]]:
+        """Return PRs needing review and identities to suppress from tracked results."""
 
-        items = self._search_open_pull_requests(
-            [f"user-review-requested:{reviewer_login}"],
+        report_progress = progress_callback or _noop_progress_callback
+        recent_first = ["--sort", "updated", "--order", "desc"]
+        report_progress("Fetching open review-requested pull requests...")
+        requested_pull_requests = self._search_open_pull_requests(
+            [f"user-review-requested:{reviewer_login}", *recent_first],
             login=reviewer_login,
             relationship="review-requested",
         )
-        return [ReviewRequestedPullRequest(**item) for item in items]
-
-    def list_open_reviewed_prs(
-        self,
-        reviewer_login: str,
-    ) -> list[ReviewRequestedPullRequest]:
-        """List open PRs that the given user has already reviewed."""
-
-        items = self._search_open_pull_requests(
-            ["--reviewed-by", reviewer_login], login=reviewer_login, relationship="reviewed"
+        report_progress(
+            f"Fetched {len(requested_pull_requests)} open review-requested pull request(s)."
         )
-        return [ReviewRequestedPullRequest(**item) for item in items]
+
+        report_progress("Fetching open reviewed pull requests...")
+        reviewed_pull_requests = self._search_open_pull_requests(
+            ["--reviewed-by", reviewer_login, *recent_first],
+            login=reviewer_login,
+            relationship="reviewed",
+        )
+        report_progress(f"Fetched {len(reviewed_pull_requests)} open reviewed pull request(s).")
+
+        requests_may_be_truncated = len(requested_pull_requests) == _ITEMS_FETCH_LIMIT
+        reviews_may_be_truncated = len(reviewed_pull_requests) == _ITEMS_FETCH_LIMIT
+        review_items = [
+            normalize_review_requested_pull_request(item) for item in requested_pull_requests
+        ]
+        requested = {(item.repo, item.number) for item in review_items}
+        review_candidates: dict[tuple[str, int], WorkItem] = {}
+        for pr in reviewed_pull_requests:
+            item = normalize_review_requested_pull_request(pr)
+            key = (item.repo, item.number)
+            if key not in requested:
+                review_candidates.setdefault(key, item)
+
+        # Check tracked PRs that either search may have omitted.
+        if requests_may_be_truncated or reviews_may_be_truncated:
+            for item in tracked_pull_requests:
+                key = (item.repo, item.number)
+                if key not in requested:
+                    review_candidates.setdefault(key, item)
+
+        suppressed_reviews: set[tuple[WorkItemType, str, int]] = set()
+        if review_candidates:
+            report_progress(
+                f"Checking latest reviews for {len(review_candidates)} pull request(s)..."
+            )
+            latest_reviews, pending_requests = self._fetch_review_status(
+                reviewer_login,
+                list(review_candidates),
+                check_pending_requests=requests_may_be_truncated,
+            )
+            for key, item in review_candidates.items():
+                submitted_at = latest_reviews[key]
+                if key in pending_requests or (
+                    submitted_at is not None and item.updated_at > submitted_at
+                ):
+                    review_items.append(replace(item, kind=WorkItemKind.REVIEW_REQUESTED_PR))
+                elif submitted_at is not None:
+                    suppressed_reviews.add((item.item_type, item.repo, item.number))
+        return review_items, suppressed_reviews
 
     def list_open_assigned_issues(
         self,
@@ -2932,6 +2977,78 @@ class GitHubClient:
         owner_login = head_repo_owner.get("login", "") if isinstance(head_repo_owner, dict) else ""
         repo_name = head_repo_info.get("name", "") if isinstance(head_repo_info, dict) else ""
         return f"{owner_login}/{repo_name}" if owner_login and repo_name else fallback_repo
+
+    def _fetch_review_status(
+        self,
+        reviewer_login: str,
+        pull_requests: Sequence[tuple[str, int]],
+        *,
+        check_pending_requests: bool,
+    ) -> tuple[dict[tuple[str, int], datetime | None], set[tuple[str, int]]]:
+        """Return latest decisive review times and, if requested, pending direct requests.
+
+        Dismissed reviews retain their submission time. Unavailable PRs have neither.
+        """
+
+        fields = (
+            f"reviews(author: {json.dumps(reviewer_login)}, "
+            "states: [APPROVED, CHANGES_REQUESTED, DISMISSED], last: 1) { nodes { submittedAt } }"
+        )
+        if check_pending_requests:
+            fields += (
+                " reviewRequests(first: 100) { nodes { requestedReviewer {"
+                " __typename ... on User { login } } } }"
+            )
+        login = reviewer_login.casefold()
+        reviews: dict[tuple[str, int], datetime | None] = {}
+        pending: set[tuple[str, int]] = set()
+        for start in range(0, len(pull_requests), _PULL_REQUESTS_PER_QUERY):
+            batch = pull_requests[start : start + _PULL_REQUESTS_PER_QUERY]
+            subjects_by_alias = {
+                f"p{index}": f"{repo}#{number}" for index, (repo, number) in enumerate(batch)
+            }
+            subject = "latest reviews for " + ", ".join(subjects_by_alias.values())
+            failure = f"Failed to look up {subject} via gh"
+            query = f"query LatestDecisiveReviews {{ {_pull_request_aliases(batch, fields)} }}"
+            completed = _run_gh_command_with_retry(
+                ["gh", "api", "graphql", "-f", f"query={query}"],
+                not_found_message=f"{failure}: gh CLI is not installed or not on PATH.",
+                failure_message_prefix=failure,
+                tolerate_partial_response=True,
+            )
+            payload = _parse_json_object(completed.stdout, context=subject)
+            data = payload.get("data")
+            if not isinstance(data, dict):
+                raise RuntimeError(
+                    f"{failure}: {completed.stderr.strip() or 'response contained no data'}"
+                )
+            errors = payload.get("errors", [])
+            if not isinstance(errors, list) or (completed.returncode != 0 and not errors):
+                raise RuntimeError(
+                    f"{failure}: {completed.stderr.strip() or 'missing or invalid errors'}"
+                )
+            skips_by_alias = _aliased_pull_request_skips(errors, subjects_by_alias, failure)
+            with _github_payload(subject):
+                for index, pull_request in enumerate(batch):
+                    alias = f"p{index}"
+                    if alias in skips_by_alias:
+                        reviews[pull_request] = None
+                        continue
+                    node = data[alias]["pullRequest"]
+                    nodes = node["reviews"]["nodes"]
+                    if not isinstance(nodes, list) or len(nodes) > 1:
+                        raise TypeError("latest review nodes")
+                    reviews[pull_request] = (
+                        parse_github_datetime(nodes[0]["submittedAt"]) if nodes else None
+                    )
+                    if check_pending_requests and any(
+                        (reviewer := request["requestedReviewer"])
+                        and reviewer["__typename"] == "User"
+                        and reviewer["login"].casefold() == login
+                        for request in node["reviewRequests"]["nodes"]
+                    ):
+                        pending.add(pull_request)
+        return reviews, pending
 
     def _search_open_pull_requests(
         self, search_args: list[str], *, login: str, relationship: str

@@ -44,6 +44,7 @@ def analysis_dashboard(tmp_path, monkeypatch):
         "updated_at": "2026-01-02T00:00:00Z",
     }
     github = MagicMock(spec=GitHubClient)
+    github.list_actionable_review_prs.return_value = ([], set())
     github.list_open_assigned_issues.side_effect = lambda *a, **kw: [issue.copy()]
     github.fetch_analysis_context.side_effect = lambda item: {"body": item.title}
 

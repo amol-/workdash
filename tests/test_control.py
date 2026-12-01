@@ -725,12 +725,11 @@ def test_capture_and_refresh_use_todo_metadata_over_conflicting_body_details(tmp
     github = backend.github_client
     for method in (
         "list_open_authored_prs",
-        "list_open_review_requested_prs",
-        "list_open_reviewed_prs",
         "list_open_assigned_issues",
         "list_recent_tracked_items",
     ):
         monkeypatch.setattr(github, method, lambda *args, **kwargs: [])
+    monkeypatch.setattr(github, "list_actionable_review_prs", lambda *a, **kw: ([], set()))
     session = WorkdashSession(
         config=config,
         backend=backend,
