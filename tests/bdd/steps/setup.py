@@ -485,7 +485,7 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
     from test_zellij_integration import (
         _cleanup_sessions,
         _free_dashboard_address,
-        _private_socket_dir,
+        _shared_socket_dir,
     )
 
     if setup_cli["bin"].joinpath("zellij").exists():
@@ -522,7 +522,7 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
         '"$0" "$@"\n'
     )
     workdash_entrypoint.chmod(0o755)
-    sockets = _private_socket_dir()
+    sockets = _shared_socket_dir()
     request.addfinalizer(sockets.cleanup)
     env = {
         **os.environ,
