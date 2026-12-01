@@ -734,10 +734,10 @@ def live_zellij_session(monkeypatch, *, config=None):
 
 
 @contextmanager
-def private_live_zellij_session(monkeypatch):
+def private_live_zellij_session(monkeypatch, *, config=None):
     """A uniquely-named session on a private per-test Zellij server."""
     with _private_zellij_env(monkeypatch) as session_env:
-        with _start_live_zellij_session(session_env, None) as name:
+        with _start_live_zellij_session(session_env, config) as name:
             yield name
 
 

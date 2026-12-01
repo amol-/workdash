@@ -173,6 +173,9 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
     else:
         expected = nullcontext()
 
+    require_delete = case in {"ctrl-c-verify", "late-child", "two-initial-ps-timeouts"}
+    config = tmp_path / "zellij.kdl"
+    config.write_text(ZELLIJ_TEST_CONFIG + "serialization_interval 1\n")
     original_handler = signal.getsignal(signal.SIGINT)
     prior_handler = (
         previous_interrupt_handler if case == "ctrl-c-verify" else signal.default_int_handler
@@ -181,7 +184,7 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
         with (
             expected as cleanup_error,
             monkeypatch.context() as fault,
-            live_zellij_session(monkeypatch) as name,
+            live_zellij_session(monkeypatch, config=config) as name,
         ):
             socket_dir = os.environ["ZELLIJ_SOCKET_DIR"]
             assert socket_dir != previous_socket_dir
@@ -227,6 +230,14 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
             server_pid = live[pane_pid].parent
             assert server_pid > 1
             fallback = {(pid, live[pid].started): name for pid in (server_pid, pane_pid, child_pid)}
+            if require_delete:
+                # Force-delete can kill the server but report failure before its first cache write.
+                cache = Path(os.environ["XDG_CACHE_HOME"])
+                while not any(cache.rglob("session-layout.kdl")):
+                    assert time.monotonic() < deadline, (
+                        f"Zellij did not serialize {name} in {cache}"
+                    )
+                    time.sleep(0.05)
             if case == "debug-server":
                 argv = Path(f"/proc/{server_pid}/cmdline").read_bytes().split(b"\0")
                 assert b"--debug" in argv[3:]
