@@ -1946,6 +1946,9 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
         None if outcome == "no_pr" else ("owner/repo", 51)
     )
     session.backend.github_client.fetch_launch_context.return_value = {"state": "OPEN"}
+    session.backend.github_client.fetch_item.side_effect = lambda repo, number, **kwargs: next(
+        (item for item in items if item.repo == repo and item.number == number), None
+    )
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr("workdash.control.ensure_worktree", lambda *args, **kwargs: str(tmp_path))
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
@@ -1986,6 +1989,10 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
             "failure": "Review outcome: failure\nGitHub rejected the major finding.",
             "unconfirmed": "Outcome: approved\nInline comments: none",
         }.get("success" if outcome == "toggle_on" else outcome):
+            if toggle_on:
+                # Stay in the review until the dashboard toggle lands, so pressing "m"
+                # always finds the session running instead of already finished.
+                wait_for(lambda: session.autodispatch_sessions()[0]["automerge"])
             Path(re.search(r"completion document at (\S+)", kwargs["prompt"]).group(1)).write_text(
                 content
             )
