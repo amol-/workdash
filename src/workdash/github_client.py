@@ -208,7 +208,12 @@ def parse_github_item_url(url: str) -> ParsedGitHubItemURL | None:
     stripped = url.strip()
     if not stripped:
         return None
-    parts = urlsplit(stripped)
+    try:
+        parts = urlsplit(stripped)
+        # Reject malformed ports before canonicalizing the URL without its port.
+        _ = parts.port
+    except ValueError:
+        return None
     if parts.scheme not in {"http", "https"}:
         return None
     if parts.hostname is None or parts.hostname.lower() not in _GITHUB_HOSTS:
@@ -224,7 +229,10 @@ def parse_github_item_url(url: str) -> ParsedGitHubItemURL | None:
         return None
     if not _NUMBER_RE.match(number_segment):
         return None
-    number = int(number_segment)
+    try:
+        number = int(number_segment)
+    except ValueError:
+        return None
     canonical_url = f"https://github.com/{owner}/{repository}/{kind_segment}/{number}"
     return ParsedGitHubItemURL(
         repo=f"{owner}/{repository}",
@@ -2458,21 +2466,35 @@ class GitHubClient:
             included=True,
         )
 
+    def add_issue_blocker(self, issue: WorkItem, blocker: WorkItem) -> str:
+        """Record one native prerequisite, unless GitHub already lists the exact edge."""
+        subject = f"{issue.repo}#{issue.number}"
+        nodes = self._issue_blockers(issue.repo, issue.number)
+        with _github_payload(subject):
+            if any(
+                node["repository"]["nameWithOwner"].lower() == blocker.repo.lower()
+                and node["number"] == blocker.number
+                for node in nodes
+            ):
+                return "already_exists"
+
+        edit = ["gh", "issue", "edit"]
+        help_text = _run_gh_operation([*edit, "--help"], operation="check gh issue edit support")
+        if "--add-blocked-by" not in help_text.split():
+            raise RuntimeError(
+                "The Workdash server's gh CLI does not support 'gh issue edit --add-blocked-by'."
+            )
+        _run_gh_operation(
+            [*edit, str(issue.number), "--repo", issue.repo, "--add-blocked-by", blocker.url],
+            operation=f"block {subject} by {blocker.repo}#{blocker.number}",
+        )
+        return "created"
+
     def open_issue_blockers(self, repo: str, number: int) -> list[str]:
         """Return open GitHub blockers of an issue."""
-        owner, name = repo.split("/", 1)
         subject = f"{repo}#{number}"
         try:
-            nodes = self._all_nodes(
-                subject,
-                lambda after: (
-                    f"query IssueBlockers {{ repository(owner: {json.dumps(owner)}, "
-                    f"name: {json.dumps(name)}) {{ issue(number: {number}) {{ "
-                    f"blockedBy(first: 100, after: {after}) {{ {_PAGE_INFO} "
-                    "nodes { number state repository { nameWithOwner } } } } } }"
-                ),
-                ("repository", "issue", "blockedBy"),
-            )
+            nodes = self._issue_blockers(repo, number)
             with _github_payload(subject):
                 return [
                     f"{node['repository']['nameWithOwner']}#{node['number']}"
@@ -2483,6 +2505,19 @@ class GitHubClient:
             raise BlockerLookupError(
                 f"Could not identify blockers for {subject}: {error}"
             ) from error
+
+    def _issue_blockers(self, repo: str, number: int) -> list[dict]:
+        owner, name = repo.split("/", 1)
+        return self._all_nodes(
+            f"{repo}#{number}",
+            lambda after: (
+                f"query IssueBlockers {{ repository(owner: {json.dumps(owner)}, "
+                f"name: {json.dumps(name)}) {{ issue(number: {number}) {{ "
+                f"blockedBy(first: 100, after: {after}) {{ {_PAGE_INFO} "
+                "nodes { number state repository { nameWithOwner } } } } } }"
+            ),
+            ("repository", "issue", "blockedBy"),
+        )
 
     def _issue_tree(self, repo: str, number: int) -> dict:
         owner, _, name = repo.partition("/")

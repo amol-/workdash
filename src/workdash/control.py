@@ -120,12 +120,16 @@ def parse_item_target(target: str) -> tuple[str, int, WorkItemType | None, bool]
         or (reference["todo"] is not None and reference["label"] != "ISSUE")
     ):
         return None
+    try:
+        number = int(reference["number"])
+    except ValueError:
+        return None
     label = reference["label"]
     if label is None:
         item_type = None
     else:
         item_type = WorkItemType.ISSUE if label == "ISSUE" else WorkItemType.PR
-    return reference["repo"], int(reference["number"]), item_type, reference["todo"] is not None
+    return reference["repo"], number, item_type, reference["todo"] is not None
 
 
 def format_item_kind_hint(repo: str, number: int, item_type: WorkItemType) -> str:
@@ -527,6 +531,37 @@ class WorkdashSession:
             "title": item.title,
             "url": item.url,
             "parent": parent_ref,
+        }
+
+    def block_issue(self, *, issue: str, blocked_by: str) -> dict[str, object]:
+        """Record an explicit GitHub prerequisite without changing the dashboard."""
+        blocked, blocker = self._require_item(issue), self._require_item(blocked_by)
+        for item in (blocked, blocker):
+            if item.item_type != WorkItemType.ISSUE:
+                raise WorkdashControlError(
+                    "unsupported_item_type",
+                    f"{item.repo}#{item.number} is a pull request; blockers require GitHub issues.",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+        if (blocked.repo.lower(), blocked.number) == (blocker.repo.lower(), blocker.number):
+            raise WorkdashControlError(
+                "self_dependency",
+                "An issue cannot be blocked by itself.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        try:
+            status = self.backend.github_client.add_issue_blocker(blocked, blocker)
+        except RuntimeError as error:
+            raise WorkdashControlError(
+                "github_error",
+                f"Could not record {blocked.repo}#{blocked.number} as blocked by "
+                f"{blocker.repo}#{blocker.number}: {error}",
+                status=HTTPStatus.BAD_GATEWAY,
+            ) from error
+        return {
+            "issue": {"id": f"{blocked.repo}#ISSUE-{blocked.number}", "url": blocked.url},
+            "blocked_by": {"id": f"{blocker.repo}#ISSUE-{blocker.number}", "url": blocker.url},
+            "status": status,
         }
 
     def analyze(
@@ -2684,6 +2719,17 @@ def _make_turbogears_app(session: WorkdashSession):
                     repo=_required_text(payload, "repo"),
                     title=_required_text(payload, "title"),
                     body=_required_text(payload, "body"),
+                ),
+            )
+
+        @expose("json")
+        def block(self):
+            return _handle_json_request(
+                request,
+                response,
+                lambda payload: self._session.block_issue(
+                    issue=_required_text(payload, "issue"),
+                    blocked_by=_required_text(payload, "blocked_by"),
                 ),
             )
 

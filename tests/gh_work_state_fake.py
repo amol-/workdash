@@ -123,6 +123,8 @@ class FakeGitHub:
         self.failures: dict[str, subprocess.CalledProcessError] = {}
         self.page_size = 100
         self.operations: list[str] = []
+        self.issue_edit_commands: list[list[str]] = []
+        self.supports_issue_dependencies = True
 
     def add_issue(
         self,
@@ -182,6 +184,23 @@ class FakeGitHub:
         return self.pull_requests[ref]
 
     def run(self, command, *args, **kwargs):
+        if command[:3] == ["gh", "issue", "edit"]:
+            self.issue_edit_commands.append(command)
+            if command[3:] == ["--help"]:
+                help_text = "  --add-blocked-by string   Add a blocker\n"
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=help_text if self.supports_issue_dependencies else ""
+                )
+            args = command[3:]
+            assert len(args) == 5 and args[1::2] == ["--repo", "--add-blocked-by"], command
+            if "IssueEdit" in self.failures:
+                raise self.failures["IssueEdit"]
+            ref = f"{args[2]}#{args[0]}"
+            repo, number = args[4].removeprefix("https://github.com/").split("/issues/")
+            blocker = f"{repo}#{number}"
+            assert blocker in self.issues
+            self.issues[ref]["blocked_by"] += (blocker,)
+            return subprocess.CompletedProcess(command, 0, stdout=args[4])
         if command[:3] in (["gh", "pr", "view"], ["gh", "issue", "view"]) and "--json" in command:
             ref = f"{command[5]}#{command[3]}"
             if command[1] == "issue" and ref in self.issues:

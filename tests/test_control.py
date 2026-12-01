@@ -8760,3 +8760,154 @@ def test_create_api_rejects_a_pull_request_parent_without_creating_an_issue(monk
     assert response.json["error"]["code"] == "invalid_parent"
     assert "not a GitHub issue" in response.json["error"]["message"]
     assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
+
+
+def _post_block(session, payload):
+    return Request.blank(
+        "/api/v0/block",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps(payload).encode(),
+    ).get_response(control_module._make_turbogears_app(session))
+
+
+def test_block_api_targets_backing_todo_and_checks_exact_edge_on_all_pages(monkeypatch, tmp_path):
+    github = install_fake_github(monkeypatch)
+    github.page_size = 1
+    todo = github.add_issue(
+        "testuser/todos#44", body=todo_body("owner/repo"), blocked_by=("owner/repo#43",)
+    )
+    github.add_issue("owner/repo#43")
+    github.add_issue("other/lib#43", state="CLOSED")
+    session = _ready_session(tmp_path)
+    payload = {"issue": "owner/repo#ISSUE-WT44", "blocked_by": "other/lib#43"}
+
+    created = _post_block(session, payload)
+    assert created.status_int == 200
+    result = {
+        "issue": {
+            "id": "testuser/todos#ISSUE-44",
+            "url": "https://github.com/testuser/todos/issues/44",
+        },
+        "blocked_by": {"id": "other/lib#ISSUE-43", "url": "https://github.com/other/lib/issues/43"},
+        "status": "created",
+    }
+    assert created.json == {"ok": True, "result": result}
+    assert todo["blocked_by"] == ("owner/repo#43", "other/lib#43")
+
+    repeated = _post_block(session, payload)
+    assert repeated.status_int == 200
+    assert repeated.json == {"ok": True, "result": {**result, "status": "already_exists"}}
+    assert github.issue_edit_commands == [
+        ["gh", "issue", "edit", "--help"],
+        [
+            "gh",
+            "issue",
+            "edit",
+            "44",
+            "--repo",
+            "testuser/todos",
+            "--add-blocked-by",
+            result["blocked_by"]["url"],
+        ],
+    ]
+    assert session.work_items == []
+
+
+@pytest.mark.parametrize(
+    ("issue", "blocker", "status", "code", "message"),
+    [
+        (None, "owner/repo#43", 400, "bad_request", "'issue'"),
+        ("owner/repo#44", None, 400, "bad_request", "'blocked_by'"),
+        ("not a ref", "owner/repo#43", 400, "invalid_target", "not a Workdash item ID"),
+        (
+            "https://[github.com/owner/repo/issues/44",
+            "owner/repo#43",
+            400,
+            "invalid_target",
+            "'https://[github.com/owner/repo/issues/44' is not a Workdash item ID",
+        ),
+        (
+            "https://github.com:not-a-port/owner/repo/issues/44",
+            "owner/repo#43",
+            400,
+            "invalid_target",
+            "not a Workdash item ID",
+        ),
+        (
+            "owner/repo#" + "9" * 4301,
+            "owner/repo#43",
+            400,
+            "invalid_target",
+            "not a Workdash item ID",
+        ),
+        (
+            "https://github.com/owner/repo/issues/" + "9" * 4301,
+            "owner/repo#43",
+            400,
+            "invalid_target",
+            "not a Workdash item ID",
+        ),
+        ("owner/repo#44", "owner/repo#999", 404, "unknown_item", "No accessible GitHub issue"),
+        ("owner/repo#51", "owner/repo#43", 400, "unsupported_item_type", "pull request"),
+        (
+            "owner/repo#44",
+            "https://github.com/owner/repo/pull/51",
+            400,
+            "unsupported_item_type",
+            "pull request",
+        ),
+        ("owner/repo#ISSUE-WT44", "testuser/todos#44", 400, "self_dependency", "itself"),
+    ],
+)
+def test_block_api_rejects_invalid_issue_pairs_before_editing(
+    monkeypatch, tmp_path, issue, blocker, status, code, message
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#43")
+    github.add_issue("owner/repo#44")
+    github.add_issue("testuser/todos#44", body=todo_body("owner/repo"))
+    github.add_pull_request("owner/repo#51")
+    payload = {
+        key: value
+        for key, value in {"issue": issue, "blocked_by": blocker}.items()
+        if value is not None
+    }
+
+    response = _post_block(_ready_session(tmp_path), payload)
+
+    assert response.status_int == status
+    assert response.json["error"]["code"] == code
+    assert message in response.json["error"]["message"]
+    assert github.issue_edit_commands == []
+
+
+@pytest.mark.parametrize(
+    ("operation", "message", "edits"),
+    [
+        (None, "does not support 'gh issue edit --add-blocked-by'", 1),
+        ("IssueBlockers", "GraphQL: dependency lookup denied", 0),
+        ("IssueEdit", "GraphQL: this dependency would create a cycle", 2),
+        ("IssueEdit", "GraphQL: not authorized to update this issue", 2),
+    ],
+)
+def test_block_api_surfaces_github_failures_without_retrying_the_edit(
+    monkeypatch, tmp_path, operation, message, edits
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#43", blocked_by=("owner/repo#44",))
+    target = github.add_issue("owner/repo#44")
+    if operation is None:
+        github.supports_issue_dependencies = False
+    else:
+        github.failures[operation] = failure(message)
+
+    response = _post_block(
+        _ready_session(tmp_path), {"issue": "owner/repo#44", "blocked_by": "owner/repo#43"}
+    )
+
+    assert response.status_int == 502
+    assert response.json["error"]["code"] == "github_error"
+    assert message in response.json["error"]["message"]
+    assert len(github.issue_edit_commands) == edits
+    assert target["blocked_by"] == ()
