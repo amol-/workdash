@@ -460,12 +460,23 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
             )
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
-                layouts = list((tmp_path / "cache").rglob("session-layout.kdl"))
-                if any('name="later-work"' in layout.read_text() for layout in layouts):
+                tabs = run("--session", name, "action", "list-tabs")
+                if tabs.returncode == 0 and "later-work" in tabs.stdout:
                     break
                 time.sleep(0.1)
             else:
-                pytest.fail("tab added after recovery was not serialized")
+                pytest.fail(f"tab added after recovery did not go live: {tabs!r}")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                layouts = {
+                    layout: layout.read_text()
+                    for layout in (tmp_path / "cache").rglob("session-layout.kdl")
+                }
+                if any('name="later-work"' in contents for contents in layouts.values()):
+                    break
+                time.sleep(0.1)
+            else:
+                pytest.fail(f"live tab was not serialized: {tabs!r}\ncached layouts: {layouts!r}")
             stop_for_resurrection()
             start([str(script)])
             deadline = time.monotonic() + 20

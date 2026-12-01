@@ -1240,10 +1240,23 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
             f"Zellij pane state not reached (client status: {status}): {result}; PTY: {output!r}"
         )
 
+    def assert_focus_routes_input(pane_id, marker):
+        prefix, suffix = marker.rsplit("_", 1)
+        sent = action("write-chars", f"printf '{prefix}_%s\\n' {suffix}\n")
+        assert sent.returncode == 0, sent
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            screen = action("dump-screen", "--pane-id", pane_id)
+            if screen.returncode == 0 and marker in screen.stdout.splitlines():
+                return
+            time.sleep(0.1)
+        pytest.fail(f"{pane_id} did not receive {marker!r}; last screen: {screen!r}")
+
     try:
         _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
         initial = wait_for(lambda panes: any(not p["is_plugin"] for p in panes))
         original = next(p for p in initial if not p["is_plugin"])
+        original_id = f"terminal_{original['id']}"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -1282,13 +1295,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
                 )
             ):
                 assert request()
-                marker = f"CACHED_FOCUS_{index}"
-                assert action("write-chars", f"echo {marker}\n").returncode == 0
-                time.sleep(0.2)
-                assert (
-                    marker
-                    in action("dump-screen", "--pane-id", f"terminal_{original['id']}").stdout
-                )
+                assert_focus_routes_input(original_id, f"CACHED_FOCUS_{index}")
         finally:
             server.stop()
 
@@ -1360,15 +1367,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
                                 f"panes: {panes.stdout!r} {panes.stderr!r}; "
                                 f"screen: {screen.stdout!r} {screen.stderr!r}"
                             )
-                        marker = f"RUNNING_FOCUS_{index}"
-                        assert action("write-chars", f"echo {marker}\n").returncode == 0
-                        time.sleep(0.2)
-                        assert (
-                            marker
-                            in action(
-                                "dump-screen", "--pane-id", f"terminal_{original['id']}"
-                            ).stdout
-                        )
+                        assert_focus_routes_input(original_id, f"RUNNING_FOCUS_{index}")
                     finally:
                         release.touch()
                     assert future.result(timeout=15)
@@ -1376,13 +1375,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
                         backend.analysis_cache.build_analysis_path(item).read_text().strip()
                         == "Fresh analysis result"
                     )
-                    marker = f"FINISHED_FOCUS_{index}"
-                    assert action("write-chars", f"echo {marker}\n").returncode == 0
-                    time.sleep(0.2)
-                    assert (
-                        marker
-                        in action("dump-screen", "--pane-id", f"terminal_{original['id']}").stdout
-                    )
+                    assert_focus_routes_input(original_id, f"FINISHED_FOCUS_{index}")
         finally:
             server.stop()
 
@@ -1752,15 +1745,17 @@ def running_dashboard_return(
         sessions.append((name, child, returning_fd))
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            clients = action("list-clients").stdout.splitlines()[1:]
-            new_clients = [
-                line.split() for line in clients if last_detach or line.split()[0] != client_id
-            ]
-            if len(new_clients) == 1 and (last_detach or new_clients[0][1] == work_pane):
-                returning_client = new_clients[0][0]
-                return returning_output
+            result = action("list-clients", check=False)
+            if result.returncode == 0:
+                rows = result.stdout.splitlines()[1:]
+                new_clients = [
+                    row.split() for row in rows if last_detach or row.split()[0] != client_id
+                ]
+                if len(new_clients) == 1 and (last_detach or new_clients[0][1] == work_pane):
+                    returning_client = new_clients[0][0]
+                    return returning_output
             time.sleep(0.01)
-        pytest.fail(f"new client did not attach: {clients}; CLI PTY: {returning_output[-3000:]!r}")
+        pytest.fail(f"new client did not attach: {result!r}; CLI PTY: {returning_output[-3000:]!r}")
 
     def send_input_before_focus():
         deadline = time.monotonic() + 5
