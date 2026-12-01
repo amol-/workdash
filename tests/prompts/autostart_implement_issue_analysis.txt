@@ -145,6 +145,14 @@ Before running workdash create, check the existing sub-issues of workdash/workda
 other known issues for each planned deliverable. Reuse an issue that already
 covers the deliverable rather than creating a duplicate.
 
+Autodispatch scoped to workdash/workdash#ISSUE-42 only picks work from its issue tree. If a
+reused issue belongs in this split and has no parent, attach it to workdash/workdash#ISSUE-42
+as a native GitHub sub-issue. Do not move an issue out of another parent's tree.
+If reused work or a prerequisite must stay outside the tree, or you cannot
+attach it, hand it off explicitly: identify the issue, who will take it or
+which separate scope will dispatch it, and which work is waiting on it. A
+blocker link alone does not bring an issue into scope.
+
 Create each new sub-issue of workdash/workdash#ISSUE-42 with the prefilled command:
 
   workdash create workdash/workdash#ISSUE-42 --repo workdash/workdash --title "..." --body-file -
