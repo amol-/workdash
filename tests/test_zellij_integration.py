@@ -1851,7 +1851,9 @@ def running_dashboard_return(
         work_pane = f"terminal_{other['id']}"
         dashboard_pane = f"terminal_{pane['id']}"
         client_id = wait_for_client_on_pane(work_pane)
-        os.write(fd, b"\n")
+        # Let Zellij handle the original client's input before another client attaches.
+        os.write(fd, b"printf 'ORIGINAL_CLIENT_%s\\n' READY\n")
+        wait_for_screen(work_pane, "ORIGINAL_CLIENT_READY", seconds=5, whole_line=True)
         yield {
             "leave_draft": leave_draft,
             "detach": detach,

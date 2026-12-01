@@ -217,5 +217,23 @@ def test_does_not_open_pr_for_or_overwrite_unexpected_branch(updater, tmp_path, 
     assert git("ls-remote", "origin", f"refs/heads/{branch}").split()[0] == tip
 
 
+def test_does_not_open_pr_for_pin_edit_based_outside_main(updater, tmp_path):
+    run, git, pin = updater
+    branch = "deps/zellij-v0.46.1"
+    git("switch", "-c", branch)
+    # Keep the parent's tree identical to main so only its ancestry differs.
+    git("commit", "--allow-empty", "-qm", "Commit outside main")
+    pin.write_text(_SOURCE.replace("0.45.1", "0.46.1"))
+    git("commit", "-qam", "Update Zellij to 0.46.1")
+    git("push", "origin", branch)
+    tip = git("rev-parse", branch)
+
+    result = run([_release("0.46.1")])
+    assert result.returncode == 1
+    assert f"Branch {branch} is not the expected pin-only commit" in result.stderr
+    assert not (tmp_path / "pulls").read_text()
+    assert git("ls-remote", "origin", f"refs/heads/{branch}").split()[0] == tip
+
+
 def _release(version, **flags):
     return {"tag_name": f"v{version}", "draft": False, "prerelease": False, **flags}
