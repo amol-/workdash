@@ -28,6 +28,8 @@ def test_github_only_mints_and_uses_app_token_for_new_releases():
     assert guard in app.splitlines()
     assert guard in proposal.splitlines()
     assert "        id: app" in app.splitlines()
+    assert "          permission-contents: write" in app.splitlines()
+    assert "          permission-pull-requests: write" in app.splitlines()
     assert "          GH_TOKEN: ${{ steps.app.outputs.token }}" in proposal.splitlines()
     assert "          VERSION: ${{ steps.release.outputs.version }}" in proposal.splitlines()
     assert "          persist-credentials: false" in workflow.splitlines()
@@ -43,12 +45,14 @@ def updater(tmp_path):
         dedent("""\
             #!/bin/bash
             set -eu
-            branch=deps/zellij-v1.10.0
             case "$*" in
-              "api --method GET repos/test/workdash/pulls -f state=all -f head=test:$branch --jq length")
+              "api --method GET repos/test/workdash/pulls -f state=all -f head=test:"*" --jq length")
+                branch=${8#head=test:}
                 grep -cFx "$branch" "$RUNNER_TEMP/pulls" || true ;;
               "auth setup-git") ;;
-              "pr create --repo test/workdash --base main --head $branch --title Update Zellij to 1.10.0 --body "*)
+              "pr create --repo test/workdash --base main --head "*)
+                branch=$8
+                [[ "${10}" == "Update Zellij to ${branch#deps/zellij-v}" ]]
                 git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null
                 echo "$branch" >> "$RUNNER_TEMP/pulls" ;;
               *) echo "Unexpected gh call: $*" >&2; exit 1 ;;
@@ -120,24 +124,24 @@ def updater(tmp_path):
     return run, git
 
 
-def test_new_release_opens_one_pin_only_pr(updater, tmp_path):
+@pytest.mark.parametrize("version", ["1.10.0", "2.0.1"])
+def test_new_release_opens_one_pin_only_pr(updater, tmp_path, version):
     run, git = updater
-    assert (result := run("v1.10.0")).returncode == 0, result.stderr
-    ref = "refs/heads/deps/zellij-v1.10.0"
-    assert git("diff", "--name-only", "origin/main", "origin/deps/zellij-v1.10.0") == _PIN
-    assert (
-        git("show", f"origin/deps/zellij-v1.10.0:{_PIN}")
-        == _SOURCE.replace("1.9.2", "1.10.0").strip()
-    )
+    tag = f"v{version}"
+    branch = f"deps/zellij-{tag}"
+    ref = f"refs/heads/{branch}"
+    assert (result := run(tag)).returncode == 0, result.stderr
+    assert git("diff", "--name-only", "origin/main", f"origin/{branch}") == _PIN
+    assert git("show", f"origin/{branch}:{_PIN}") == _SOURCE.replace("1.9.2", version).strip()
     original_branch = git("ls-remote", "origin", ref)
-    assert (result := run("v1.10.0")).returncode == 0, result.stderr
+    assert (result := run(tag)).returncode == 0, result.stderr
     pulls = tmp_path / "pulls"
-    assert pulls.read_text().splitlines() == ["deps/zellij-v1.10.0"]
+    assert pulls.read_text().splitlines() == [branch]
     assert git("ls-remote", "origin", ref) == original_branch
 
     # Simulate a push that succeeded before a PR could be created.
     pulls.write_text("")
-    result = run("v1.10.0")
+    result = run(tag)
     assert result.returncode != 0
     assert "Inspect the branch" in result.stderr
     assert not pulls.read_text()
