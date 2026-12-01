@@ -50,6 +50,8 @@ After merging the workflow, run **Update Zellij** on `main` from the Actions
 page. If `v0.46.1` is still latest, check for one PR changing only the pin to
 `0.46.1`, and confirm both Testing jobs report that version and pass with real
 Zellij. Run the updater again to verify it does not open a second PR.
+If a run pushed a branch but failed to open its PR, inspect the branch and
+open the PR manually or delete the branch before rerunning.
 
 ## Reporting bugs
 

@@ -81,24 +81,20 @@ jobs:
             exit 0
           fi
 
+          gh auth setup-git
+          if git ls-remote --exit-code origin "$ref"; then
+            echo "Branch $branch already exists without a PR. Inspect the branch, then open its PR manually or delete the branch before rerunning." >&2
+            exit 1
+          else
+            status=$?
+            [[ "$status" == 2 ]] || exit "$status"
+          fi
+
           git config user.name 'Workdash Zellij updater'
           git config user.email 'workdash-zellij-updater@users.noreply.github.com'
           git add src/workdash/config.py
           git commit -m "Update Zellij to $VERSION"
-          gh auth setup-git
-          if git ls-remote --exit-code origin "$ref"; then
-            # Resume an interrupted proposal without replacing an existing branch.
-            git fetch --depth=2 origin "$ref"
-            [[ "$(git show FETCH_HEAD | git patch-id --stable | cut -d' ' -f1)" == \
-               "$(git show HEAD | git patch-id --stable | cut -d' ' -f1)" ]] || {
-              echo "Existing branch $branch does not match the proposed update." >&2
-              exit 1
-            }
-          else
-            status=$?
-            [[ "$status" == 2 ]] || exit "$status"
-            git push origin "HEAD:$ref"
-          fi
+          git push origin "HEAD:$ref"
 
           gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$branch" \
             --title "Update Zellij to $VERSION" \
