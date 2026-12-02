@@ -45,14 +45,16 @@ From the repository root, build and check the news without screenshot tools:
 
 ```bash
 uv run --no-project --with 'markdown>=3.6' python site/generate.py --news
-python3 site/generate.py --check
+uv run --no-project --with 'markdown>=3.6' python -B site/generate.py --check
 ```
 
 To regenerate screenshots and news together, first set up the renderer with
 `python3 site/generate.py --setup`, then run the same `uv run` command without
 `--news` or a shot name. Plain `python3 site/generate.py` also works if Markdown
 is already installed for that interpreter (or there are no posts).
-`--check` does not need Markdown and never rebuilds pages.
+`--check` renders news in memory to detect stale HTML and never writes pages.
+It also checks that local references point to files Pages will ship (top-level
+HTML and CSS, and files under `img/`).
 
 Include the Markdown source, regenerated `site/news.html`, and any changed
 `site/news-*.html` in your change. Publication stages the flat HTML files, not

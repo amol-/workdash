@@ -46,7 +46,7 @@ def main():
     args = parser.parse_args()
     site = Path(__file__).resolve().parent
     if args.check:
-        return report(site)
+        return report(site, verify_news=True)
     renderer = args.work / "agg-1.5.0"
     font = args.work / "fonts/NotoEmoji.ttf"
     if args.setup:
@@ -197,7 +197,7 @@ class Page(HTMLParser):
             self.in_nav = False
 
 
-def check_pages(site):
+def check_pages(site, *, verify_news=False):
     """Return the problems of the published pages and how many pages were read."""
     news_pages = _news_pages(site)
     paths = [site / f"{name}.html" for name in PAGES] + sorted(news_pages)
@@ -205,13 +205,30 @@ def check_pages(site):
         f"{path.name}: no matching news source; rebuild with --news"
         for path in sorted(set(site.glob("news-*.html")) - news_pages.keys())
     ]
+    expected_news = {}
+    if verify_news:
+        try:
+            expected_news = _render_news(site, news_pages)
+        except (ValueError, ModuleNotFoundError) as error:
+            errors.append(str(error))
+
+    # Match the Pages staging step: top-level HTML/CSS and the img tree.
+    published = {
+        path
+        for pattern in ("*.html", "*.css", "img/**/*")
+        for path in site.glob(pattern)
+        if path.is_file() and not path.relative_to(site).parts[0].startswith(".")
+    }
     pages = {}
     for path in paths:
         if not path.is_file():
             errors.append(f"{path.name}: missing page")
             continue
+        html = path.read_text(encoding="utf-8")
+        if path in expected_news and html != expected_news[path]:
+            errors.append(f"{path.name}: out of date; rebuild with --news")
         page = Page()
-        page.feed(path.read_text(encoding="utf-8"))
+        page.feed(html)
         pages[path] = page
     if (news_index := pages.get(site / "news.html")) is not None:
         for path in sorted(news_pages):
@@ -248,14 +265,14 @@ def check_pages(site):
             image_path = unquote(urlsplit(image).path)
             if image_path.startswith("/workdash/"):
                 image_path = image_path.removeprefix("/workdash/")
-            if not (site / image_path).is_file():
+            if Path(os.path.normpath(site / image_path)) not in published:
                 errors.append(f"{path.name}: missing social image {image}")
         for link in page.links:
             url = urlsplit(link)
             if url.scheme or url.netloc:
                 continue
-            target = (path.parent / unquote(url.path)).resolve() if url.path else path
-            if not target.is_file() or (
+            target = Path(os.path.normpath(path.parent / unquote(url.path))) if url.path else path
+            if target not in published or (
                 url.fragment
                 and (target not in pages or unquote(url.fragment) not in pages[target].ids)
             ):
@@ -263,8 +280,8 @@ def check_pages(site):
     return errors, len(pages)
 
 
-def report(site):
-    errors, count = check_pages(site)
+def report(site, *, verify_news=False):
+    errors, count = check_pages(site, verify_news=verify_news)
     if errors:
         print("\n".join(errors))
         return 1
@@ -285,7 +302,14 @@ def config_snapshot():
 
 
 def _build_news(site):
-    news_pages = _news_pages(site)
+    rendered = _render_news(site, _news_pages(site))
+    for path, html in rendered.items():
+        path.write_text(html, encoding="utf-8")
+    for path in set(site.glob("news-*.html")) - rendered.keys():
+        path.unlink()
+
+
+def _render_news(site, news_pages):
     if news_pages:
         try:
             from markdown import Markdown
@@ -348,10 +372,7 @@ def _build_news(site):
         content="        <h1>News</h1>\n"
         + ("\n".join(entries) if entries else "        <p>No news has been published yet.</p>"),
     )
-    for path, html in rendered.items():
-        path.write_text(html, encoding="utf-8")
-    for path in set(site.glob("news-*.html")) - news_pages.keys():
-        path.unlink()
+    return rendered
 
 
 def _news_pages(site):

@@ -8,9 +8,11 @@ from html import escape
 from pathlib import Path
 
 import pytest
-from pytest_bdd import given, then, when
+from pytest_bdd import given, parsers, then, when
 
 SITE = Path(__file__).resolve().parents[3] / "site"
+LATEST_POST = "news-2026-04-04-alpha-update.html"
+LATEST_SOURCE = "news/2026-04-04-alpha-update.md"
 
 
 @given("the Workdash website has published news on multiple dates", target_fixture="news_site")
@@ -84,6 +86,78 @@ def check_rejects_stale_news(news_check):
     exit_code, output = news_check
     assert exit_code != 0
     assert "news.html: missing post link news-2026-04-04-alpha-update.html" in output
+
+
+@given(parsers.parse("a contributor corrects the {part} of a news source"), target_fixture="edit")
+def correct_source(news_site, part):
+    source = news_site / LATEST_SOURCE
+    before, after = {
+        "opening paragraph": ("tips.", "shortcuts."),
+        "post body": ("Read the", "Open the"),
+    }[part]
+    text = source.read_text()
+    assert before in text
+    source.write_text(text.replace(before, after))
+    return part, after
+
+
+@then("the check reports stale news without changing the site")
+def check_rejects_source_edit(news_check, edit):
+    exit_code, output = news_check
+    part, _ = edit
+    assert exit_code != 0
+    assert f"{LATEST_POST}: out of date" in output
+    assert ("news.html: out of date" in output) == (part == "opening paragraph")
+    assert "--news" in output
+
+
+@when("the contributor regenerates the news pages")
+def regenerate_news(news_site, monkeypatch):
+    assert _run_site_command(news_site, monkeypatch, "--news") == 0
+
+
+@then("the website passes the check and shows the correction")
+def regenerated_news(news_site, monkeypatch, edit):
+    assert _run_site_command(news_site, monkeypatch, "--check") == 0
+    part, correction = edit
+    assert correction in (news_site / LATEST_POST).read_text()
+    if part == "opening paragraph":
+        assert correction in (news_site / "news.html").read_text()
+
+
+@given("a contributor points a post at a dashboard image in the news source folder")
+def link_unpublished_image(news_site):
+    shutil.copyfile(news_site / "img/dashboard.gif", news_site / "news/dashboard.gif")
+    source = news_site / LATEST_SOURCE
+    source.write_text(source.read_text().replace("img/dashboard.gif", "news/dashboard.gif"))
+
+
+@when("the contributor builds and checks the news", target_fixture="news_commands")
+def build_and_check_news(news_site, monkeypatch, capsys):
+    results = {}
+    for mode in ("--news", "--check"):
+        code = _run_site_command(news_site, monkeypatch, mode)
+        results[mode] = code, capsys.readouterr().out
+    return results
+
+
+@then("both commands reject the reference to the unpublished image")
+def reject_unpublished_image(news_commands):
+    for mode, (code, output) in news_commands.items():
+        assert code != 0, mode
+        assert f"{LATEST_POST}: invalid link news/dashboard.gif" in output
+
+
+@when("the contributor points the post back at img/dashboard.gif")
+def link_published_image(news_site):
+    source = news_site / LATEST_SOURCE
+    source.write_text(source.read_text().replace("news/dashboard.gif", "img/dashboard.gif"))
+
+
+@then("both commands accept the reference")
+def accept_published_image(news_site, monkeypatch):
+    for mode in ("--news", "--check"):
+        assert _run_site_command(news_site, monkeypatch, mode) == 0, mode
 
 
 @when("a visitor opens a news post with a wide image at 390 pixels", target_fixture="phone_view")
