@@ -444,15 +444,15 @@ def test_branchdiff_header_renders_branch_and_pr_context_and_refreshes(
     real_run = subprocess.run
 
     def fake_run(command, *args, **kwargs):
-        if command[:3] == ["gh", "pr", "view"]:
+        if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
             payload = {
                 "number": 7,
                 "title": "Update renderer",
-                "url": "https://github.com/owner/repo/pull/7",
-                "state": "OPEN",
-                "isDraft": True,
+                "html_url": "https://github.com/owner/repo/pull/7",
+                "state": "open",
+                "draft": True,
             }
-            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps([payload]), stderr="")
         if command[:3] == ["gh", "api", "graphql"]:
             payload = {
                 "data": {
@@ -539,8 +539,10 @@ def _fake_gh_pr(monkeypatch, pr_payload, graphql_error=None):
     real_run = subprocess.run
 
     def fake_run(command, *args, **kwargs):
-        if command[:3] == ["gh", "pr", "view"]:
-            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(pr_payload), stderr="")
+        if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps([pr_payload]), stderr=""
+            )
         if command[:3] == ["gh", "api", "graphql"]:
             if graphql_error is not None:
                 raise subprocess.CalledProcessError(1, command, stderr=graphql_error)
@@ -574,70 +576,56 @@ def _header_app(monkeypatch, tmp_path: Path):
     return branchdiff.BranchDiffApp(["a.py"], tmp_path, "main")
 
 
-def test_branchdiff_header_is_capped_at_two_lines_for_a_long_pr_title(
+def test_branchdiff_header_keeps_sha_counts_and_ci_failure_visible_with_long_names(
     monkeypatch, tmp_path: Path, fake_branch_gh
 ) -> None:
     _make_feature_repo_with_origin(tmp_path)
+    branch = "feature/keep-branch-and-pull-request-info-visible-in-branchdiff"
+    subprocess.run(["git", "branch", "-m", branch], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "update-ref", f"refs/remotes/origin/{branch}", "main"], cwd=tmp_path, check=True
+    )
+    subprocess.run(
+        ["git", "branch", f"--set-upstream-to=origin/{branch}"], cwd=tmp_path, check=True
+    )
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True)[:12]
     _fake_gh_pr(
         monkeypatch,
         {
             "number": 7,
             "title": "A very long pull request title " * 5,
-            "url": "https://github.com/owner/repo/pull/7",
-            "state": "OPEN",
-            "isDraft": False,
-        },
-    )
-    app = _header_app(monkeypatch, tmp_path)
-
-    async def run_smoke() -> None:
-        async with app.run_test(size=(80, 20)) as pilot:
-            await pilot.pause()
-            await app.screen._context_worker.wait()
-            await pilot.pause()
-            header = app.screen.query_one("#branch-header", Static)
-            assert header.outer_size.height <= 2
-            content = str(header.render())
-            assert "PR #7 OPEN" in content
-            assert "…" in content
-            assert "https://" not in content
-            pr_row = app.screen._compositor.render_strips()[1].render(app.console)
-            assert re.search(
-                r"\x1b\]8;[^;]*;https://github\.com/owner/repo/pull/7\x1b\\(?:\x1b\[[0-9;]*m)*PR #7",
-                pr_row,
-            ), repr(pr_row)
-
-    asyncio.run(run_smoke())
-
-
-def test_branchdiff_header_keeps_pr_facts_when_the_ci_lookup_fails(
-    monkeypatch, tmp_path: Path, fake_branch_gh
-) -> None:
-    _make_feature_repo_with_origin(tmp_path)
-    _fake_gh_pr(
-        monkeypatch,
-        {
-            "number": 7,
-            "title": "Update renderer",
-            "url": "https://github.com/owner/repo/pull/7",
-            "state": "OPEN",
-            "isDraft": False,
+            "html_url": "https://github.com/owner/repo/pull/7",
+            "state": "open",
+            "draft": False,
         },
         graphql_error="boom ci",
     )
     app = _header_app(monkeypatch, tmp_path)
 
     async def run_smoke() -> None:
-        async with app.run_test(size=(100, 20)) as pilot:
+        async with app.run_test(size=(82, 20)) as pilot:
             await pilot.pause()
             await app.screen._context_worker.wait()
             await pilot.pause()
-            content = str(app.screen.query_one("#branch-header", Static).render())
-            assert "PR #7 OPEN" in content
-            assert "Update renderer" in content
-            assert "https://github.com/owner/repo/pull/7" in content
-            # The CI failure is noted on the PR line, truncated to the width.
-            assert "(Failed to fetch CI status" in content
+            rows = app.screen._compositor.render_strips()
+            assert "branch: feature/" in rows[0].text
+            assert "origin/feature/" in rows[0].text
+            assert f"(+1/-0)  HEAD: {head}" in rows[0].text
+            assert "PR #7 OPEN" in rows[1].text
+            assert "CI: unknown" in rows[1].text
+            assert "…" in rows[1].text
+            assert "https://" not in rows[1].text
+            assert "Changed Files" in rows[2].text
+            pr_row = rows[1].render(app.console)
+            assert re.search(
+                r"\x1b\]8;[^;]*;https://github\.com/owner/repo/pull/7\x1b\\(?:\x1b\[[0-9;]*m)*PR #7",
+                pr_row,
+            ), repr(pr_row)
+
+            await pilot.resize_terminal(240, 20)
+            rows = app.screen._compositor.render_strips()
+            assert f"origin/{branch} (+1/-0)  HEAD: {head}" in rows[0].text
+            assert "https://github.com/owner/repo/pull/7" in rows[1].text
 
     asyncio.run(run_smoke())
 

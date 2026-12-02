@@ -298,11 +298,14 @@ def _fake_gh_only(monkeypatch: pytest.MonkeyPatch, pr_payload=None, pr_error=Non
     real_run = subprocess.run
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        if command[:3] == ["gh", "pr", "view"]:
+        if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
             if pr_error is not None:
                 raise subprocess.CalledProcessError(1, command, stderr=pr_error)
             return subprocess.CompletedProcess(
-                command, returncode=0, stdout=json.dumps(pr_payload), stderr=""
+                command,
+                returncode=0,
+                stdout=json.dumps([pr_payload] if pr_payload else []),
+                stderr="",
             )
         if command[:3] == ["gh", "api", "graphql"]:
             return subprocess.CompletedProcess(
@@ -336,9 +339,9 @@ def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
         pr_payload={
             "number": 3,
             "title": "Implement renderer",
-            "url": "https://github.com/owner/repo/pull/3",
-            "state": "OPEN",
-            "isDraft": True,
+            "html_url": "https://github.com/owner/repo/pull/3",
+            "state": "open",
+            "draft": True,
         },
         graphql=_APPROVED_CI_GRAPHQL,
     )
@@ -359,11 +362,45 @@ def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
     assert context.error is None
 
 
+def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
+    tmp_path, monkeypatch
+) -> None:
+    _make_repo_with_origin(tmp_path, upstream=False)
+    subprocess.run(["git", "branch", "-m", "274"], cwd=tmp_path, check=True)
+    real_run = subprocess.run
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "gh":
+            assert command == [
+                "gh",
+                "api",
+                "-X",
+                "GET",
+                "repos/owner/repo/pulls",
+                "-f",
+                "state=open",
+                "-f",
+                "head=owner:274",
+                "-F",
+                "per_page=1",
+            ]
+            return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
+
+    assert context.branch == "274"
+    assert context.pull_request is None
+    assert context.error is None
+
+
 def test_collect_branch_context_falls_back_to_base_ref_counts_without_upstream(
     tmp_path, monkeypatch
 ) -> None:
     head_sha = _make_repo_with_origin(tmp_path, upstream=False)
-    _fake_gh_only(monkeypatch, pr_error='no pull requests found for branch "feature"')
+    _fake_gh_only(monkeypatch)
 
     context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
 
@@ -378,7 +415,7 @@ def test_collect_branch_context_lets_the_event_loop_run_during_slow_git(
     tmp_path, monkeypatch
 ) -> None:
     _make_repo_with_origin(tmp_path)
-    _fake_gh_only(monkeypatch, pr_error='no pull requests found for branch "feature"')
+    _fake_gh_only(monkeypatch)
 
     async def collect():
         loop = asyncio.get_running_loop()
@@ -409,16 +446,16 @@ def test_collect_branch_context_keeps_pr_facts_when_the_ci_lookup_fails(
     real_run = subprocess.run
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        if command[:3] == ["gh", "pr", "view"]:
+        if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
             payload = {
                 "number": 3,
                 "title": "Implement renderer",
-                "url": "https://github.com/owner/repo/pull/3",
-                "state": "OPEN",
-                "isDraft": False,
+                "html_url": "https://github.com/owner/repo/pull/3",
+                "state": "open",
+                "draft": False,
             }
             return subprocess.CompletedProcess(
-                command, returncode=0, stdout=json.dumps(payload), stderr=""
+                command, returncode=0, stdout=json.dumps([payload]), stderr=""
             )
         if command[:3] == ["gh", "api", "graphql"]:
             raise subprocess.CalledProcessError(1, command, stderr="boom ci")

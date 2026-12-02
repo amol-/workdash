@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
+from textual.widgets import Static
 
 import workdash.branchdiff as branchdiff_module
 import workdash.launcher as launcher
@@ -37,6 +38,7 @@ def _renderer_branch(scenario_state, tmp_path, monkeypatch):
     subprocess.run(["git", "switch", "-qc", "feature"], check=True)
     renderer.write_text("new renderer\n")
     scenario_state["renderer"] = renderer
+    _fake_gh(monkeypatch)
 
 
 @given("my work is based on the release branch, which has a different renderer")
@@ -73,10 +75,7 @@ def _run_branchdiff(scenario_state, monkeypatch, fake_branch_gh, target=None):
         async def review():
             async with app.run_test(size=(100, 20)) as pilot:
                 await pilot.pause()
-                if getattr(app.screen, "_context_worker", None) is not None:
-                    await app.screen._context_worker.wait()
-                    await pilot.pause()
-                scenario_state["opening_screen"] = _screen_text(app)
+                scenario_state["opening_screen"] = await _render_pull_request_diff(pilot)
                 await pilot.press("q")
                 assert not app.is_running
 
@@ -139,18 +138,52 @@ def _header_repo_with_origin(scenario_state, tmp_path, monkeypatch, branch="feat
     return repo, main_sha
 
 
-def _fake_gh(monkeypatch, pr_payload=None, pr_error=None, graphql_payload=None):
+def _fake_gh(monkeypatch, pulls=(), pr_error=None, graphql_payload=None, graphql_error=None):
     real_run = subprocess.run
 
     def run(command, *args, **kwargs):
-        if command[:3] == ["gh", "pr", "view"]:
+        if command == [
+            "gh",
+            "pr",
+            "view",
+            "feature",
+            "--repo",
+            "owner/repo",
+            "--json",
+            "number,title,url,state,isDraft",
+        ]:
+            for pr in pulls:
+                if pr["head"]["label"] == "owner:feature" and pr["state"] == "closed":
+                    payload = {
+                        "number": pr["number"],
+                        "title": pr["title"],
+                        "url": pr["html_url"],
+                        "state": "MERGED",
+                        "isDraft": pr["draft"],
+                    }
+                    return subprocess.CompletedProcess(
+                        command, 0, stdout=json.dumps(payload), stderr=""
+                    )
+        if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
             if pr_error is not None:
                 raise subprocess.CalledProcessError(1, command, stderr=pr_error)
-            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(pr_payload), stderr="")
+            fields = dict(arg.split("=", 1) for arg in command[5:] if "=" in arg)
+            matches = [
+                pr
+                for pr in pulls
+                if fields.get("state", pr["state"]) == pr["state"]
+                and fields.get("head", pr["head"]["label"]) == pr["head"]["label"]
+            ]
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(matches), stderr="")
         if command[:3] == ["gh", "api", "graphql"]:
-            return subprocess.CompletedProcess(
-                command, 0, stdout=json.dumps(graphql_payload), stderr=""
-            )
+            if graphql_error is not None:
+                raise subprocess.CalledProcessError(1, command, stderr=graphql_error)
+            if graphql_payload is not None:
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=json.dumps(graphql_payload), stderr=""
+                )
+        if command[0] == "gh":
+            pytest.fail(f"Unexpected gh lookup: {command!r}")
         return real_run(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -166,13 +199,16 @@ def _branch_with_upstream_and_pr(scenario_state, tmp_path, monkeypatch):
     subprocess.run(["git", "branch", "--set-upstream-to=origin/feature", "feature"], check=True)
     _fake_gh(
         monkeypatch,
-        pr_payload={
-            "number": 7,
-            "title": "Update renderer",
-            "url": "https://github.com/owner/repo/pull/7",
-            "state": "OPEN",
-            "isDraft": True,
-        },
+        pulls=[
+            {
+                "number": 7,
+                "title": "Update renderer",
+                "html_url": "https://github.com/owner/repo/pull/7",
+                "state": "open",
+                "draft": True,
+                "head": {"label": "owner:feature"},
+            },
+        ],
         graphql_payload={
             "data": {
                 "repository": {
@@ -191,12 +227,37 @@ def _branch_with_upstream_and_pr(scenario_state, tmp_path, monkeypatch):
     assert repo.is_dir()
 
 
-@given("my checkout is on a branch with no upstream and no pull request")
-def _branch_without_upstream_or_pr(scenario_state, tmp_path, monkeypatch):
+@given("my checkout is on a branch with no upstream whose only pull request was merged")
+def _branch_with_merged_pr(scenario_state, tmp_path, monkeypatch):
     _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    scenario_state["pulls"] = [
+        {
+            "number": 7,
+            "title": "Update renderer",
+            "html_url": "https://github.com/owner/repo/pull/7",
+            "state": "closed",
+            "draft": False,
+            "head": {"label": "owner:feature"},
+        }
+    ]
+
+
+@given("other forks have open pull requests from branches with the same name")
+def _fork_with_same_branch(scenario_state, monkeypatch):
     _fake_gh(
         monkeypatch,
-        pr_error='no pull requests found for branch "feature"',
+        pulls=[
+            *scenario_state["pulls"],
+            {
+                "number": 9,
+                "title": "Fork renderer",
+                "html_url": "https://github.com/owner/repo/pull/9",
+                "state": "open",
+                "draft": False,
+                "head": {"label": "contributor:feature"},
+            },
+        ],
+        graphql_payload={"data": {"repository": {"pullRequest": {}}}},
     )
 
 
@@ -216,29 +277,21 @@ def _detached_checkout(scenario_state, tmp_path, monkeypatch):
 @given("my checkout is on a branch with an open pull request whose CI status lookup fails")
 def _branch_with_failing_ci_lookup(scenario_state, tmp_path, monkeypatch):
     _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
-    real_run = subprocess.run
-
-    def run(command, *args, **kwargs):
-        if command[:3] == ["gh", "pr", "view"]:
-            return subprocess.CompletedProcess(
-                command,
-                0,
-                stdout=json.dumps(
-                    {
-                        "number": 7,
-                        "title": "Update renderer",
-                        "url": "https://github.com/owner/repo/pull/7",
-                        "state": "OPEN",
-                        "isDraft": False,
-                    }
-                ),
-                stderr="",
-            )
-        if command[:3] == ["gh", "api", "graphql"]:
-            raise subprocess.CalledProcessError(1, command, stderr="boom ci")
-        return real_run(command, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", run)
+    scenario_state["pr_title"] = "Update renderer for the review pane"
+    _fake_gh(
+        monkeypatch,
+        pulls=[
+            {
+                "number": 7,
+                "title": scenario_state["pr_title"],
+                "html_url": "https://github.com/owner/repo/pull/7",
+                "state": "open",
+                "draft": False,
+                "head": {"label": "owner:feature"},
+            },
+        ],
+        graphql_error="boom ci",
+    )
 
 
 @then(
@@ -273,7 +326,8 @@ def _header_shows_branch_base_and_sha(scenario_state):
 
 @then("the header reports that there is no pull request")
 def _header_reports_no_pull_request(scenario_state):
-    assert "PR: none" in scenario_state["opening_screen"]
+    screen = scenario_state["opening_screen"]
+    assert "PR: none" in screen, screen
 
 
 @then("the header above the diff shows my branch and the head SHA")
@@ -294,14 +348,14 @@ def _header_reports_unknown_pull_request(scenario_state):
 @then("the header above the diff shows the pull request number, title, state, and URL")
 def _header_shows_pull_request_facts(scenario_state):
     screen = scenario_state["opening_screen"]
-    assert "PR #7 OPEN" in screen
-    assert "Update renderer" in screen
-    assert "https://github.com/owner/repo/pull/7" in screen
+    assert "PR #7 OPEN" in screen, screen
+    assert scenario_state["pr_title"] in screen, screen
+    assert "https://github.com/owner/repo/pull/7" in screen, screen
 
 
-@then("the header shows the CI status lookup error")
-def _header_shows_ci_lookup_error(scenario_state):
-    assert "Failed to fetch CI status" in scenario_state["opening_screen"]
+@then('the header shows "CI: unknown"')
+def _header_shows_unknown_ci_status(scenario_state):
+    assert "CI: unknown" in scenario_state["opening_screen"].splitlines()[1]
 
 
 @then("the header above the diff shows a detached HEAD and the head SHA")
@@ -610,8 +664,21 @@ def _refresh_pull_request_diff(scenario_state, title):
 
 async def _render_pull_request_diff(pilot):
     await pilot.app.screen._context_worker.wait()
-    await pilot.pause()
-    return _screen_text(pilot.app)
+    header = pilot.app.screen.query_one("#branch-header", Static)
+    try:
+        async with asyncio.timeout(3):
+            await pilot.pause()
+            while header.size.height < 2:
+                # Textual can retain the one-row layout from before the worker finished.
+                header.refresh(layout=True)
+                await pilot.pause()
+            return _screen_text(pilot.app)
+    except TimeoutError:
+        pytest.fail(
+            f"Branch diff header did not reach two rows within 3s (size: {header.size}).\n"
+            f"Header content: {header.content!r}\n{_screen_text(pilot.app)}",
+            pytrace=False,
+        )
 
 
 @then("the new diff pane shows the release renderer and the proposed renderer side by side")

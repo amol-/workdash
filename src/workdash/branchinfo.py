@@ -97,29 +97,25 @@ async def collect_branch_context(
     ci_state: str | None = None
     review_decision: str | None = None
     review_requested = False
-    lookup: str | int | None = branch
-    if pull_request_ref is not None:
-        repo, lookup = pull_request_ref
-    if repo is not None and lookup is not None and lookup != "HEAD":
-        try:
-            pull_request = await github.branch_pull_request(repo, lookup)
-        except RuntimeError as lookup_error:
-            error = str(lookup_error)
-        if pull_request is not None:
+    try:
+        if pull_request_ref is not None:
+            repo, number = pull_request_ref
+            pull_request = await github.branch_pull_request(repo, number)
+        elif repo is not None:
+            if branch is None or branch == "HEAD":
+                error = "detached HEAD" if branch == "HEAD" else "branch unknown"
+            else:
+                pull_request = await github.open_branch_pull_request(repo, branch)
+        if pull_request is not None and repo is not None:
             # Keep the PR facts if CI/review status is unavailable.
-            try:
-                (
-                    ci_state,
-                    review_decision,
-                    review_requested,
-                    _closing,
-                ) = await github.branch_ci_and_closing_issues(repo, pull_request.number)
-            except RuntimeError as ci_error:
-                error = str(ci_error)
-    elif repo is not None and error is None:
-        # No branch to query (detached HEAD or a failed git lookup): the pull
-        # request state is unknown, not "none".
-        error = "detached HEAD" if branch == "HEAD" else "branch unknown"
+            (
+                ci_state,
+                review_decision,
+                review_requested,
+                _closing,
+            ) = await github.branch_ci_and_closing_issues(repo, pull_request.number)
+    except RuntimeError as lookup_error:
+        error = str(lookup_error)
 
     return BranchContext(
         repo=repo,

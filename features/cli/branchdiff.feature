@@ -30,8 +30,9 @@ Feature: Review branch changes from the shell
     And the header shows the pull request number, title, draft flag, CI and review status, and URL
 
   @id:F-BRANCHDIFF-S016
-  Scenario: The header renders sensibly without an upstream or a pull request
-    Given my checkout is on a branch with no upstream and no pull request
+  Scenario: The header reports no open pull request for this checkout
+    Given my checkout is on a branch with no upstream whose only pull request was merged
+    And other forks have open pull requests from branches with the same name
     When I run `workdash branchdiff`
     Then the header above the diff shows my branch, the base branch, and the head SHA
     And the header reports that there is no pull request
@@ -48,7 +49,7 @@ Feature: Review branch changes from the shell
     Given my checkout is on a branch with an open pull request whose CI status lookup fails
     When I run `workdash branchdiff`
     Then the header above the diff shows the pull request number, title, state, and URL
-    And the header shows the CI status lookup error
+    And the header shows "CI: unknown"
 
   @id:F-BRANCHDIFF-S019
   Scenario: A detached checkout reports the pull request as unknown

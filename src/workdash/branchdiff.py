@@ -290,6 +290,7 @@ class BranchDiffScreen(Screen[None]):
         # showing duplicated and stale rows. Erase the display so the repaint that
         # follows this resize has to draw every cell, the way vim redraws on SIGWINCH.
         self.app._driver.write("\x1b[2J")
+        self._refresh_header(event.size.width)
 
     # TODO(EVO-002): Handle binary files and encoding errors gracefully
     # Why: Some files cannot be displayed as text (binary, encoding issues).
@@ -363,12 +364,12 @@ class BranchDiffScreen(Screen[None]):
                 error=str(error) or error.__class__.__name__,
             )
 
-    def _refresh_header(self) -> None:
+    def _refresh_header(self, screen_width: int | None = None) -> None:
         header = self.query_one("#branch-header", Static)
-        width = header.content_size.width or max(self.size.width - 2, 0)
-        header.update(self._header_content(width or None))
+        width = self.size.width if screen_width is None else screen_width
+        header.update(self._header_content(max(width - header.styles.padding.width, 0)))
 
-    def _header_content(self, max_width: int | None = None) -> Text:
+    def _header_content(self, max_width: int) -> Text:
         """Render the branch and pull request header above the diff, two lines at most."""
         context = self._branch_context
         if context is None:
@@ -388,10 +389,16 @@ class BranchDiffScreen(Screen[None]):
             branch_label = "detached HEAD"
         else:
             branch_label = context.branch
-        branch_line = Text(
-            f"branch: {branch_label}  {ref}{counts}{head}",
-            style="bold",
-        )
+        branch_name = Text(branch_label)
+        ref_name = Text(ref)
+        suffix = f"{counts}{head}"
+        # Share the remaining cells between the two refs after reserving the fixed fields.
+        name_width = max(max_width - len("branch:   ") - len(suffix), 0)
+        branch_width = max(name_width // 2, name_width - ref_name.cell_len)
+        branch_name.truncate(branch_width, overflow="ellipsis" if branch_width else "crop")
+        ref_width = name_width - branch_name.cell_len
+        ref_name.truncate(ref_width, overflow="ellipsis" if ref_width else "crop")
+        branch_line = Text(f"branch: {branch_name.plain}  {ref_name.plain}{suffix}", style="bold")
 
         pull_request = context.pull_request
         if pull_request is None:
@@ -399,30 +406,27 @@ class BranchDiffScreen(Screen[None]):
             state = "unknown" if context.error else "none"
             pr_line = Text(f"PR: {state}{detail}", style="yellow" if context.error else "")
         else:
-            (ci_symbol, ci_color), (review_symbol, review_color) = ci_status_symbol(
-                context.ci_state, context.review_decision, context.review_requested
-            )
             draft = " [DRAFT]" if pull_request.is_draft else ""
             pr_line = Text()
             pr_line.append(f"PR #{pull_request.number}", style=f"link {pull_request.url}")
             pr_line.append(f"{draft} {pull_request.state} ")
-            pr_line.append(ci_symbol, style=ci_color)
-            pr_line.append(review_symbol, style=review_color)
+            if context.error:
+                pr_line.append("CI: unknown", style="yellow")
+            else:
+                (ci_symbol, ci_color), (review_symbol, review_color) = ci_status_symbol(
+                    context.ci_state, context.review_decision, context.review_requested
+                )
+                pr_line.append(ci_symbol, style=ci_color)
+                pr_line.append(review_symbol, style=review_color)
             pr_line.append(f" {pull_request.title} ")
             pr_line.append(pull_request.url, style=f"link {pull_request.url}")
-            if context.error:
-                pr_line.append(f" ({context.error})", style="yellow")
 
-        lines = [branch_line, pr_line]
-        if max_width is not None:
-            for line in lines:
-                if len(line.plain) > max_width:
-                    line.truncate(max_width, overflow="ellipsis")
+        branch_line.truncate(max_width, overflow="ellipsis")
+        pr_line.truncate(max_width, overflow="ellipsis")
         header = Text()
-        for index, line in enumerate(lines):
-            if index:
-                header.append("\n")
-            header.append_text(line)
+        header.append_text(branch_line)
+        header.append("\n")
+        header.append_text(pr_line)
         return header
 
     def _make_diff_view(self, index: int) -> DiffView | Static:

@@ -167,7 +167,29 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
         bin_dir.mkdir()
         monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
         monkeypatch.setenv("COLORTERM", "truecolor")
-        lookup = "7" if refresh else "feature"
+        if refresh:
+            lookup = [
+                "pr",
+                "view",
+                "7",
+                "--repo",
+                "owner/repo",
+                "--json",
+                "number,title,url,state,isDraft",
+            ]
+        else:
+            lookup = [
+                "api",
+                "-X",
+                "GET",
+                "repos/owner/repo/pulls",
+                "-f",
+                "state=open",
+                "-f",
+                "head=owner:feature",
+                "-F",
+                "per_page=1",
+            ]
         slow_call = "metadata" if refresh else "graphql"
         pid_path = tmp_path / "slow-gh-pid"
         stall = tmp_path / "stall-gh"
@@ -179,11 +201,14 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
             f"pid_path = Path({str(pid_path)!r})\n"
             f"stall = Path({str(stall)!r})\n"
             "args = sys.argv[1:]\n"
-            f"if args == ['pr', 'view', {lookup!r}, '--repo', 'owner/repo', '--json', "
-            "'number,title,url,state,isDraft']:\n"
+            f"if args == {lookup!r}:\n"
             "    call = 'metadata'\n"
             "    payload = dict(number=7, title='A long PR title ' * 10, state='OPEN', "
             "url='https://github.com/owner/repo/pull/7')\n"
+            "    if args[0] == 'api':\n"
+            "        payload['html_url'] = payload.pop('url')\n"
+            "        payload['state'] = 'open'\n"
+            "        payload = [payload]\n"
             "elif args[:3] == ['api', 'graphql', '-f']:\n"
             '    assert \'owner: "owner", name: "repo"\' in args[-1], args\n'
             "    assert 'pullRequest(number: 7)' in args[-1], args\n"
