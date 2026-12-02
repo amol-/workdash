@@ -215,6 +215,13 @@ def _branch_with_failing_github(scenario_state, tmp_path, monkeypatch):
     _fake_gh(monkeypatch, pr_error="authentication required")
 
 
+@given("my checkout is detached from any branch")
+def _detached_checkout(scenario_state, tmp_path, monkeypatch):
+    _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    subprocess.run(["git", "checkout", "-q", "--detach", "HEAD"], check=True)
+    _fake_gh(monkeypatch, pr_error='no pull requests found for branch "HEAD"')
+
+
 @given("my checkout is on a branch with an open pull request whose CI status lookup fails")
 def _branch_with_failing_ci_lookup(scenario_state, tmp_path, monkeypatch):
     _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
@@ -304,6 +311,21 @@ def _header_shows_pull_request_facts(scenario_state):
 @then("the header shows the CI status lookup error")
 def _header_shows_ci_lookup_error(scenario_state):
     assert "Failed to fetch CI status" in scenario_state["opening_screen"]
+
+
+@then("the header above the diff shows a detached HEAD and the head SHA")
+def _header_shows_detached_head(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "branch: detached HEAD" in screen
+    assert scenario_state["head_sha"][:12] in screen
+    assert screen.index("branch: detached HEAD") < screen.index("renderer.txt")
+
+
+@then("the header reports the pull request as unknown instead of none")
+def _header_reports_unknown_pr_instead_of_none(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "PR: unknown" in screen
+    assert "PR: none" not in screen
 
 
 @given("the diff viewer is open on the first of two changed files")

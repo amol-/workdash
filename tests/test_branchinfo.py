@@ -486,15 +486,39 @@ def test_collect_branch_context_marks_pr_unknown_without_origin_remote(
     assert context.branch == "main"
 
 
-def test_collect_branch_context_reports_detached_head_as_no_branch(tmp_path, monkeypatch) -> None:
+def test_collect_branch_context_reports_detached_head_without_querying_github(
+    tmp_path, monkeypatch
+) -> None:
     _make_repo_with_origin(tmp_path)
     subprocess.run(["git", "checkout", "-q", "--detach", "HEAD"], cwd=tmp_path, check=True)
-    _fake_gh_only(monkeypatch, pr_error='no pull requests found for branch "HEAD"')
+    real_run = subprocess.run
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "gh":
+            pytest.fail("gh must not be called when no branch is checked out")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     context = branchinfo.collect_branch_context(tmp_path, "origin/main")
 
-    assert context.branch is None
+    assert context.branch == "HEAD"
     assert context.head_sha is not None
+    assert context.pull_request is None
+    assert context.error is not None
+    assert "detached" in context.error
+
+
+def test_collect_branch_context_never_raises_when_git_itself_fails(tmp_path, monkeypatch) -> None:
+    def missing_git_binary(self, repo_path):
+        raise FileNotFoundError(2, "No such file or directory", "git")
+
+    monkeypatch.setattr(branchinfo.GitHelper, "get_current_branch", missing_git_binary)
+
+    context = branchinfo.collect_branch_context(tmp_path, "main")
+
+    assert context.branch is None
+    assert context.head_sha is None
 
 
 def test_branchinfo_rejects_non_git_directory(tmp_path, monkeypatch, capsys) -> None:

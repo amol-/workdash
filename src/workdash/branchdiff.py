@@ -182,8 +182,17 @@ class BranchDiffScreen(Screen[None]):
             file_list.move_cursor(row=0)
         # Collect the header facts off the event loop so a slow gh cannot
         # block the first paint.
-        self._context_worker = self.run_worker(
-            self._load_branch_context(), name="branch-context", exclusive=True
+        self._context_worker = self._start_context_worker()
+
+    def _start_context_worker(self):
+        # One named worker owns the header facts: starting it exclusively
+        # cancels a still-running previous collection, so a refresh can never
+        # be overwritten by a slower earlier load.
+        return self.run_worker(
+            self._load_branch_context(),
+            name="branch-context",
+            group="branch-context",
+            exclusive=True,
         )
 
     async def _load_branch_context(self) -> None:
@@ -238,8 +247,7 @@ class BranchDiffScreen(Screen[None]):
         previous_file = self._files[self._selected_index] if self._files else None
         self._files = self._git.get_changed_files(self._base_branch, self._repo_path)
         self._cache.clear()
-        self._branch_context = await asyncio.to_thread(self._collect_context)
-        self._refresh_header()
+        self._context_worker = self._start_context_worker()
 
         file_list = self.query_one("#file-list", DataTable)
         scroll_x = file_list.scroll_x
@@ -356,9 +364,17 @@ class BranchDiffScreen(Screen[None]):
             if context.ahead is not None and context.behind is not None
             else ""
         )
-        head = f"  head: {context.head_sha[:12]}" if context.head_sha else ""
+        # The diff is merge-base vs the working tree, so the SHA labels the
+        # checked-out commit, not the revision shown on screen.
+        head = f"  HEAD: {context.head_sha[:12]}" if context.head_sha else ""
+        if context.branch is None:
+            branch_label = "unknown"
+        elif context.branch == "HEAD":
+            branch_label = "detached HEAD"
+        else:
+            branch_label = context.branch
         branch_line = Text(
-            f"branch: {context.branch or 'detached HEAD'}  {ref}{counts}{head}",
+            f"branch: {branch_label}  {ref}{counts}{head}",
             style="bold",
         )
 

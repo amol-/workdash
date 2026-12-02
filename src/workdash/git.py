@@ -86,8 +86,11 @@ class GitHelper:
         )
         if result.returncode != 0:
             raise RuntimeError(f"Failed to count commits against {ref}.")
-        behind, ahead = result.stdout.strip().split("\t")
-        return int(ahead), int(behind)
+        try:
+            behind, ahead = result.stdout.strip().split("\t")
+            return int(ahead), int(behind)
+        except ValueError as error:
+            raise RuntimeError(f"Failed to count commits against {ref}.") from error
 
     def has_unpublished_work(self, worktree: str, head_sha: str) -> bool:
         """Whether a worktree still holds work GitHub does not: local changes or another HEAD.

@@ -36,8 +36,9 @@ class BranchPullRequest:
 class BranchContext:
     """Everything the branchdiff header shows above the diff.
 
-    Every field degrades to a ``None``/empty state: a detached HEAD has no
-    ``branch``, a branch without upstream has no ``upstream``, and a failed
+    Every field degrades to a ``None``/empty state: a detached HEAD reports
+    ``branch == "HEAD"``, a failed git lookup leaves ``branch`` as ``None``,
+    a branch without upstream has no ``upstream``, and a failed or skipped
     GitHub lookup records ``error`` instead of a pull request.
     """
 
@@ -75,12 +76,13 @@ def collect_branch_context(
     ahead: int | None = None
     behind: int | None = None
     try:
-        current = git.get_current_branch(repo_path)
-        branch = None if current == "HEAD" else current
+        # Keep "HEAD" verbatim: it marks a detached HEAD, while leaving branch
+        # as None marks a failed lookup so callers can tell the two apart.
+        branch = git.get_current_branch(repo_path)
         head_sha = git.get_head_sha(repo_path)
         upstream = git.get_upstream(repo_path)
         ahead, behind = git.get_ahead_behind(upstream or base_ref, repo_path)
-    except RuntimeError:
+    except Exception:
         pass
 
     repo: str | None = None
@@ -97,7 +99,7 @@ def collect_branch_context(
     except RuntimeError as repo_error:
         error = str(repo_error)
         repo = None
-    if repo is not None and branch is not None:
+    if repo is not None and branch is not None and branch != "HEAD":
         try:
             found = github.branch_pull_request(repo, branch)
         except RuntimeError as lookup_error:
@@ -119,6 +121,10 @@ def collect_branch_context(
                     )
                 except RuntimeError as ci_error:
                     error = str(ci_error)
+    elif repo is not None and error is None:
+        # No branch to query (detached HEAD or a failed git lookup): the pull
+        # request state is unknown, not "none".
+        error = "detached HEAD" if branch == "HEAD" else "branch unknown"
 
     return BranchContext(
         repo=repo,

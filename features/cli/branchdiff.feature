@@ -49,3 +49,10 @@ Feature: Review branch changes from the shell
     When I run `workdash branchdiff`
     Then the header above the diff shows the pull request number, title, state, and URL
     And the header shows the CI status lookup error
+
+  @id:F-BRANCHDIFF-S019
+  Scenario: A detached checkout reports the pull request as unknown
+    Given my checkout is detached from any branch
+    When I run `workdash branchdiff`
+    Then the header above the diff shows a detached HEAD and the head SHA
+    And the header reports the pull request as unknown instead of none

@@ -506,7 +506,7 @@ def test_branchdiff_header_degrades_gracefully_outside_a_git_repo(
             await app.screen._context_worker.wait()
             await pilot.pause()
             content = str(app.screen.query_one("#branch-header", Static).render())
-            assert "detached HEAD" in content
+            assert "branch: unknown" in content
             assert "PR: unknown" in content
 
     asyncio.run(run_smoke())
@@ -627,6 +627,112 @@ def test_branchdiff_header_keeps_pr_facts_when_the_ci_lookup_fails(
             assert "(Failed to fetch CI status" in content
 
     asyncio.run(run_smoke())
+
+
+def test_branchdiff_refresh_cancels_a_slow_initial_context_load(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import time
+
+    from workdash.branchinfo import BranchContext, BranchPullRequest
+
+    def context(title: str) -> BranchContext:
+        return BranchContext(
+            repo="owner/repo",
+            branch="feature",
+            head_sha="0123456789abcdef",
+            upstream=None,
+            ahead=None,
+            behind=None,
+            pull_request=BranchPullRequest(
+                number=7,
+                title=title,
+                url="https://github.com/owner/repo/pull/7",
+                state="OPEN",
+                is_draft=False,
+            ),
+            ci_state=None,
+            review_decision=None,
+            review_requested=False,
+            error=None,
+        )
+
+    calls = 0
+
+    def fake_collect(self):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            time.sleep(0.6)
+            return context("STALE")
+        return context("FRESH")
+
+    monkeypatch.setattr(branchdiff.BranchDiffScreen, "_collect_context", fake_collect)
+    monkeypatch.setattr(
+        branchdiff.GitHelper, "get_file_diff", lambda self, *args: ("old\n", "new\n")
+    )
+    monkeypatch.setattr(
+        branchdiff.GitHelper, "get_changed_files", lambda self, base, repo: ["a.py"]
+    )
+    app = branchdiff.BranchDiffApp(["a.py"], tmp_path, "main")
+
+    async def run_smoke() -> None:
+        async with app.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            await pilot.press("r")
+            await app.screen._context_worker.wait()
+            await pilot.pause()
+            header = app.screen.query_one("#branch-header", Static)
+            assert "FRESH" in str(header.render())
+            assert "STALE" not in str(header.render())
+            # The cancelled initial load finishes late and must not overwrite.
+            time.sleep(0.7)
+            await pilot.pause()
+            assert "FRESH" in str(header.render())
+            assert "STALE" not in str(header.render())
+
+    asyncio.run(run_smoke())
+
+
+def test_branchdiff_header_labels_the_sha_as_head_and_detached_only_when_detached(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _make_feature_repo_with_origin(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "--detach", "HEAD"], cwd=tmp_path, check=True)
+    real_run = subprocess.run
+
+    def fake_run(command, *args, **kwargs):
+        if command[0] == "gh":
+            pytest.fail("gh must not be called when no branch is checked out")
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    app = _header_app(monkeypatch, tmp_path)
+
+    async def run_smoke() -> None:
+        async with app.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            await app.screen._context_worker.wait()
+            await pilot.pause()
+            content = str(app.screen.query_one("#branch-header", Static).render())
+            assert "branch: detached HEAD" in content
+            assert "HEAD:" in content
+            assert "PR: unknown" in content
+            assert "PR: none" not in content
+
+    asyncio.run(run_smoke())
+
+
+def test_get_ahead_behind_converts_malformed_output_into_a_runtime_error(
+    monkeypatch, tmp_path: Path
+) -> None:
+    def fake_run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout="not-a-count\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="Failed to count commits against main"):
+        branchdiff.GitHelper().get_ahead_behind("main", tmp_path)
 
 
 def test_branchdiff_uses_one_replaceable_git_for_initial_display_and_refresh(monkeypatch, tmp_path):
