@@ -220,6 +220,11 @@ section h2 {
   font-size: clamp(1.7rem, 3.5vw, 2.5rem);
 }
 
+.news-post img {
+  max-width: 100%;
+  height: auto;
+}
+
 .home-hero {
   background: radial-gradient(ellipse at 25% 0%, var(--accent-soft), transparent 60%);
 }

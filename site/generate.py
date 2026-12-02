@@ -172,6 +172,7 @@ class Page(HTMLParser):
         self.ids = set()
         self.links = []
         self.metadata = {}
+        self.anchors = set()
         self.navigation = set()
         self.in_nav = False
 
@@ -181,8 +182,10 @@ class Page(HTMLParser):
             self.ids.add(attrs["id"])
         if tag == "nav":
             self.in_nav = True
-        if tag == "a" and self.in_nav and attrs.get("href"):
-            self.navigation.add(attrs["href"])
+        if tag == "a" and (href := attrs.get("href")):
+            self.anchors.add(href)
+            if self.in_nav:
+                self.navigation.add(href)
         for name in ("href", "src", "data-full"):
             if attrs.get(name):
                 self.links.append(attrs[name])
@@ -210,6 +213,10 @@ def check_pages(site):
         page = Page()
         page.feed(path.read_text(encoding="utf-8"))
         pages[path] = page
+    if (news_index := pages.get(site / "news.html")) is not None:
+        for path in sorted(news_pages):
+            if path.name not in news_index.anchors:
+                errors.append(f"news.html: missing post link {path.name}; rebuild with --news")
     for path, page in pages.items():
         for link in {
             "work.html",
@@ -324,7 +331,7 @@ def _build_news(site):
             current="",
             content=(
                 f'        <p><a href="news.html">&larr; Back to News</a></p>\n'
-                f"        <article>\n"
+                '        <article class="news-post">\n'
                 f"          <h1>{title}</h1>\n"
                 f"          {timestamp}\n"
                 f"{body}\n"
