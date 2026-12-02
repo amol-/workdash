@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import urllib.request
 from datetime import date
@@ -21,6 +22,7 @@ from capture.drive import capture
 from capture.render import render
 from capture.shots import SHOTS
 from capture.world import build
+from capture.zellij_teardown import ZellijTeardownError
 
 PAGES = ("index", "work", "review", "agentic", "control", "news")
 
@@ -87,9 +89,11 @@ def main():
     if args.news:
         return report(site)
     real_config = config_snapshot()
-    with tempfile.TemporaryDirectory(dir=args.work, delete=not args.keep_work) as scratch:
-        work = Path(scratch)
-        if args.keep_work:
+    scratch = tempfile.TemporaryDirectory(dir=args.work, delete=False)
+    work = Path(scratch.name)
+    keep_work = args.keep_work
+    try:
+        if keep_work:
             print(f"Scratch: {work}")
         names = ["dashboard" if args.shot == "og-card" else args.shot] if args.shot else SHOTS
         for name in names:
@@ -113,6 +117,13 @@ def main():
             print(f"{name}: {output}")
             if card:
                 print(f"og-card: {card}")
+    except ZellijTeardownError:
+        keep_work = True
+        print(f"Scratch kept: {work}", file=sys.stderr)
+        raise
+    finally:
+        if not keep_work:
+            scratch.cleanup()
     if config_snapshot() != real_config:
         raise RuntimeError("Real workdash configuration changed during capture")
     return report(site)
