@@ -34,7 +34,7 @@ def render_cast(renderer, cast, output, animated=False):
     captions = (
         "1  Choose Claude or Codex",
         "2  Top row: the agent is implementing the issue",
-        "3  Agent pane: watch the work happen",
+        "3  Below Workdash: Claude Code edits the handoff guide",
         "4  Top row: the pull request is in review",
         "5  The pull request merges and closes the issue",
     )
@@ -57,7 +57,7 @@ def _loop_checkpoints(events):
     milestones = (
         "(2) codex",
         "[automerge] project  demo/project#42  developing (implement)",
-        "Updating the shared workspace",
+        "Checking the README link and the example",
         "reviewing",
         "(closed)",
     )

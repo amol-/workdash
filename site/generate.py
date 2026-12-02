@@ -25,6 +25,13 @@ from capture.world import build
 from capture.zellij_teardown import ZellijTeardownError
 
 PAGES = ("index", "work", "review", "agentic", "control", "news")
+DEMO_DIGESTS = "capture/demo-digests.json"
+DEMO_REFERENCES = {
+    "viewer": ("work.html", (("view", "img", "src"), ("view", "figure", "data-full"))),
+    "analysis-viewer": ("work.html", (("analyze", "img", "src"), ("analyze", "a", "href"))),
+    "loop": ("agentic.html", (("demo", "picture/source", "srcset"), ("demo", "a", "href"))),
+    "dashboard-progress": ("agentic.html", (("demo", "picture/img", "src"),)),
+}
 
 
 def main():
@@ -88,6 +95,7 @@ def main():
         return report(site)
     work = Path(tempfile.mkdtemp(dir=args.work))
     real_config = config_snapshot()
+    demo_digests = {}
     try:
         names = ["dashboard" if args.shot == "og-card" else args.shot] if args.shot else SHOTS
         for name in names:
@@ -105,6 +113,8 @@ def main():
             output = site / "img" / f"{name}.gif"
             card = site / "img/og-card.png" if name == "dashboard" else None
             render(work / name / "venv/bin/python", renderer, cast, output, animated, card)
+            if name in DEMO_REFERENCES:
+                demo_digests[name] = hashlib.sha256(output.read_bytes()).hexdigest()
             print(f"{name}: {output}")
             if card:
                 print(f"og-card: {card}")
@@ -117,6 +127,11 @@ def main():
             shutil.rmtree(work)
         if sys.exception() is None and config_snapshot() != real_config:
             raise RuntimeError("Real workdash configuration changed during capture")
+    if demo_digests:
+        manifest = site / DEMO_DIGESTS
+        approved = json.loads(manifest.read_text()) if manifest.is_file() else {}
+        approved.update(demo_digests)
+        manifest.write_text(json.dumps(approved, indent=2, sort_keys=True) + "\n")
     return report(site)
 
 
@@ -142,23 +157,52 @@ def validate_capture(name, cast):
             "Coordinate workspace rollout",
             "✓✓PR 51",
         ),
-        "dashboard-progress": ("demo/project#42", "developing (implement)"),
+        "dashboard-progress": (
+            "demo/project#42",
+            "developing (implement)",
+            "Claude Code",
+            "Checking the README link and the example",
+        ),
         "analyze-dialog": (
             "(a) Open analysis",
             "(1) Analyze with claude",
             "(2) Analyze with codex",
         ),
-        "analysis-viewer": ("Shared workspace analysis", "Improve the handoff notes"),
-        "viewer": ("Make it easier to pick up work together.", "Comments (0)"),
+        "analysis-viewer": (
+            "Contributor handoff",
+            "demo/project#42",
+            "Findings",
+            "no shared place to record what changed",
+            "Proposed approach",
+            "Verification",
+            "in a fresh checkout",
+        ),
+        "viewer": (
+            "Acceptance criteria",
+            "Context",
+            "has to ask what changed",
+            "Expected behavior",
+            "Add a filled-in example that a new contributor can follow.",
+        ),
         "agent-session": (
             "code_demo_project_42",
             "Claude Code",
-            "staged transcript",
+            "Staged transcript",
+            "Write(HANDOFF.md)",
             "Ready to work together.",
         ),
         "branchdiff": ("README.md (+2, -0)", "Coordinate work and share progress."),
         "code-menu": ("Code menu:", "(1) claude", "(2) codex", "(d) branchdiff", "(r) auto review"),
-        "loop": ("[automerge]", "developing (implement)", "reviewing", "(closed)"),
+        "loop": (
+            "[automerge]",
+            "developing (implement)",
+            "Claude Code",
+            "Staged transcript",
+            "Write(HANDOFF.md)",
+            "Checking the README link and the example",
+            "reviewing",
+            "(closed)",
+        ),
     }
     if any("\ue000" <= char <= "\uf8ff" or char == "\ufffd" for char in text):
         raise RuntimeError(f"{name}: capture contains unsupported terminal glyphs")
@@ -178,9 +222,19 @@ class Page(HTMLParser):
         self.anchors = set()
         self.navigation = set()
         self.in_nav = False
+        self.section = None
+        self.in_picture = False
+        self.demo_elements = {}
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "section":
+            self.section = attrs.get("id")
+        if tag == "picture":
+            self.in_picture = True
+        if self.section and tag in {"a", "figure", "img", "source"}:
+            element = f"picture/{tag}" if self.in_picture else tag
+            self.demo_elements.setdefault((self.section, element), []).append(attrs)
         if "id" in attrs:
             self.ids.add(attrs["id"])
         if tag == "nav":
@@ -198,6 +252,10 @@ class Page(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "nav":
             self.in_nav = False
+        if tag == "section":
+            self.section = None
+        if tag == "picture":
+            self.in_picture = False
 
 
 def check_pages(site, *, verify_news=False):
@@ -280,6 +338,7 @@ def check_pages(site, *, verify_news=False):
                 and (target not in pages or unquote(url.fragment) not in pages[target].ids)
             ):
                 errors.append(f"{path.name}: invalid link {link}")
+    errors.extend(_check_demos(site, pages))
     return errors, len(pages)
 
 
@@ -302,6 +361,36 @@ def config_snapshot():
         for path in config.rglob("*")
         if path.is_file() and path.name != "workdash.log"
     }
+
+
+def _check_demos(site, pages):
+    """Check where each demo is served and whether it is the validated render."""
+    manifest = site / DEMO_DIGESTS
+    try:
+        approved = json.loads(manifest.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return [f"{DEMO_DIGESTS}: missing or invalid; regenerate the demo captures"]
+
+    errors = []
+    for name, (page_name, references) in DEMO_REFERENCES.items():
+        asset = f"img/{name}.gif"
+        if (page := pages.get(site / page_name)) is not None:
+            for section, element, attribute in references:
+                expected = {attribute: asset}
+                if element == "picture/source":
+                    expected["media"] = "(prefers-reduced-motion: no-preference)"
+                if not any(
+                    expected.items() <= attrs.items()
+                    for attrs in page.demo_elements.get((section, element), ())
+                ):
+                    attributes = " ".join(f'{key}="{value}"' for key, value in expected.items())
+                    errors.append(f"{page_name}#{section}: expected {element} with {attributes}")
+        image = site / asset
+        if not image.is_file():
+            errors.append(f"{asset}: missing demo capture")
+        elif hashlib.sha256(image.read_bytes()).hexdigest() != approved.get(name):
+            errors.append(f"{asset}: capture digest mismatch; restore it or regenerate {name}")
+    return errors
 
 
 def _build_news(site):
