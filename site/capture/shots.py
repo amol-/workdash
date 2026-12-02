@@ -60,7 +60,12 @@ SHOTS = {
     "loop": (
         "agentic.html",
         _DISPATCH_SIZE,
-        [*_DISPATCH, ("until", ("(closed)", 120)), ("hold", 1)],
+        [
+            *_DISPATCH,
+            ("require-stacked-panes", ("workdash tui", "code_demo_project_42")),
+            ("until", ("(closed)", 120)),
+            ("hold", 1),
+        ],
         True,
     ),
 }
