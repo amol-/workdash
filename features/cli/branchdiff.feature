@@ -23,9 +23,9 @@ Feature: Review branch changes from the shell
     And I return promptly to my shell in its original tiled layout without waiting for GitHub
 
   @id:F-BRANCHDIFF-S015
-  Scenario: See branch and pull request context above the diff
-    Given my checkout is on a feature branch with an upstream and an open draft pull request that is passing CI and approved
-    When I run `workdash branchdiff`
+  Scenario: See branch and pull request context from a regular shell using Workdash's installed GitHub CLI
+    Given my checkout is on a feature branch with an upstream and an open draft pull request that is passing CI and approved, and Workdash installed my only GitHub CLI
+    When I run `workdash branchdiff` outside Zellij
     Then the header above the diff shows my branch, the upstream with ahead and behind counts, and the head SHA
     And the header shows the pull request number, title, draft flag, CI and review status, and URL
 
@@ -56,4 +56,11 @@ Feature: Review branch changes from the shell
     Given my checkout is detached from any branch
     When I run `workdash branchdiff`
     Then the header above the diff shows a detached HEAD and the head SHA
+    And the header reports the pull request as unknown instead of none
+
+  @id:F-BRANCHDIFF-S020
+  Scenario: Review changes in a checkout hosted outside GitHub
+    Given my checkout is on a branch whose origin is hosted outside github.com
+    When I run `workdash branchdiff`
+    Then the header above the diff shows my branch and the head SHA
     And the header reports the pull request as unknown instead of none

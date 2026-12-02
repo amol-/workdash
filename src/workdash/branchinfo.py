@@ -16,7 +16,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .git import GitHelper
+from .git import GitHelper, is_repository_name
 from .github_client import BranchPullRequestFacts, GitHubClient
 from .models import ci_status_symbol
 from .repo_worktree import issue_branch_number
@@ -85,9 +85,21 @@ async def collect_branch_context(
         if pull_request_ref is None:
             try:
                 remote_url = git_helper.remote_url(repo_path, "origin")
-                repo = git_helper.repo_from_remote_url(remote_url) if remote_url else None
-                if not repo:
+                if not remote_url:
                     raise RuntimeError("No origin remote configured for this repository.")
+                # A bare owner/repo is a local path here, not a GitHub shorthand.
+                identity = (
+                    None
+                    if is_repository_name(remote_url)
+                    else git_helper.repository_identity(remote_url)
+                )
+                if (
+                    identity is None
+                    or identity[0] != "github.com"
+                    or not is_repository_name(identity[1])
+                ):
+                    raise RuntimeError("Origin is not a github.com repository.")
+                repo = identity[1]
             except (RuntimeError, OSError) as repo_error:
                 error = str(repo_error)
         return branch, head_sha, upstream, ahead, behind, repo, error

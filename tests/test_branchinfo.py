@@ -330,10 +330,20 @@ _APPROVED_CI_GRAPHQL = {
 }
 
 
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://github.com/owner/repo.git",
+        "git@github.com:owner/repo.git",
+        "ssh://git@github.com/owner/repo.git",
+        "git://github.com/owner/repo.git",
+    ],
+)
 def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, origin
 ) -> None:
     head_sha = _make_repo_with_origin(tmp_path)
+    subprocess.run(["git", "remote", "set-url", "origin", origin], cwd=tmp_path, check=True)
     _fake_gh_only(
         monkeypatch,
         pr_payload={
@@ -359,6 +369,43 @@ def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
     assert context.ci_state == "SUCCESS"
     assert context.review_decision == "APPROVED"
     assert context.review_requested is False
+    assert context.error is None
+
+
+def test_collect_branch_context_honors_explicit_pr_with_non_github_origin(
+    tmp_path, monkeypatch
+) -> None:
+    _make_repo_with_origin(tmp_path)
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", "https://gitlab.example/owner/repo.git"],
+        cwd=tmp_path,
+        check=True,
+    )
+    real_run = subprocess.run
+    url = "https://github.com/upstream/project/pull/42"
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] != "gh":
+            return real_run(command, **kwargs)
+        if command[:3] == ["gh", "api", "graphql"]:
+            payload = _APPROVED_CI_GRAPHQL
+        else:
+            assert command[:6] == ["gh", "pr", "view", "42", "--repo", "upstream/project"]
+            payload = {"number": 42, "title": "Update renderer", "url": url, "state": "OPEN"}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    context = asyncio.run(
+        branchinfo.collect_branch_context(
+            tmp_path, "origin/main", pull_request_ref=("upstream/project", 42)
+        )
+    )
+
+    assert context.repo == "upstream/project"
+    assert context.pull_request is not None
+    assert context.pull_request.number == 42
+    assert context.pull_request.url == url
     assert context.error is None
 
 

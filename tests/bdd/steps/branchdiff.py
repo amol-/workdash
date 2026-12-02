@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import shutil
 import subprocess
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -68,6 +69,7 @@ def _quit_branchdiff_while_loading(scenario_state, quit_branchdiff_in_zellij):
     scenario_state.update(fullscreen_while_reviewing=fullscreen, tiled_layout_restored=restored)
 
 
+@when("I run `workdash branchdiff` outside Zellij")
 @when("I run `workdash branchdiff`")
 @when(parsers.parse("I run `workdash branchdiff {target}`"))
 def _run_branchdiff(scenario_state, monkeypatch, fake_branch_gh, target=None):
@@ -191,40 +193,50 @@ def _fake_gh(monkeypatch, pulls=(), pr_error=None, graphql_payload=None, graphql
 
 @given(
     "my checkout is on a feature branch with an upstream and an open draft pull request "
-    "that is passing CI and approved"
+    "that is passing CI and approved, and Workdash installed my only GitHub CLI"
 )
 def _branch_with_upstream_and_pr(scenario_state, tmp_path, monkeypatch):
-    repo, main_sha = _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    _, main_sha = _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
     subprocess.run(["git", "update-ref", "refs/remotes/origin/feature", main_sha], check=True)
     subprocess.run(["git", "branch", "--set-upstream-to=origin/feature", "feature"], check=True)
-    _fake_gh(
-        monkeypatch,
-        pulls=[
-            {
-                "number": 7,
-                "title": "Update renderer",
-                "html_url": "https://github.com/owner/repo/pull/7",
-                "state": "open",
-                "draft": True,
-                "head": {"label": "owner:feature"},
-            },
-        ],
-        graphql_payload={
-            "data": {
-                "repository": {
-                    "pullRequest": {
-                        "commits": {
-                            "nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]
-                        },
-                        "reviewDecision": "APPROVED",
-                        "reviewRequests": {"totalCount": 0},
-                        "closingIssuesReferences": {"nodes": []},
-                    }
+    pulls = [
+        {
+            "number": 7,
+            "title": "Update renderer",
+            "html_url": "https://github.com/owner/repo/pull/7",
+            "state": "open",
+            "draft": True,
+        }
+    ]
+    graphql = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]},
+                    "reviewDecision": "APPROVED",
+                    "reviewRequests": {"totalCount": 0},
+                    "closingIssuesReferences": {"nodes": []},
                 }
             }
-        },
+        }
+    }
+    local_bin = tmp_path / "workdash-bin"
+    local_bin.mkdir()
+    gh = local_bin / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        f"  'api -X GET repos/owner/repo/pulls '*) printf %s {shlex.quote(json.dumps(pulls))} ;;\n"
+        f"  'api graphql '*) printf %s {shlex.quote(json.dumps(graphql))} ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
     )
-    assert repo.is_dir()
+    gh.chmod(0o755)
+    system_bin = tmp_path / "system-bin"
+    system_bin.mkdir()
+    (system_bin / "git").symlink_to(shutil.which("git"))
+    monkeypatch.setattr(launcher, "_WORKDASH_LOCAL_BIN", local_bin)
+    monkeypatch.setenv("PATH", str(system_bin))
 
 
 @given("my checkout is on a branch with no upstream whose only pull request was merged")
@@ -265,6 +277,21 @@ def _fork_with_same_branch(scenario_state, monkeypatch):
 def _branch_with_failing_github(scenario_state, tmp_path, monkeypatch):
     _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
     _fake_gh(monkeypatch, pr_error="authentication required")
+
+
+@given("my checkout is on a branch whose origin is hosted outside github.com")
+def _branch_with_non_github_origin(scenario_state, tmp_path, monkeypatch):
+    _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", "https://gitlab.example/owner/repo.git"], check=True
+    )
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        assert command[0] != "gh", f"Unexpected GitHub lookup: {command!r}"
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
 
 
 @given("my checkout is detached from any branch")

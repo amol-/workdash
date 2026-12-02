@@ -96,6 +96,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.command == "branchdiff":
         from .branchdiff import run_branchdiff
 
+        inject_workdash_local_bin_into_path()
         return run_branchdiff(target=options.target, pull_request_ref=options.pull_request_ref)
     if options.command == "branchinfo":
         from .branchinfo import run_branchinfo
