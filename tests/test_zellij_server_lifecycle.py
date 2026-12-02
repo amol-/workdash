@@ -20,9 +20,14 @@ import termios
 import time
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+from capture import drive, zellij_teardown
+from capture.zellij_teardown import ZellijTeardownError, teardown_zellij
 
+from conftest import _teardown_shared_zellij_server
 from test_zellij_integration import (
     ZELLIJ_TEST_CONFIG,
     _cleanup_sessions,
@@ -31,13 +36,421 @@ from test_zellij_integration import (
     _private_socket_dir,
     _session_name_for_address,
     _session_processes,
+    _start_dashboard_terminal,
     _temporary_home,
+    _wait_for_initial_pty_output,
 )
 from test_zellij_integration import (
     private_live_zellij_session as live_zellij_session,
 )
 
 pytestmark = pytest.mark.private_zellij_server
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+@pytest.mark.parametrize("case", ["healthy", "failed-delete", "failed-delete-ps", "unverifiable"])
+def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
+    if case == "failed-delete-ps":
+        if sys.platform == "linux":
+            monkeypatch.setattr(zellij_teardown, "sys", SimpleNamespace(platform="darwin"))
+    elif sys.platform != "linux":
+        pytest.skip("Linux directory discovery")
+    zellij = shutil.which("zellij")
+    config = tmp_path / "zellij.kdl"
+    config.write_text(ZELLIJ_TEST_CONFIG)
+    shell = tmp_path / "shell"
+    shell.write_text(
+        "#!/bin/sh\ntrap '' HUP\nsleep 120 &\n"
+        'echo "$$ $!" > "$XDG_CACHE_HOME/pids"\n'
+        'echo "pane-ready"\nwait\n'
+    )
+    shell.chmod(0o700)
+    name = "cleanup-test"
+    clients = []
+    owned = {}
+    run = subprocess.run
+    kill = os.kill
+    delete_attempted = False
+
+    def start(directory, cache):
+        cache.mkdir()
+        env = {
+            **os.environ,
+            "ZELLIJ_SOCKET_DIR": directory,
+            "ZELLIJ_CONFIG_FILE": str(config),
+            "XDG_CACHE_HOME": str(cache),
+            "TERM": "xterm-256color",
+            "SHELL": str(shell),
+        }
+        pid, fd = _start_dashboard_terminal(zellij, env, "--session", name)
+        clients.append((env, pid, fd))
+        _wait_for_initial_pty_output(fd, b"pane-ready", timeout=15)
+        pane, child = map(int, (cache / "pids").read_text().split())
+        live = _live_processes()
+        server = live[pane].parent
+        assert server > 1 and live[child].parent == pane
+        pids = {server, pane, child}
+        owned.update({(pid, live[pid].started): name for pid in pids})
+        return env, server, pids
+
+    with _private_socket_dir() as sockets, _private_socket_dir() as other_sockets:
+
+        def during_teardown(command, **kwargs):
+            nonlocal delete_attempted
+            if command[1:2] == ["delete-session"]:
+                if not delete_attempted:
+                    assert _running_pids(expected_gone) == expected_gone, (
+                        "owned processes exited before delete"
+                    )
+                delete_attempted = True
+                if case in {"failed-delete", "failed-delete-ps", "unverifiable"}:
+                    return subprocess.CompletedProcess(
+                        command, 1, stderr=b"injected delete failure"
+                    )
+            return run(command, **kwargs)
+
+        def refuse_server_kill(pid, sig):
+            assert (pid, sig) != (owned_server, signal.SIGKILL), "delete did not stop the server"
+            kill(pid, sig)
+
+        try:
+            foreign_env, _, foreign = start(other_sockets, tmp_path / "foreign-cache")
+            _, owned_server, expected_gone = start(sockets, tmp_path / "owned-cache")
+            socket_version = Path(sockets) / "contract_version_1"
+            (socket_id,) = (path.name for path in socket_version.iterdir() if path.is_socket())
+            if case in {"failed-delete", "unverifiable"}:
+                # The server still runs after its socket disappears.
+                socket_version.rename(Path(sockets) / "hidden")
+            with monkeypatch.context() as fault:
+                fault.setattr(subprocess, "run", during_teardown)
+                if case == "unverifiable":
+                    fault.setattr(shutil, "which", lambda _: None)
+                if case == "unverifiable":
+                    with pytest.raises(
+                        ZellijTeardownError, match=rf"surviving PIDs:.*\b{owned_server}\b"
+                    ):
+                        _teardown_shared_zellij_server(sockets)
+                    assert (Path(sockets) / "hidden" / socket_id).is_socket()
+                    assert _running_pids(expected_gone | foreign) == expected_gone | foreign
+                    return
+                if case == "healthy":
+                    fault.setattr(os, "kill", refuse_server_kill)
+                _teardown_shared_zellij_server(sockets)
+            assert _running_pids(expected_gone | foreign) == foreign
+            assert delete_attempted
+            assert not Path(sockets).exists()
+            answer = run(
+                [zellij, "--session", name, "action", "list-panes", "--json"],
+                env=foreign_env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=5,
+            )
+            assert any(not pane["is_plugin"] for pane in json.loads(answer.stdout))
+        finally:
+            _kill_and_verify_owned_processes(owned)
+            for env, pid, fd in clients:
+                _cleanup_sessions(zellij, env, [(name, pid, fd)])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PID fallback")
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "failed-delete",
+        "wrapped-failed-delete",
+        "relative-socket-dir",
+        "late-child",
+    ],
+)
+def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
+    zellij = shutil.which("zellij")
+    config = tmp_path / "config.kdl"
+    config.write_text(ZELLIJ_TEST_CONFIG + "serialization_interval 1\n")
+    shell = tmp_path / "capture-shell"
+    pids = tmp_path / "pids"
+    launch_session = tmp_path / "launch-session"
+    release = tmp_path / "fork-late-child"
+    late_ready = tmp_path / "late-child-pid"
+    late_fork = (
+        f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.01; done\n"
+        "sleep 120 &\n"
+        "trap 'exit 0' HUP\n"
+        f'echo "$!" > {shlex.quote(str(late_ready.with_suffix(".tmp")))}\n'
+        f"mv {shlex.quote(str(late_ready.with_suffix('.tmp')))} {shlex.quote(str(late_ready))}\n"
+        if case == "late-child"
+        else ""
+    )
+    shell.write_text(
+        "#!/bin/sh\ntrap '' HUP\nsleep 120 &\n"
+        f'printf "%s" "$ZELLIJ_SESSION_NAME" > {shlex.quote(str(launch_session))}\n'
+        f'echo "$PPID $$ $!" > {shlex.quote(str(pids))}\n'
+        f"echo capture-pane-ready\n{late_fork}wait\n"
+    )
+    shell.chmod(0o700)
+    with _private_socket_dir() as sockets:
+        env = {
+            **os.environ,
+            "ZELLIJ_SOCKET_DIR": sockets,
+            "ZELLIJ_CONFIG_FILE": str(config),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+            "TERM": "xterm-256color",
+            "SHELL": str(shell),
+        }
+        if case == "wrapped-failed-delete":
+            bin_dir = tmp_path / "wrapper-bin"
+            bin_dir.mkdir()
+            wrapper = bin_dir / "zellij"
+            wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(zellij)} "$@"\n')
+            wrapper.chmod(0o700)
+            env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+        elif case == "relative-socket-dir":
+            monkeypatch.chdir(Path(sockets).parent)
+            env["ZELLIJ_SOCKET_DIR"] = Path(sockets).name
+
+        run = subprocess.run
+        delete_attempted = False
+        owned = {}
+
+        def capture_steps():
+            yield "until", ("capture-pane-ready", 10)
+            # Keep emergency cleanup independent of capture's teardown path.
+            live = _live_processes()
+            session = launch_session.read_text()
+            for pid in map(int, pids.read_text().split()):
+                owned[pid, live[pid].started] = session
+            if case == "late-child":
+                # Zellij needs its serialized session before delete can report success.
+                deadline = time.monotonic() + 10
+                while not any((tmp_path / "cache").rglob("session-layout.kdl")):
+                    assert time.monotonic() < deadline, "Zellij did not serialize the session"
+                    time.sleep(0.05)
+
+        def run_during_capture(command, **kwargs):
+            nonlocal delete_attempted
+            if command[1:2] == ["delete-session"]:
+                first_delete = not delete_attempted
+                if first_delete:
+                    capture_pids = {pid for pid, _ in owned}
+                    assert capture_pids and _running_pids(capture_pids) == capture_pids, (
+                        "capture processes were not live at delete"
+                    )
+                delete_attempted = True
+                if case in {"failed-delete", "wrapped-failed-delete"}:
+                    return subprocess.CompletedProcess(
+                        command, 1, stderr=b"injected delete failure"
+                    )
+                if case == "late-child" and first_delete:
+                    # Fork only after teardown has recorded the pane group.
+                    release.touch()
+                    deadline = time.monotonic() + 5
+                    while not late_ready.exists():
+                        assert time.monotonic() < deadline, "late child did not start"
+                        time.sleep(0.01)
+                    late_pid = int(late_ready.read_text())
+                    server, pane, _ = map(int, pids.read_text().split())
+                    live = _live_processes()
+                    owned[late_pid, live[late_pid].started] = launch_session.read_text()
+                    assert live[late_pid].parent == pane
+                    assert live[late_pid].pgid == live[pane].pgid == pane
+                    result = run(command, **kwargs)
+                    while server in (live := _live_processes()) or pane in live:
+                        assert time.monotonic() < deadline, "pane was not orphaned by deletion"
+                        time.sleep(0.01)
+                    assert late_pid in live and live[late_pid].parent != pane
+                    return result
+            return run(command, **kwargs)
+
+        expected = (
+            pytest.raises(ZellijTeardownError, match="Cannot verify Zellij teardown")
+            if case == "wrapped-failed-delete"
+            else nullcontext()
+        )
+        try:
+            with patch.object(subprocess, "run", side_effect=run_during_capture), expected as error:
+                drive.capture(
+                    env,
+                    (80, 24),
+                    capture_steps(),
+                    tmp_path / "capture.cast",
+                )
+            assert delete_attempted
+            server, pane, child = map(int, pids.read_text().split())
+            survivors = _running_pids({pid for pid, _ in owned})
+            if case == "wrapped-failed-delete":
+                assert sockets in str(error.value) and str(server) in str(error.value)
+                assert survivors == {server, pane, child}
+            else:
+                assert not survivors
+        finally:
+            # Detached panes may no longer be discoverable through the server.
+            _kill_and_verify_owned_processes(owned)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PID fallback")
+@pytest.mark.parametrize(
+    ("fault", "reuse"),
+    [
+        ("timeout", None),
+        ("timeout", "before-check"),
+        ("verification-timeout", None),
+        ("slow-scan", None),
+        ("failed-delete", None),
+    ],
+)
+def test_directory_teardown_rechecks_survivors_after_failed_delete(
+    tmp_path, monkeypatch, fault, reuse
+):
+    zellij = sys.executable
+    pid = os.getpid()
+    proc = Path(f"/proc/{pid}")
+    socket = tmp_path / "contract_version_1" / "test-session"
+    read_text = Path.read_text
+    read_bytes = Path.read_bytes
+    iterdir = Path.iterdir
+    comm, stat = (proc / "stat").read_text().rsplit(")", 1)
+    fields = stat.split()
+    fields[19] = str(int(fields[19]) + 1)
+    replacement_stat = f"{comm}) {' '.join(fields)}\n"
+    delete_failed = False
+    fault_injected = False
+    elapsed = 0
+    in_snapshot = False
+    process = "original"
+
+    def run(command, **kwargs):
+        nonlocal process, delete_failed, fault_injected, elapsed
+        if command[0] == "ps":
+            if delete_failed:
+                if fault_injected and fault == "timeout":
+                    assert process != "survivor", "retried discovery before cleaning recorded PIDs"
+                if fault == "verification-timeout" or (fault == "timeout" and not fault_injected):
+                    fault_injected = True
+                    elapsed += kwargs["timeout"]
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                if fault == "slow-scan" and process == "survivor":
+                    elapsed += 1.05
+            listing = f"{pid} {zellij} --server {socket}\n" if process == "original" else ""
+            return subprocess.CompletedProcess(command, 0, listing)
+        assert command == [zellij, "delete-session", "--force", socket.name]
+        assert not delete_failed
+        delete_failed = True
+        process = "survivor"
+        return subprocess.CompletedProcess(command, 1, stderr=b"injected delete failure")
+
+    def read_cmdline(path):
+        if path == proc / "cmdline":
+            return os.fsencode(zellij) + b"\0--server\0" + os.fsencode(socket) + b"\0"
+        return read_bytes(path)
+
+    def list_directory(path):
+        nonlocal in_snapshot
+        if path != proc.parent:
+            yield from iterdir(path)
+        elif process != "stopped":
+            in_snapshot = True
+            yield proc
+            in_snapshot = False
+
+    def read_stat(path, **kwargs):
+        nonlocal process
+        if path == proc / "stat":
+            # Reuse the PID after a bulk snapshot but before the direct signal-time check.
+            if process == "survivor" and not in_snapshot:
+                if reuse == "before-check":
+                    process = "replacement"
+                    return replacement_stat
+            elif process == "replacement":
+                return replacement_stat
+        return read_text(path, **kwargs)
+
+    def stop_process(target, sig):
+        nonlocal process
+        assert target == pid and sig == signal.SIGKILL
+        assert process == "survivor", "signaled the replacement process"
+        process = "stopped"
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(Path, "iterdir", list_directory)
+    monkeypatch.setattr(Path, "read_bytes", read_cmdline)
+    monkeypatch.setattr(Path, "read_text", read_stat)
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(
+        zellij_teardown, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep)
+    )
+    monkeypatch.setattr(os, "kill", stop_process)
+    env = {"ZELLIJ_SOCKET_DIR": str(tmp_path)}
+    if fault == "verification-timeout":
+        with pytest.raises(ZellijTeardownError, match="timed out"):
+            teardown_zellij(zellij, env)
+    else:
+        teardown_zellij(zellij, env)
+    assert process == ("replacement" if reuse else "stopped")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux executable provenance")
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+@pytest.mark.parametrize("aliased", [False, True])
+def test_directory_teardown_does_not_trust_server_argv(tmp_path, monkeypatch, aliased):
+    zellij = shutil.which("zellij")
+    pid = os.getpid()
+    private = tmp_path / "private"
+    private.mkdir()
+    contract = private / "contract_version_1"
+    if aliased:
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        contract.symlink_to(foreign, target_is_directory=True)
+    socket = contract / "test-session"
+    run = subprocess.run
+    read_bytes = Path.read_bytes
+
+    def list_processes(command, **kwargs):
+        if command[0] != "ps":
+            pytest.fail(f"Tried to delete a session for a non-Zellij process: {command}")
+        if "args=" in command:
+            return subprocess.CompletedProcess(command, 0, f"{pid} {zellij} --server {socket}\n")
+        return run(command, **kwargs)
+
+    def read_cmdline(path):
+        if path == Path(f"/proc/{pid}/cmdline"):
+            return os.fsencode(zellij) + b"\0--server\0" + os.fsencode(socket) + b"\0"
+        return read_bytes(path)
+
+    monkeypatch.setattr(subprocess, "run", list_processes)
+    monkeypatch.setattr(Path, "read_bytes", read_cmdline)
+    with patch.object(os, "kill", side_effect=AssertionError("signaled an unowned process")):
+        expected = (
+            nullcontext()
+            if aliased
+            else pytest.raises(ZellijTeardownError, match=rf"surviving PIDs:.*\b{pid}\b")
+        )
+        with expected:
+            teardown_zellij(zellij, {"ZELLIJ_SOCKET_DIR": str(private)})
+
+
+def _running_pids(pids):
+    """Probe recorded PIDs directly, independent of teardown's process discovery."""
+    result = subprocess.run(
+        ["ps", "-p", ",".join(map(str, sorted(pids))), "-o", "pid=", "-o", "stat="],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if result.returncode == 1 and not (result.stdout or result.stderr):
+        return set()  # No matching processes.
+    result.check_returncode()
+    return {
+        int(pid)
+        for pid, state in (line.split() for line in result.stdout.splitlines())
+        if not state.startswith("Z")
+    }
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")

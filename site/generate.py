@@ -22,6 +22,7 @@ from capture.drive import capture
 from capture.render import render
 from capture.shots import SHOTS
 from capture.world import build
+from capture.zellij_teardown import ZellijTeardownError
 
 PAGES = ("index", "work", "review", "agentic", "control", "news")
 
@@ -108,7 +109,9 @@ def main():
             if card:
                 print(f"og-card: {card}")
     finally:
-        if args.keep_work:
+        if isinstance(sys.exception(), ZellijTeardownError):
+            print(f"Scratch kept: {work}", file=sys.stderr)
+        elif args.keep_work:
             print(f"Scratch: {work}")
         else:
             shutil.rmtree(work)

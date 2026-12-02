@@ -1,19 +1,21 @@
 """Record a real Zellij client connected to the isolated dashboard."""
 
 import codecs
-import contextlib
 import fcntl
 import json
 import os
 import pty
 import select
+import shutil
 import signal
 import socket
 import struct
-import subprocess
 import termios
 import time
 import uuid
+from contextlib import suppress
+
+from .zellij_teardown import teardown_zellij
 
 QUIET_PERIOD = 0.4
 POLL_INTERVAL = 0.1
@@ -21,6 +23,7 @@ READINESS_TIMEOUT = 0.1
 
 
 def capture(env, size, steps, output):
+    env = {**env, "ZELLIJ_SOCKET_DIR": os.path.realpath(env["ZELLIJ_SOCKET_DIR"])}
     name = "wds-" + uuid.uuid4().hex[:8]
     pid, fd = pty.fork()
     if pid == 0:
@@ -75,16 +78,13 @@ def capture(env, size, steps, output):
         )
     finally:
         try:
-            subprocess.run(
-                ["zellij", "delete-session", "--force", name],
-                env=env,
-                capture_output=True,
-                timeout=10,
-            )
-        finally:
-            with contextlib.suppress(ProcessLookupError):
+            # Stop the direct child before it can launch another server. Its
+            # PID cannot be reused until we reap it.
+            with suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+            teardown_zellij(shutil.which("zellij", path=env["PATH"]), env)
+        finally:
             os.close(fd)
 
 
