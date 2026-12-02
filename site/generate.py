@@ -315,7 +315,8 @@ def _render_news(site, news_pages):
             from markdown import Markdown
         except ModuleNotFoundError as error:
             raise ModuleNotFoundError(
-                'install Markdown with `uv run --no-project --with "markdown>=3.6"`'
+                "install the site renderer with `uv run --no-project "
+                "--with-requirements site/requirements.txt`"
             ) from error
         markdown = Markdown(extensions=["fenced_code", "toc"])
 

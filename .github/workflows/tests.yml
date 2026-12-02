@@ -24,7 +24,7 @@ jobs:
           cache: pip
 
       - name: Install package and test dependencies
-        run: pip install -e '.[test]'
+        run: pip install -c site/requirements.txt -e '.[test]'
 
       - name: Check published site
         run: python3 -B site/generate.py --check
