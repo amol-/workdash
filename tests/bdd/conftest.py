@@ -73,6 +73,9 @@ from .steps import (
 from .steps import view_menu as _view_menu
 from .steps import viewer_links as _viewer_links
 from .steps import (
+    website_news as _website_news,
+)
+from .steps import (
     worktrees as _worktrees,
 )
 
@@ -102,6 +105,7 @@ for _step_module in (
     _view,
     _view_menu,
     _viewer_links,
+    _website_news,
 ):
     for _name in dir(_step_module):
         if _name.startswith("pytestbdd_stepdef_") or _name in {
@@ -120,7 +124,7 @@ for _step_module in (
 
 
 def pytest_bdd_apply_tag(tag, function):
-    """Let pytest-bdd apply the live-test marker, but not the spec labels."""
-    if tag != "private_zellij_server":
-        return True
-    return None
+    """Preserve test selection markers without exposing spec labels to pytest."""
+    if tag in {"browser", "private_zellij_server"}:
+        return None
+    return True

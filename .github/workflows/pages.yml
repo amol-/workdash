@@ -28,6 +28,15 @@ jobs:
       - name: Configure Pages
         uses: actions/configure-pages@v5
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check published site
+        run: |
+          python -m pip install -r site/requirements.txt
+          python -B site/generate.py --check
+
       - name: Stage site
         run: |
           mkdir -p _site
