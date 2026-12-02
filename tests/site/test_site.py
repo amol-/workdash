@@ -382,7 +382,7 @@ def test_capture_world_dashboard_legend(tmp_path, monkeypatch):
             "native sub-issue title highlight",
         ),
         ("analyze-dialog", "(1) Analyze with claude", "(a) Open analysis"),
-        ("viewer", "Loaded 6 item(s).", "Make it easier to pick up work together."),
+        ("viewer", "Make it easier to pick up work together. Comments (0)", "Acceptance criteria"),
         (
             "analyze-dialog",
             "(1) Analyze with claude (a) Open analysis \ue0b0",

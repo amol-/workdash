@@ -3,7 +3,7 @@
     {
       "number": 42,
       "title": "Improve the shared workspace",
-      "body": "Make it easier to pick up work together.",
+      "body": "## Context\nThe README names the workspace but doesn't explain where to leave a handoff.\nAfter pairing, the next contributor has to ask what changed and what's left.\n\n## Expected behavior\nFrom the README, contributors can find one shared guide for picking up work.\n\n## Acceptance criteria\n- Link to `HANDOFF.md` from the README.\n- Include a template with Summary, Verification, and Next step.\n- Add a filled-in example that a new contributor can follow.",
       "created_days_ago": 10,
       "updated_hours_ago": 0,
       "sub_issues": []
