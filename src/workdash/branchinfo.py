@@ -11,25 +11,20 @@ branchdiff`.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from .git import GitHelper
-from .github_client import GitHubClient
+from .github_client import BranchPullRequestFacts, GitHubClient
 from .models import ci_status_symbol
 from .repo_worktree import issue_branch_number
 
 
-@dataclass(frozen=True, slots=True)
-class BranchPullRequest:
-    """The pull request context shown for a branch."""
-
-    number: int
-    title: str
-    url: str
-    state: str
-    is_draft: bool
+def run_branchinfo(github_client: GitHubClient | None = None) -> int:
+    """Report the pull request and the issues it closes for the current branch."""
+    return asyncio.run(_report_branchinfo(github_client))
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,18 +43,20 @@ class BranchContext:
     upstream: str | None
     ahead: int | None
     behind: int | None
-    pull_request: BranchPullRequest | None
+    pull_request: BranchPullRequestFacts | None
     ci_state: str | None
     review_decision: str | None
     review_requested: bool
     error: str | None
 
 
-def collect_branch_context(
+async def collect_branch_context(
     repo_path: Path,
     base_ref: str,
-    github_client=None,
+    github_client: GitHubClient | None = None,
     git: GitHelper | None = None,
+    *,
+    pull_request_ref: tuple[str, int] | None = None,
 ) -> BranchContext:
     """Gather the branch and pull request facts for the header above a branch diff.
 
@@ -67,60 +64,58 @@ def collect_branch_context(
     ahead/behind counts when the branch has no upstream. Never raises: git and
     GitHub failures become the context's ``None``/``error`` states.
     """
-    git = git if git is not None else GitHelper()
+    git_helper = git if git is not None else GitHelper()
     github = github_client if github_client is not None else GitHubClient()
 
-    branch: str | None = None
-    head_sha: str | None = None
-    upstream: str | None = None
-    ahead: int | None = None
-    behind: int | None = None
-    try:
-        # Keep "HEAD" verbatim: it marks a detached HEAD, while leaving branch
-        # as None marks a failed lookup so callers can tell the two apart.
-        branch = git.get_current_branch(repo_path)
-        head_sha = git.get_head_sha(repo_path)
-        upstream = git.get_upstream(repo_path)
-        ahead, behind = git.get_ahead_behind(upstream or base_ref, repo_path)
-    except Exception:
-        pass
+    def local_facts() -> tuple[
+        str | None, str | None, str | None, int | None, int | None, str | None, str | None
+    ]:
+        branch = head_sha = upstream = None
+        ahead = behind = None
+        try:
+            # Keep "HEAD" distinct from a failed branch lookup.
+            branch = git_helper.get_current_branch(repo_path)
+            head_sha = git_helper.get_head_sha(repo_path)
+            upstream = git_helper.get_upstream(repo_path)
+            ahead, behind = git_helper.get_ahead_behind(upstream or base_ref, repo_path)
+        except Exception:
+            pass
 
-    repo: str | None = None
-    pull_request: BranchPullRequest | None = None
+        repo = error = None
+        if pull_request_ref is None:
+            try:
+                remote_url = git_helper.remote_url(repo_path, "origin")
+                repo = git_helper.repo_from_remote_url(remote_url) if remote_url else None
+                if not repo:
+                    raise RuntimeError("No origin remote configured for this repository.")
+            except (RuntimeError, OSError) as repo_error:
+                error = str(repo_error)
+        return branch, head_sha, upstream, ahead, behind, repo, error
+
+    branch, head_sha, upstream, ahead, behind, repo, error = await asyncio.to_thread(local_facts)
+    pull_request: BranchPullRequestFacts | None = None
     ci_state: str | None = None
     review_decision: str | None = None
     review_requested = False
-    error: str | None = None
-    try:
-        remote_url = git.remote_url(repo_path, "origin")
-        repo = git.repo_from_remote_url(remote_url) if remote_url else ""
-        if not repo:
-            raise RuntimeError("No origin remote configured for this repository.")
-    except RuntimeError as repo_error:
-        error = str(repo_error)
-        repo = None
-    if repo is not None and branch is not None and branch != "HEAD":
+    lookup: str | int | None = branch
+    if pull_request_ref is not None:
+        repo, lookup = pull_request_ref
+    if repo is not None and lookup is not None and lookup != "HEAD":
         try:
-            found = github.branch_pull_request(repo, branch)
+            pull_request = await github.branch_pull_request(repo, lookup)
         except RuntimeError as lookup_error:
             error = str(lookup_error)
-        else:
-            if found is not None:
-                pull_request = BranchPullRequest(
-                    number=found.number,
-                    title=found.title,
-                    url=found.url,
-                    state=found.state,
-                    is_draft=found.is_draft,
-                )
-                # A failed CI/review lookup only makes those symbols unknown;
-                # the pull request facts above are kept.
-                try:
-                    ci_state, review_decision, review_requested, _closing = (
-                        github.branch_ci_and_closing_issues(repo, found.number)
-                    )
-                except RuntimeError as ci_error:
-                    error = str(ci_error)
+        if pull_request is not None:
+            # Keep the PR facts if CI/review status is unavailable.
+            try:
+                (
+                    ci_state,
+                    review_decision,
+                    review_requested,
+                    _closing,
+                ) = await github.branch_ci_and_closing_issues(repo, pull_request.number)
+            except RuntimeError as ci_error:
+                error = str(ci_error)
     elif repo is not None and error is None:
         # No branch to query (detached HEAD or a failed git lookup): the pull
         # request state is unknown, not "none".
@@ -141,8 +136,7 @@ def collect_branch_context(
     )
 
 
-def run_branchinfo(github_client=None) -> int:
-    """Report the pull request and the issues it closes for the current branch."""
+async def _report_branchinfo(github_client: GitHubClient | None) -> int:
     try:
         repo_path = GitHelper().get_repo_root()
     except RuntimeError:
@@ -153,13 +147,16 @@ def run_branchinfo(github_client=None) -> int:
     try:
         repo = _current_repo(repo_path)
         branch = GitHelper().get_current_branch(repo_path)
-        pull_request = github.branch_pull_request(repo, branch)
+        pull_request = await github.branch_pull_request(repo, branch)
         symbol: str | None = None
         issues = []
         if pull_request is not None:
-            ci_state, review_decision, review_requested, closing_issues = (
-                github.branch_ci_and_closing_issues(repo, pull_request.number)
-            )
+            (
+                ci_state,
+                review_decision,
+                review_requested,
+                closing_issues,
+            ) = await github.branch_ci_and_closing_issues(repo, pull_request.number)
             (ci_symbol, _ci_color), (review_symbol, _review_color) = ci_status_symbol(
                 ci_state, review_decision, review_requested
             )

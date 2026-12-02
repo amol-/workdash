@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 from contextlib import suppress
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 from wsgiref.simple_server import WSGIServer
 
 import pytest
@@ -126,3 +132,138 @@ def _no_answering_dashboard(monkeypatch):
     """Keep dashboard startup from probing a dashboard that may run on this machine."""
 
     monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address, **_kwargs: None)
+
+
+@pytest.fixture
+def fake_branch_gh(monkeypatch):
+    """Let branch lookups share a command stub with the synchronous gh calls in these tests."""
+
+    async def spawn(*command, stdout, stderr, **kwargs):
+        command = list(command)
+        try:
+            result = subprocess.run(command, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as error:
+            result = error
+        stdout.write((result.stdout or "").encode())
+        stderr.write((result.stderr or "").encode())
+        return Mock(wait=AsyncMock(return_value=result.returncode))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+
+@pytest.fixture
+def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
+    """Drive branchdiff in a private Zellij session with a slow GitHub lookup."""
+    zellij = shutil.which("zellij")
+    if zellij is None:
+        pytest.skip("Zellij is not installed")
+
+    from test_zellij_integration import _SHELL_READY, private_live_zellij_session
+
+    def quit_while_loading(repo, *, refresh=False):
+        src = Path(__file__).resolve().parents[1] / "src"
+        monkeypatch.setenv("PYTHONPATH", str(src))
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+        monkeypatch.setenv("COLORTERM", "truecolor")
+        lookup = "7" if refresh else "feature"
+        slow_call = "metadata" if refresh else "graphql"
+        pid_path = tmp_path / "slow-gh-pid"
+        stall = tmp_path / "stall-gh"
+        gh = bin_dir / "gh"
+        gh.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            f"pid_path = Path({str(pid_path)!r})\n"
+            f"stall = Path({str(stall)!r})\n"
+            "args = sys.argv[1:]\n"
+            f"if args == ['pr', 'view', {lookup!r}, '--repo', 'owner/repo', '--json', "
+            "'number,title,url,state,isDraft']:\n"
+            "    call = 'metadata'\n"
+            "    payload = dict(number=7, title='A long PR title ' * 10, state='OPEN', "
+            "url='https://github.com/owner/repo/pull/7')\n"
+            "elif args[:3] == ['api', 'graphql', '-f']:\n"
+            '    assert \'owner: "owner", name: "repo"\' in args[-1], args\n'
+            "    assert 'pullRequest(number: 7)' in args[-1], args\n"
+            "    call = 'graphql'\n"
+            "    payload = dict(data=dict(repository=dict(pullRequest="
+            "dict(closingIssuesReferences=dict(nodes=[])))))\n"
+            "else:\n"
+            "    sys.exit(f'Unexpected gh invocation: {args}')\n"
+            f"if call == {slow_call!r} and stall.exists():\n"
+            "    ready = pid_path.with_suffix('.tmp')\n"
+            "    ready.write_text(str(os.getpid()))\n"
+            "    ready.replace(pid_path)\n"
+            "    time.sleep(8)\n"
+            "print(json.dumps(payload))\n"
+        )
+        gh.chmod(0o755)
+        if not refresh:
+            stall.touch()
+
+        with private_live_zellij_session(monkeypatch, width=82) as name:
+
+            def action(*args):
+                return subprocess.run(
+                    [zellij, "-s", name, "action", *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                ).stdout
+
+            def wait_for(read, predicate, *, timeout=4):
+                deadline = time.monotonic() + timeout
+                while True:
+                    value = read()
+                    if predicate(value):
+                        return value
+                    assert time.monotonic() < deadline, value
+                    time.sleep(0.05)
+
+            action("new-pane", "--direction", "right", "--cwd", str(repo), "--", "/bin/sh")
+
+            def dump():
+                return action("dump-screen")
+
+            def panes():
+                return {
+                    pane["id"]: pane["is_fullscreen"]
+                    for pane in json.loads(action("list-panes", "--json"))
+                    if not pane["is_plugin"]
+                }
+
+            wait_for(dump, lambda screen: _SHELL_READY.strip() in screen)
+            tiled = panes()
+            assert len(tiled) == 2 and not any(tiled.values()), tiled
+            args = [sys.executable, "-m", "workdash", "branchdiff"]
+            if refresh:
+                args += ["main", "--pull-request", "owner/repo#7"]
+            command = shlex.join(args)
+            action("write-chars", f"{command} && printf 'returned-%s\\n' to-shell")
+            action("write", "13")
+            wait_for(dump, lambda screen: "new renderer" in screen)
+            if refresh:
+                screen = wait_for(dump, lambda screen: "PR #7 OPEN" in screen)
+                rows = screen.splitlines()
+                index = next(i for i, row in enumerate(rows) if "branch: feature" in row)
+                assert "PR #7 OPEN" in rows[index + 1] and "…" in rows[index + 1]
+                assert "Changed Files" in rows[index + 2], screen
+                assert "https://github.com/owner/repo/pull/7" not in screen
+
+                stall.touch()
+                action("write-chars", "r")
+            gh_pid = int(wait_for(lambda: pid_path.read_text() if pid_path.exists() else "", bool))
+            fullscreen = any(panes().values())
+            os.kill(gh_pid, 0)
+            started = time.monotonic()
+            action("write-chars", "q")
+            wait_for(dump, lambda screen: "returned-to-shell" in screen, timeout=2)
+            assert time.monotonic() - started < 2, "branchdiff did not return promptly"
+            with pytest.raises(ProcessLookupError):
+                os.kill(gh_pid, 0)
+            return fullscreen, panes() == tiled
+
+    return quit_while_loading

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 from rich.text import Text
@@ -27,6 +28,7 @@ from textual.containers import Container, Horizontal
 from textual.screen import Screen
 from textual.style import Style
 from textual.widgets import DataTable, Footer, Static
+from textual.worker import WorkerCancelled
 from textual_diff_view import DiffView
 
 from . import launcher
@@ -151,6 +153,8 @@ class BranchDiffScreen(Screen[None]):
         base_branch: str,
         git: GitHelper | None = None,
         github_client: GitHubClient | None = None,
+        *,
+        pull_request_ref: tuple[str, int] | None = None,
     ) -> None:
         super().__init__()
         self._files = files
@@ -158,6 +162,7 @@ class BranchDiffScreen(Screen[None]):
         self._base_branch = base_branch
         self._git = git if git is not None else GitHelper()
         self._github_client = github_client
+        self._pull_request_ref = pull_request_ref
         self._branch_context: BranchContext | None = None
         self._context_worker = None
         self._selected_index = 0
@@ -180,24 +185,8 @@ class BranchDiffScreen(Screen[None]):
         file_list.focus()
         if self._files:
             file_list.move_cursor(row=0)
-        # Collect the header facts off the event loop so a slow gh cannot
-        # block the first paint.
+        # Render the diff without waiting for GitHub.
         self._context_worker = self._start_context_worker()
-
-    def _start_context_worker(self):
-        # One named worker owns the header facts: starting it exclusively
-        # cancels a still-running previous collection, so a refresh can never
-        # be overwritten by a slower earlier load.
-        return self.run_worker(
-            self._load_branch_context(),
-            name="branch-context",
-            group="branch-context",
-            exclusive=True,
-        )
-
-    async def _load_branch_context(self) -> None:
-        self._branch_context = await asyncio.to_thread(self._collect_context)
-        self._refresh_header()
 
     async def action_next_file(self) -> None:
         file_list = self.query_one("#file-list", DataTable)
@@ -283,7 +272,15 @@ class BranchDiffScreen(Screen[None]):
         if event.data_table.id == "file-list":
             await self._select_file(event.coordinate.row)
 
-    def action_quit(self) -> None:
+    async def action_quit(self) -> None:
+        if self._context_worker is not None and not self._context_worker.is_cancelled:
+            self._context_worker.cancel()
+        # Superseded lookups can still be cleaning up gh. Let them finish
+        # before Textual shutdown can cancel them again.
+        for worker in self.workers:
+            if worker.node is self and worker.group == "branch-context":
+                with suppress(WorkerCancelled):
+                    await worker.wait()
         self.app.exit()
 
     def on_resize(self, event: events.Resize) -> None:
@@ -327,11 +324,29 @@ class BranchDiffScreen(Screen[None]):
         widget = self.query_one("#diff-view")
         return widget if isinstance(widget, DiffView) else None
 
-    def _collect_context(self) -> BranchContext:
+    def _start_context_worker(self):
+        # Cancel only the latest lookup, not older ones still cleaning up.
+        if self._context_worker is not None and not self._context_worker.is_finished:
+            self._context_worker.cancel()
+        return self.run_worker(
+            self._load_branch_context(),
+            name="branch-context",
+            group="branch-context",
+        )
+
+    async def _load_branch_context(self) -> None:
+        self._branch_context = await self._collect_context()
+        self._refresh_header()
+
+    async def _collect_context(self) -> BranchContext:
         """Gather the header facts; a failure becomes an explicit unknown state."""
         try:
-            return collect_branch_context(
-                self._repo_path, self._base_branch, self._github_client, self._git
+            return await collect_branch_context(
+                self._repo_path,
+                self._base_branch,
+                self._github_client,
+                self._git,
+                pull_request_ref=self._pull_request_ref,
             )
         except Exception as error:
             return BranchContext(
@@ -388,7 +403,9 @@ class BranchDiffScreen(Screen[None]):
                 context.ci_state, context.review_decision, context.review_requested
             )
             draft = " [DRAFT]" if pull_request.is_draft else ""
-            pr_line = Text(f"PR #{pull_request.number}{draft} {pull_request.state} ")
+            pr_line = Text()
+            pr_line.append(f"PR #{pull_request.number}", style=f"link {pull_request.url}")
+            pr_line.append(f"{draft} {pull_request.state} ")
             pr_line.append(ci_symbol, style=ci_color)
             pr_line.append(review_symbol, style=review_color)
             pr_line.append(f" {pull_request.title} ")
@@ -453,6 +470,8 @@ class BranchDiffApp(App[None]):
         base_branch: str,
         git: GitHelper | None = None,
         github_client: GitHubClient | None = None,
+        *,
+        pull_request_ref: tuple[str, int] | None = None,
     ) -> None:
         os.environ.setdefault("COLORTERM", "truecolor")
         super().__init__()
@@ -461,6 +480,7 @@ class BranchDiffApp(App[None]):
         self._base_branch = base_branch
         self._git = git if git is not None else GitHelper()
         self._github_client = github_client
+        self._pull_request_ref = pull_request_ref
 
     def on_mount(self) -> None:
         self.push_screen(
@@ -470,11 +490,14 @@ class BranchDiffApp(App[None]):
                 self._base_branch,
                 self._git,
                 self._github_client,
+                pull_request_ref=self._pull_request_ref,
             )
         )
 
 
-def run_branchdiff(target: str | None = None) -> int:
+def run_branchdiff(
+    target: str | None = None, *, pull_request_ref: tuple[str, int] | None = None
+) -> int:
     """Run the branchdiff TUI for the current git repository."""
     git = GitHelper()
     try:
@@ -492,7 +515,9 @@ def run_branchdiff(target: str | None = None) -> int:
         print("No changes found.")
         return 0
 
-    app = BranchDiffApp(files, repo_path, target, git, GitHubClient())
+    app = BranchDiffApp(
+        files, repo_path, target, git, GitHubClient(), pull_request_ref=pull_request_ref
+    )
     with launcher.zellij.zellij_fullscreen_pane():
         app.run()
     return 0

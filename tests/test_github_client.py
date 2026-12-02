@@ -1,6 +1,9 @@
+import asyncio
 import json
+import os
 import re
 import subprocess
+import sys
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -2747,3 +2750,95 @@ def test_create_issue_in_the_todo_repository_applies_todo_conventions(monkeypatc
     [create] = [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
     assert create[create.index("--label") + 1] == TODO_LABEL
     assert create[create.index("--assignee") + 1] == "@me"
+
+
+def test_branch_lookup_reaps_gh_when_cancelled_before_receiving_its_handle(
+    tmp_path, monkeypatch
+) -> None:
+    gh = tmp_path / "gh"
+    gh.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    create_subprocess = asyncio.create_subprocess_exec
+
+    async def lookup():
+        spawned = asyncio.Event()
+        release_handle = asyncio.Event()
+        process = None
+
+        async def hold_process_handle(*args, **kwargs):
+            nonlocal process
+            process = await create_subprocess(*args, **kwargs)
+            spawned.set()
+            await release_handle.wait()
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", hold_process_handle)
+        task = asyncio.create_task(GitHubClient().branch_pull_request("owner/repo", "feature"))
+        try:
+            await asyncio.wait_for(spawned.wait(), timeout=5)
+            assert process is not None
+            os.kill(process.pid, 0)
+
+            task.cancel()
+            # Deliver cancellation while the handle is still withheld.
+            await asyncio.sleep(0)
+            release_handle.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            with pytest.raises(ProcessLookupError):
+                os.kill(process.pid, 0)
+        finally:
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+
+    asyncio.run(lookup())
+
+
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+def test_branch_lookup_reaps_gh_wrapper_without_waiting_for_its_child(
+    tmp_path, monkeypatch, stop
+) -> None:
+    ready = tmp_path / "lookup-pid"
+    gh = tmp_path / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'])\n"
+        f"ready = Path({str(ready)!r})\n"
+        "pid_file = ready.with_suffix('.tmp')\n"
+        "pid_file.write_text(str(os.getpid()))\n"
+        "pid_file.replace(ready)\n"
+        "child.wait()\n"
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setattr("workdash.github_client._BRANCH_LOOKUP_TIMEOUT_SECONDS", 1)
+
+    async def lookup():
+        client = GitHubClient()
+        if stop == "cancel":
+            task = asyncio.create_task(client.branch_pull_request("owner/repo", "feature"))
+        else:
+            task = asyncio.create_task(client.branch_ci_and_closing_issues("owner/repo", 5))
+        async with asyncio.timeout(2):
+            while not ready.exists():
+                await asyncio.sleep(0.01)
+        pid = int(ready.read_text())
+        process_group = os.getpgid(pid)
+        started = asyncio.get_running_loop().time()
+        if stop == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(RuntimeError, match="timed out"):
+                await task
+        assert asyncio.get_running_loop().time() - started < 2
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert process_group == os.getpgrp()
+
+    asyncio.run(lookup())

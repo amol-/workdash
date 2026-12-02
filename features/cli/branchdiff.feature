@@ -14,13 +14,13 @@ Feature: Review branch changes from the shell
     When I run `workdash branchdiff release`
     Then the viewer compares the release renderer with my new renderer
 
-  @id:F-BRANCHDIFF-S014
+  @id:F-BRANCHDIFF-S014 @private_zellij_server
   Scenario: Use the whole Zellij pane to review changes and return to the tiled layout
     Given the default branch has the old renderer and my checkout has the new renderer
-    And my shell is in a tiled Zellij pane
-    When I run `workdash branchdiff` and press q to return to the shell
+    And GitHub is slow to return pull request details
+    When I run `workdash branchdiff` from my tiled Zellij shell and press q while the pull request details are still loading
     Then the diff viewer fills the pane while I review
-    And my shell returns to its original tiled layout
+    And I return promptly to my shell in its original tiled layout without waiting for GitHub
 
   @id:F-BRANCHDIFF-S015
   Scenario: See branch and pull request context above the diff

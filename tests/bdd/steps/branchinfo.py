@@ -92,6 +92,7 @@ def _pull_request_closes_closed_issue_in_same_repository(
 
 @when("I run `workdash branchinfo`")
 def _user_runs_branchinfo(
+    fake_branch_gh,
     scenario_state: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,8 @@ from workdash import branchinfo
 from workdash.github_client import GitHubClient
 from workdash.models import ci_status_symbol
 from workdash.workdash import main as workdash_main
+
+pytestmark = pytest.mark.usefixtures("fake_branch_gh")
 
 
 def test_ci_status_symbol_gives_independent_ci_and_review_symbols() -> None:
@@ -76,7 +80,7 @@ def test_fetch_pull_request_returns_none_when_gh_reports_no_pull_request(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert GitHubClient().branch_pull_request("owner/repo", "feature") is None
+    assert asyncio.run(GitHubClient().branch_pull_request("owner/repo", "feature")) is None
 
 
 @pytest.mark.parametrize("state", ["OPEN", "MERGED", "CLOSED"])
@@ -91,7 +95,7 @@ def test_fetch_pull_request_reports_the_branch_pull_request_whatever_its_state(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    pull_request = GitHubClient().branch_pull_request("owner/repo", "feature")
+    pull_request = asyncio.run(GitHubClient().branch_pull_request("owner/repo", "feature"))
 
     assert pull_request is not None
     assert pull_request.number == 1
@@ -107,7 +111,7 @@ def test_fetch_pull_request_raises_on_a_genuine_gh_failure(
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="authentication required"):
-        GitHubClient().branch_pull_request("owner/repo", "feature")
+        asyncio.run(GitHubClient().branch_pull_request("owner/repo", "feature"))
 
 
 @pytest.mark.parametrize("review_requests", [None, 1])
@@ -144,7 +148,7 @@ def test_fetch_ci_and_closing_issues_combines_both_selections_in_one_gh_call(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    ci_state, review_decision, review_requested, closing_issues = (
+    ci_state, review_decision, review_requested, closing_issues = asyncio.run(
         GitHubClient().branch_ci_and_closing_issues("owner/repo", 5)
     )
 
@@ -164,7 +168,7 @@ def test_fetch_ci_and_closing_issues_raises_on_a_genuine_gh_failure(
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="authentication required"):
-        GitHubClient().branch_ci_and_closing_issues("owner/repo", 5)
+        asyncio.run(GitHubClient().branch_ci_and_closing_issues("owner/repo", 5))
 
 
 def test_fetch_ci_and_closing_issues_raises_on_malformed_json(
@@ -176,7 +180,7 @@ def test_fetch_ci_and_closing_issues_raises_on_malformed_json(
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="Failed to parse gh"):
-        GitHubClient().branch_ci_and_closing_issues("owner/repo", 5)
+        asyncio.run(GitHubClient().branch_ci_and_closing_issues("owner/repo", 5))
 
 
 def test_fetch_ci_and_closing_issues_guards_against_a_response_missing_pull_request(
@@ -191,7 +195,7 @@ def test_fetch_ci_and_closing_issues_guards_against_a_response_missing_pull_requ
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="missing pullRequest"):
-        GitHubClient().branch_ci_and_closing_issues("owner/repo", 5)
+        asyncio.run(GitHubClient().branch_ci_and_closing_issues("owner/repo", 5))
 
 
 def test_fetch_ci_and_closing_issues_guards_against_malformed_closing_issues_references(
@@ -215,7 +219,7 @@ def test_fetch_ci_and_closing_issues_guards_against_malformed_closing_issues_ref
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="missing closingIssuesReferences"):
-        GitHubClient().branch_ci_and_closing_issues("owner/repo", 5)
+        asyncio.run(GitHubClient().branch_ci_and_closing_issues("owner/repo", 5))
 
 
 def test_fetch_issue_reads_title_url_and_state(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,7 +343,7 @@ def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
         graphql=_APPROVED_CI_GRAPHQL,
     )
 
-    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
 
     assert context.repo == "owner/repo"
     assert context.branch == "feature"
@@ -361,7 +365,7 @@ def test_collect_branch_context_falls_back_to_base_ref_counts_without_upstream(
     head_sha = _make_repo_with_origin(tmp_path, upstream=False)
     _fake_gh_only(monkeypatch, pr_error='no pull requests found for branch "feature"')
 
-    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
 
     assert context.upstream is None
     assert (context.ahead, context.behind) == (1, 0)
@@ -370,41 +374,32 @@ def test_collect_branch_context_falls_back_to_base_ref_counts_without_upstream(
     assert context.head_sha == head_sha
 
 
-def test_branch_lookups_run_gh_with_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[tuple[object, object]] = []
-
-    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        seen.append((command[:3], kwargs.get("timeout")))
-        if command[:3] == ["gh", "pr", "view"]:
-            raise subprocess.CalledProcessError(
-                1, command, stderr='no pull requests found for branch "feature"'
-            )
-        raise subprocess.CalledProcessError(1, command, stderr="authentication required")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    client = GitHubClient()
-    assert client.branch_pull_request("owner/repo", "feature") is None
-    with pytest.raises(RuntimeError, match="authentication required"):
-        client.branch_ci_and_closing_issues("owner/repo", 5)
-
-    assert [command for command, _ in seen] == [["gh", "pr", "view"], ["gh", "api", "graphql"]]
-    assert all(timeout == 10 for _, timeout in seen)
-
-
-def test_branch_lookups_report_a_gh_timeout_as_a_runtime_error(
-    monkeypatch: pytest.MonkeyPatch,
+def test_collect_branch_context_lets_the_event_loop_run_during_slow_git(
+    tmp_path, monkeypatch
 ) -> None:
-    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
+    _make_repo_with_origin(tmp_path)
+    _fake_gh_only(monkeypatch, pr_error='no pull requests found for branch "feature"')
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    async def collect():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
 
-    client = GitHubClient()
-    with pytest.raises(RuntimeError, match="timed out"):
-        client.branch_pull_request("owner/repo", "feature")
-    with pytest.raises(RuntimeError, match="timed out"):
-        client.branch_ci_and_closing_issues("owner/repo", 5)
+        def slow_commit_walk(self, ref, repo_path):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(2):
+                pytest.fail("The event loop did not run during the commit walk")
+            return 1, 0
+
+        monkeypatch.setattr(branchinfo.GitHelper, "get_ahead_behind", slow_commit_walk)
+        async with asyncio.TaskGroup() as tasks:
+            context = tasks.create_task(branchinfo.collect_branch_context(tmp_path, "origin/main"))
+            await asyncio.wait_for(started.wait(), timeout=3)
+            release.set()
+        return context.result()
+
+    context = asyncio.run(collect())
+    assert (context.ahead, context.behind) == (1, 0)
 
 
 def test_collect_branch_context_keeps_pr_facts_when_the_ci_lookup_fails(
@@ -431,7 +426,7 @@ def test_collect_branch_context_keeps_pr_facts_when_the_ci_lookup_fails(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
 
     assert context.pull_request is not None
     assert context.pull_request.number == 3
@@ -450,7 +445,7 @@ def test_collect_branch_context_marks_pr_unknown_when_github_lookup_fails(
     _make_repo_with_origin(tmp_path)
     _fake_gh_only(monkeypatch, pr_error="authentication required")
 
-    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
 
     assert context.pull_request is None
     assert context.error is not None
@@ -477,7 +472,7 @@ def test_collect_branch_context_marks_pr_unknown_without_origin_remote(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    context = branchinfo.collect_branch_context(tmp_path, "main")
+    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "main"))
 
     assert context.repo is None
     assert context.pull_request is None
@@ -500,7 +495,7 @@ def test_collect_branch_context_reports_detached_head_without_querying_github(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
 
     assert context.branch == "HEAD"
     assert context.head_sha is not None
@@ -515,7 +510,7 @@ def test_collect_branch_context_never_raises_when_git_itself_fails(tmp_path, mon
 
     monkeypatch.setattr(branchinfo.GitHelper, "get_current_branch", missing_git_binary)
 
-    context = branchinfo.collect_branch_context(tmp_path, "main")
+    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "main"))
 
     assert context.branch is None
     assert context.head_sha is None

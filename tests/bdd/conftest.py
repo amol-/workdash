@@ -120,14 +120,7 @@ for _step_module in (
 
 
 def pytest_bdd_apply_tag(tag, function):
-    """Treat ``.feature`` tags as opaque labels rather than pytest markers.
-
-    The default pytest-bdd behavior turns every tag into a pytest marker
-    via ``getattr(pytest.mark, tag)``. Our tags follow the Gherkin
-    convention of ``@kind:id`` (``@feature:F-...``, ``@id:F-...-S001``),
-    which pytest's marker registry cannot represent, and scenario ids
-    are unique per-scenario so registering them would be busywork.
-    Returning ``True`` tells pytest-bdd the hook handled the tag; no
-    marker is applied.
-    """
-    return True
+    """Let pytest-bdd apply the live-test marker, but not the spec labels."""
+    if tag != "private_zellij_server":
+        return True
+    return None

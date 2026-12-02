@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -88,7 +89,13 @@ def test_branchdiff_from_subdirectory_uses_repo_root_for_working_tree_files(
 
     class FakeBranchDiffApp:
         def __init__(
-            self, files: list[str], repo_path: Path, base_branch: str, git, github_client=None
+            self,
+            files: list[str],
+            repo_path: Path,
+            base_branch: str,
+            git,
+            github_client=None,
+            **kwargs,
         ) -> None:
             captured["files"] = files
             captured["repo_path"] = repo_path
@@ -401,7 +408,7 @@ def test_branchdiff_erases_the_display_when_the_pane_is_resized(
 
 
 def test_branchdiff_header_renders_branch_and_pr_context_and_refreshes(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, fake_branch_gh
 ) -> None:
     import json
 
@@ -568,7 +575,7 @@ def _header_app(monkeypatch, tmp_path: Path):
 
 
 def test_branchdiff_header_is_capped_at_two_lines_for_a_long_pr_title(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, fake_branch_gh
 ) -> None:
     _make_feature_repo_with_origin(tmp_path)
     _fake_gh_pr(
@@ -593,12 +600,18 @@ def test_branchdiff_header_is_capped_at_two_lines_for_a_long_pr_title(
             content = str(header.render())
             assert "PR #7 OPEN" in content
             assert "…" in content
+            assert "https://" not in content
+            pr_row = app.screen._compositor.render_strips()[1].render(app.console)
+            assert re.search(
+                r"\x1b\]8;[^;]*;https://github\.com/owner/repo/pull/7\x1b\\(?:\x1b\[[0-9;]*m)*PR #7",
+                pr_row,
+            ), repr(pr_row)
 
     asyncio.run(run_smoke())
 
 
 def test_branchdiff_header_keeps_pr_facts_when_the_ci_lookup_fails(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, fake_branch_gh
 ) -> None:
     _make_feature_repo_with_origin(tmp_path)
     _fake_gh_pr(
@@ -632,9 +645,8 @@ def test_branchdiff_header_keeps_pr_facts_when_the_ci_lookup_fails(
 def test_branchdiff_refresh_cancels_a_slow_initial_context_load(
     monkeypatch, tmp_path: Path
 ) -> None:
-    import time
-
-    from workdash.branchinfo import BranchContext, BranchPullRequest
+    from workdash.branchinfo import BranchContext
+    from workdash.github_client import BranchPullRequestFacts
 
     def context(title: str) -> BranchContext:
         return BranchContext(
@@ -644,7 +656,7 @@ def test_branchdiff_refresh_cancels_a_slow_initial_context_load(
             upstream=None,
             ahead=None,
             behind=None,
-            pull_request=BranchPullRequest(
+            pull_request=BranchPullRequestFacts(
                 number=7,
                 title=title,
                 url="https://github.com/owner/repo/pull/7",
@@ -659,11 +671,18 @@ def test_branchdiff_refresh_cancels_a_slow_initial_context_load(
 
     calls = 0
 
-    def fake_collect(self):
+    initial_started = asyncio.Event()
+    initial_cancelled = asyncio.Event()
+
+    async def fake_collect(self):
         nonlocal calls
         calls += 1
         if calls == 1:
-            time.sleep(0.6)
+            initial_started.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                initial_cancelled.set()
             return context("STALE")
         return context("FRESH")
 
@@ -678,24 +697,71 @@ def test_branchdiff_refresh_cancels_a_slow_initial_context_load(
 
     async def run_smoke() -> None:
         async with app.run_test(size=(100, 20)) as pilot:
-            await pilot.pause()
+            await asyncio.wait_for(initial_started.wait(), 1)
             await pilot.press("r")
+            await asyncio.wait_for(initial_cancelled.wait(), 1)
             await app.screen._context_worker.wait()
             await pilot.pause()
             header = app.screen.query_one("#branch-header", Static)
-            assert "FRESH" in str(header.render())
-            assert "STALE" not in str(header.render())
-            # The cancelled initial load finishes late and must not overwrite.
-            time.sleep(0.7)
-            await pilot.pause()
             assert "FRESH" in str(header.render())
             assert "STALE" not in str(header.render())
 
     asyncio.run(run_smoke())
 
 
+@pytest.mark.parametrize("refreshes", [0, 2], ids=["initial", "overlapping-refreshes"])
+def test_branchdiff_quit_waits_for_cancelled_lookup_cleanup(monkeypatch, tmp_path, refreshes):
+    async def run_smoke() -> None:
+        started = asyncio.Queue()
+        cleanup_started = [asyncio.Event() for _ in range(refreshes + 1)]
+        finish_cleanup = asyncio.Event()
+        cleaned_up = set()
+        launch_count = 0
+
+        async def collect_context(*args, **kwargs):
+            nonlocal launch_count
+            launch = launch_count
+            launch_count += 1
+            started.put_nowait(launch)
+            try:
+                await asyncio.Future()
+            finally:
+                # Cancelling a lookup mid-launch must let it acquire and stop the process.
+                cleanup_started[launch].set()
+                await finish_cleanup.wait()
+                cleaned_up.add(launch)
+
+        monkeypatch.setattr(branchdiff, "collect_branch_context", collect_context)
+        monkeypatch.setattr(branchdiff.GitHelper, "get_changed_files", lambda *args: [])
+        app = branchdiff.BranchDiffApp([], tmp_path, "main")
+        exit_app = app.exit
+        cleanup_at_exit = []
+
+        def exit_with_cleanup_recorded():
+            cleanup_at_exit.append(cleaned_up.copy())
+            exit_app()
+
+        monkeypatch.setattr(app, "exit", exit_with_cleanup_recorded)
+        async with app.run_test() as pilot:
+            assert await asyncio.wait_for(started.get(), 1) == 0
+            for launch in range(refreshes):
+                await pilot.press("r")
+                await asyncio.wait_for(cleanup_started[launch].wait(), 1)
+                assert await asyncio.wait_for(started.get(), 1) == launch + 1
+
+            quit_key = asyncio.create_task(pilot.press("q"))
+            try:
+                await asyncio.wait_for(cleanup_started[-1].wait(), 1)
+            finally:
+                finish_cleanup.set()
+                await asyncio.wait_for(quit_key, 1)
+            assert cleanup_at_exit == [set(range(refreshes + 1))]
+
+    asyncio.run(run_smoke())
+
+
 def test_branchdiff_header_labels_the_sha_as_head_and_detached_only_when_detached(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, fake_branch_gh
 ) -> None:
     _make_feature_repo_with_origin(tmp_path)
     subprocess.run(["git", "checkout", "-q", "--detach", "HEAD"], cwd=tmp_path, check=True)
@@ -750,7 +816,7 @@ def test_branchdiff_uses_one_replaceable_git_for_initial_display_and_refresh(mon
     )
 
     class NoGitHub:
-        def branch_pull_request(self, repo, branch):
+        async def branch_pull_request(self, repo, branch):
             raise RuntimeError("no GitHub lookup in this test")
 
     monkeypatch.setattr(branchdiff, "GitHubClient", NoGitHub)
