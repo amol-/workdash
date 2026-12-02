@@ -6,8 +6,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
-import sys
 import tempfile
 import urllib.request
 from datetime import date
@@ -85,16 +83,18 @@ def main():
             parser.error(str(error))
     if args.news:
         return report(site)
-    work = Path(tempfile.mkdtemp(dir=args.work))
     real_config = config_snapshot()
-    try:
+    with tempfile.TemporaryDirectory(dir=args.work, delete=not args.keep_work) as scratch:
+        work = Path(scratch)
+        if args.keep_work:
+            print(f"Scratch: {work}")
         names = ["dashboard" if args.shot == "og-card" else args.shot] if args.shot else SHOTS
         for name in names:
             if name == "og-card":
                 continue
             page, size, steps, animated = SHOTS[name]
             # Every shot gets its own world, so one capture never depends on another.
-            env = build(site.parent, work / name)
+            env = build(site.parent, work / name, shot=name)
             cast = work / f"{name}.cast"
             capture(env, size, steps, cast)
             gh_errors = work / name / "home/gh-errors.log"
@@ -107,13 +107,8 @@ def main():
             print(f"{name}: {output}")
             if card:
                 print(f"og-card: {card}")
-    finally:
-        if args.keep_work:
-            print(f"Scratch: {work}")
-        else:
-            shutil.rmtree(work)
-        if sys.exception() is None and config_snapshot() != real_config:
-            raise RuntimeError("Real workdash configuration changed during capture")
+    if config_snapshot() != real_config:
+        raise RuntimeError("Real workdash configuration changed during capture")
     return report(site)
 
 
@@ -152,6 +147,14 @@ def validate_capture(name, cast):
             "Claude Code",
             "staged transcript",
             "Ready to work together.",
+        ),
+        "vibe-session": (
+            "IS 42",
+            "(1) vibe",
+            "code_demo_project_42",
+            "Launched vibe for issue demo/project#42.",
+            "Mistral Vibe",
+            "Type /help for more information",
         ),
         "branchdiff": ("README.md (+2, -0)", "Coordinate work and share progress."),
         "code-menu": ("Code menu:", "(1) claude", "(2) codex", "(d) branchdiff", "(r) auto review"),

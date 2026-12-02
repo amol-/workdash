@@ -246,6 +246,40 @@ def test_full_site_build_regenerates_news(site_copy, tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("keep_work", [False, True])
+def test_capture_scratch_with_read_only_files(site_copy, tmp_path, monkeypatch, capsys, keep_work):
+    monkeypatch.syspath_prepend(str(SITE))
+    generate = importlib.import_module("generate")
+    monkeypatch.setattr(generate, "__file__", str(site_copy / "generate.py"))
+    (tmp_path / "agg-1.5.0").touch()
+    (tmp_path / "fonts").mkdir()
+    (tmp_path / "fonts/NotoEmoji.ttf").touch()
+    argv = ["generate.py", "viewer", "--work", str(tmp_path)]
+    if keep_work:
+        argv.append("--keep-work")
+    monkeypatch.setattr(sys, "argv", argv)
+
+    def build(root, work, *, shot):
+        plugin = work / "plugin"
+        plugin.mkdir(parents=True)
+        (plugin / "manifest").write_text("demo plugin")
+        plugin.chmod(0o500)
+        return {}
+
+    monkeypatch.setattr(generate, "build", build)
+    for name in ("capture", "validate_capture", "render"):
+        monkeypatch.setattr(generate, name, MagicMock())
+
+    assert generate.main() == 0
+    scratch = list(tmp_path.glob("tmp*"))
+    if keep_work:
+        (work,) = scratch
+        assert f"Scratch: {work}" in capsys.readouterr().out
+        assert (work / "viewer/plugin/manifest").read_text() == "demo plugin"
+    else:
+        assert not scratch
+
+
 def test_capture_github_stub_rejects_unknown_calls(tmp_path):
     gh = SITE / "capture/gh"
     env = {**os.environ, "HOME": str(tmp_path)}
@@ -350,6 +384,11 @@ def test_capture_world_dashboard_legend(tmp_path, monkeypatch):
         ),
         ("analyze-dialog", "(1) Analyze with claude", "(a) Open analysis"),
         ("viewer", "Loaded 6 item(s).", "Make it easier to pick up work together."),
+        (
+            "vibe-session",
+            "IS 42 (1) vibe code_demo_project_42 Launched vibe for issue demo/project#42.",
+            "Mistral Vibe",
+        ),
         (
             "analyze-dialog",
             "(1) Analyze with claude (a) Open analysis \ue0b0",

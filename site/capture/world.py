@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 
-def build(root: Path, work: Path):
+def build(root: Path, work: Path, *, shot: str):
     work.mkdir(parents=True, exist_ok=True)
     home = work / "home"
     home.mkdir()
@@ -34,10 +34,40 @@ def build(root: Path, work: Path):
         },
         "listens": [],
     }
+    if shot == "vibe-session":
+        vibe = shutil.which("vibe")
+        if vibe is None:
+            raise RuntimeError("vibe-session requires Mistral Vibe on PATH")
+        (bin_dir / "vibe").symlink_to(Path(vibe).resolve())
+        # Workdash appends a launch prompt. Drop it and inherit no personal Vibe settings.
+        config["agents"] = {
+            "vibe": {
+                "analyze": "vibe -p",
+                "launch": """sh -c 'exec env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" vibe --trust'""",
+            }
+        }
+        vibe_home = home / ".vibe"
+        vibe_home.mkdir()
+        (vibe_home / "config.toml").write_text(
+            "enable_model_catalog = false\n"
+            "enable_telemetry = false\n"
+            "enable_update_checks = false\n"
+            "enable_connectors = false\n"
+            "disable_welcome_banner_animation = true\n"
+            'active_model = "mistral-medium-3.5"\n'
+            "[[providers]]\n"
+            'name = "offline"\n'
+            'api_base = "http://127.0.0.1:1/v1"\n'
+            "[[models]]\n"
+            'name = "mistral-vibe-cli-latest"\n'
+            'alias = "mistral-medium-3.5"\n'
+            'provider = "offline"\n'
+        )
     (config_dir / "config.json").write_text(json.dumps(config))
     zellij_config = work / "config.kdl"
     zellij_config.write_text(
         "show_startup_tips false\nshow_release_notes false\nsimplified_ui true\n"
+        + ("show_setup_screen false\n" if shot == "vibe-session" else "")
     )
     snapshot = work / "snapshot"
     snapshot.mkdir()

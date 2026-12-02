@@ -52,7 +52,10 @@ uv run --no-project --with-requirements site/requirements.txt python -B site/gen
 
 To regenerate screenshots and news together, first set up the screenshot renderer
 with `python3 site/generate.py --setup`, then run the build command without
-`--news` or a shot name.
+`--news` or a shot name. To regenerate only the Vibe capture, run
+`python3 site/generate.py vibe-session` with Mistral Vibe 3.2.0 on `PATH`
+(the tested version).
+
 `--check` renders news in memory to detect stale HTML and never writes pages.
 It also checks that local references point to files Pages will ship (top-level
 HTML and CSS, and files under `img/`).
