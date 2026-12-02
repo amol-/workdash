@@ -52,10 +52,10 @@ uv run --no-project --with-requirements site/requirements.txt python -B site/gen
 
 To regenerate screenshots and news together, first set up the screenshot renderer
 with `python3 site/generate.py --setup`, then run the build command without
-`--news` or a shot name. If `vibe` is not on `PATH`, the full build skips
-only the Vibe capture, keeps the checked-in GIF, and still checks the pages.
-To regenerate only the Vibe capture, run `python3 site/generate.py vibe-session`
-with Mistral Vibe 3.2.0 on `PATH` (the tested version).
+`--news` or a shot name. The full build skips the opt-in Vibe capture and keeps
+its checked-in GIF, even if `vibe` is on `PATH`. To regenerate the Vibe GIF,
+run `python3 site/generate.py vibe-session` with Mistral Vibe on `PATH`
+(version 3.2.0 was tested).
 
 `--check` renders news in memory to detect stale HTML and never writes pages.
 It also checks that local references point to files Pages will ship (top-level

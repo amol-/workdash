@@ -167,6 +167,14 @@ def no_vibe(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
 
 
+@given("an incompatible Mistral Vibe is on PATH")
+def incompatible_vibe(tmp_path, monkeypatch):
+    vibe = tmp_path / "vibe"
+    vibe.write_text('#!/bin/sh\n: > "$0.invoked"\nexit 1\n')
+    vibe.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+
 @when(
     "the contributor runs the full website build with the screenshot renderer installed",
     target_fixture="full_build",
@@ -181,7 +189,7 @@ def build_full_site(news_site, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["generate.py", "--work", str(tmp_path)])
 
     def build(root, work, *, shot):
-        assert shot != "vibe-session", "Cannot build the capture environment without Vibe"
+        assert shot != "vibe-session", "The full build must not set up a Vibe capture"
         return {}
 
     def render(python, renderer, cast, output, animated, card):
@@ -198,17 +206,25 @@ def build_full_site(news_site, tmp_path, monkeypatch, capsys):
     before = (images / "vibe-session.gif").read_bytes()
     capsys.readouterr()
     assert generate.main() == 0
-    assert (images / "vibe-session.gif").read_bytes() == before
-    for shot in generate.SHOTS.keys() - {"vibe-session", "og-card"}:
+    return before, capsys.readouterr().out, generate.SHOTS.keys() - {"vibe-session", "og-card"}
+
+
+@then("the build reports that the Vibe capture is opt-in and keeps the existing Vibe GIF")
+def only_vibe_skipped(full_build, news_site, tmp_path):
+    before, output, _ = full_build
+    assert "Skipping vibe-session: capture is opt-in" in output
+    assert "Checked 8 pages:" in output
+    assert (news_site / "img/vibe-session.gif").read_bytes() == before
+    assert not (tmp_path / "vibe.invoked").exists()
+
+
+@then("the other screenshots are regenerated")
+def other_screenshots_regenerated(full_build, news_site):
+    _, _, shots = full_build
+    images = news_site / "img"
+    for shot in shots:
         assert (images / f"{shot}.gif").read_bytes() == b"refreshed screenshot"
     assert (images / "og-card.png").read_bytes() == b"refreshed screenshot"
-    return capsys.readouterr().out
-
-
-@then("the build reports that it skipped only the Vibe capture and keeps the existing Vibe GIF")
-def only_vibe_skipped(full_build):
-    assert "Skipping vibe-session: Mistral Vibe not found on PATH" in full_build
-    assert "Checked 8 pages:" in full_build
 
 
 @when("a contributor requests only the vibe-session capture", target_fixture="vibe_request")

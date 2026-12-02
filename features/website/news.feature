@@ -47,12 +47,13 @@ Feature: Read Workdash news
     Then both commands accept the reference
 
   @id:F-WEBSITE-NEWS-S006
-  Scenario: Rebuild the website without Mistral Vibe installed
+  Scenario: Rebuild the website with an incompatible Mistral Vibe installed
     Given the Workdash website has published news on multiple dates
     And a contributor corrects the post body of a news source
-    And Mistral Vibe is not on PATH
+    And an incompatible Mistral Vibe is on PATH
     When the contributor runs the full website build with the screenshot renderer installed
-    Then the build reports that it skipped only the Vibe capture and keeps the existing Vibe GIF
+    Then the build reports that the Vibe capture is opt-in and keeps the existing Vibe GIF
+    And the other screenshots are regenerated
     And the website passes the check and shows the correction
 
   @id:F-WEBSITE-NEWS-S007

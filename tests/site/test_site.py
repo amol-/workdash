@@ -220,40 +220,39 @@ def test_site_staging(tmp_path, news_site):
     assert "workdash list --json" in (published_site / "control.html").read_text()
 
 
-def test_full_site_build_with_vibe_captures_it_and_regenerates_news(
-    site_copy, tmp_path, monkeypatch
-):
-    (tmp_path / "vibe").symlink_to(sys.executable)
+def test_vibe_capture_launch_drops_prompt_and_caller_api_key(tmp_path, monkeypatch):
+    from workdash import agent_execution
+    from workdash.config import load_config
+
+    vibe = tmp_path / "vibe"
+    vibe.write_text('#!/bin/sh\nprintf \'%s\\n\' "${MISTRAL_API_KEY-unset}" "$@"\n')
+    vibe.chmod(0o755)
+    (tmp_path / "zellij").symlink_to(sys.executable)
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.syspath_prepend(str(SITE))
-    generate = importlib.import_module("generate")
-    monkeypatch.setattr(generate, "__file__", str(site_copy / "generate.py"))
-    (tmp_path / "agg-1.5.0").touch()
-    (tmp_path / "fonts").mkdir()
-    (tmp_path / "fonts/NotoEmoji.ttf").touch()
-    monkeypatch.setattr(sys, "argv", ["generate.py", "--work", str(tmp_path)])
-    monkeypatch.setattr(generate, "build", MagicMock(return_value={}))
+    world = importlib.import_module("capture.world")
 
-    def capture(env, size, steps, output):
-        output.write_bytes(f"capture of {output.stem}".encode())
+    def setup_command(args, **kwargs):
+        if args[:2] == ["git", "clone"]:
+            Path(args[-1]).mkdir()
+        return subprocess.CompletedProcess(args, 0, stdout="")
 
-    def render(python, renderer, cast, output, animated, card):
-        shutil.copyfile(cast, output)
+    with monkeypatch.context() as setup:
+        setup.setattr(world.subprocess, "run", setup_command)
+        env = world.build(ROOT, tmp_path / "capture", shot="vibe-session")
 
-    monkeypatch.setattr(generate, "capture", capture)
-    monkeypatch.setattr(generate, "validate_capture", MagicMock())
-    monkeypatch.setattr(generate, "render", render)
+    config = load_config(Path(env["HOME"]) / ".config/workdash/config.json")
+    monkeypatch.setenv("SHELL", env["SHELL"])
+    env["MISTRAL_API_KEY"] = "sentinel-caller-key"
 
-    (site_copy / "news/2026-04-04-example.md").write_text("A **complete** update.\n")
-    assert generate.main() == 0
-    assert (site_copy / "img/vibe-session.gif").read_bytes() == b"capture of vibe-session"
-    assert (
-        'href="news-2026-04-04-example.html">Example</a>' in (site_copy / "news.html").read_text()
+    def launch_pane(cwd, command, **kwargs):
+        return subprocess.check_output(command, cwd=cwd, env=env, text=True, timeout=5)
+
+    monkeypatch.setattr(agent_execution.launcher.zellij, "launch_pane", launch_pane)
+    output = agent_execution.executor.launch(
+        env["HOME"], "sentinel initial prompt", config.code_agent_launch_command_tokens("vibe")
     )
-    assert (
-        "A <strong>complete</strong> update."
-        in (site_copy / "news-2026-04-04-example.html").read_text()
-    )
+    assert output.splitlines() == ["unset", "--trust"]
 
 
 @pytest.mark.parametrize("keep_work", [False, True])
