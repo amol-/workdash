@@ -41,8 +41,6 @@ def respond():
         "id,number,title,url,createdAt,updatedAt,isDraft,repository",
     ]
     review_search_suffix = ["--sort", "updated", "--order", "desc", *search_suffix]
-    issue_branch = f"issue-{issue_number}"
-    branch_pr_fields = "number,title,url,headRefName,baseRefName,isDraft,author"
     pull = next(iter(state["pull_requests"].values()), None)
     if args == ["search", "prs", "--author", "demo", *search_suffix]:
         print(json.dumps([search_pull(node) for node in fixtures["authored_prs"]]))
@@ -55,26 +53,6 @@ def respond():
     elif args[:2] == ["pr", "view"] and args[2] in state["pull_requests"]:
         fields = args[args.index("--json") + 1]
         print(json.dumps(pull_request_json(state["pull_requests"][args[2]], fields)))
-    elif args == [
-        "pr",
-        "list",
-        "--state",
-        "open",
-        "--repo",
-        repo,
-        "--head",
-        issue_branch,
-        "--json",
-        branch_pr_fields,
-        "--limit",
-        "100",
-    ]:
-        matching = [
-            pull_request_json(pr, branch_pr_fields)
-            for pr in state["pull_requests"].values()
-            if pr["state"] == "OPEN" and pr["head"] == issue_branch
-        ]
-        print(json.dumps(matching))
     elif args[:2] == ["pr", "create"]:
         create_pull_request()
     elif args[:3] == ["api", "graphql", "-f"]:

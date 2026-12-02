@@ -41,6 +41,10 @@ short introductory paragraph for the excerpt and use `##` for sections (the
 page already displays the title). Write local links relative to the published
 `site/` root, for example `work.html` or `img/dashboard.gif`.
 
+News posts must not require dynamic content generation. Create screenshots and
+other assets before publishing and check them in as static files. Site builds
+and deploys must use those files as-is.
+
 From the repository root, build and check the news without screenshot tools.
 Use `site/requirements.txt` to match the Markdown version used by PR checks
 and GitHub Pages:
@@ -52,11 +56,7 @@ uv run --no-project --with-requirements site/requirements.txt python -B site/gen
 
 To regenerate screenshots and news together, first set up the screenshot renderer
 with `python3 site/generate.py --setup`, then run the build command without
-`--news` or a shot name. The full build skips the opt-in Vibe capture and keeps
-its checked-in GIF, even if `vibe` is on `PATH`. To regenerate the Vibe GIF,
-run `python3 site/generate.py vibe-session` with Mistral Vibe on `PATH`
-(version 3.2.0 was tested).
-
+`--news` or a shot name.
 `--check` renders news in memory to detect stale HTML and never writes pages.
 It also checks that local references point to files Pages will ship (top-level
 HTML and CSS, and files under `img/`).

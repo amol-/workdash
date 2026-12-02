@@ -5,9 +5,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Workdash 0.6.0 — workdash news</title>
-    <meta name="description" content="Workdash 0.6.0 adds Mistral Vibe support, separates coding and editing into two menus, and introduces workdash birdview for sharing a snapshot of ongoing work." />
+    <meta name="description" content="Workdash 0.6.0 adds Mistral Vibe support, helps agents break large issues into smaller deliverables, and introduces workdash birdview for sharing a snapshot of ongoing work." />
     <meta property="og:title" content="Workdash 0.6.0 — workdash news" />
-    <meta property="og:description" content="Workdash 0.6.0 adds Mistral Vibe support, separates coding and editing into two menus, and introduces workdash birdview for sharing a snapshot of ongoing work." />
+    <meta property="og:description" content="Workdash 0.6.0 adds Mistral Vibe support, helps agents break large issues into smaller deliverables, and introduces workdash birdview for sharing a snapshot of ongoing work." />
     <meta property="og:image" content="https://alessandro.molina.fyi/workdash/img/og-card.png" />
     <meta property="og:image:width" content="967" />
     <meta property="og:image:height" content="520" />
@@ -16,7 +16,7 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Workdash 0.6.0 — workdash news" />
-    <meta name="twitter:description" content="Workdash 0.6.0 adds Mistral Vibe support, separates coding and editing into two menus, and introduces workdash birdview for sharing a snapshot of ongoing work." />
+    <meta name="twitter:description" content="Workdash 0.6.0 adds Mistral Vibe support, helps agents break large issues into smaller deliverables, and introduces workdash birdview for sharing a snapshot of ongoing work." />
     <meta name="twitter:image" content="https://alessandro.molina.fyi/workdash/img/og-card.png" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E" />
     <link rel="stylesheet" href="style.css" />
@@ -46,13 +46,15 @@
         <article class="news-post">
           <h1>Workdash 0.6.0</h1>
           <time datetime="2026-12-01">2026-12-01</time>
-<p>Workdash 0.6.0 adds Mistral Vibe support, separates coding and editing into two menus, and introduces <code>workdash birdview</code> for sharing a snapshot of ongoing work.</p>
+<p>Workdash 0.6.0 adds Mistral Vibe support, helps agents break large issues into smaller deliverables, and introduces <code>workdash birdview</code> for sharing a snapshot of ongoing work.</p>
 <h2 id="run-mistral-vibe-next-to-your-dashboard">Run Mistral Vibe next to your dashboard</h2>
 <p>The setup wizard detects <a href="https://github.com/mistralai/mistral-vibe">Mistral Vibe</a> when <code>vibe</code> is on your <code>PATH</code> and no agents are configured. If you already have an agent configured, add this entry to the existing <code>agents</code> object in <code>~/.config/workdash/config.json</code>:</p>
 <pre><code class="language-json">&quot;vibe&quot;: {&quot;analyze&quot;: &quot;vibe -p&quot;, &quot;launch&quot;: &quot;vibe --trust&quot;}
 </code></pre>
 <p>Press <code>a</code> and choose Vibe to analyze an issue, or press <code>c</code> and choose <code>vibe</code> to start an interactive session in the issue’s worktree, right next to your dashboard.</p>
 <p><img alt="Mistral Vibe ready for input in the right Zellij pane, with the Workdash issue dashboard on the left" src="img/vibe-session.gif" /></p>
+<h2 id="decompose-large-issues-with-autodispatch">Decompose large issues with autodispatch</h2>
+<p>When autodispatch picks up an issue, it asks the coding agent to decide whether the work fits in one pull request. If it doesn’t, the agent can split it into smaller deliverables and create native GitHub sub-issues with <code>workdash create</code>. The original issue stays open to track the work, and autodispatch can pick up the sub-issues as they become ready.</p>
 <h2 id="pick-up-work-with-less-friction">Pick up work with less friction</h2>
 <ul>
 <li><strong>Code and edit have separate menus.</strong> Press <code>c</code> for agents and terminals, or <code>e</code> for editors and branch diffs. <code>workdash code</code> starts with planning by default; pass <code>--autostart</code> to begin implementation immediately.</li>

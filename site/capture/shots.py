@@ -36,22 +36,6 @@ SHOTS = {
         [("wait", 15), ("keys", "c"), ("wait", 2), ("keys", "1"), ("hold", 8)],
         False,
     ),
-    "vibe-session": (
-        "news.html",
-        (142, 24),
-        [
-            ("until", ("IS 42", 30)),
-            ("keys", "c"),
-            ("until", ("(1) vibe", 10)),
-            ("keys", "1"),
-            ("until", ("Mistral Medium 3.5", 20)),
-            ("hold", 2),
-            # Clear the terminal identification reply Zellij can leave in Vibe's input.
-            ("keys", "\x7f" * 32),
-            ("hold", 1),
-        ],
-        False,
-    ),
     "branchdiff": (
         "review.html",
         (110, 28),

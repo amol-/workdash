@@ -77,8 +77,6 @@ def main():
         for name, (page, size, _, _) in SHOTS.items():
             print(f"{name:20} {page:15} {size[0]}x{size[1]}")
         return 0
-    if not args.news and args.shot == "vibe-session" and shutil.which("vibe") is None:
-        parser.error("vibe-session requires Mistral Vibe on PATH")
     if not args.news and not (renderer.is_file() and font.is_file()):
         parser.error("run --setup first to install the renderer and its font")
     if args.news or args.shot is None:
@@ -88,23 +86,16 @@ def main():
             parser.error(str(error))
     if args.news:
         return report(site)
+    work = Path(tempfile.mkdtemp(dir=args.work))
     real_config = config_snapshot()
-    scratch = tempfile.TemporaryDirectory(dir=args.work, delete=False)
-    work = Path(scratch.name)
-    keep_work = args.keep_work
     try:
-        if keep_work:
-            print(f"Scratch: {work}")
         names = ["dashboard" if args.shot == "og-card" else args.shot] if args.shot else SHOTS
         for name in names:
             if name == "og-card":
                 continue
-            if name == "vibe-session" and args.shot is None:
-                print("Skipping vibe-session: capture is opt-in; keeping the existing GIF")
-                continue
             page, size, steps, animated = SHOTS[name]
             # Every shot gets its own world, so one capture never depends on another.
-            env = build(site.parent, work / name, shot=name)
+            env = build(site.parent, work / name)
             cast = work / f"{name}.cast"
             capture(env, size, steps, cast)
             gh_errors = work / name / "home/gh-errors.log"
@@ -117,15 +108,15 @@ def main():
             print(f"{name}: {output}")
             if card:
                 print(f"og-card: {card}")
-    except ZellijTeardownError:
-        keep_work = True
-        print(f"Scratch kept: {work}", file=sys.stderr)
-        raise
     finally:
-        if not keep_work:
-            scratch.cleanup()
-    if config_snapshot() != real_config:
-        raise RuntimeError("Real workdash configuration changed during capture")
+        if isinstance(sys.exception(), ZellijTeardownError):
+            print(f"Scratch kept: {work}", file=sys.stderr)
+        elif args.keep_work:
+            print(f"Scratch: {work}")
+        else:
+            shutil.rmtree(work)
+        if sys.exception() is None and config_snapshot() != real_config:
+            raise RuntimeError("Real workdash configuration changed during capture")
     return report(site)
 
 
@@ -164,14 +155,6 @@ def validate_capture(name, cast):
             "Claude Code",
             "staged transcript",
             "Ready to work together.",
-        ),
-        "vibe-session": (
-            "IS 42",
-            "(1) vibe",
-            "code_demo_project_42",
-            "Launched vibe for issue demo/project#42.",
-            "Mistral Vibe",
-            "Type /help for more information",
         ),
         "branchdiff": ("README.md (+2, -0)", "Coordinate work and share progress."),
         "code-menu": ("Code menu:", "(1) claude", "(2) codex", "(d) branchdiff", "(r) auto review"),

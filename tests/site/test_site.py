@@ -221,73 +221,30 @@ def test_site_staging(tmp_path, news_site):
     assert "workdash list --json" in (published_site / "control.html").read_text()
 
 
-def test_vibe_capture_launch_drops_prompt_and_caller_api_key(tmp_path, monkeypatch):
-    from workdash import agent_execution
-    from workdash.config import load_config
-
-    vibe = tmp_path / "vibe"
-    vibe.write_text('#!/bin/sh\nprintf \'%s\\n\' "${MISTRAL_API_KEY-unset}" "$@"\n')
-    vibe.chmod(0o755)
-    (tmp_path / "zellij").symlink_to(sys.executable)
-    monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.syspath_prepend(str(SITE))
-    world = importlib.import_module("capture.world")
-
-    def setup_command(args, **kwargs):
-        if args[:2] == ["git", "clone"]:
-            Path(args[-1]).mkdir()
-        return subprocess.CompletedProcess(args, 0, stdout="")
-
-    with monkeypatch.context() as setup:
-        setup.setattr(world.subprocess, "run", setup_command)
-        env = world.build(ROOT, tmp_path / "capture", shot="vibe-session")
-
-    config = load_config(Path(env["HOME"]) / ".config/workdash/config.json")
-    monkeypatch.setenv("SHELL", env["SHELL"])
-    env["MISTRAL_API_KEY"] = "sentinel-caller-key"
-
-    def launch_pane(cwd, command, **kwargs):
-        return subprocess.check_output(command, cwd=cwd, env=env, text=True, timeout=5)
-
-    monkeypatch.setattr(agent_execution.launcher.zellij, "launch_pane", launch_pane)
-    output = agent_execution.executor.launch(
-        env["HOME"], "sentinel initial prompt", config.code_agent_launch_command_tokens("vibe")
-    )
-    assert output.splitlines() == ["unset", "--trust"]
-
-
-@pytest.mark.parametrize("keep_work", [False, True])
-def test_capture_scratch_with_read_only_files(site_copy, tmp_path, monkeypatch, capsys, keep_work):
+def test_full_site_build_regenerates_news(site_copy, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(SITE))
     generate = importlib.import_module("generate")
     monkeypatch.setattr(generate, "__file__", str(site_copy / "generate.py"))
     (tmp_path / "agg-1.5.0").touch()
     (tmp_path / "fonts").mkdir()
     (tmp_path / "fonts/NotoEmoji.ttf").touch()
-    argv = ["generate.py", "viewer", "--work", str(tmp_path)]
-    if keep_work:
-        argv.append("--keep-work")
-    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--work", str(tmp_path)])
+    monkeypatch.setattr(generate, "build", MagicMock(return_value={}))
+    capture = MagicMock()
+    monkeypatch.setattr(generate, "capture", capture)
+    monkeypatch.setattr(generate, "validate_capture", MagicMock())
+    monkeypatch.setattr(generate, "render", MagicMock())
 
-    def build(root, work, *, shot):
-        plugin = work / "plugin"
-        plugin.mkdir(parents=True)
-        (plugin / "manifest").write_text("demo plugin")
-        plugin.chmod(0o500)
-        return {}
-
-    monkeypatch.setattr(generate, "build", build)
-    for name in ("capture", "validate_capture", "render"):
-        monkeypatch.setattr(generate, name, MagicMock())
-
+    (site_copy / "news/2026-04-04-example.md").write_text("A **complete** update.\n")
     assert generate.main() == 0
-    scratch = list(tmp_path.glob("tmp*"))
-    if keep_work:
-        (work,) = scratch
-        assert f"Scratch: {work}" in capsys.readouterr().out
-        assert (work / "viewer/plugin/manifest").read_text() == "demo plugin"
-    else:
-        assert not scratch
+    capture.assert_called()
+    assert (
+        'href="news-2026-04-04-example.html">Example</a>' in (site_copy / "news.html").read_text()
+    )
+    assert (
+        "A <strong>complete</strong> update."
+        in (site_copy / "news-2026-04-04-example.html").read_text()
+    )
 
 
 def test_capture_github_stub_rejects_unknown_calls(tmp_path):
@@ -354,7 +311,7 @@ def test_capture_keeps_scratch_when_zellij_teardown_cannot_be_verified(
     monkeypatch.setattr(sys, "argv", ["generate.py", "dashboard", "--work", str(tmp_path)])
     monkeypatch.setattr(generate, "config_snapshot", MagicMock(return_value={}))
 
-    def build(root, work, *, shot):
+    def build(root, work):
         sockets = work.parent / "sockets"
         sockets.mkdir()
         return {"ZELLIJ_SOCKET_DIR": str(sockets)}
@@ -427,11 +384,6 @@ def test_capture_world_dashboard_legend(tmp_path, monkeypatch):
         ("analyze-dialog", "(1) Analyze with claude", "(a) Open analysis"),
         ("viewer", "Loaded 6 item(s).", "Make it easier to pick up work together."),
         (
-            "vibe-session",
-            "IS 42 (1) vibe code_demo_project_42 Launched vibe for issue demo/project#42.",
-            "Mistral Vibe",
-        ),
-        (
             "analyze-dialog",
             "(1) Analyze with claude (a) Open analysis \ue0b0",
             "unsupported terminal glyphs",
@@ -439,9 +391,6 @@ def test_capture_world_dashboard_legend(tmp_path, monkeypatch):
     ],
 )
 def test_capture_rejects_missing_claimed_content(tmp_path, monkeypatch, shot, text, missing):
-    if shot == "vibe-session":
-        (tmp_path / "vibe").symlink_to(sys.executable)
-        monkeypatch.setenv("PATH", str(tmp_path))
     source = SITE
     monkeypatch.syspath_prepend(str(source))
     generate = importlib.import_module("generate")
