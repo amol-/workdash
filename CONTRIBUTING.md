@@ -32,6 +32,32 @@ and publishes the distribution to PyPI through PyPI Trusted Publishing.
 PyPI must be configured with a trusted publisher for this repository and the
 `.github/workflows/release.yml` workflow before the first publish can succeed.
 
+## Website news
+
+Add a Markdown file under `site/news/` named `YYYY-MM-DD-title-words.md`, for
+example `2026-04-30-workdash-0.7.0.md`. The filename becomes the post URL and
+supplies the date and title, so keep it stable once published. Start with a
+short introductory paragraph for the excerpt and use `##` for sections (the
+page already displays the title). Write local links relative to the published
+`site/` root, for example `work.html` or `img/dashboard.gif`.
+
+From the repository root, build and check the news without screenshot tools:
+
+```bash
+uv run --no-project --with 'markdown>=3.6' python site/generate.py --news
+python3 site/generate.py --check
+```
+
+To regenerate screenshots and news together, first set up the renderer with
+`python3 site/generate.py --setup`, then run the same `uv run` command without
+`--news` or a shot name. Plain `python3 site/generate.py` also works if Markdown
+is already installed for that interpreter (or there are no posts).
+`--check` does not need Markdown and never rebuilds pages.
+
+Include the Markdown source, regenerated `site/news.html`, and any changed
+`site/news-*.html` in your change. Publication stages the flat HTML files, not
+the Markdown sources. If removing a post, rebuild to remove its generated page.
+
 ## Zellij updates
 
 The **Update Zellij** workflow checks upstream release pages daily and can be

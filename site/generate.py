@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the website images, then check the pages."""
+"""Regenerate the website's images and news, or check the published pages."""
 
 import argparse
 import hashlib
@@ -10,8 +10,12 @@ import shutil
 import sys
 import tempfile
 import urllib.request
+from datetime import date
+from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
+from string import Template
+from textwrap import shorten
 from urllib.parse import unquote, urlsplit
 
 from capture.drive import capture
@@ -19,13 +23,17 @@ from capture.render import render
 from capture.shots import SHOTS
 from capture.world import build
 
-PAGES = ("index", "work", "review", "agentic", "control")
+PAGES = ("index", "work", "review", "agentic", "control", "news")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shot", nargs="?", choices=SHOTS)
-    parser.add_argument("--check", action="store_true", help="check the pages")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="check the pages without writing them")
+    mode.add_argument(
+        "--news", action="store_true", help="build and check news without screenshots"
+    )
     parser.add_argument("--setup", action="store_true", help="download the renderer and its font")
     parser.add_argument("--list", action="store_true", help="list available captures")
     parser.add_argument(
@@ -37,6 +45,8 @@ def main():
     parser.add_argument("--keep-work", action="store_true")
     args = parser.parse_args()
     site = Path(__file__).resolve().parent
+    if args.check:
+        return report(site)
     renderer = args.work / "agg-1.5.0"
     font = args.work / "fonts/NotoEmoji.ttf"
     if args.setup:
@@ -66,10 +76,15 @@ def main():
         for name, (page, size, _, _) in SHOTS.items():
             print(f"{name:20} {page:15} {size[0]}x{size[1]}")
         return 0
-    if args.check:
-        return report(site)
-    if not renderer.is_file() or not font.is_file():
+    if not args.news and not (renderer.is_file() and font.is_file()):
         parser.error("run --setup first to install the renderer and its font")
+    if args.news or args.shot is None:
+        try:
+            _build_news(site)
+        except (ValueError, ModuleNotFoundError) as error:
+            parser.error(str(error))
+    if args.news:
+        return report(site)
     work = Path(tempfile.mkdtemp(dir=args.work))
     real_config = config_snapshot()
     try:
@@ -181,19 +196,27 @@ class Page(HTMLParser):
 
 def check_pages(site):
     """Return the problems of the published pages and how many pages were read."""
+    news_pages = _news_pages(site)
+    paths = [site / f"{name}.html" for name in PAGES] + sorted(news_pages)
+    errors = [
+        f"{path.name}: no matching news source; rebuild with --news"
+        for path in sorted(set(site.glob("news-*.html")) - news_pages.keys())
+    ]
     pages = {}
-    for name in PAGES:
-        path = site / f"{name}.html"
+    for path in paths:
+        if not path.is_file():
+            errors.append(f"{path.name}: missing page")
+            continue
         page = Page()
-        page.feed(path.read_text())
+        page.feed(path.read_text(encoding="utf-8"))
         pages[path] = page
-    errors = []
     for path, page in pages.items():
         for link in {
             "work.html",
             "review.html",
             "agentic.html",
             "control.html",
+            "news.html",
             "index.html#install",
         } - page.navigation:
             errors.append(f"{path.name}: missing navigation link {link}")
@@ -252,6 +275,104 @@ def config_snapshot():
         for path in config.rglob("*")
         if path.is_file() and path.name != "workdash.log"
     }
+
+
+def _build_news(site):
+    news_pages = _news_pages(site)
+    if news_pages:
+        try:
+            from markdown import Markdown
+        except ModuleNotFoundError as error:
+            raise ModuleNotFoundError(
+                'install Markdown with `uv run --no-project --with "markdown>=3.6"`'
+            ) from error
+        markdown = Markdown(extensions=["fenced_code", "toc"])
+
+    template = Template((site / "news/page.tmpl").read_text(encoding="utf-8"))
+    rendered = {}
+    entries = []
+    for path, source in sorted(news_pages.items(), reverse=True):
+        match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})-([a-z0-9]+(?:[.-][a-z0-9]+)*)", source.stem)
+        try:
+            if not match:
+                raise ValueError
+            published = date.fromisoformat(match[1]).isoformat()
+        except ValueError as error:
+            raise ValueError(
+                f"{source.name}: expected a valid YYYY-MM-DD-title.md filename"
+            ) from error
+        title = match[2].replace("-", " ").capitalize()
+        body = markdown.reset().convert(source.read_text(encoding="utf-8"))
+        paragraph = _FirstParagraph()
+        paragraph.feed(body)
+        excerpt = shorten("".join(paragraph.text), width=240, placeholder="…")
+        if not excerpt:
+            raise ValueError(f"{source.name}: start the post with a text paragraph")
+
+        timestamp = f'<time datetime="{published}">{published}</time>'
+        entries.append(
+            f"        <article>\n"
+            f'          <h2><a href="{path.name}">{title}</a></h2>\n'
+            f"          {timestamp}\n"
+            f"          <p>{escape(excerpt)}</p>\n"
+            f"        </article>"
+        )
+        rendered[path] = template.substitute(
+            title=f"{title} — workdash news",
+            description=escape(excerpt),
+            filename=path.name,
+            current="",
+            content=(
+                f'        <p><a href="news.html">&larr; Back to News</a></p>\n'
+                f"        <article>\n"
+                f"          <h1>{title}</h1>\n"
+                f"          {timestamp}\n"
+                f"{body}\n"
+                f"        </article>"
+            ),
+        )
+
+    index = site / "news.html"
+    rendered[index] = template.substitute(
+        title="News — workdash",
+        description="Release notes and updates from Workdash.",
+        filename=index.name,
+        current=' aria-current="page"',
+        content="        <h1>News</h1>\n"
+        + ("\n".join(entries) if entries else "        <p>No news has been published yet.</p>"),
+    )
+    for path, html in rendered.items():
+        path.write_text(html, encoding="utf-8")
+    for path in set(site.glob("news-*.html")) - news_pages.keys():
+        path.unlink()
+
+
+def _news_pages(site):
+    # Flat HTML output is picked up by the same staging rule as the other pages.
+    return {site / f"news-{source.stem}.html": source for source in (site / "news").glob("*.md")}
+
+
+class _FirstParagraph(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.text = []
+        self._reading = False
+        self._done = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "p" and not self._done:
+            self._reading = True
+        if tag == "br" and self._reading:
+            self.text.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag == "p":
+            self._reading = False
+            self._done = True
+
+    def handle_data(self, data):
+        if self._reading:
+            self.text.append(data)
 
 
 if __name__ == "__main__":
