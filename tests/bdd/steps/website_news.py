@@ -1,3 +1,4 @@
+import importlib
 import os
 import re
 import runpy
@@ -6,6 +7,7 @@ import subprocess
 import sys
 from html import escape
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from pytest_bdd import given, parsers, then, when
@@ -158,6 +160,68 @@ def link_published_image(news_site):
 def accept_published_image(news_site, monkeypatch):
     for mode in ("--news", "--check"):
         assert _run_site_command(news_site, monkeypatch, mode) == 0, mode
+
+
+@given("Mistral Vibe is not on PATH")
+def no_vibe(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+
+@when(
+    "the contributor runs the full website build with the screenshot renderer installed",
+    target_fixture="full_build",
+)
+def build_full_site(news_site, tmp_path, monkeypatch, capsys):
+    (tmp_path / "agg-1.5.0").touch()
+    (tmp_path / "fonts").mkdir()
+    (tmp_path / "fonts/NotoEmoji.ttf").touch()
+    monkeypatch.syspath_prepend(str(SITE))
+    generate = importlib.import_module("generate")
+    monkeypatch.setattr(generate, "__file__", str(news_site / "generate.py"))
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--work", str(tmp_path)])
+
+    def build(root, work, *, shot):
+        assert shot != "vibe-session", "Cannot build the capture environment without Vibe"
+        return {}
+
+    def render(python, renderer, cast, output, animated, card):
+        output.write_bytes(b"refreshed screenshot")
+        if card:
+            card.write_bytes(b"refreshed screenshot")
+
+    monkeypatch.setattr(generate, "build", build)
+    monkeypatch.setattr(generate, "capture", MagicMock())
+    monkeypatch.setattr(generate, "validate_capture", MagicMock())
+    monkeypatch.setattr(generate, "render", render)
+
+    images = news_site / "img"
+    before = (images / "vibe-session.gif").read_bytes()
+    capsys.readouterr()
+    assert generate.main() == 0
+    assert (images / "vibe-session.gif").read_bytes() == before
+    for shot in generate.SHOTS.keys() - {"vibe-session", "og-card"}:
+        assert (images / f"{shot}.gif").read_bytes() == b"refreshed screenshot"
+    assert (images / "og-card.png").read_bytes() == b"refreshed screenshot"
+    return capsys.readouterr().out
+
+
+@then("the build reports that it skipped only the Vibe capture and keeps the existing Vibe GIF")
+def only_vibe_skipped(full_build):
+    assert "Skipping vibe-session: Mistral Vibe not found on PATH" in full_build
+    assert "Checked 8 pages:" in full_build
+
+
+@when("a contributor requests only the vibe-session capture", target_fixture="vibe_request")
+def request_vibe(tmp_path, monkeypatch, capsys):
+    code = _run_site_command(SITE, monkeypatch, "vibe-session", "--work", str(tmp_path))
+    return code, capsys.readouterr().err
+
+
+@then("the command fails and tells them that Mistral Vibe is required on PATH")
+def vibe_required(vibe_request):
+    code, error = vibe_request
+    assert code == 2
+    assert "error: vibe-session requires Mistral Vibe on PATH" in error
 
 
 @when("a visitor opens a news post with a wide image at 390 pixels", target_fixture="phone_view")

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import urllib.request
 from datetime import date
@@ -74,6 +75,11 @@ def main():
         for name, (page, size, _, _) in SHOTS.items():
             print(f"{name:20} {page:15} {size[0]}x{size[1]}")
         return 0
+    skip_vibe = (
+        not args.news and args.shot in (None, "vibe-session") and shutil.which("vibe") is None
+    )
+    if skip_vibe and args.shot == "vibe-session":
+        parser.error("vibe-session requires Mistral Vibe on PATH")
     if not args.news and not (renderer.is_file() and font.is_file()):
         parser.error("run --setup first to install the renderer and its font")
     if args.news or args.shot is None:
@@ -91,6 +97,11 @@ def main():
         names = ["dashboard" if args.shot == "og-card" else args.shot] if args.shot else SHOTS
         for name in names:
             if name == "og-card":
+                continue
+            if name == "vibe-session" and skip_vibe:
+                print(
+                    "Skipping vibe-session: Mistral Vibe not found on PATH; keeping the existing GIF"
+                )
                 continue
             page, size, steps, animated = SHOTS[name]
             # Every shot gets its own world, so one capture never depends on another.

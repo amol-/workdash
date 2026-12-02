@@ -45,3 +45,18 @@ Feature: Read Workdash news
     Then both commands reject the reference to the unpublished image
     When the contributor points the post back at img/dashboard.gif
     Then both commands accept the reference
+
+  @id:F-WEBSITE-NEWS-S006
+  Scenario: Rebuild the website without Mistral Vibe installed
+    Given the Workdash website has published news on multiple dates
+    And a contributor corrects the post body of a news source
+    And Mistral Vibe is not on PATH
+    When the contributor runs the full website build with the screenshot renderer installed
+    Then the build reports that it skipped only the Vibe capture and keeps the existing Vibe GIF
+    And the website passes the check and shows the correction
+
+  @id:F-WEBSITE-NEWS-S007
+  Scenario: Request only the Vibe capture without Mistral Vibe installed
+    Given Mistral Vibe is not on PATH
+    When a contributor requests only the vibe-session capture
+    Then the command fails and tells them that Mistral Vibe is required on PATH

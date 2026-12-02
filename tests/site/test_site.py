@@ -220,7 +220,11 @@ def test_site_staging(tmp_path, news_site):
     assert "workdash list --json" in (published_site / "control.html").read_text()
 
 
-def test_full_site_build_regenerates_news(site_copy, tmp_path, monkeypatch):
+def test_full_site_build_with_vibe_captures_it_and_regenerates_news(
+    site_copy, tmp_path, monkeypatch
+):
+    (tmp_path / "vibe").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.syspath_prepend(str(SITE))
     generate = importlib.import_module("generate")
     monkeypatch.setattr(generate, "__file__", str(site_copy / "generate.py"))
@@ -229,14 +233,20 @@ def test_full_site_build_regenerates_news(site_copy, tmp_path, monkeypatch):
     (tmp_path / "fonts/NotoEmoji.ttf").touch()
     monkeypatch.setattr(sys, "argv", ["generate.py", "--work", str(tmp_path)])
     monkeypatch.setattr(generate, "build", MagicMock(return_value={}))
-    capture = MagicMock()
+
+    def capture(env, size, steps, output):
+        output.write_bytes(f"capture of {output.stem}".encode())
+
+    def render(python, renderer, cast, output, animated, card):
+        shutil.copyfile(cast, output)
+
     monkeypatch.setattr(generate, "capture", capture)
     monkeypatch.setattr(generate, "validate_capture", MagicMock())
-    monkeypatch.setattr(generate, "render", MagicMock())
+    monkeypatch.setattr(generate, "render", render)
 
     (site_copy / "news/2026-04-04-example.md").write_text("A **complete** update.\n")
     assert generate.main() == 0
-    capture.assert_called()
+    assert (site_copy / "img/vibe-session.gif").read_bytes() == b"capture of vibe-session"
     assert (
         'href="news-2026-04-04-example.html">Example</a>' in (site_copy / "news.html").read_text()
     )
@@ -397,6 +407,9 @@ def test_capture_world_dashboard_legend(tmp_path, monkeypatch):
     ],
 )
 def test_capture_rejects_missing_claimed_content(tmp_path, monkeypatch, shot, text, missing):
+    if shot == "vibe-session":
+        (tmp_path / "vibe").symlink_to(sys.executable)
+        monkeypatch.setenv("PATH", str(tmp_path))
     source = SITE
     monkeypatch.syspath_prepend(str(source))
     generate = importlib.import_module("generate")

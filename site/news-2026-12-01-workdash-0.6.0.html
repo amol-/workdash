@@ -48,7 +48,10 @@
           <time datetime="2026-12-01">2026-12-01</time>
 <p>Workdash 0.6.0 adds Mistral Vibe support, separates coding and editing into two menus, and introduces <code>workdash birdview</code> for sharing a snapshot of ongoing work.</p>
 <h2 id="run-mistral-vibe-next-to-your-dashboard">Run Mistral Vibe next to your dashboard</h2>
-<p>Workdash now detects <a href="https://github.com/mistralai/mistral-vibe">Mistral Vibe</a> when <code>vibe</code> is on your <code>PATH</code>. If you already use Workdash, rerun <code>workdash --configure</code> to add it. Press <code>a</code> to analyze an issue with Vibe, or press <code>c</code> and choose <code>vibe</code> to start an interactive session in the issue’s worktree, right next to your dashboard.</p>
+<p>The setup wizard detects <a href="https://github.com/mistralai/mistral-vibe">Mistral Vibe</a> when <code>vibe</code> is on your <code>PATH</code> and no agents are configured. If you already have an agent configured, add this entry to the existing <code>agents</code> object in <code>~/.config/workdash/config.json</code>:</p>
+<pre><code class="language-json">&quot;vibe&quot;: {&quot;analyze&quot;: &quot;vibe -p&quot;, &quot;launch&quot;: &quot;vibe --trust&quot;}
+</code></pre>
+<p>Press <code>a</code> and choose Vibe to analyze an issue, or press <code>c</code> and choose <code>vibe</code> to start an interactive session in the issue’s worktree, right next to your dashboard.</p>
 <p><img alt="Mistral Vibe ready for input in the right Zellij pane, with the Workdash issue dashboard on the left" src="img/vibe-session.gif" /></p>
 <h2 id="pick-up-work-with-less-friction">Pick up work with less friction</h2>
 <ul>
