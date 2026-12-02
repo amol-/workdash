@@ -52,6 +52,43 @@ class GitHelper:
             raise RuntimeError("Failed to determine the current branch.")
         return result.stdout.strip()
 
+    def get_head_sha(self, repo_path: Path) -> str:
+        """Get the full SHA of the commit checked out at ``repo_path``."""
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("Failed to determine the HEAD SHA.")
+        return result.stdout.strip()
+
+    def get_upstream(self, repo_path: Path) -> str | None:
+        """Get the upstream ref of the current branch, or ``None`` when it has none."""
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "@{upstream}"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip() or None
+
+    def get_ahead_behind(self, ref: str, repo_path: Path) -> tuple[int, int]:
+        """Return ``(ahead, behind)`` commit counts of HEAD against ``ref``."""
+        result = subprocess.run(
+            ["git", "rev-list", "--left-right", "--count", f"{ref}...HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to count commits against {ref}.")
+        behind, ahead = result.stdout.strip().split("\t")
+        return int(ahead), int(behind)
+
     def has_unpublished_work(self, worktree: str, head_sha: str) -> bool:
         """Whether a worktree still holds work GitHub does not: local changes or another HEAD.
 

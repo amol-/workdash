@@ -12,12 +12,122 @@ branchdiff`.
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from .git import GitHelper
 from .github_client import GitHubClient
 from .models import ci_status_symbol
 from .repo_worktree import issue_branch_number
+
+
+@dataclass(frozen=True, slots=True)
+class BranchPullRequest:
+    """The pull request context shown for a branch."""
+
+    number: int
+    title: str
+    url: str
+    state: str
+    is_draft: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BranchContext:
+    """Everything the branchdiff header shows above the diff.
+
+    Every field degrades to a ``None``/empty state: a detached HEAD has no
+    ``branch``, a branch without upstream has no ``upstream``, and a failed
+    GitHub lookup records ``error`` instead of a pull request.
+    """
+
+    repo: str | None
+    branch: str | None
+    head_sha: str | None
+    upstream: str | None
+    ahead: int | None
+    behind: int | None
+    pull_request: BranchPullRequest | None
+    ci_state: str | None
+    review_decision: str | None
+    review_requested: bool
+    error: str | None
+
+
+def collect_branch_context(
+    repo_path: Path,
+    base_ref: str,
+    github_client=None,
+    git: GitHelper | None = None,
+) -> BranchContext:
+    """Gather the branch and pull request facts for the header above a branch diff.
+
+    ``base_ref`` is the branch the diff compares against; it backs the
+    ahead/behind counts when the branch has no upstream. Never raises: git and
+    GitHub failures become the context's ``None``/``error`` states.
+    """
+    git = git if git is not None else GitHelper()
+    github = github_client if github_client is not None else GitHubClient()
+
+    branch: str | None = None
+    head_sha: str | None = None
+    upstream: str | None = None
+    ahead: int | None = None
+    behind: int | None = None
+    try:
+        current = git.get_current_branch(repo_path)
+        branch = None if current == "HEAD" else current
+        head_sha = git.get_head_sha(repo_path)
+        upstream = git.get_upstream(repo_path)
+        ahead, behind = git.get_ahead_behind(upstream or base_ref, repo_path)
+    except RuntimeError:
+        pass
+
+    repo: str | None = None
+    pull_request: BranchPullRequest | None = None
+    ci_state: str | None = None
+    review_decision: str | None = None
+    review_requested = False
+    error: str | None = None
+    try:
+        remote_url = git.remote_url(repo_path, "origin")
+        repo = git.repo_from_remote_url(remote_url) if remote_url else ""
+        if not repo:
+            raise RuntimeError("No origin remote configured for this repository.")
+    except RuntimeError as repo_error:
+        error = str(repo_error)
+        repo = None
+    if repo is not None and branch is not None:
+        try:
+            found = github.branch_pull_request(repo, branch)
+            if found is not None:
+                pull_request = BranchPullRequest(
+                    number=found.number,
+                    title=found.title,
+                    url=found.url,
+                    state=found.state,
+                    is_draft=found.is_draft,
+                )
+                ci_state, review_decision, review_requested, _closing = (
+                    github.branch_ci_and_closing_issues(repo, found.number)
+                )
+        except RuntimeError as lookup_error:
+            error = str(lookup_error)
+            pull_request = None
+
+    return BranchContext(
+        repo=repo,
+        branch=branch,
+        head_sha=head_sha,
+        upstream=upstream,
+        ahead=ahead,
+        behind=behind,
+        pull_request=pull_request,
+        ci_state=ci_state,
+        review_decision=review_decision,
+        review_requested=review_requested,
+        error=error,
+    )
 
 
 def run_branchinfo(github_client=None) -> int:

@@ -21,3 +21,24 @@ Feature: Review branch changes from the shell
     When I run `workdash branchdiff` and press q to return to the shell
     Then the diff viewer fills the pane while I review
     And my shell returns to its original tiled layout
+
+  @id:F-BRANCHDIFF-S015
+  Scenario: See branch and pull request context above the diff
+    Given my checkout is on a feature branch with an upstream and an open draft pull request that is passing CI and approved
+    When I run `workdash branchdiff`
+    Then the header above the diff shows my branch, the upstream with ahead and behind counts, and the head SHA
+    And the header shows the pull request number, title, draft flag, CI and review status, and URL
+
+  @id:F-BRANCHDIFF-S016
+  Scenario: The header renders sensibly without an upstream or a pull request
+    Given my checkout is on a branch with no upstream and no pull request
+    When I run `workdash branchdiff`
+    Then the header above the diff shows my branch, the base branch, and the head SHA
+    And the header reports that there is no pull request
+
+  @id:F-BRANCHDIFF-S017
+  Scenario: A failed GitHub lookup shows an explicit unknown state
+    Given my checkout is on a branch whose GitHub pull request lookup fails
+    When I run `workdash branchdiff`
+    Then the header above the diff shows my branch and the head SHA
+    And the header reports the pull request as unknown

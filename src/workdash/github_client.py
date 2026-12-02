@@ -1009,7 +1009,16 @@ class GitHubClient:
 
     def branch_pull_request(self, repo: str, branch: str) -> _PullRequestInfo | None:
         """Return the pull request for ``branch``, whatever its state, or ``None`` if there is none."""
-        command = ["gh", "pr", "view", branch, "--repo", repo, "--json", "number,title,url,state"]
+        command = [
+            "gh",
+            "pr",
+            "view",
+            branch,
+            "--repo",
+            repo,
+            "--json",
+            "number,title,url,state,isDraft",
+        ]
         try:
             completed = subprocess.run(command, check=True, capture_output=True, text=True)
         except FileNotFoundError as error:
@@ -1038,7 +1047,9 @@ class GitHubClient:
             raise RuntimeError(
                 "Invalid gh pull request payload: missing number, title, url, or state."
             )
-        return _PullRequestInfo(number=number, title=title, url=url, state=state)
+        return _PullRequestInfo(
+            number=number, title=title, url=url, state=state, is_draft=bool(payload.get("isDraft"))
+        )
 
     def branch_ci_and_closing_issues(
         self, repo: str, number: int
@@ -3434,6 +3445,7 @@ class _PullRequestInfo:
     title: str
     url: str
     state: str
+    is_draft: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from textual.widgets import DataTable
+from textual.widgets import DataTable, Static
 from textual_diff_view import DiffView
 
 import workdash.branchdiff as branchdiff
@@ -87,7 +87,9 @@ def test_branchdiff_from_subdirectory_uses_repo_root_for_working_tree_files(
     captured: dict[str, object] = {}
 
     class FakeBranchDiffApp:
-        def __init__(self, files: list[str], repo_path: Path, base_branch: str, git) -> None:
+        def __init__(
+            self, files: list[str], repo_path: Path, base_branch: str, git, github_client=None
+        ) -> None:
             captured["files"] = files
             captured["repo_path"] = repo_path
             captured["base_branch"] = base_branch
@@ -398,6 +400,114 @@ def test_branchdiff_erases_the_display_when_the_pane_is_resized(
     asyncio.run(run_smoke())
 
 
+def test_branchdiff_header_renders_branch_and_pr_context_and_refreshes(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import json
+
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "Initial", "--allow-empty"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/owner/repo.git"],
+        cwd=tmp_path,
+        check=True,
+    )
+    main_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", main_sha], cwd=tmp_path, check=True
+    )
+    subprocess.run(
+        ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "switch", "-qc", "feature"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "Feature", "--allow-empty"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/feature", main_sha], cwd=tmp_path, check=True
+    )
+    subprocess.run(
+        ["git", "branch", "--set-upstream-to=origin/feature", "feature"], cwd=tmp_path, check=True
+    )
+
+    real_run = subprocess.run
+
+    def fake_run(command, *args, **kwargs):
+        if command[:3] == ["gh", "pr", "view"]:
+            payload = {
+                "number": 7,
+                "title": "Update renderer",
+                "url": "https://github.com/owner/repo/pull/7",
+                "state": "OPEN",
+                "isDraft": True,
+            }
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+        if command[:3] == ["gh", "api", "graphql"]:
+            payload = {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "commits": {
+                                "nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]
+                            },
+                            "reviewDecision": "APPROVED",
+                            "reviewRequests": {"totalCount": 0},
+                            "closingIssuesReferences": {"nodes": []},
+                        }
+                    }
+                }
+            }
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        branchdiff.GitHelper, "get_file_diff", lambda self, *args: ("old\n", "new\n")
+    )
+    monkeypatch.setattr(
+        branchdiff.GitHelper, "get_changed_files", lambda self, base, repo: ["a.py"]
+    )
+    app = branchdiff.BranchDiffApp(["a.py"], tmp_path, "origin/main")
+
+    async def run_smoke() -> None:
+        async with app.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            header = app.screen.query_one("#branch-header", Static)
+            content = str(header.render())
+            assert "branch: feature" in content
+            assert "origin/feature (+1/-0)" in content
+            assert "PR #7 [DRAFT] OPEN" in content
+            assert "https://github.com/owner/repo/pull/7" in content
+
+            await pilot.press("r")
+            await pilot.pause()
+            assert "PR #7" in str(header.render())
+
+    asyncio.run(run_smoke())
+
+
+def test_branchdiff_header_degrades_gracefully_outside_a_git_repo(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        branchdiff.GitHelper, "get_file_diff", lambda self, *args: ("old\n", "new\n")
+    )
+    app = branchdiff.BranchDiffApp(["a.py"], tmp_path, "main")
+
+    async def run_smoke() -> None:
+        async with app.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            content = str(app.screen.query_one("#branch-header", Static).render())
+            assert "detached HEAD" in content
+            assert "PR: unknown" in content
+
+    asyncio.run(run_smoke())
+
+
 def test_branchdiff_uses_one_replaceable_git_for_initial_display_and_refresh(monkeypatch, tmp_path):
     from unittest.mock import MagicMock
 
@@ -411,6 +521,12 @@ def test_branchdiff_uses_one_replaceable_git_for_initial_display_and_refresh(mon
     monkeypatch.setattr(
         subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected subprocess")
     )
+
+    class NoGitHub:
+        def branch_pull_request(self, repo, branch):
+            raise RuntimeError("no GitHub lookup in this test")
+
+    monkeypatch.setattr(branchdiff, "GitHubClient", NoGitHub)
 
     def run(app):
         async def exercise():

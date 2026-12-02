@@ -248,6 +248,181 @@ def test_fetch_issue_reads_title_url_and_state(monkeypatch: pytest.MonkeyPatch) 
     assert issue.state == "CLOSED"
 
 
+def _make_repo_with_origin(tmp_path: Path, *, upstream: bool = True) -> str:
+    """Create a repo on a feature branch one commit ahead of its origin refs."""
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "Initial commit", "--allow-empty"], cwd=tmp_path, check=True
+    )
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/owner/repo.git"],
+        cwd=tmp_path,
+        check=True,
+    )
+    main_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", main_sha], cwd=tmp_path, check=True
+    )
+    subprocess.run(
+        ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "switch", "-qc", "feature"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "Feature work", "--allow-empty"], cwd=tmp_path, check=True
+    )
+    if upstream:
+        subprocess.run(
+            ["git", "update-ref", "refs/remotes/origin/feature", main_sha], cwd=tmp_path, check=True
+        )
+        subprocess.run(
+            ["git", "branch", "--set-upstream-to=origin/feature", "feature"],
+            cwd=tmp_path,
+            check=True,
+        )
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _fake_gh_only(monkeypatch: pytest.MonkeyPatch, pr_payload=None, pr_error=None, graphql=None):
+    real_run = subprocess.run
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[:3] == ["gh", "pr", "view"]:
+            if pr_error is not None:
+                raise subprocess.CalledProcessError(1, command, stderr=pr_error)
+            return subprocess.CompletedProcess(
+                command, returncode=0, stdout=json.dumps(pr_payload), stderr=""
+            )
+        if command[:3] == ["gh", "api", "graphql"]:
+            return subprocess.CompletedProcess(
+                command, returncode=0, stdout=json.dumps(graphql), stderr=""
+            )
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+
+_APPROVED_CI_GRAPHQL = {
+    "data": {
+        "repository": {
+            "pullRequest": {
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]},
+                "reviewDecision": "APPROVED",
+                "reviewRequests": {"totalCount": 0},
+                "closingIssuesReferences": {"nodes": []},
+            }
+        }
+    }
+}
+
+
+def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
+    tmp_path, monkeypatch
+) -> None:
+    head_sha = _make_repo_with_origin(tmp_path)
+    _fake_gh_only(
+        monkeypatch,
+        pr_payload={
+            "number": 3,
+            "title": "Implement renderer",
+            "url": "https://github.com/owner/repo/pull/3",
+            "state": "OPEN",
+            "isDraft": True,
+        },
+        graphql=_APPROVED_CI_GRAPHQL,
+    )
+
+    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+
+    assert context.repo == "owner/repo"
+    assert context.branch == "feature"
+    assert context.head_sha == head_sha
+    assert context.upstream == "origin/feature"
+    assert (context.ahead, context.behind) == (1, 0)
+    assert context.pull_request is not None
+    assert context.pull_request.number == 3
+    assert context.pull_request.is_draft is True
+    assert context.ci_state == "SUCCESS"
+    assert context.review_decision == "APPROVED"
+    assert context.review_requested is False
+    assert context.error is None
+
+
+def test_collect_branch_context_falls_back_to_base_ref_counts_without_upstream(
+    tmp_path, monkeypatch
+) -> None:
+    head_sha = _make_repo_with_origin(tmp_path, upstream=False)
+    _fake_gh_only(monkeypatch, pr_error='no pull requests found for branch "feature"')
+
+    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+
+    assert context.upstream is None
+    assert (context.ahead, context.behind) == (1, 0)
+    assert context.pull_request is None
+    assert context.error is None
+    assert context.head_sha == head_sha
+
+
+def test_collect_branch_context_marks_pr_unknown_when_github_lookup_fails(
+    tmp_path, monkeypatch
+) -> None:
+    _make_repo_with_origin(tmp_path)
+    _fake_gh_only(monkeypatch, pr_error="authentication required")
+
+    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+
+    assert context.pull_request is None
+    assert context.error is not None
+    assert "authentication required" in context.error
+    assert context.branch == "feature"
+
+
+def test_collect_branch_context_marks_pr_unknown_without_origin_remote(
+    tmp_path, monkeypatch
+) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "Initial commit", "--allow-empty"], cwd=tmp_path, check=True
+    )
+
+    real_run = subprocess.run
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "gh":
+            pytest.fail("gh must not be called without an origin remote")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    context = branchinfo.collect_branch_context(tmp_path, "main")
+
+    assert context.repo is None
+    assert context.pull_request is None
+    assert context.error is not None
+    assert "origin" in context.error
+    assert context.branch == "main"
+
+
+def test_collect_branch_context_reports_detached_head_as_no_branch(tmp_path, monkeypatch) -> None:
+    _make_repo_with_origin(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "--detach", "HEAD"], cwd=tmp_path, check=True)
+    _fake_gh_only(monkeypatch, pr_error='no pull requests found for branch "HEAD"')
+
+    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+
+    assert context.branch is None
+    assert context.head_sha is not None
+
+
 def test_branchinfo_rejects_non_git_directory(tmp_path, monkeypatch, capsys) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))

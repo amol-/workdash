@@ -117,6 +117,151 @@ def _restore_tiled_layout(scenario_state):
     assert scenario_state["zellij_pane"]["is_fullscreen"] is False
 
 
+def _header_repo_with_origin(scenario_state, tmp_path, monkeypatch, branch="feature"):
+    """Create a repo whose branch has a renderer change, an origin remote, and origin/HEAD."""
+    repo = _create_git_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/owner/repo.git"],
+        check=True,
+        capture_output=True,
+    )
+    main_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", main_sha], check=True)
+    subprocess.run(
+        ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        check=True,
+    )
+    subprocess.run(["git", "switch", "-qc", branch], check=True)
+    renderer = repo / "renderer.txt"
+    renderer.write_text("new renderer\n")
+    subprocess.run(["git", "add", renderer.name], check=True)
+    subprocess.run(["git", "commit", "-qm", "New renderer"], check=True)
+    scenario_state["head_sha"] = subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    return repo, main_sha
+
+
+def _fake_gh(monkeypatch, pr_payload=None, pr_error=None, graphql_payload=None):
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        if command[:3] == ["gh", "pr", "view"]:
+            if pr_error is not None:
+                raise subprocess.CalledProcessError(1, command, stderr=pr_error)
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(pr_payload), stderr="")
+        if command[:3] == ["gh", "api", "graphql"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps(graphql_payload), stderr=""
+            )
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@given(
+    "my checkout is on a feature branch with an upstream and an open draft pull request "
+    "that is passing CI and approved"
+)
+def _branch_with_upstream_and_pr(scenario_state, tmp_path, monkeypatch):
+    repo, main_sha = _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/feature", main_sha], check=True)
+    subprocess.run(["git", "branch", "--set-upstream-to=origin/feature", "feature"], check=True)
+    _fake_gh(
+        monkeypatch,
+        pr_payload={
+            "number": 7,
+            "title": "Update renderer",
+            "url": "https://github.com/owner/repo/pull/7",
+            "state": "OPEN",
+            "isDraft": True,
+        },
+        graphql_payload={
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "commits": {
+                            "nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]
+                        },
+                        "reviewDecision": "APPROVED",
+                        "reviewRequests": {"totalCount": 0},
+                        "closingIssuesReferences": {"nodes": []},
+                    }
+                }
+            }
+        },
+    )
+    assert repo.is_dir()
+
+
+@given("my checkout is on a branch with no upstream and no pull request")
+def _branch_without_upstream_or_pr(scenario_state, tmp_path, monkeypatch):
+    _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    _fake_gh(
+        monkeypatch,
+        pr_error='no pull requests found for branch "feature"',
+    )
+
+
+@given("my checkout is on a branch whose GitHub pull request lookup fails")
+def _branch_with_failing_github(scenario_state, tmp_path, monkeypatch):
+    _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    _fake_gh(monkeypatch, pr_error="authentication required")
+
+
+@then(
+    "the header above the diff shows my branch, the upstream with ahead and behind counts, "
+    "and the head SHA"
+)
+def _header_shows_branch_upstream_and_sha(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "branch: feature" in screen
+    assert "origin/feature (+1/-0)" in screen
+    assert scenario_state["head_sha"][:12] in screen
+    assert screen.index("branch: feature") < screen.index("renderer.txt")
+
+
+@then("the header shows the pull request number, title, draft flag, CI and review status, and URL")
+def _header_shows_pull_request(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "PR #7 [DRAFT] OPEN" in screen
+    assert "✓✓" in screen
+    assert "Update renderer" in screen
+    assert "https://github.com/owner/repo/pull/7" in screen
+
+
+@then("the header above the diff shows my branch, the base branch, and the head SHA")
+def _header_shows_branch_base_and_sha(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "branch: feature" in screen
+    assert "origin/main" in screen
+    assert scenario_state["head_sha"][:12] in screen
+    assert screen.index("branch: feature") < screen.index("renderer.txt")
+
+
+@then("the header reports that there is no pull request")
+def _header_reports_no_pull_request(scenario_state):
+    assert "PR: none" in scenario_state["opening_screen"]
+
+
+@then("the header above the diff shows my branch and the head SHA")
+def _header_shows_branch_and_sha(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "branch: feature" in screen
+    assert scenario_state["head_sha"][:12] in screen
+    assert screen.index("branch: feature") < screen.index("renderer.txt")
+
+
+@then("the header reports the pull request as unknown")
+def _header_reports_unknown_pull_request(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "PR: unknown" in screen
+    assert "authentication required" in screen
+
+
 @given("the diff viewer is open on the first of two changed files")
 def _two_changed_files(scenario_state):
     scenario_state["diffs"] = {

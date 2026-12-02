@@ -18,6 +18,7 @@ import os
 import sys
 from pathlib import Path
 
+from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -29,7 +30,10 @@ from textual.widgets import DataTable, Footer, Static
 from textual_diff_view import DiffView
 
 from . import launcher
+from .branchinfo import BranchContext, collect_branch_context
 from .git import GitHelper
+from .github_client import GitHubClient
+from .models import ci_status_symbol
 
 _SCROLL_DIFF_BINDING_GROUP = Binding.Group("Scroll diff", compact=True)
 
@@ -70,6 +74,11 @@ class BranchDiffScreen(Screen[None]):
     """
 
     DEFAULT_CSS = """
+    #branch-header {
+        height: auto;
+        padding: 0 1;
+    }
+
     #diff-layout {
         width: 1fr;
         height: 1fr;
@@ -135,18 +144,26 @@ class BranchDiffScreen(Screen[None]):
     ]
 
     def __init__(
-        self, files: list[str], repo_path: Path, base_branch: str, git: GitHelper | None = None
+        self,
+        files: list[str],
+        repo_path: Path,
+        base_branch: str,
+        git: GitHelper | None = None,
+        github_client: GitHubClient | None = None,
     ) -> None:
         super().__init__()
         self._files = files
         self._repo_path = repo_path
         self._base_branch = base_branch
         self._git = git if git is not None else GitHelper()
+        self._github_client = github_client
+        self._branch_context = self._collect_context()
         self._selected_index = 0
         self._cache: dict[str, tuple[str, str]] = {}
         self._replace_diff_view_lock = asyncio.Lock()
 
     def compose(self) -> ComposeResult:
+        yield Static(id="branch-header")
         with Horizontal(id="diff-layout"):
             yield FileListTable(id="file-list")
             with Container(id="diff-pane"):
@@ -161,6 +178,7 @@ class BranchDiffScreen(Screen[None]):
         file_list.focus()
         if self._files:
             file_list.move_cursor(row=0)
+        self._refresh_header()
 
     async def action_next_file(self) -> None:
         file_list = self.query_one("#file-list", DataTable)
@@ -210,6 +228,8 @@ class BranchDiffScreen(Screen[None]):
         previous_file = self._files[self._selected_index] if self._files else None
         self._files = self._git.get_changed_files(self._base_branch, self._repo_path)
         self._cache.clear()
+        self._branch_context = self._collect_context()
+        self._refresh_header()
 
         file_list = self.query_one("#file-list", DataTable)
         scroll_x = file_list.scroll_x
@@ -289,6 +309,62 @@ class BranchDiffScreen(Screen[None]):
         widget = self.query_one("#diff-view")
         return widget if isinstance(widget, DiffView) else None
 
+    def _collect_context(self) -> BranchContext:
+        """Gather the header facts; a failure becomes an explicit unknown state."""
+        try:
+            return collect_branch_context(
+                self._repo_path, self._base_branch, self._github_client, self._git
+            )
+        except Exception as error:
+            return BranchContext(
+                repo=None,
+                branch=None,
+                head_sha=None,
+                upstream=None,
+                ahead=None,
+                behind=None,
+                pull_request=None,
+                ci_state=None,
+                review_decision=None,
+                review_requested=False,
+                error=str(error) or error.__class__.__name__,
+            )
+
+    def _refresh_header(self) -> None:
+        self.query_one("#branch-header", Static).update(self._header_content())
+
+    def _header_content(self) -> Text:
+        """Render the branch and pull request header above the diff, two lines at most."""
+        context = self._branch_context
+        ref = context.upstream or self._base_branch
+        counts = (
+            f" (+{context.ahead}/-{context.behind})"
+            if context.ahead is not None and context.behind is not None
+            else ""
+        )
+        head = f"  head: {context.head_sha[:12]}" if context.head_sha else ""
+        header = Text(
+            f"branch: {context.branch or 'detached HEAD'}  {ref}{counts}{head}",
+            style="bold",
+        )
+
+        pull_request = context.pull_request
+        if pull_request is None:
+            detail = f" ({context.error})" if context.error else ""
+            state = "unknown" if context.error else "none"
+            header.append(f"\nPR: {state}{detail}", style="yellow" if context.error else "")
+        else:
+            (ci_symbol, ci_color), (review_symbol, review_color) = ci_status_symbol(
+                context.ci_state, context.review_decision, context.review_requested
+            )
+            draft = " [DRAFT]" if pull_request.is_draft else ""
+            header.append(f"\nPR #{pull_request.number}{draft} {pull_request.state} ")
+            header.append(ci_symbol, style=ci_color)
+            header.append(review_symbol, style=review_color)
+            header.append(f" {pull_request.title} ")
+            header.append(pull_request.url, style=f"link {pull_request.url}")
+        return header
+
     def _make_diff_view(self, index: int) -> DiffView | Static:
         if not self._files:
             return Static(id="diff-view")
@@ -328,7 +404,12 @@ class BranchDiffApp(App[None]):
     TITLE = "workdash branchdiff"
 
     def __init__(
-        self, files: list[str], repo_path: Path, base_branch: str, git: GitHelper | None = None
+        self,
+        files: list[str],
+        repo_path: Path,
+        base_branch: str,
+        git: GitHelper | None = None,
+        github_client: GitHubClient | None = None,
     ) -> None:
         os.environ.setdefault("COLORTERM", "truecolor")
         super().__init__()
@@ -336,10 +417,17 @@ class BranchDiffApp(App[None]):
         self._repo_path = repo_path
         self._base_branch = base_branch
         self._git = git if git is not None else GitHelper()
+        self._github_client = github_client
 
     def on_mount(self) -> None:
         self.push_screen(
-            BranchDiffScreen(self._files, self._repo_path, self._base_branch, self._git)
+            BranchDiffScreen(
+                self._files,
+                self._repo_path,
+                self._base_branch,
+                self._git,
+                self._github_client,
+            )
         )
 
 
@@ -361,7 +449,7 @@ def run_branchdiff(target: str | None = None) -> int:
         print("No changes found.")
         return 0
 
-    app = BranchDiffApp(files, repo_path, target, git)
+    app = BranchDiffApp(files, repo_path, target, git, GitHubClient())
     with launcher.zellij.zellij_fullscreen_pane():
         app.run()
     return 0
