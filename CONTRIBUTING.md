@@ -41,6 +41,10 @@ short introductory paragraph for the excerpt and use `##` for sections (the
 page already displays the title). Write local links relative to the published
 `site/` root, for example `work.html` or `img/dashboard.gif`.
 
+News posts must not require dynamic content generation. Create screenshots and
+other assets before publishing and check them in as static files. Site builds
+and deploys must use those files as-is.
+
 From the repository root, build and check the news without screenshot tools.
 Use `site/requirements.txt` to match the Markdown version used by PR checks
 and GitHub Pages:
