@@ -370,6 +370,80 @@ def test_collect_branch_context_falls_back_to_base_ref_counts_without_upstream(
     assert context.head_sha == head_sha
 
 
+def test_branch_lookups_run_gh_with_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[object, object]] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append((command[:3], kwargs.get("timeout")))
+        if command[:3] == ["gh", "pr", "view"]:
+            raise subprocess.CalledProcessError(
+                1, command, stderr='no pull requests found for branch "feature"'
+            )
+        raise subprocess.CalledProcessError(1, command, stderr="authentication required")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    client = GitHubClient()
+    assert client.branch_pull_request("owner/repo", "feature") is None
+    with pytest.raises(RuntimeError, match="authentication required"):
+        client.branch_ci_and_closing_issues("owner/repo", 5)
+
+    assert [command for command, _ in seen] == [["gh", "pr", "view"], ["gh", "api", "graphql"]]
+    assert all(timeout == 10 for _, timeout in seen)
+
+
+def test_branch_lookups_report_a_gh_timeout_as_a_runtime_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    client = GitHubClient()
+    with pytest.raises(RuntimeError, match="timed out"):
+        client.branch_pull_request("owner/repo", "feature")
+    with pytest.raises(RuntimeError, match="timed out"):
+        client.branch_ci_and_closing_issues("owner/repo", 5)
+
+
+def test_collect_branch_context_keeps_pr_facts_when_the_ci_lookup_fails(
+    tmp_path, monkeypatch
+) -> None:
+    _make_repo_with_origin(tmp_path)
+    real_run = subprocess.run
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[:3] == ["gh", "pr", "view"]:
+            payload = {
+                "number": 3,
+                "title": "Implement renderer",
+                "url": "https://github.com/owner/repo/pull/3",
+                "state": "OPEN",
+                "isDraft": False,
+            }
+            return subprocess.CompletedProcess(
+                command, returncode=0, stdout=json.dumps(payload), stderr=""
+            )
+        if command[:3] == ["gh", "api", "graphql"]:
+            raise subprocess.CalledProcessError(1, command, stderr="boom ci")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    context = branchinfo.collect_branch_context(tmp_path, "origin/main")
+
+    assert context.pull_request is not None
+    assert context.pull_request.number == 3
+    assert context.pull_request.title == "Implement renderer"
+    assert context.pull_request.url == "https://github.com/owner/repo/pull/3"
+    assert context.ci_state is None
+    assert context.review_decision is None
+    assert context.review_requested is False
+    assert context.error is not None
+    assert "boom ci" in context.error
+
+
 def test_collect_branch_context_marks_pr_unknown_when_github_lookup_fails(
     tmp_path, monkeypatch
 ) -> None:

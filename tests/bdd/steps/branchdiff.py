@@ -79,6 +79,9 @@ def _run_branchdiff(scenario_state, monkeypatch, target=None):
         async def review():
             async with app.run_test(size=(100, 20)) as pilot:
                 await pilot.pause()
+                if getattr(app.screen, "_context_worker", None) is not None:
+                    await app.screen._context_worker.wait()
+                    await pilot.pause()
                 scenario_state["opening_screen"] = _screen_text(app)
                 if pane := scenario_state.get("zellij_pane"):
                     scenario_state["fullscreen_while_reviewing"] = pane["is_fullscreen"]
@@ -212,6 +215,34 @@ def _branch_with_failing_github(scenario_state, tmp_path, monkeypatch):
     _fake_gh(monkeypatch, pr_error="authentication required")
 
 
+@given("my checkout is on a branch with an open pull request whose CI status lookup fails")
+def _branch_with_failing_ci_lookup(scenario_state, tmp_path, monkeypatch):
+    _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        if command[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=json.dumps(
+                    {
+                        "number": 7,
+                        "title": "Update renderer",
+                        "url": "https://github.com/owner/repo/pull/7",
+                        "state": "OPEN",
+                        "isDraft": False,
+                    }
+                ),
+                stderr="",
+            )
+        if command[:3] == ["gh", "api", "graphql"]:
+            raise subprocess.CalledProcessError(1, command, stderr="boom ci")
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
 @then(
     "the header above the diff shows my branch, the upstream with ahead and behind counts, "
     "and the head SHA"
@@ -260,6 +291,19 @@ def _header_reports_unknown_pull_request(scenario_state):
     screen = scenario_state["opening_screen"]
     assert "PR: unknown" in screen
     assert "authentication required" in screen
+
+
+@then("the header above the diff shows the pull request number, title, state, and URL")
+def _header_shows_pull_request_facts(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "PR #7 OPEN" in screen
+    assert "Update renderer" in screen
+    assert "https://github.com/owner/repo/pull/7" in screen
+
+
+@then("the header shows the CI status lookup error")
+def _header_shows_ci_lookup_error(scenario_state):
+    assert "Failed to fetch CI status" in scenario_state["opening_screen"]
 
 
 @given("the diff viewer is open on the first of two changed files")

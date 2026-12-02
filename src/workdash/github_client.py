@@ -31,6 +31,9 @@ from .work_state import (
 )
 
 _RELEASE_SOCKET_TIMEOUT_SECONDS = 30
+# Bounds the branch lookups behind the branchdiff header so a hung gh cannot
+# freeze the TUI.
+_BRANCH_LOOKUP_TIMEOUT_SECONDS = 10
 # GitHub computes mergeability in the background after it is first asked for,
 # so an UNKNOWN answer is asked once more after this delay.
 _MERGEABILITY_RETRY_DELAY_SECONDS = 3.0
@@ -1020,9 +1023,19 @@ class GitHubClient:
             "number,title,url,state,isDraft",
         ]
         try:
-            completed = subprocess.run(command, check=True, capture_output=True, text=True)
+            completed = subprocess.run(
+                command,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=_BRANCH_LOOKUP_TIMEOUT_SECONDS,
+            )
         except FileNotFoundError as error:
             raise RuntimeError("gh CLI is not installed or not on PATH.") from error
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                f"Failed to look up the pull request for branch {branch!r}: timed out"
+            ) from error
         except subprocess.CalledProcessError as error:
             stderr = (error.stderr or "").strip()
             if "no pull requests found" in stderr.lower():
@@ -1063,9 +1076,19 @@ class GitHubClient:
         )
         command = ["gh", "api", "graphql", "-f", f"query={query}"]
         try:
-            completed = subprocess.run(command, check=True, capture_output=True, text=True)
+            completed = subprocess.run(
+                command,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=_BRANCH_LOOKUP_TIMEOUT_SECONDS,
+            )
         except FileNotFoundError as error:
             raise RuntimeError("gh CLI is not installed or not on PATH.") from error
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                f"Failed to fetch CI status and closing issues for {repo}#{number}: timed out"
+            ) from error
         except subprocess.CalledProcessError as error:
             stderr = (error.stderr or "").strip()
             raise RuntimeError(

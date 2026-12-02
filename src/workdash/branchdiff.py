@@ -76,6 +76,7 @@ class BranchDiffScreen(Screen[None]):
     DEFAULT_CSS = """
     #branch-header {
         height: auto;
+        max-height: 2;
         padding: 0 1;
     }
 
@@ -157,7 +158,8 @@ class BranchDiffScreen(Screen[None]):
         self._base_branch = base_branch
         self._git = git if git is not None else GitHelper()
         self._github_client = github_client
-        self._branch_context = self._collect_context()
+        self._branch_context: BranchContext | None = None
+        self._context_worker = None
         self._selected_index = 0
         self._cache: dict[str, tuple[str, str]] = {}
         self._replace_diff_view_lock = asyncio.Lock()
@@ -178,6 +180,14 @@ class BranchDiffScreen(Screen[None]):
         file_list.focus()
         if self._files:
             file_list.move_cursor(row=0)
+        # Collect the header facts off the event loop so a slow gh cannot
+        # block the first paint.
+        self._context_worker = self.run_worker(
+            self._load_branch_context(), name="branch-context", exclusive=True
+        )
+
+    async def _load_branch_context(self) -> None:
+        self._branch_context = await asyncio.to_thread(self._collect_context)
         self._refresh_header()
 
     async def action_next_file(self) -> None:
@@ -228,7 +238,7 @@ class BranchDiffScreen(Screen[None]):
         previous_file = self._files[self._selected_index] if self._files else None
         self._files = self._git.get_changed_files(self._base_branch, self._repo_path)
         self._cache.clear()
-        self._branch_context = self._collect_context()
+        self._branch_context = await asyncio.to_thread(self._collect_context)
         self._refresh_header()
 
         file_list = self.query_one("#file-list", DataTable)
@@ -331,11 +341,15 @@ class BranchDiffScreen(Screen[None]):
             )
 
     def _refresh_header(self) -> None:
-        self.query_one("#branch-header", Static).update(self._header_content())
+        header = self.query_one("#branch-header", Static)
+        width = header.content_size.width or max(self.size.width - 2, 0)
+        header.update(self._header_content(width or None))
 
-    def _header_content(self) -> Text:
+    def _header_content(self, max_width: int | None = None) -> Text:
         """Render the branch and pull request header above the diff, two lines at most."""
         context = self._branch_context
+        if context is None:
+            return Text()
         ref = context.upstream or self._base_branch
         counts = (
             f" (+{context.ahead}/-{context.behind})"
@@ -343,7 +357,7 @@ class BranchDiffScreen(Screen[None]):
             else ""
         )
         head = f"  head: {context.head_sha[:12]}" if context.head_sha else ""
-        header = Text(
+        branch_line = Text(
             f"branch: {context.branch or 'detached HEAD'}  {ref}{counts}{head}",
             style="bold",
         )
@@ -352,17 +366,30 @@ class BranchDiffScreen(Screen[None]):
         if pull_request is None:
             detail = f" ({context.error})" if context.error else ""
             state = "unknown" if context.error else "none"
-            header.append(f"\nPR: {state}{detail}", style="yellow" if context.error else "")
+            pr_line = Text(f"PR: {state}{detail}", style="yellow" if context.error else "")
         else:
             (ci_symbol, ci_color), (review_symbol, review_color) = ci_status_symbol(
                 context.ci_state, context.review_decision, context.review_requested
             )
             draft = " [DRAFT]" if pull_request.is_draft else ""
-            header.append(f"\nPR #{pull_request.number}{draft} {pull_request.state} ")
-            header.append(ci_symbol, style=ci_color)
-            header.append(review_symbol, style=review_color)
-            header.append(f" {pull_request.title} ")
-            header.append(pull_request.url, style=f"link {pull_request.url}")
+            pr_line = Text(f"PR #{pull_request.number}{draft} {pull_request.state} ")
+            pr_line.append(ci_symbol, style=ci_color)
+            pr_line.append(review_symbol, style=review_color)
+            pr_line.append(f" {pull_request.title} ")
+            pr_line.append(pull_request.url, style=f"link {pull_request.url}")
+            if context.error:
+                pr_line.append(f" ({context.error})", style="yellow")
+
+        lines = [branch_line, pr_line]
+        if max_width is not None:
+            for line in lines:
+                if len(line.plain) > max_width:
+                    line.truncate(max_width, overflow="ellipsis")
+        header = Text()
+        for index, line in enumerate(lines):
+            if index:
+                header.append("\n")
+            header.append_text(line)
         return header
 
     def _make_diff_view(self, index: int) -> DiffView | Static:

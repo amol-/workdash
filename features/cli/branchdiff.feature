@@ -42,3 +42,10 @@ Feature: Review branch changes from the shell
     When I run `workdash branchdiff`
     Then the header above the diff shows my branch and the head SHA
     And the header reports the pull request as unknown
+
+  @id:F-BRANCHDIFF-S018
+  Scenario: A failed CI lookup still shows the pull request with an unknown CI state
+    Given my checkout is on a branch with an open pull request whose CI status lookup fails
+    When I run `workdash branchdiff`
+    Then the header above the diff shows the pull request number, title, state, and URL
+    And the header shows the CI status lookup error

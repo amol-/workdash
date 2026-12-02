@@ -100,6 +100,9 @@ def collect_branch_context(
     if repo is not None and branch is not None:
         try:
             found = github.branch_pull_request(repo, branch)
+        except RuntimeError as lookup_error:
+            error = str(lookup_error)
+        else:
             if found is not None:
                 pull_request = BranchPullRequest(
                     number=found.number,
@@ -108,12 +111,14 @@ def collect_branch_context(
                     state=found.state,
                     is_draft=found.is_draft,
                 )
-                ci_state, review_decision, review_requested, _closing = (
-                    github.branch_ci_and_closing_issues(repo, found.number)
-                )
-        except RuntimeError as lookup_error:
-            error = str(lookup_error)
-            pull_request = None
+                # A failed CI/review lookup only makes those symbols unknown;
+                # the pull request facts above are kept.
+                try:
+                    ci_state, review_decision, review_requested, _closing = (
+                        github.branch_ci_and_closing_issues(repo, found.number)
+                    )
+                except RuntimeError as ci_error:
+                    error = str(ci_error)
 
     return BranchContext(
         repo=repo,
