@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
-from contextlib import suppress
 from pathlib import Path
 from wsgiref.simple_server import WSGIServer
 
 import pytest
+from capture.zellij_teardown import teardown_zellij
 
 
 @pytest.fixture(autouse=True)
@@ -55,31 +54,16 @@ def shared_zellij_server():
 
 
 def _teardown_shared_zellij_server(socket_dir):
-    zellij = shutil.which("zellij")
-    contract_dir = Path(socket_dir) / "contract_version_1"
-    sessions = (
-        sorted(path.name for path in contract_dir.iterdir() if path.is_socket())
-        if contract_dir.is_dir()
-        else []
-    )
-    if zellij is not None and sessions:
-        from test_zellij_integration import _kill_and_verify_owned_processes, _session_processes
-
-        env = {**os.environ, "ZELLIJ_SOCKET_DIR": socket_dir}
-        owned = _session_processes(zellij, env, {name: set() for name in sessions})
-        for name in sessions:
-            with suppress(subprocess.TimeoutExpired):
-                subprocess.run(
-                    [zellij, "delete-session", "--force", name],
-                    env=env,
-                    capture_output=True,
-                    timeout=5,
-                    start_new_session=True,
-                )
-        owned.update(_session_processes(zellij, env, {name: set() for name in sessions}))
-        with suppress(AssertionError, subprocess.TimeoutExpired):
-            _kill_and_verify_owned_processes(owned)
-    shutil.rmtree(socket_dir, ignore_errors=True)
+    # Worker sessions do not share a cache; never delete from the user's cache.
+    env = {
+        **os.environ,
+        "ZELLIJ_SOCKET_DIR": socket_dir,
+        "XDG_CACHE_HOME": str(Path(socket_dir) / "cleanup-cache"),
+    }
+    for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
+        env.pop(key, None)
+    teardown_zellij(shutil.which("zellij"), env)
+    shutil.rmtree(socket_dir)
 
 
 @pytest.fixture(autouse=True)

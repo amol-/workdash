@@ -62,6 +62,7 @@ where = ["src"]
 workdash = ["prompts/*.txt"]
 
 [tool.pytest.ini_options]
+pythonpath = ["site"]
 addopts = "-m 'not browser' -n auto"
 markers = [
   "browser: end-to-end tests requiring Chromium and Node.js",

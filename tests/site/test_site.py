@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 from urllib.parse import unquote, urlsplit
 
 import pytest
+from capture.zellij_teardown import ZellijTeardownError
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "site"
@@ -297,6 +298,38 @@ def test_capture_preserves_failure_when_configuration_changes(tmp_path, monkeypa
     with pytest.raises(error, match=message):
         generate.main()
     assert not list(tmp_path.glob("tmp*"))
+
+
+def test_capture_keeps_scratch_when_zellij_teardown_cannot_be_verified(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.syspath_prepend(str(SITE))
+    generate = importlib.import_module("generate")
+    (tmp_path / "agg-1.5.0").touch()
+    (tmp_path / "fonts").mkdir()
+    (tmp_path / "fonts/NotoEmoji.ttf").touch()
+    monkeypatch.setattr(sys, "argv", ["generate.py", "dashboard", "--work", str(tmp_path)])
+    monkeypatch.setattr(generate, "config_snapshot", MagicMock(return_value={}))
+
+    def build(root, work):
+        sockets = work.parent / "sockets"
+        sockets.mkdir()
+        return {"ZELLIJ_SOCKET_DIR": str(sockets)}
+
+    def capture(env, size, steps, output):
+        raise ZellijTeardownError(f"Cannot verify Zellij teardown in {env['ZELLIJ_SOCKET_DIR']}")
+
+    monkeypatch.setattr(generate, "build", build)
+    monkeypatch.setattr(generate, "capture", capture)
+    with pytest.raises(ZellijTeardownError, match="Cannot verify Zellij teardown"):
+        generate.main()
+
+    prefix = "Scratch kept: "
+    output = capsys.readouterr().err.strip()
+    assert output.startswith(prefix)
+    scratch = Path(output.removeprefix(prefix))
+    assert scratch.parent == tmp_path
+    assert (scratch / "sockets").is_dir()
 
 
 def test_capture_world_dashboard_legend(tmp_path, monkeypatch):
