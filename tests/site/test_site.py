@@ -95,6 +95,7 @@ def test_published_pages_have_navigation_and_resolving_local_references():
             "review.html",
             "agentic.html",
             "control.html",
+            "news.html",
             "index.html#install",
             repository,
         }, page.name
@@ -133,19 +134,19 @@ def test_homepage_quickstart():
     )
 
 
-def test_site_check_reports_five_pages_without_changing_images(site_copy, monkeypatch, capsys):
+def test_site_check_reports_six_pages_without_changing_images(site_copy, monkeypatch, capsys):
     shutil.copyfile(site_copy / "work.html", site_copy / "extra.html")
     images = site_copy / "img"
     before = {p: p.read_bytes() for p in images.iterdir() if p.is_file()}
-    assert _run_site_check(site_copy, monkeypatch) == 0
-    assert "Checked 5 pages:" in capsys.readouterr().out
+    assert _run_site_command(site_copy, monkeypatch, "--check") == 0
+    assert "Checked 6 pages:" in capsys.readouterr().out
     assert {p: p.read_bytes() for p in images.iterdir() if p.is_file()} == before
 
 
 @pytest.mark.parametrize("image", ["dashboard.gif", "og-card.png"])
 def test_site_check_reports_broken_images(site_copy, monkeypatch, capsys, image):
     (site_copy / "img" / image).unlink()
-    assert _run_site_check(site_copy, monkeypatch) != 0
+    assert _run_site_command(site_copy, monkeypatch, "--check") != 0
     assert f"img/{image}" in capsys.readouterr().out
 
 
@@ -156,15 +157,29 @@ def test_site_check_reports_missing_navigation_and_metadata(site_copy, monkeypat
         .replace('href="review.html"', 'href="work.html"')
         .replace('property="og:type"', 'property="not-og-type"')
     )
-    assert _run_site_check(site_copy, monkeypatch) != 0
+    assert _run_site_command(site_copy, monkeypatch, "--check") != 0
     output = capsys.readouterr().out
     assert "missing navigation link review.html" in output
     assert "missing og:type" in output
 
 
-def test_site_staging(tmp_path):
-    source = SITE
-    shutil.copytree(source, tmp_path / "site")
+def test_site_check_validates_generated_news(news_site, monkeypatch, capsys):
+    post = news_site / "news-2026-04-04-example.html"
+    assert _run_site_command(news_site, monkeypatch, "--check") == 0
+    assert "Checked 7 pages:" in capsys.readouterr().out
+    post.write_text(
+        post.read_text().replace('href="work.html#analyze"', 'href="work.html#missing"')
+    )
+    assert _run_site_command(news_site, monkeypatch, "--check") != 0
+    assert f"{post.name}: invalid link work.html#missing" in capsys.readouterr().out
+    post.unlink()
+    assert _run_site_command(news_site, monkeypatch, "--check") != 0
+    assert f"{post.name}: missing page" in capsys.readouterr().out
+    assert not post.exists()
+
+
+def test_site_staging(tmp_path, news_site):
+    source = news_site
     (tmp_path / "site" / "notes.md").write_text("not for publication")
     (tmp_path / "site" / "capture.png").write_bytes(b"not for publication")
     (tmp_path / "site" / "capture").mkdir(exist_ok=True)
@@ -188,6 +203,8 @@ def test_site_staging(tmp_path):
         "review.html",
         "agentic.html",
         "control.html",
+        "news.html",
+        "news-2026-04-04-example.html",
     }
     for page in source.glob("*.html"):
         assert (published_site / page.name).read_bytes() == page.read_bytes()
@@ -196,10 +213,37 @@ def test_site_staging(tmp_path):
         if image.is_file():
             assert (published_site / image.relative_to(source)).read_bytes() == image.read_bytes()
     assert not (published_site / "notes.md").exists()
+    assert not (published_site / "news").exists()
     assert not (published_site / "capture.png").exists()
     assert not (published_site / "capture").exists()
     assert "uv tool install workdash" in (published_site / "index.html").read_text()
     assert "workdash list --json" in (published_site / "control.html").read_text()
+
+
+def test_full_site_build_regenerates_news(site_copy, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SITE))
+    generate = importlib.import_module("generate")
+    monkeypatch.setattr(generate, "__file__", str(site_copy / "generate.py"))
+    (tmp_path / "agg-1.5.0").touch()
+    (tmp_path / "fonts").mkdir()
+    (tmp_path / "fonts/NotoEmoji.ttf").touch()
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--work", str(tmp_path)])
+    monkeypatch.setattr(generate, "build", MagicMock(return_value={}))
+    capture = MagicMock()
+    monkeypatch.setattr(generate, "capture", capture)
+    monkeypatch.setattr(generate, "validate_capture", MagicMock())
+    monkeypatch.setattr(generate, "render", MagicMock())
+
+    (site_copy / "news/2026-04-04-example.md").write_text("A **complete** update.\n")
+    assert generate.main() == 0
+    capture.assert_called()
+    assert (
+        'href="news-2026-04-04-example.html">Example</a>' in (site_copy / "news.html").read_text()
+    )
+    assert (
+        "A <strong>complete</strong> update."
+        in (site_copy / "news-2026-04-04-example.html").read_text()
+    )
 
 
 def test_capture_github_stub_rejects_unknown_calls(tmp_path):
@@ -335,14 +379,27 @@ def test_capture_rejects_missing_claimed_content(tmp_path, monkeypatch, shot, te
 
 
 @pytest.fixture
-def site_copy(tmp_path):
-    return shutil.copytree(SITE, tmp_path / "site")
+def site_copy(tmp_path, monkeypatch):
+    site = shutil.copytree(
+        SITE,
+        tmp_path / "site",
+        ignore=shutil.ignore_patterns("__pycache__", "*.md", "news.html", "news-*.html"),
+    )
+    assert _run_site_command(site, monkeypatch, "--news") == 0
+    return site
 
 
-def _run_site_check(site, monkeypatch):
+@pytest.fixture
+def news_site(site_copy, monkeypatch):
+    (site_copy / "news/2026-04-04-example.md").write_text("See the [guide](work.html#analyze).\n")
+    assert _run_site_command(site_copy, monkeypatch, "--news") == 0
+    return site_copy
+
+
+def _run_site_command(site, monkeypatch, mode):
     script = site / "generate.py"
-    monkeypatch.syspath_prepend(str(SITE))
-    monkeypatch.setattr(sys, "argv", [str(script), "--check"])
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.setattr(sys, "argv", [str(script), mode])
     with pytest.raises(SystemExit) as exit_info:
         runpy.run_path(str(script), run_name="__main__")
     return exit_info.value.code

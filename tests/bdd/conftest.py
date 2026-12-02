@@ -73,6 +73,9 @@ from .steps import (
 from .steps import view_menu as _view_menu
 from .steps import viewer_links as _viewer_links
 from .steps import (
+    website_news as _website_news,
+)
+from .steps import (
     worktrees as _worktrees,
 )
 
@@ -102,6 +105,7 @@ for _step_module in (
     _view,
     _view_menu,
     _viewer_links,
+    _website_news,
 ):
     for _name in dir(_step_module):
         if _name.startswith("pytestbdd_stepdef_") or _name in {
@@ -120,7 +124,7 @@ for _step_module in (
 
 
 def pytest_bdd_apply_tag(tag, function):
-    """Treat ``.feature`` tags as opaque labels rather than pytest markers.
+    """Treat feature and scenario IDs as opaque labels rather than pytest markers.
 
     The default pytest-bdd behavior turns every tag into a pytest marker
     via ``getattr(pytest.mark, tag)``. Our tags follow the Gherkin
@@ -128,6 +132,8 @@ def pytest_bdd_apply_tag(tag, function):
     which pytest's marker registry cannot represent, and scenario ids
     are unique per-scenario so registering them would be busywork.
     Returning ``True`` tells pytest-bdd the hook handled the tag; no
-    marker is applied.
+    marker is applied. Browser scenarios use the existing optional pytest marker.
     """
+    if tag == "browser":
+        return None
     return True
