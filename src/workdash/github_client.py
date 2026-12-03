@@ -1053,9 +1053,12 @@ class GitHubClient:
         return _parse_branch_pull_request(_parse_json_object(stdout, context="pull request lookup"))
 
     async def open_branch_pull_request(
-        self, repo: str, branch: str
+        self, repo: str, branch: str, *, expected_head_sha: str | None = None
     ) -> BranchPullRequestFacts | None:
-        """Find an open PR from the repository owner's branch, excluding other forks."""
+        """Find an open PR from the repository owner's branch, excluding other forks.
+
+        :param expected_head_sha: If provided, only accept a PR at this commit.
+        """
         owner = repo.split("/", 1)[0]
         command = [
             "gh",
@@ -1095,6 +1098,10 @@ class GitHubClient:
         if not payload:
             return None
         pull = payload[0]
+        if expected_head_sha is not None:
+            head = pull.get("head")
+            if not isinstance(head, dict) or head.get("sha") != expected_head_sha:
+                return None
         return _parse_branch_pull_request(
             {**pull, "url": pull.get("html_url"), "state": "OPEN", "isDraft": pull.get("draft")}
         )

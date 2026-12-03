@@ -138,9 +138,10 @@ class GitHelper:
                 raise RuntimeError(f"Failed to inspect {worktree}: {result.stderr.strip()}")
             return result.stdout
 
-        return bool(git("status", "--porcelain", "--", ".", ":(exclude).workdash").strip()) or (
-            git("rev-parse", "HEAD").strip() != head_sha
+        status = git(
+            "status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude).workdash"
         )
+        return bool(status.strip()) or git("rev-parse", "HEAD").strip() != head_sha
 
     def get_base_branch(self, repo_path: Path | None = None) -> str:
         """Get the branch the current branch is compared against."""

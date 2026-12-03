@@ -92,8 +92,15 @@ class BranchContext:
                 if branch is None or branch == "HEAD":
                     error = "detached HEAD" if branch == "HEAD" else "branch unknown"
                 else:
-                    tracking_branch = git.get_origin_tracking_branch(repo_path)
                     lookup = branch
+                    origin_branch = git.get_origin_tracking_branch(repo_path)
+                    if (
+                        origin_branch
+                        and origin_branch != branch
+                        and head_sha
+                        and not git.has_unpublished_work(str(repo_path), head_sha)
+                    ):
+                        tracking_branch = origin_branch
             except (RuntimeError, OSError, UnicodeDecodeError) as repo_error:
                 error = str(repo_error)
 
@@ -123,8 +130,10 @@ class BranchContext:
             else:
                 pull_request = await github.open_branch_pull_request(repo, lookup)
                 tracking_branch = self._origin_tracking_branch
-                if pull_request is None and tracking_branch and tracking_branch != lookup:
-                    pull_request = await github.open_branch_pull_request(repo, tracking_branch)
+                if pull_request is None and tracking_branch:
+                    pull_request = await github.open_branch_pull_request(
+                        repo, tracking_branch, expected_head_sha=self.head_sha
+                    )
             if pull_request is not None:
                 (
                     ci_state,

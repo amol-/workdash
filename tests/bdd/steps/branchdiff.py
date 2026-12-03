@@ -242,10 +242,26 @@ def _branch_with_upstream_and_pr(scenario_state, tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(system_bin))
 
 
-@given("my renamed local branch still tracks the branch with my open pull request on GitHub")
+@given(
+    "my renamed local branch still tracks the branch with my open pull request on GitHub "
+    "and has no local changes"
+)
 def _renamed_branch(scenario_state, tmp_path, monkeypatch):
     _branch_tracking_open_pr(scenario_state, tmp_path, monkeypatch)
     subprocess.run(["git", "branch", "-m", "local-review"], check=True)
+
+
+@given(
+    "I started a follow-up branch that tracks a branch with an open pull request passing CI "
+    "and edited the README"
+)
+def _follow_up_branch(scenario_state, tmp_path, monkeypatch):
+    _branch_tracking_open_pr(scenario_state, tmp_path, monkeypatch)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/review/274", "HEAD"], check=True)
+    subprocess.run(
+        ["git", "switch", "-qc", "follow-up", "--track", "origin/review/274"], check=True
+    )
+    Path("README.md").write_text("# Follow-up documentation\n")
 
 
 @given("my feature branch tracks origin/main and has its own open pull request on GitHub")
@@ -285,7 +301,7 @@ def _branch_tracking_open_pr(
                 "html_url": "https://github.com/owner/repo/pull/7",
                 "state": "open",
                 "draft": False,
-                "head": {"label": "owner:review/274"},
+                "head": {"label": "owner:review/274", "sha": scenario_state["head_sha"]},
             },
         ],
         graphql_payload={

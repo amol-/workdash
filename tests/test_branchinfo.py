@@ -472,7 +472,7 @@ def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
 def test_collect_branch_context_finds_renamed_branch_pr_without_a_fetch_mapping(
     tmp_path, monkeypatch
 ) -> None:
-    _make_repo_with_origin(tmp_path, upstream=False)
+    head_sha = _make_repo_with_origin(tmp_path, upstream=False)
     tracked_branch = "feature\u00a0"
     for key, value in (
         ("remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main"),
@@ -493,6 +493,7 @@ def test_collect_branch_context_finds_renamed_branch_pr_without_a_fetch_mapping(
             "title": "Update renderer",
             "html_url": "https://github.com/owner/repo/pull/7",
             "state": "open",
+            "head": {"sha": head_sha},
         },
         graphql=_APPROVED_CI_GRAPHQL,
         head=tracked_branch,

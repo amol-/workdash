@@ -67,7 +67,7 @@ Feature: Review branch changes from the shell
 
   @id:F-BRANCHDIFF-S021
   Scenario: Review an open pull request after renaming the local branch
-    Given my renamed local branch still tracks the branch with my open pull request on GitHub
+    Given my renamed local branch still tracks the branch with my open pull request on GitHub and has no local changes
     When I run `workdash branchdiff`
     Then the header shows my local branch name and the pull request for its upstream branch
 
@@ -88,3 +88,9 @@ Feature: Review branch changes from the shell
     Given my branch has an open pull request that requires review but has no open review requests
     When I run `workdash branchdiff`
     Then the header shows the pending review indicator
+
+  @id:F-BRANCHDIFF-S025
+  Scenario: Review follow-up edits without seeing the parent branch's pull request
+    Given I started a follow-up branch that tracks a branch with an open pull request passing CI and edited the README
+    When I run `workdash branchdiff`
+    Then the header reports that there is no pull request

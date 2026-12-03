@@ -573,8 +573,62 @@ def test_branchdiff_context_separates_origin_lookup_from_upstream_display(
     assert (context.ahead, context.behind) == (expected_ahead, 0)
     assert github.open_branch_pull_request.await_args_list == [
         call("owner/repo", "local-review"),
-        call("owner/repo", "feature"),
+        call("owner/repo", "feature", expected_head_sha=context.head_sha),
     ]
+
+
+@pytest.mark.parametrize("difference", ["github-head", "staged", "untracked"])
+def test_branchdiff_does_not_inherit_upstream_pr_for_different_work(
+    tmp_path: Path, monkeypatch, difference: str
+) -> None:
+    import json
+
+    _make_feature_repo_with_origin(tmp_path)
+    git = branchdiff.GitHelper()
+    github_head = git.get_head_sha(tmp_path)
+    for args in (
+        ["update-ref", "refs/remotes/origin/feature", "HEAD"],
+        ["switch", "-qc", "follow-up", "--track", "origin/feature"],
+    ):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    if difference == "github-head":
+        # The local tracking ref still matches, but the PR has been force-pushed to another commit.
+        github_head = subprocess.check_output(
+            ["git", "rev-parse", "main"], cwd=tmp_path, text=True
+        ).strip()
+    else:
+        (tmp_path / "README.md").write_text("Follow-up documentation\n")
+        args = (
+            ["add", "README.md"]
+            if difference == "staged"
+            else ["config", "status.showUntrackedFiles", "no"]
+        )
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+
+    async def lookup(command):
+        assert command[4] == "repos/owner/repo/pulls", command
+        if "head=owner:follow-up" in command:
+            return "[]"
+        assert "head=owner:feature" in command, command
+        return json.dumps(
+            [
+                {
+                    "number": 7,
+                    "title": "Parent PR",
+                    "html_url": "https://github.com/owner/repo/pull/7",
+                    "draft": False,
+                    "head": {"sha": github_head},
+                }
+            ]
+        )
+
+    monkeypatch.setattr("workdash.github_client._run_branch_lookup", lookup)
+    context = branchdiff.BranchContext.read(tmp_path, "main", git)
+    resolved = asyncio.run(context.resolve_pull_request(branchdiff.GitHubClient()))
+
+    assert not resolved.loading
+    assert resolved.error is None
+    assert resolved.pull_request is None
 
 
 def _fake_gh_pr(monkeypatch, pr_payload, graphql_error=None):
