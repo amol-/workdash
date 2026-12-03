@@ -348,6 +348,8 @@ _APPROVED_CI_GRAPHQL = {
         "https://github.com/owner/repo.git",
         "git@github.com:owner/repo.git",
         "ssh://git@github.com/owner/repo.git",
+        "ssh://git@github.com:22/owner/repo.git",
+        "ssh://git@ssh.github.com:443/owner/repo.git",
         "git://github.com/owner/repo.git",
     ],
 )
@@ -384,6 +386,33 @@ def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
     assert context.review_decision == "APPROVED"
     assert context.review_requested is False
     assert context.error is None
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "ssh://git@gitlab.example:443/owner/repo.git",
+        "https://ssh.github.com:443/owner/repo.git",
+    ],
+)
+def test_collect_branch_context_skips_lookup_for_unsupported_origins(
+    tmp_path, monkeypatch, origin
+) -> None:
+    _make_repo_with_origin(tmp_path)
+    subprocess.run(["git", "remote", "set-url", "origin", origin], cwd=tmp_path, check=True)
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        assert command[0] != "gh", f"Unexpected GitHub lookup: {command!r}"
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    context = _branch_context(tmp_path, "origin/main")
+
+    assert context.repo is None
+    assert context.pull_request is None
+    assert context.error == "Origin is not a github.com repository."
 
 
 def test_collect_branch_context_honors_explicit_pr_on_gh_host_with_non_github_origin(

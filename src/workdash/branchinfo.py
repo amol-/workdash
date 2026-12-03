@@ -82,9 +82,12 @@ class BranchContext:
                 identity = (
                     None if is_repository_name(remote_url) else git.repository_identity(remote_url)
                 )
+                github_hosts = {"github.com"}
+                if remote_url.lower().startswith("ssh://"):
+                    github_hosts.update(("github.com:22", "ssh.github.com:443"))
                 if (
                     identity is None
-                    or identity[0] != "github.com"
+                    or identity[0] not in github_hosts
                     or not is_repository_name(identity[1])
                 ):
                     raise RuntimeError("Origin is not a github.com repository.")

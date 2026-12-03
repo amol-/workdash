@@ -242,6 +242,11 @@ def _branch_with_upstream_and_pr(scenario_state, tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(system_bin))
 
 
+@given(parsers.parse("my checkout uses `{origin}` as its origin"))
+def _set_checkout_origin(origin):
+    subprocess.run(["git", "remote", "set-url", "origin", origin], check=True)
+
+
 @given(
     "my renamed local branch still tracks the branch with my open pull request on GitHub "
     "and has no local changes"

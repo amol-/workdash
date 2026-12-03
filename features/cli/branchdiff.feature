@@ -25,6 +25,7 @@ Feature: Review branch changes from the shell
   @id:F-BRANCHDIFF-S015
   Scenario: See branch and pull request context from a regular shell using Workdash's installed GitHub CLI
     Given my checkout is on a feature branch with an upstream and an open draft pull request that is passing CI and approved, and Workdash installed my only GitHub CLI
+    And my checkout uses `ssh://git@ssh.github.com:443/owner/repo.git` as its origin
     When I run `workdash branchdiff` outside Zellij
     Then the header above the diff shows my branch, the upstream with ahead and behind counts, and the head SHA
     And the header shows the pull request number, title, draft flag, CI and review status, and URL
