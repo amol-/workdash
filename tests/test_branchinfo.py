@@ -532,11 +532,16 @@ def test_collect_branch_context_reports_no_pr_for_a_different_base(
 
 
 @pytest.mark.parametrize("base_ref", ["sha", "release-tag", "upstream/main"])
-def test_collect_branch_context_skips_pr_discovery_without_a_base_branch(
+def test_collect_branch_context_skips_pr_discovery_without_a_github_base_branch(
     tmp_path, monkeypatch, base_ref
 ) -> None:
     _make_repo_with_origin(tmp_path)
     subprocess.run(["git", "tag", "release-tag", "main"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "upstream", "https://gitlab.example/owner/repo.git"],
+        cwd=tmp_path,
+        check=True,
+    )
     subprocess.run(
         ["git", "update-ref", "refs/remotes/upstream/main", "main"], cwd=tmp_path, check=True
     )
@@ -555,7 +560,11 @@ def test_collect_branch_context_skips_pr_discovery_without_a_base_branch(
     context = _branch_context(tmp_path, base_ref)
 
     assert context.pull_request is None
-    assert context.error == "comparison target does not identify a base branch"
+    assert context.error == (
+        "Remote 'upstream' is not a github.com repository."
+        if base_ref == "upstream/main"
+        else "comparison target does not identify a base branch"
+    )
 
 
 def test_collect_branch_context_finds_renamed_branch_pr_without_a_fetch_mapping(

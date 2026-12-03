@@ -153,6 +153,69 @@ def _header_shows_release_pr(scenario_state):
     assert "PR #9" not in screen
 
 
+@given(
+    "my fork branch has an approved pull request with passing CI into the upstream "
+    "repository's main branch"
+)
+def _fork_with_upstream_pr(scenario_state, tmp_path, monkeypatch):
+    _, main_sha = _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", "https://github.com/contributor/fork.git"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "remote", "add", "upstream", "https://github.com/owner/repo.git"], check=True
+    )
+    subprocess.run(["git", "update-ref", "refs/remotes/upstream/main", main_sha], check=True)
+
+    def status(command):
+        query = command[-1]
+        approved = 'repository(owner: "owner", name: "repo") { pullRequest(number: 7)' in query
+        state = "SUCCESS" if approved else "FAILURE"
+        return {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": state}}}]},
+                        "reviewDecision": "APPROVED" if approved else "CHANGES_REQUESTED",
+                        "reviewRequests": {"totalCount": 0},
+                        "closingIssuesReferences": {"nodes": []},
+                    }
+                }
+            }
+        }
+
+    _fake_gh(
+        monkeypatch,
+        pulls=[
+            {
+                "number": number,
+                "title": "Update renderer",
+                "html_url": f"https://github.com/{repo}/pull/{number}",
+                "state": "open",
+                "draft": False,
+                "head": {"label": f"{owner}:feature"},
+                "base": {"ref": base},
+            }
+            for repo, number, owner, base in [
+                ("contributor/fork", 7, "contributor", "main"),
+                ("owner/repo", 9, "owner", "main"),
+                ("owner/repo", 8, "contributor", "release"),
+                ("owner/repo", 7, "contributor", "main"),
+            ]
+        ],
+        graphql_payload=status,
+    )
+
+
+@then(
+    "the header shows my fork's pull request in the upstream repository with passing CI and approval"
+)
+def _header_shows_upstream_pr(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "PR #7 OPEN ✓✓ Update renderer https://github.com/owner/repo/pull/7" in screen, screen
+
+
 @then("the diff viewer fills the pane while I review")
 def _review_fullscreen(scenario_state):
     assert scenario_state["fullscreen_while_reviewing"] is True
@@ -217,14 +280,16 @@ def _fake_gh(monkeypatch, pulls=(), pr_error=None, graphql_payload=None, graphql
                     return subprocess.CompletedProcess(
                         command, 0, stdout=json.dumps(payload), stderr=""
                     )
-        if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
+        if command[:4] == ["gh", "api", "-X", "GET"] and command[4].endswith("/pulls"):
+            repo = command[4].removeprefix("repos/").removesuffix("/pulls")
             if pr_error is not None:
                 raise subprocess.CalledProcessError(1, command, stderr=pr_error)
             fields = dict(arg.split("=", 1) for arg in command[5:] if "=" in arg)
             matches = [
                 pr
                 for pr in pulls
-                if fields.get("state", pr["state"]) == pr["state"]
+                if pr["html_url"].startswith(f"https://github.com/{repo}/pull/")
+                and fields.get("state", pr["state"]) == pr["state"]
                 and fields.get("head", pr["head"]["label"]) == pr["head"]["label"]
                 and ("base" not in fields or fields["base"] == pr["base"]["ref"])
             ][: int(fields.get("per_page", 30))]
@@ -382,7 +447,7 @@ def _branch_tracking_open_pr(
 def _refresh_after_commit(scenario_state, monkeypatch, fake_branch_gh):
     lookup_started = asyncio.Event()
 
-    async def slow_lookup(self, repo, branch, *, base_branch):
+    async def slow_lookup(self, repo, branch, *, base_branch, head_owner):
         lookup_started.set()
         await asyncio.Future()
 

@@ -1053,13 +1053,18 @@ class GitHubClient:
         return _parse_branch_pull_request(_parse_json_object(stdout, context="pull request lookup"))
 
     async def open_branch_pull_request(
-        self, repo: str, branch: str, *, base_branch: str, expected_head_sha: str | None = None
+        self,
+        repo: str,
+        branch: str,
+        *,
+        base_branch: str,
+        head_owner: str,
+        expected_head_sha: str | None = None,
     ) -> BranchPullRequestFacts | None:
-        """Find an open PR between the named branches, excluding other forks.
+        """Find an open PR in the base repository from the specified head owner and branch.
 
         :param expected_head_sha: If provided, only accept a PR at this commit.
         """
-        owner = repo.split("/", 1)[0]
         command = [
             "gh",
             "api",
@@ -1069,7 +1074,7 @@ class GitHubClient:
             "-f",
             "state=open",
             "-f",
-            f"head={owner}:{branch}",
+            f"head={head_owner}:{branch}",
             "-f",
             f"base={base_branch}",
             "-F",
@@ -1113,7 +1118,7 @@ class GitHubClient:
     ) -> tuple[str | None, str | None, bool, list[tuple[str, int]]]:
         """Return CI state, review decision, pending review request, and closing issues.
 
-        :param public_github: The PR was discovered from a verified public GitHub origin.
+        :param public_github: The PR was discovered in a verified public GitHub repository.
         """
         owner, _, name = repo.partition("/")
         query = (

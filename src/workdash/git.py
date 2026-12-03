@@ -186,8 +186,8 @@ class GitHelper:
         finally:
             os.chdir(original_cwd)
 
-    def get_comparison_branch_name(self, ref: str, repo_path: Path) -> str | None:
-        """Return the branch name for a named local or origin comparison ref."""
+    def get_comparison_branch(self, ref: str, repo_path: Path) -> tuple[str, str] | None:
+        """Return the remote and branch for a comparison ref, using origin for local branches."""
         if ref in {"HEAD", "@"} or "@{" in ref:
             return None
         result = subprocess.run(
@@ -206,9 +206,12 @@ class GitHelper:
         )
         if result.returncode == 0:
             resolved = result.stdout.removesuffix("\n")
-            for prefix in ("refs/heads/", "refs/remotes/origin/"):
-                if resolved.startswith(prefix):
-                    return resolved.removeprefix(prefix)
+            if resolved.startswith("refs/heads/"):
+                return "origin", resolved.removeprefix("refs/heads/")
+            if resolved.startswith("refs/remotes/"):
+                remote, _, branch = resolved.removeprefix("refs/remotes/").partition("/")
+                if branch:
+                    return remote, branch
         return None
 
     def get_merge_base(self, base_branch: str, repo_path: Path | None = None) -> str:

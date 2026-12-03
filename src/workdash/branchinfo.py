@@ -37,7 +37,7 @@ class BranchContext:
     upstream: str | None
     ahead: int | None
     behind: int | None
-    _pull_request_lookup: tuple[str, str] | int | None
+    _pull_request_lookup: tuple[str, str, str] | int | None
     _origin_tracking_branch: str | None = None
     pull_request: BranchPullRequestFacts | None = None
     ci_state: str | None = None
@@ -70,32 +70,20 @@ class BranchContext:
             pass
 
         repo = error = tracking_branch = None
-        lookup: tuple[str, str] | int | None = None
+        lookup: tuple[str, str, str] | int | None = None
         if pull_request_ref is not None:
             repo, lookup = pull_request_ref
         else:
             try:
-                remote_url = git.remote_url(repo_path, "origin")
-                if not remote_url:
-                    raise RuntimeError("No origin remote configured for this repository.")
-                # A bare owner/repo is a local path here, not a GitHub shorthand.
-                identity = (
-                    None if is_repository_name(remote_url) else git.repository_identity(remote_url)
-                )
-                github_hosts = {"github.com"}
-                if remote_url.lower().startswith("ssh://"):
-                    github_hosts.update(("github.com:22", "ssh.github.com:443"))
-                if (
-                    identity is None
-                    or identity[0] not in github_hosts
-                    or not is_repository_name(identity[1])
-                ):
-                    raise RuntimeError("Origin is not a github.com repository.")
-                repo = identity[1]
+                repo = _public_github_remote_repo(git, repo_path, "origin")
                 if branch is None or branch == "HEAD":
                     error = "detached HEAD" if branch == "HEAD" else "branch unknown"
-                elif base_branch := git.get_comparison_branch_name(base_ref, repo_path):
-                    lookup = (branch, base_branch)
+                elif comparison := git.get_comparison_branch(base_ref, repo_path):
+                    base_remote, base_branch = comparison
+                    head_owner = repo.split("/", 1)[0]
+                    if base_remote != "origin":
+                        repo = _public_github_remote_repo(git, repo_path, base_remote)
+                    lookup = (branch, base_branch, head_owner)
                     origin_branch = git.get_origin_tracking_branch(repo_path)
                     if (
                         origin_branch
@@ -133,9 +121,9 @@ class BranchContext:
             if isinstance(lookup, int):
                 pull_request = await github.branch_pull_request(repo, lookup)
             else:
-                branch, base_branch = lookup
+                branch, base_branch, head_owner = lookup
                 pull_request = await github.open_branch_pull_request(
-                    repo, branch, base_branch=base_branch
+                    repo, branch, base_branch=base_branch, head_owner=head_owner
                 )
                 tracking_branch = self._origin_tracking_branch
                 if pull_request is None and tracking_branch:
@@ -143,6 +131,7 @@ class BranchContext:
                         repo,
                         tracking_branch,
                         base_branch=base_branch,
+                        head_owner=head_owner,
                         expected_head_sha=self.head_sha,
                     )
             if pull_request is not None:
@@ -169,6 +158,21 @@ class BranchContext:
             review_requested=review_requested,
             error=error,
         )
+
+
+def _public_github_remote_repo(git: GitHelper, repo_path: Path, remote: str) -> str:
+    remote_url = git.remote_url(repo_path, remote)
+    if not remote_url:
+        raise RuntimeError(f"No {remote} remote configured for this repository.")
+    # A bare owner/repo is a local path here, not a GitHub shorthand.
+    identity = None if is_repository_name(remote_url) else git.repository_identity(remote_url)
+    github_hosts = {"github.com"}
+    if remote_url.lower().startswith("ssh://"):
+        github_hosts.update(("github.com:22", "ssh.github.com:443"))
+    if identity is None or identity[0] not in github_hosts or not is_repository_name(identity[1]):
+        label = "Origin" if remote == "origin" else f"Remote {remote!r}"
+        raise RuntimeError(f"{label} is not a github.com repository.")
+    return identity[1]
 
 
 async def _report_branchinfo(github_client: GitHubClient | None) -> int:

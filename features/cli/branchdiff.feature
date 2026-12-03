@@ -16,6 +16,12 @@ Feature: Review branch changes from the shell
     Then the viewer compares the release renderer with my new renderer
     And the header shows pull request #7 with passing CI
 
+  @id:F-BRANCHDIFF-S026
+  Scenario: See the fork's pull request when comparing against the upstream repository
+    Given my fork branch has an approved pull request with passing CI into the upstream repository's main branch
+    When I run `workdash branchdiff upstream/main`
+    Then the header shows my fork's pull request in the upstream repository with passing CI and approval
+
   @id:F-BRANCHDIFF-S014 @private_zellij_server
   Scenario: Use the whole Zellij pane to review changes and return to the tiled layout
     Given the default branch has the old renderer and my checkout has the new renderer

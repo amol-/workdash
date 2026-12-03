@@ -572,8 +572,14 @@ def test_branchdiff_context_separates_origin_lookup_from_upstream_display(
     assert context.upstream == expected_upstream
     assert (context.ahead, context.behind) == (expected_ahead, 0)
     assert github.open_branch_pull_request.await_args_list == [
-        call("owner/repo", "local-review", base_branch="main"),
-        call("owner/repo", "feature", base_branch="main", expected_head_sha=context.head_sha),
+        call("owner/repo", "local-review", base_branch="main", head_owner="owner"),
+        call(
+            "owner/repo",
+            "feature",
+            base_branch="main",
+            head_owner="owner",
+            expected_head_sha=context.head_sha,
+        ),
     ]
 
 
