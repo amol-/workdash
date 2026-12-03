@@ -43,14 +43,14 @@ class GitHelper:
     def get_current_branch(self, repo_path: Path) -> str:
         """Get the branch checked out at ``repo_path``."""
         result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            ["git", "rev-parse", "--symbolic-full-name", "HEAD"],
             cwd=repo_path,
             capture_output=True,
             text=True,
         )
         if result.returncode != 0:
             raise RuntimeError("Failed to determine the current branch.")
-        return result.stdout.strip()
+        return result.stdout.strip().removeprefix("refs/heads/")
 
     def get_head_sha(self, repo_path: Path) -> str:
         """Get the full SHA of the commit checked out at ``repo_path``."""

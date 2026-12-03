@@ -248,22 +248,36 @@ def _renamed_branch(scenario_state, tmp_path, monkeypatch):
     subprocess.run(["git", "branch", "-m", "local-review"], check=True)
 
 
+@given("my feature branch tracks origin/main and has its own open pull request on GitHub")
+def _feature_branch_tracking_main(scenario_state, tmp_path, monkeypatch):
+    _branch_tracking_open_pr(scenario_state, tmp_path, monkeypatch, upstream="main")
+
+
+@given("my branch has an open pull request that requires review but has no open review requests")
+def _branch_requiring_review(scenario_state, tmp_path, monkeypatch):
+    _branch_tracking_open_pr(
+        scenario_state, tmp_path, monkeypatch, review_decision="REVIEW_REQUIRED"
+    )
+
+
 @given("I am reviewing a branch diff with an open pull request")
-def _branch_tracking_open_pr(scenario_state, tmp_path, monkeypatch):
+def _branch_tracking_open_pr(
+    scenario_state, tmp_path, monkeypatch, *, upstream="review/274", review_decision=None
+):
     repo, main_sha = _header_repo_with_origin(scenario_state, tmp_path, monkeypatch, "review/274")
     subprocess.run(["git", "update-ref", "refs/remotes/origin/review/274", main_sha], check=True)
-    subprocess.run(["git", "branch", "--set-upstream-to=origin/review/274"], check=True)
+    subprocess.run(["git", "branch", f"--set-upstream-to=origin/{upstream}"], check=True)
     scenario_state["renderer"] = repo / "renderer.txt"
     _fake_gh(
         monkeypatch,
         pulls=[
             {
                 "number": 9,
-                "title": "Update theme",
+                "title": "Promote main to release",
                 "html_url": "https://github.com/owner/repo/pull/9",
                 "state": "open",
                 "draft": False,
-                "head": {"label": "owner:theme"},
+                "head": {"label": "owner:main"},
             },
             {
                 "number": 7,
@@ -278,6 +292,11 @@ def _branch_tracking_open_pr(scenario_state, tmp_path, monkeypatch):
             "data": {
                 "repository": {
                     "pullRequest": {
+                        "commits": {
+                            "nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]
+                        },
+                        "reviewDecision": review_decision,
+                        "reviewRequests": {"totalCount": 0},
                         "closingIssuesReferences": {"nodes": []},
                     }
                 }
@@ -321,6 +340,21 @@ def _header_shows_renamed_branch_and_pr(scenario_state):
     assert "branch: local-review" in screen
     assert "origin/review/274 (+1/-0)" in screen
     assert "PR #7 OPEN" in screen
+
+
+@then(
+    "the header shows the feature branch's pull request and the tracking counts against origin/main"
+)
+def _header_shows_feature_pr_and_main_counts(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "branch: review/274  origin/main (+1/-0)" in screen, screen
+    assert "PR #7 OPEN" in screen, screen
+
+
+@then("the header shows the pending review indicator")
+def _header_shows_pending_review(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "PR #7 OPEN ✓? Update renderer" in screen, screen
 
 
 @then("the viewer shows the new diff, HEAD and tracking counts while the pull request is loading")

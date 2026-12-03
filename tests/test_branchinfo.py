@@ -309,14 +309,13 @@ def _fake_gh_only(
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
             assert command[-2:] == ["--hostname", "github.com"]
-            if head is not None:
-                assert f"head=owner:{head}" in command
             if pr_error is not None:
                 raise subprocess.CalledProcessError(1, command, stderr=pr_error)
+            matches = pr_payload and (head is None or f"head=owner:{head}" in command)
             return subprocess.CompletedProcess(
                 command,
                 returncode=0,
-                stdout=json.dumps([pr_payload] if pr_payload else []),
+                stdout=json.dumps([pr_payload] if matches else []),
                 stderr="",
             )
         if command[:3] == ["gh", "api", "graphql"]:

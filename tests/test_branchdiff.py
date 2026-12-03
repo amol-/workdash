@@ -554,7 +554,7 @@ def test_branchdiff_context_degrades_for_an_undecodable_branch_name(tmp_path: Pa
 def test_branchdiff_context_separates_origin_lookup_from_upstream_display(
     tmp_path: Path, git_args: list[str], expected_upstream: str | None, expected_ahead: int
 ) -> None:
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock, Mock, call
 
     _make_feature_repo_with_origin(tmp_path)
     for args in (
@@ -571,7 +571,10 @@ def test_branchdiff_context_separates_origin_lookup_from_upstream_display(
 
     assert context.upstream == expected_upstream
     assert (context.ahead, context.behind) == (expected_ahead, 0)
-    github.open_branch_pull_request.assert_awaited_once_with("owner/repo", "feature")
+    assert github.open_branch_pull_request.await_args_list == [
+        call("owner/repo", "local-review"),
+        call("owner/repo", "feature"),
+    ]
 
 
 def _fake_gh_pr(monkeypatch, pr_payload, graphql_error=None):

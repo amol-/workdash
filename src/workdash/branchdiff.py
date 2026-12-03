@@ -413,7 +413,9 @@ class BranchDiffScreen(Screen[None]):
                 pr_line.append("CI: unknown", style="yellow")
             else:
                 (ci_symbol, ci_color), (review_symbol, review_color) = ci_status_symbol(
-                    context.ci_state, context.review_decision, context.review_requested
+                    context.ci_state,
+                    context.review_decision,
+                    context.review_requested or context.review_decision == "REVIEW_REQUIRED",
                 )
                 pr_line.append(ci_symbol, style=ci_color)
                 pr_line.append(review_symbol, style=review_color)

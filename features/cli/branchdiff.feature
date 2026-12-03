@@ -76,3 +76,15 @@ Feature: Review branch changes from the shell
     Given I am reviewing a branch diff with an open pull request
     When I commit another change in a second shell and press "r" while GitHub is slow
     Then the viewer shows the new diff, HEAD and tracking counts while the pull request is loading
+
+  @id:F-BRANCHDIFF-S023
+  Scenario: See the pull request for a feature branch that tracks the default branch
+    Given my feature branch tracks origin/main and has its own open pull request on GitHub
+    When I run `workdash branchdiff`
+    Then the header shows the feature branch's pull request and the tracking counts against origin/main
+
+  @id:F-BRANCHDIFF-S024
+  Scenario: See when a pull request still needs review without a reviewer assigned
+    Given my branch has an open pull request that requires review but has no open review requests
+    When I run `workdash branchdiff`
+    Then the header shows the pending review indicator

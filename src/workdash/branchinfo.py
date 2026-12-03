@@ -38,6 +38,7 @@ class BranchContext:
     ahead: int | None
     behind: int | None
     _pull_request_lookup: str | int | None
+    _origin_tracking_branch: str | None = None
     pull_request: BranchPullRequestFacts | None = None
     ci_state: str | None = None
     review_decision: str | None = None
@@ -68,7 +69,7 @@ class BranchContext:
         except (RuntimeError, OSError, UnicodeDecodeError):
             pass
 
-        repo = error = None
+        repo = error = tracking_branch = None
         lookup: str | int | None = None
         if pull_request_ref is not None:
             repo, lookup = pull_request_ref
@@ -91,11 +92,22 @@ class BranchContext:
                 if branch is None or branch == "HEAD":
                     error = "detached HEAD" if branch == "HEAD" else "branch unknown"
                 else:
-                    lookup = git.get_origin_tracking_branch(repo_path) or branch
+                    tracking_branch = git.get_origin_tracking_branch(repo_path)
+                    lookup = branch
             except (RuntimeError, OSError, UnicodeDecodeError) as repo_error:
                 error = str(repo_error)
 
-        return cls(repo, branch, head_sha, upstream, ahead, behind, lookup, error=error)
+        return cls(
+            repo,
+            branch,
+            head_sha,
+            upstream,
+            ahead,
+            behind,
+            lookup,
+            _origin_tracking_branch=tracking_branch,
+            error=error,
+        )
 
     async def resolve_pull_request(self, github: GitHubClient) -> BranchContext:
         """Resolve the PR status without changing the displayed local facts."""
@@ -110,6 +122,9 @@ class BranchContext:
                 pull_request = await github.branch_pull_request(repo, lookup)
             else:
                 pull_request = await github.open_branch_pull_request(repo, lookup)
+                tracking_branch = self._origin_tracking_branch
+                if pull_request is None and tracking_branch and tracking_branch != lookup:
+                    pull_request = await github.open_branch_pull_request(repo, tracking_branch)
             if pull_request is not None:
                 (
                     ci_state,
@@ -127,6 +142,7 @@ class BranchContext:
         return replace(
             self,
             _pull_request_lookup=None,
+            _origin_tracking_branch=None,
             pull_request=pull_request,
             ci_state=ci_state,
             review_decision=review_decision,
