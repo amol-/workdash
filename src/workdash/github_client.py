@@ -1053,9 +1053,9 @@ class GitHubClient:
         return _parse_branch_pull_request(_parse_json_object(stdout, context="pull request lookup"))
 
     async def open_branch_pull_request(
-        self, repo: str, branch: str, *, expected_head_sha: str | None = None
+        self, repo: str, branch: str, *, base_branch: str, expected_head_sha: str | None = None
     ) -> BranchPullRequestFacts | None:
-        """Find an open PR from the repository owner's branch, excluding other forks.
+        """Find an open PR between the named branches, excluding other forks.
 
         :param expected_head_sha: If provided, only accept a PR at this commit.
         """
@@ -1070,6 +1070,8 @@ class GitHubClient:
             "state=open",
             "-f",
             f"head={owner}:{branch}",
+            "-f",
+            f"base={base_branch}",
             "-F",
             "per_page=1",
             "--hostname",

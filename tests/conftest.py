@@ -172,6 +172,8 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
                 "state=open",
                 "-f",
                 "head=owner:feature",
+                "-f",
+                "base=main",
                 "-F",
                 "per_page=1",
                 "--hostname",

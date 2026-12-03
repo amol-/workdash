@@ -53,7 +53,7 @@ def _release_renderer(scenario_state):
 
 
 @given("GitHub is slow to return pull request details")
-def _pending_pull_request_details():
+def _add_github_origin():
     subprocess.run(
         ["git", "remote", "add", "origin", "https://github.com/owner/repo.git"], check=True
     )
@@ -103,6 +103,54 @@ def _release_diff(scenario_state):
     screen = scenario_state["opening_screen"]
     assert any("release renderer" in row and "new renderer" in row for row in screen.splitlines())
     assert "old renderer" not in screen
+
+
+@given("my release pull request #7 is passing CI and my newer main pull request #9 is failing CI")
+def _pull_requests_to_release_and_main(monkeypatch):
+    _add_github_origin()
+
+    def status(command):
+        states = {7: "SUCCESS", 9: "FAILURE"}
+        state = next(
+            value
+            for number, value in states.items()
+            if f"pullRequest(number: {number})" in command[-1]
+        )
+        return {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": state}}}]},
+                        "reviewRequests": {"totalCount": 0},
+                        "closingIssuesReferences": {"nodes": []},
+                    }
+                }
+            }
+        }
+
+    _fake_gh(
+        monkeypatch,
+        pulls=[
+            {
+                "number": number,
+                "title": f"Update renderer for {base}",
+                "html_url": f"https://github.com/owner/repo/pull/{number}",
+                "state": "open",
+                "draft": False,
+                "head": {"label": "owner:feature"},
+                "base": {"ref": base},
+            }
+            for number, base in [(9, "main"), (7, "release")]
+        ],
+        graphql_payload=status,
+    )
+
+
+@then("the header shows pull request #7 with passing CI")
+def _header_shows_release_pr(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "PR #7 OPEN ✓" in screen, screen
+    assert "PR #9" not in screen
 
 
 @then("the diff viewer fills the pane while I review")
@@ -178,14 +226,16 @@ def _fake_gh(monkeypatch, pulls=(), pr_error=None, graphql_payload=None, graphql
                 for pr in pulls
                 if fields.get("state", pr["state"]) == pr["state"]
                 and fields.get("head", pr["head"]["label"]) == pr["head"]["label"]
-            ]
+                and ("base" not in fields or fields["base"] == pr["base"]["ref"])
+            ][: int(fields.get("per_page", 30))]
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(matches), stderr="")
         if command[:3] == ["gh", "api", "graphql"]:
             if graphql_error is not None:
                 raise subprocess.CalledProcessError(1, command, stderr=graphql_error)
             if graphql_payload is not None:
+                payload = graphql_payload(command) if callable(graphql_payload) else graphql_payload
                 return subprocess.CompletedProcess(
-                    command, 0, stdout=json.dumps(graphql_payload), stderr=""
+                    command, 0, stdout=json.dumps(payload), stderr=""
                 )
         if command[0] == "gh":
             pytest.fail(f"Unexpected gh lookup: {command!r}")
@@ -299,6 +349,7 @@ def _branch_tracking_open_pr(
                 "state": "open",
                 "draft": False,
                 "head": {"label": "owner:main"},
+                "base": {"ref": "release"},
             },
             {
                 "number": 7,
@@ -307,6 +358,7 @@ def _branch_tracking_open_pr(
                 "state": "open",
                 "draft": False,
                 "head": {"label": "owner:review/274", "sha": scenario_state["head_sha"]},
+                "base": {"ref": "main"},
             },
         ],
         graphql_payload={
@@ -330,7 +382,7 @@ def _branch_tracking_open_pr(
 def _refresh_after_commit(scenario_state, monkeypatch, fake_branch_gh):
     lookup_started = asyncio.Event()
 
-    async def slow_lookup(self, repo, branch):
+    async def slow_lookup(self, repo, branch, *, base_branch):
         lookup_started.set()
         await asyncio.Future()
 
@@ -398,6 +450,7 @@ def _branch_with_merged_pr(scenario_state, tmp_path, monkeypatch):
             "state": "closed",
             "draft": False,
             "head": {"label": "owner:feature"},
+            "base": {"ref": "main"},
         }
     ]
 
@@ -415,6 +468,7 @@ def _fork_with_same_branch(scenario_state, monkeypatch):
                 "state": "open",
                 "draft": False,
                 "head": {"label": "contributor:feature"},
+                "base": {"ref": "main"},
             },
         ],
         graphql_payload={"data": {"repository": {"pullRequest": {}}}},
@@ -463,6 +517,7 @@ def _branch_with_failing_ci_lookup(scenario_state, tmp_path, monkeypatch):
                 "state": "open",
                 "draft": False,
                 "head": {"label": "owner:feature"},
+                "base": {"ref": "main"},
             },
         ],
         graphql_error="boom ci",

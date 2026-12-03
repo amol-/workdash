@@ -11,8 +11,10 @@ Feature: Review branch changes from the shell
   Scenario: Review current changes against a release branch instead
     Given the default branch has the old renderer and my checkout has the new renderer
     And my work is based on the release branch, which has a different renderer
+    And my release pull request #7 is passing CI and my newer main pull request #9 is failing CI
     When I run `workdash branchdiff release`
     Then the viewer compares the release renderer with my new renderer
+    And the header shows pull request #7 with passing CI
 
   @id:F-BRANCHDIFF-S014 @private_zellij_server
   Scenario: Use the whole Zellij pane to review changes and return to the tiled layout

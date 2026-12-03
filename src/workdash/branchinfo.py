@@ -37,7 +37,7 @@ class BranchContext:
     upstream: str | None
     ahead: int | None
     behind: int | None
-    _pull_request_lookup: str | int | None
+    _pull_request_lookup: tuple[str, str] | int | None
     _origin_tracking_branch: str | None = None
     pull_request: BranchPullRequestFacts | None = None
     ci_state: str | None = None
@@ -70,7 +70,7 @@ class BranchContext:
             pass
 
         repo = error = tracking_branch = None
-        lookup: str | int | None = None
+        lookup: tuple[str, str] | int | None = None
         if pull_request_ref is not None:
             repo, lookup = pull_request_ref
         else:
@@ -94,8 +94,8 @@ class BranchContext:
                 repo = identity[1]
                 if branch is None or branch == "HEAD":
                     error = "detached HEAD" if branch == "HEAD" else "branch unknown"
-                else:
-                    lookup = branch
+                elif base_branch := git.get_comparison_branch_name(base_ref, repo_path):
+                    lookup = (branch, base_branch)
                     origin_branch = git.get_origin_tracking_branch(repo_path)
                     if (
                         origin_branch
@@ -104,6 +104,8 @@ class BranchContext:
                         and not git.has_unpublished_work(str(repo_path), head_sha)
                     ):
                         tracking_branch = origin_branch
+                else:
+                    error = "comparison target does not identify a base branch"
             except (RuntimeError, OSError, UnicodeDecodeError) as repo_error:
                 error = str(repo_error)
 
@@ -131,11 +133,17 @@ class BranchContext:
             if isinstance(lookup, int):
                 pull_request = await github.branch_pull_request(repo, lookup)
             else:
-                pull_request = await github.open_branch_pull_request(repo, lookup)
+                branch, base_branch = lookup
+                pull_request = await github.open_branch_pull_request(
+                    repo, branch, base_branch=base_branch
+                )
                 tracking_branch = self._origin_tracking_branch
                 if pull_request is None and tracking_branch:
                     pull_request = await github.open_branch_pull_request(
-                        repo, tracking_branch, expected_head_sha=self.head_sha
+                        repo,
+                        tracking_branch,
+                        base_branch=base_branch,
+                        expected_head_sha=self.head_sha,
                     )
             if pull_request is not None:
                 (
@@ -146,7 +154,7 @@ class BranchContext:
                 ) = await github.branch_ci_and_closing_issues(
                     repo,
                     pull_request.number,
-                    public_github=isinstance(lookup, str),
+                    public_github=isinstance(lookup, tuple),
                 )
         except (RuntimeError, OSError, UnicodeError) as lookup_error:
             # Keep the PR facts if CI/review status is unavailable.

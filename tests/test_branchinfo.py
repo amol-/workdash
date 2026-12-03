@@ -481,6 +481,8 @@ def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
                 "state=open",
                 "-f",
                 "head=owner:274",
+                "-f",
+                "base=main",
                 "-F",
                 "per_page=1",
                 "--hostname",
@@ -496,6 +498,64 @@ def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
     assert context.branch == "274"
     assert context.pull_request is None
     assert context.error is None
+
+
+@pytest.mark.parametrize("base_ref", ["origin/release", "refs/remotes/origin/release"])
+def test_collect_branch_context_reports_no_pr_for_a_different_base(
+    tmp_path, monkeypatch, base_ref
+) -> None:
+    _make_repo_with_origin(tmp_path)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/release", "main"], cwd=tmp_path, check=True
+    )
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
+            main_pr = {
+                "number": 3,
+                "title": "Implement renderer for main",
+                "html_url": "https://github.com/owner/repo/pull/3",
+            }
+            payload = [] if "base=release" in command else [main_pr]
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+        assert command[0] != "gh", f"Unexpected GitHub lookup: {command!r}"
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    context = _branch_context(tmp_path, base_ref)
+
+    assert context.pull_request is None
+    assert context.ci_state is None
+    assert context.error is None
+
+
+@pytest.mark.parametrize("base_ref", ["sha", "release-tag", "upstream/main"])
+def test_collect_branch_context_skips_pr_discovery_without_a_base_branch(
+    tmp_path, monkeypatch, base_ref
+) -> None:
+    _make_repo_with_origin(tmp_path)
+    subprocess.run(["git", "tag", "release-tag", "main"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/upstream/main", "main"], cwd=tmp_path, check=True
+    )
+    if base_ref == "sha":
+        base_ref = subprocess.check_output(
+            ["git", "rev-parse", "main"], cwd=tmp_path, text=True
+        ).strip()
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        assert command[0] != "gh", f"Unexpected GitHub lookup: {command!r}"
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    context = _branch_context(tmp_path, base_ref)
+
+    assert context.pull_request is None
+    assert context.error == "comparison target does not identify a base branch"
 
 
 def test_collect_branch_context_finds_renamed_branch_pr_without_a_fetch_mapping(
