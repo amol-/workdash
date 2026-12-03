@@ -17,10 +17,10 @@ from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
-from textual.widgets import Static
 
 import workdash.branchdiff as branchdiff_module
 import workdash.launcher as launcher
+from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.workdash import main as workdash_main
 from zellij_pane_launch import mark_pane_started, pane_launch
@@ -76,8 +76,11 @@ def _run_branchdiff(scenario_state, monkeypatch, fake_branch_gh, target=None):
     def run(app):
         async def review():
             async with app.run_test(size=(100, 20)) as pilot:
-                await pilot.pause()
-                scenario_state["opening_screen"] = await _render_pull_request_diff(pilot)
+                if refresh := scenario_state.get("refresh_with_slow_github"):
+                    await refresh(pilot)
+                else:
+                    await pilot.pause()
+                    scenario_state["opening_screen"] = await _render_pull_request_diff(pilot)
                 await pilot.press("q")
                 assert not app.is_running
 
@@ -226,8 +229,8 @@ def _branch_with_upstream_and_pr(scenario_state, tmp_path, monkeypatch):
     gh.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        f"  'api -X GET repos/owner/repo/pulls '*) printf %s {shlex.quote(json.dumps(pulls))} ;;\n"
-        f"  'api graphql '*) printf %s {shlex.quote(json.dumps(graphql))} ;;\n"
+        f"  'api -X GET repos/owner/repo/pulls '*' --hostname github.com') printf %s {shlex.quote(json.dumps(pulls))} ;;\n"
+        f"  'api graphql --hostname github.com '*) printf %s {shlex.quote(json.dumps(graphql))} ;;\n"
         "  *) exit 1 ;;\n"
         "esac\n"
     )
@@ -237,6 +240,96 @@ def _branch_with_upstream_and_pr(scenario_state, tmp_path, monkeypatch):
     (system_bin / "git").symlink_to(shutil.which("git"))
     monkeypatch.setattr(launcher, "_WORKDASH_LOCAL_BIN", local_bin)
     monkeypatch.setenv("PATH", str(system_bin))
+
+
+@given("my renamed local branch still tracks the branch with my open pull request on GitHub")
+def _renamed_branch(scenario_state, tmp_path, monkeypatch):
+    _branch_tracking_open_pr(scenario_state, tmp_path, monkeypatch)
+    subprocess.run(["git", "branch", "-m", "local-review"], check=True)
+
+
+@given("I am reviewing a branch diff with an open pull request")
+def _branch_tracking_open_pr(scenario_state, tmp_path, monkeypatch):
+    repo, main_sha = _header_repo_with_origin(scenario_state, tmp_path, monkeypatch, "review/274")
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/review/274", main_sha], check=True)
+    subprocess.run(["git", "branch", "--set-upstream-to=origin/review/274"], check=True)
+    scenario_state["renderer"] = repo / "renderer.txt"
+    _fake_gh(
+        monkeypatch,
+        pulls=[
+            {
+                "number": 9,
+                "title": "Update theme",
+                "html_url": "https://github.com/owner/repo/pull/9",
+                "state": "open",
+                "draft": False,
+                "head": {"label": "owner:theme"},
+            },
+            {
+                "number": 7,
+                "title": "Update renderer",
+                "html_url": "https://github.com/owner/repo/pull/7",
+                "state": "open",
+                "draft": False,
+                "head": {"label": "owner:review/274"},
+            },
+        ],
+        graphql_payload={
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "closingIssuesReferences": {"nodes": []},
+                    }
+                }
+            }
+        },
+    )
+
+
+@when('I commit another change in a second shell and press "r" while GitHub is slow')
+def _refresh_after_commit(scenario_state, monkeypatch, fake_branch_gh):
+    lookup_started = asyncio.Event()
+
+    async def slow_lookup(self, repo, branch):
+        lookup_started.set()
+        await asyncio.Future()
+
+    async def refresh(pilot):
+        await _wait_for_diff_screen(
+            pilot, lambda screen: "new renderer" in screen and "PR #7 OPEN" in screen
+        )
+        scenario_state["renderer"].write_text("refreshed renderer\n")
+        subprocess.run(["git", "commit", "-qam", "Refreshed renderer"], check=True)
+        scenario_state["head_sha"] = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True
+        )
+        with monkeypatch.context() as refresh_only:
+            refresh_only.setattr(GitHubClient, "open_branch_pull_request", slow_lookup)
+            await pilot.press("r")
+            await asyncio.wait_for(lookup_started.wait(), timeout=3)
+            scenario_state["refresh_screen"] = await _wait_for_diff_screen(
+                pilot, lambda screen: "refreshed renderer" in screen and "PR: loading" in screen
+            )
+
+    scenario_state["refresh_with_slow_github"] = refresh
+    _run_branchdiff(scenario_state, monkeypatch, fake_branch_gh)
+
+
+@then("the header shows my local branch name and the pull request for its upstream branch")
+def _header_shows_renamed_branch_and_pr(scenario_state):
+    screen = scenario_state["opening_screen"]
+    assert "branch: local-review" in screen
+    assert "origin/review/274 (+1/-0)" in screen
+    assert "PR #7 OPEN" in screen
+
+
+@then("the viewer shows the new diff, HEAD and tracking counts while the pull request is loading")
+def _refresh_shows_new_diff_and_local_facts(scenario_state):
+    screen = scenario_state["refresh_screen"]
+    assert "refreshed renderer" in screen
+    assert f"origin/review/274 (+2/-0)  HEAD: {scenario_state['head_sha'][:12]}" in screen
+    assert "PR: loading" in screen
+    assert "PR #7" not in screen
 
 
 @given("my checkout is on a branch with no upstream whose only pull request was merged")
@@ -475,6 +568,18 @@ def _review_diff(diffs, monkeypatch, tmp_path, size, interact):
     asyncio.run(run())
 
 
+async def _wait_for_diff_screen(pilot, matches):
+    screen = _screen_text(pilot.app)
+    try:
+        async with asyncio.timeout(3):
+            while not matches(screen):
+                await pilot.pause(0.01)
+                screen = _screen_text(pilot.app)
+    except TimeoutError:
+        pytest.fail(f"Branch diff did not reach the expected screen:\n{screen}", pytrace=False)
+    return screen
+
+
 def _screen_text(app):
     return "\n".join(strip.text for strip in app.screen._compositor.render_strips())
 
@@ -690,22 +795,10 @@ def _refresh_pull_request_diff(scenario_state, title):
 
 
 async def _render_pull_request_diff(pilot):
-    await pilot.app.screen._context_worker.wait()
-    header = pilot.app.screen.query_one("#branch-header", Static)
-    try:
-        async with asyncio.timeout(3):
-            await pilot.pause()
-            while header.size.height < 2:
-                # Textual can retain the one-row layout from before the worker finished.
-                header.refresh(layout=True)
-                await pilot.pause()
-            return _screen_text(pilot.app)
-    except TimeoutError:
-        pytest.fail(
-            f"Branch diff header did not reach two rows within 3s (size: {header.size}).\n"
-            f"Header content: {header.content!r}\n{_screen_text(pilot.app)}",
-            pytrace=False,
-        )
+    if worker := pilot.app.screen._context_worker:
+        await worker.wait()
+    await pilot.pause()
+    return _screen_text(pilot.app)
 
 
 @then("the new diff pane shows the release renderer and the proposed renderer side by side")

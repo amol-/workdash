@@ -1069,6 +1069,8 @@ class GitHubClient:
             f"head={owner}:{branch}",
             "-F",
             "per_page=1",
+            "--hostname",
+            "github.com",
         ]
         try:
             stdout = await _run_branch_lookup(command)
@@ -1098,16 +1100,22 @@ class GitHubClient:
         )
 
     async def branch_ci_and_closing_issues(
-        self, repo: str, number: int
+        self, repo: str, number: int, *, public_github: bool = False
     ) -> tuple[str | None, str | None, bool, list[tuple[str, int]]]:
-        """Return CI state, review decision, pending review request, and closing issues."""
+        """Return CI state, review decision, pending review request, and closing issues.
+
+        :param public_github: The PR was discovered from a verified public GitHub origin.
+        """
         owner, _, name = repo.partition("/")
         query = (
             f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
             f"{{ pullRequest(number: {number}) "
             f"{{ {_AUTHORED_CI_SELECTION} {_CLOSING_ISSUES_SELECTION} }} }} }}"
         )
-        command = ["gh", "api", "graphql", "-f", f"query={query}"]
+        command = ["gh", "api", "graphql"]
+        if public_github:
+            command.extend(["--hostname", "github.com"])
+        command.extend(["-f", f"query={query}"])
         try:
             stdout = await _run_branch_lookup(command)
         except TimeoutError as error:
@@ -1128,16 +1136,17 @@ class GitHubClient:
             raise RuntimeError(
                 f"Invalid gh GraphQL payload for {repo}#{number}: missing pullRequest."
             )
-        return (
-            _extract_ci_state(pull_request),
-            pull_request.get("reviewDecision"),
-            _extract_pending_review_request(pull_request),
-            _closing_issues(
-                pull_request,
-                references_error="Invalid gh GraphQL payload: missing closingIssuesReferences.",
-                issue_error="Invalid gh GraphQL payload: missing closing issue reference.",
-            ),
-        )
+        with _github_payload(f"{repo}#{number}"):
+            return (
+                _extract_ci_state(pull_request),
+                pull_request.get("reviewDecision"),
+                _extract_pending_review_request(pull_request),
+                _closing_issues(
+                    pull_request,
+                    references_error="Invalid gh GraphQL payload: missing closingIssuesReferences.",
+                    issue_error="Invalid gh GraphQL payload: missing closing issue reference.",
+                ),
+            )
 
     def branch_issue(self, repo: str, number: int) -> _IssueInfo:
         """Return the title and url of one issue."""

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
-import threading
 from pathlib import Path
 
 import pytest
@@ -294,11 +294,23 @@ def _make_repo_with_origin(tmp_path: Path, *, upstream: bool = True) -> str:
     ).stdout.strip()
 
 
-def _fake_gh_only(monkeypatch: pytest.MonkeyPatch, pr_payload=None, pr_error=None, graphql=None):
+def _branch_context(path, base_ref, *, pull_request_ref=None):
+    context = branchinfo.BranchContext.read(
+        path, base_ref, branchinfo.GitHelper(), pull_request_ref=pull_request_ref
+    )
+    return asyncio.run(context.resolve_pull_request(GitHubClient()))
+
+
+def _fake_gh_only(
+    monkeypatch: pytest.MonkeyPatch, pr_payload=None, pr_error=None, graphql=None, *, head=None
+):
     real_run = subprocess.run
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[:5] == ["gh", "api", "-X", "GET", "repos/owner/repo/pulls"]:
+            assert command[-2:] == ["--hostname", "github.com"]
+            if head is not None:
+                assert f"head=owner:{head}" in command
             if pr_error is not None:
                 raise subprocess.CalledProcessError(1, command, stderr=pr_error)
             return subprocess.CompletedProcess(
@@ -308,6 +320,7 @@ def _fake_gh_only(monkeypatch: pytest.MonkeyPatch, pr_payload=None, pr_error=Non
                 stderr="",
             )
         if command[:3] == ["gh", "api", "graphql"]:
+            assert command[3:5] == ["--hostname", "github.com"]
             return subprocess.CompletedProcess(
                 command, returncode=0, stdout=json.dumps(graphql), stderr=""
             )
@@ -342,6 +355,7 @@ _APPROVED_CI_GRAPHQL = {
 def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
     tmp_path, monkeypatch, origin
 ) -> None:
+    monkeypatch.setenv("GH_HOST", "enterprise.example")
     head_sha = _make_repo_with_origin(tmp_path)
     subprocess.run(["git", "remote", "set-url", "origin", origin], cwd=tmp_path, check=True)
     _fake_gh_only(
@@ -356,8 +370,9 @@ def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
         graphql=_APPROVED_CI_GRAPHQL,
     )
 
-    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
+    context = _branch_context(tmp_path, "origin/main")
 
+    assert os.environ["GH_HOST"] == "enterprise.example"
     assert context.repo == "owner/repo"
     assert context.branch == "feature"
     assert context.head_sha == head_sha
@@ -372,9 +387,10 @@ def test_collect_branch_context_reports_branch_upstream_counts_sha_and_draft_pr(
     assert context.error is None
 
 
-def test_collect_branch_context_honors_explicit_pr_with_non_github_origin(
+def test_collect_branch_context_honors_explicit_pr_on_gh_host_with_non_github_origin(
     tmp_path, monkeypatch
 ) -> None:
+    monkeypatch.setenv("GH_HOST", "enterprise.example")
     _make_repo_with_origin(tmp_path)
     subprocess.run(
         ["git", "remote", "set-url", "origin", "https://gitlab.example/owner/repo.git"],
@@ -382,38 +398,47 @@ def test_collect_branch_context_honors_explicit_pr_with_non_github_origin(
         check=True,
     )
     real_run = subprocess.run
-    url = "https://github.com/upstream/project/pull/42"
+    url = "https://enterprise.example/upstream/project/pull/42"
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[0] != "gh":
             return real_run(command, **kwargs)
+        assert os.environ["GH_HOST"] == "enterprise.example"
         if command[:3] == ["gh", "api", "graphql"]:
+            assert command[3:-1] == ["-f"]
             payload = _APPROVED_CI_GRAPHQL
         else:
-            assert command[:6] == ["gh", "pr", "view", "42", "--repo", "upstream/project"]
+            assert command[:6] == [
+                "gh",
+                "pr",
+                "view",
+                "42",
+                "--repo",
+                "upstream/project",
+            ]
             payload = {"number": 42, "title": "Update renderer", "url": url, "state": "OPEN"}
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    context = asyncio.run(
-        branchinfo.collect_branch_context(
-            tmp_path, "origin/main", pull_request_ref=("upstream/project", 42)
-        )
-    )
+    context = _branch_context(tmp_path, "origin/main", pull_request_ref=("upstream/project", 42))
 
     assert context.repo == "upstream/project"
     assert context.pull_request is not None
     assert context.pull_request.number == 42
     assert context.pull_request.url == url
+    assert context.ci_state == "SUCCESS"
     assert context.error is None
 
 
+@pytest.mark.parametrize("other_upstream", [False, True])
 def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, other_upstream
 ) -> None:
     _make_repo_with_origin(tmp_path, upstream=False)
     subprocess.run(["git", "branch", "-m", "274"], cwd=tmp_path, check=True)
+    if other_upstream:
+        subprocess.run(["git", "branch", "--set-upstream-to=main"], cwd=tmp_path, check=True)
     real_run = subprocess.run
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -430,17 +455,57 @@ def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
                 "head=owner:274",
                 "-F",
                 "per_page=1",
+                "--hostname",
+                "github.com",
             ]
             return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
         return real_run(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
+    context = _branch_context(tmp_path, "origin/main")
 
     assert context.branch == "274"
     assert context.pull_request is None
     assert context.error is None
+
+
+def test_collect_branch_context_finds_renamed_branch_pr_without_a_fetch_mapping(
+    tmp_path, monkeypatch
+) -> None:
+    _make_repo_with_origin(tmp_path, upstream=False)
+    tracked_branch = "feature\u00a0"
+    for key, value in (
+        ("remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main"),
+        ("branch.feature.remote", "origin"),
+        ("branch.feature.merge", f"refs/heads/{tracked_branch}"),
+    ):
+        subprocess.run(["git", "config", key, value], cwd=tmp_path, check=True)
+    subprocess.run(["git", "branch", "-m", "local-review"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "--add", "branch.local-review.merge", "refs/heads/main"],
+        cwd=tmp_path,
+        check=True,
+    )
+    _fake_gh_only(
+        monkeypatch,
+        pr_payload={
+            "number": 7,
+            "title": "Update renderer",
+            "html_url": "https://github.com/owner/repo/pull/7",
+            "state": "open",
+        },
+        graphql=_APPROVED_CI_GRAPHQL,
+        head=tracked_branch,
+    )
+
+    context = _branch_context(tmp_path, "origin/main")
+
+    assert context.branch == "local-review"
+    assert context.upstream is None
+    assert (context.ahead, context.behind) == (1, 0)
+    assert context.pull_request is not None
+    assert context.pull_request.number == 7
 
 
 def test_collect_branch_context_falls_back_to_base_ref_counts_without_upstream(
@@ -449,7 +514,7 @@ def test_collect_branch_context_falls_back_to_base_ref_counts_without_upstream(
     head_sha = _make_repo_with_origin(tmp_path, upstream=False)
     _fake_gh_only(monkeypatch)
 
-    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
+    context = _branch_context(tmp_path, "origin/main")
 
     assert context.upstream is None
     assert (context.ahead, context.behind) == (1, 0)
@@ -458,36 +523,11 @@ def test_collect_branch_context_falls_back_to_base_ref_counts_without_upstream(
     assert context.head_sha == head_sha
 
 
-def test_collect_branch_context_lets_the_event_loop_run_during_slow_git(
-    tmp_path, monkeypatch
-) -> None:
-    _make_repo_with_origin(tmp_path)
-    _fake_gh_only(monkeypatch)
-
-    async def collect():
-        loop = asyncio.get_running_loop()
-        started = asyncio.Event()
-        release = threading.Event()
-
-        def slow_commit_walk(self, ref, repo_path):
-            loop.call_soon_threadsafe(started.set)
-            if not release.wait(2):
-                pytest.fail("The event loop did not run during the commit walk")
-            return 1, 0
-
-        monkeypatch.setattr(branchinfo.GitHelper, "get_ahead_behind", slow_commit_walk)
-        async with asyncio.TaskGroup() as tasks:
-            context = tasks.create_task(branchinfo.collect_branch_context(tmp_path, "origin/main"))
-            await asyncio.wait_for(started.wait(), timeout=3)
-            release.set()
-        return context.result()
-
-    context = asyncio.run(collect())
-    assert (context.ahead, context.behind) == (1, 0)
-
-
+@pytest.mark.parametrize(
+    "empty_commit_nodes", [False, True], ids=["gh-error", "empty-commit-nodes"]
+)
 def test_collect_branch_context_keeps_pr_facts_when_the_ci_lookup_fails(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, empty_commit_nodes
 ) -> None:
     _make_repo_with_origin(tmp_path)
     real_run = subprocess.run
@@ -505,13 +545,21 @@ def test_collect_branch_context_keeps_pr_facts_when_the_ci_lookup_fails(
                 command, returncode=0, stdout=json.dumps([payload]), stderr=""
             )
         if command[:3] == ["gh", "api", "graphql"]:
-            raise subprocess.CalledProcessError(1, command, stderr="boom ci")
+            if not empty_commit_nodes:
+                raise subprocess.CalledProcessError(1, command, stderr="boom ci")
+            pull_request = {
+                **_APPROVED_CI_GRAPHQL["data"]["repository"]["pullRequest"],
+                "commits": {"nodes": []},
+            }
+            payload = {"data": {"repository": {"pullRequest": pull_request}}}
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
         return real_run(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
+    context = _branch_context(tmp_path, "origin/main")
 
+    assert not context.loading
     assert context.pull_request is not None
     assert context.pull_request.number == 3
     assert context.pull_request.title == "Implement renderer"
@@ -520,7 +568,9 @@ def test_collect_branch_context_keeps_pr_facts_when_the_ci_lookup_fails(
     assert context.review_decision is None
     assert context.review_requested is False
     assert context.error is not None
-    assert "boom ci" in context.error
+    assert (
+        "Invalid gh payload for owner/repo#3" if empty_commit_nodes else "boom ci"
+    ) in context.error
 
 
 def test_collect_branch_context_marks_pr_unknown_when_github_lookup_fails(
@@ -529,7 +579,7 @@ def test_collect_branch_context_marks_pr_unknown_when_github_lookup_fails(
     _make_repo_with_origin(tmp_path)
     _fake_gh_only(monkeypatch, pr_error="authentication required")
 
-    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
+    context = _branch_context(tmp_path, "origin/main")
 
     assert context.pull_request is None
     assert context.error is not None
@@ -556,7 +606,7 @@ def test_collect_branch_context_marks_pr_unknown_without_origin_remote(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "main"))
+    context = _branch_context(tmp_path, "main")
 
     assert context.repo is None
     assert context.pull_request is None
@@ -579,7 +629,7 @@ def test_collect_branch_context_reports_detached_head_without_querying_github(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "origin/main"))
+    context = _branch_context(tmp_path, "origin/main")
 
     assert context.branch == "HEAD"
     assert context.head_sha is not None
@@ -594,7 +644,7 @@ def test_collect_branch_context_never_raises_when_git_itself_fails(tmp_path, mon
 
     monkeypatch.setattr(branchinfo.GitHelper, "get_current_branch", missing_git_binary)
 
-    context = asyncio.run(branchinfo.collect_branch_context(tmp_path, "main"))
+    context = _branch_context(tmp_path, "main")
 
     assert context.branch is None
     assert context.head_sha is None
@@ -682,6 +732,7 @@ def test_branchinfo_reports_pending_review_and_same_repo_issues(
                 "state": "OPEN",
             }
         elif command[:3] == ["gh", "api", "graphql"]:
+            assert command[3:-1] == ["-f"]
             pull_request = {
                 "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]},
                 "reviewDecision": None,

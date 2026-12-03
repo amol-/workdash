@@ -17,6 +17,7 @@ import asyncio
 import os
 import sys
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 
 from rich.text import Text
@@ -32,7 +33,7 @@ from textual.worker import WorkerCancelled
 from textual_diff_view import DiffView
 
 from . import launcher
-from .branchinfo import BranchContext, collect_branch_context
+from .branchinfo import BranchContext
 from .git import GitHelper
 from .github_client import GitHubClient
 from .models import ci_status_symbol
@@ -77,8 +78,7 @@ class BranchDiffScreen(Screen[None]):
 
     DEFAULT_CSS = """
     #branch-header {
-        height: auto;
-        max-height: 2;
+        height: 2;
         padding: 0 1;
     }
 
@@ -185,8 +185,7 @@ class BranchDiffScreen(Screen[None]):
         file_list.focus()
         if self._files:
             file_list.move_cursor(row=0)
-        # Render the diff without waiting for GitHub.
-        self._context_worker = self._start_context_worker()
+        self._start_context_worker()
 
     async def action_next_file(self) -> None:
         file_list = self.query_one("#file-list", DataTable)
@@ -234,27 +233,34 @@ class BranchDiffScreen(Screen[None]):
 
     async def action_refresh_diff(self) -> None:
         previous_file = self._files[self._selected_index] if self._files else None
+        # Cancel only the latest lookup; older ones may still be reaping gh.
+        if self._context_worker is not None and not self._context_worker.is_finished:
+            self._context_worker.cancel()
+        context = await self._read_branch_context()
         self._files = self._git.get_changed_files(self._base_branch, self._repo_path)
         self._cache.clear()
-        self._context_worker = self._start_context_worker()
 
-        file_list = self.query_one("#file-list", DataTable)
-        scroll_x = file_list.scroll_x
-        file_list.clear(columns=False)
-        for filepath in self._files:
-            file_list.add_row(filepath)
+        with self.app.batch_update():
+            file_list = self.query_one("#file-list", DataTable)
+            scroll_x = file_list.scroll_x
+            file_list.clear(columns=False)
+            for filepath in self._files:
+                file_list.add_row(filepath)
 
-        if previous_file in self._files:
-            next_index = self._files.index(previous_file)
-        else:
-            next_index = min(self._selected_index, len(self._files) - 1)
-        self._selected_index = max(next_index, 0)
+            if previous_file in self._files:
+                next_index = self._files.index(previous_file)
+            else:
+                next_index = min(self._selected_index, len(self._files) - 1)
+            self._selected_index = max(next_index, 0)
 
-        if self._files:
-            file_list.move_cursor(row=self._selected_index)
-            self._restore_file_list_scroll_x(file_list, scroll_x)
-        file_list.focus()
-        await self._replace_diff_view(self._selected_index)
+            if self._files:
+                file_list.move_cursor(row=self._selected_index)
+                self._restore_file_list_scroll_x(file_list, scroll_x)
+            file_list.focus()
+            self._branch_context = context
+            self._refresh_header()
+            await self._replace_diff_view(self._selected_index)
+        self._start_context_worker(context)
 
     async def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.data_table.id == "file-list":
@@ -273,7 +279,7 @@ class BranchDiffScreen(Screen[None]):
             await self._select_file(event.coordinate.row)
 
     async def action_quit(self) -> None:
-        if self._context_worker is not None and not self._context_worker.is_cancelled:
+        if self._context_worker is not None and not self._context_worker.is_finished:
             self._context_worker.cancel()
         # Superseded lookups can still be cleaning up gh. Let them finish
         # before Textual shutdown can cancel them again.
@@ -325,44 +331,35 @@ class BranchDiffScreen(Screen[None]):
         widget = self.query_one("#diff-view")
         return widget if isinstance(widget, DiffView) else None
 
-    def _start_context_worker(self):
-        # Cancel only the latest lookup, not older ones still cleaning up.
-        if self._context_worker is not None and not self._context_worker.is_finished:
-            self._context_worker.cancel()
-        return self.run_worker(
-            self._load_branch_context(),
-            name="branch-context",
-            group="branch-context",
+    async def _read_branch_context(self) -> BranchContext:
+        return await asyncio.to_thread(
+            BranchContext.read,
+            self._repo_path,
+            self._base_branch,
+            self._git,
+            pull_request_ref=self._pull_request_ref,
         )
 
-    async def _load_branch_context(self) -> None:
-        self._branch_context = await self._collect_context()
-        self._refresh_header()
+    def _start_context_worker(self, context: BranchContext | None = None) -> None:
+        self._context_worker = (
+            self.run_worker(
+                partial(self._load_branch_context, context),
+                name="branch-context",
+                group="branch-context",
+            )
+            if context is None or context.loading
+            else None
+        )
 
-    async def _collect_context(self) -> BranchContext:
-        """Gather the header facts; a failure becomes an explicit unknown state."""
-        try:
-            return await collect_branch_context(
-                self._repo_path,
-                self._base_branch,
-                self._github_client,
-                self._git,
-                pull_request_ref=self._pull_request_ref,
-            )
-        except Exception as error:
-            return BranchContext(
-                repo=None,
-                branch=None,
-                head_sha=None,
-                upstream=None,
-                ahead=None,
-                behind=None,
-                pull_request=None,
-                ci_state=None,
-                review_decision=None,
-                review_requested=False,
-                error=str(error) or error.__class__.__name__,
-            )
+    async def _load_branch_context(self, context: BranchContext | None) -> None:
+        if context is None:
+            context = await self._read_branch_context()
+            self._branch_context = context
+            self._refresh_header()
+        if context.loading:
+            github = self._github_client if self._github_client is not None else GitHubClient()
+            self._branch_context = await context.resolve_pull_request(github)
+            self._refresh_header()
 
     def _refresh_header(self, screen_width: int | None = None) -> None:
         header = self.query_one("#branch-header", Static)
@@ -401,7 +398,9 @@ class BranchDiffScreen(Screen[None]):
         branch_line = Text(f"branch: {branch_name.plain}  {ref_name.plain}{suffix}", style="bold")
 
         pull_request = context.pull_request
-        if pull_request is None:
+        if context.loading:
+            pr_line = Text("PR: loading…")
+        elif pull_request is None:
             detail = f" ({context.error})" if context.error else ""
             state = "unknown" if context.error else "none"
             pr_line = Text(f"PR: {state}{detail}", style="yellow" if context.error else "")

@@ -64,3 +64,15 @@ Feature: Review branch changes from the shell
     When I run `workdash branchdiff`
     Then the header above the diff shows my branch and the head SHA
     And the header reports the pull request as unknown instead of none
+
+  @id:F-BRANCHDIFF-S021
+  Scenario: Review an open pull request after renaming the local branch
+    Given my renamed local branch still tracks the branch with my open pull request on GitHub
+    When I run `workdash branchdiff`
+    Then the header shows my local branch name and the pull request for its upstream branch
+
+  @id:F-BRANCHDIFF-S022
+  Scenario: Refresh the diff after committing while GitHub is slow
+    Given I am reviewing a branch diff with an open pull request
+    When I commit another change in a second shell and press "r" while GitHub is slow
+    Then the viewer shows the new diff, HEAD and tracking counts while the pull request is loading

@@ -65,7 +65,7 @@ class GitHelper:
         return result.stdout.strip()
 
     def get_upstream(self, repo_path: Path) -> str | None:
-        """Get the upstream ref of the current branch, or ``None`` when it has none."""
+        """Get the upstream ref of the current branch, or ``None`` if it cannot be resolved."""
         result = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "@{upstream}"],
             cwd=repo_path,
@@ -75,6 +75,37 @@ class GitHelper:
         if result.returncode != 0:
             return None
         return result.stdout.strip() or None
+
+    def get_origin_tracking_branch(self, repo_path: Path) -> str | None:
+        """Get the branch on origin that the checkout is configured to track."""
+        head = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if head.returncode != 0:
+            return None
+        branch = head.stdout.strip().removeprefix("refs/heads/")
+        remote = subprocess.run(
+            ["git", "config", "--get", f"branch.{branch}.remote"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if remote.returncode != 0 or remote.stdout.strip() != "origin":
+            return None
+        merge = subprocess.run(
+            ["git", "config", "--get-all", f"branch.{branch}.merge"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        # Git uses the first merge ref as the upstream, but --get returns the last.
+        ref = merge.stdout.partition("\n")[0]
+        if merge.returncode == 0 and ref.startswith("refs/heads/"):
+            return ref.removeprefix("refs/heads/")
+        return None
 
     def get_ahead_behind(self, ref: str, repo_path: Path) -> tuple[int, int]:
         """Return ``(ahead, behind)`` commit counts of HEAD against ``ref``."""

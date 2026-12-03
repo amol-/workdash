@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from threading import Event
 
 import pytest
 from textual.widgets import DataTable, Static
@@ -493,7 +494,7 @@ def test_branchdiff_header_renders_branch_and_pr_context_and_refreshes(
             assert "https://github.com/owner/repo/pull/7" in content
 
             await pilot.press("r")
-            await pilot.pause()
+            await app.screen._context_worker.wait()
             assert "PR #7" in str(header.render())
 
     asyncio.run(run_smoke())
@@ -508,10 +509,8 @@ def test_branchdiff_header_degrades_gracefully_outside_a_git_repo(
     app = branchdiff.BranchDiffApp(["a.py"], tmp_path, "main")
 
     async def run_smoke() -> None:
-        async with app.run_test(size=(100, 20)) as pilot:
-            await pilot.pause()
+        async with app.run_test(size=(100, 20)):
             await app.screen._context_worker.wait()
-            await pilot.pause()
             content = str(app.screen.query_one("#branch-header", Static).render())
             assert "branch: unknown" in content
             assert "PR: unknown" in content
@@ -531,6 +530,48 @@ def _make_feature_repo_with_origin(tmp_path: Path) -> None:
     )
     subprocess.run(["git", "switch", "-qc", "feature"], cwd=tmp_path, check=True)
     subprocess.run(["git", "commit", "-qm", "Feature", "--allow-empty"], cwd=tmp_path, check=True)
+
+
+def test_branchdiff_context_degrades_for_an_undecodable_branch_name(tmp_path: Path) -> None:
+    _make_feature_repo_with_origin(tmp_path)
+    subprocess.run(["git", "branch", "-m", b"feature-\xff"], cwd=tmp_path, check=True)
+
+    context = branchdiff.BranchContext.read(tmp_path, "main", branchdiff.GitHelper())
+
+    assert context.branch is None
+    assert not context.loading
+    assert context.error == "branch unknown"
+
+
+@pytest.mark.parametrize(
+    ("git_args", "expected_upstream", "expected_ahead"),
+    [
+        (["tag", "local-review"], "origin/feature", 0),
+        (["update-ref", "-d", "refs/remotes/origin/feature"], None, 1),
+    ],
+    ids=["same-named-tag", "pruned-upstream"],
+)
+def test_branchdiff_context_separates_origin_lookup_from_upstream_display(
+    tmp_path: Path, git_args: list[str], expected_upstream: str | None, expected_ahead: int
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    _make_feature_repo_with_origin(tmp_path)
+    for args in (
+        ["update-ref", "refs/remotes/origin/feature", "HEAD"],
+        ["branch", "--set-upstream-to=origin/feature"],
+        ["branch", "-m", "local-review"],
+        git_args,
+    ):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    github = Mock(open_branch_pull_request=AsyncMock(return_value=None))
+
+    context = branchdiff.BranchContext.read(tmp_path, "main", branchdiff.GitHelper())
+    asyncio.run(context.resolve_pull_request(github))
+
+    assert context.upstream == expected_upstream
+    assert (context.ahead, context.behind) == (expected_ahead, 0)
+    github.open_branch_pull_request.assert_awaited_once_with("owner/repo", "feature")
 
 
 def _fake_gh_pr(monkeypatch, pr_payload, graphql_error=None):
@@ -574,6 +615,41 @@ def _header_app(monkeypatch, tmp_path: Path):
         branchdiff.GitHelper, "get_changed_files", lambda self, base, repo: ["a.py"]
     )
     return branchdiff.BranchDiffApp(["a.py"], tmp_path, "main")
+
+
+def test_branchdiff_shows_initial_diff_while_local_header_git_is_slow(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _make_feature_repo_with_origin(tmp_path)
+    subprocess.run(["git", "remote", "remove", "origin"], cwd=tmp_path, check=True)
+    get_ahead_behind = branchdiff.GitHelper.get_ahead_behind
+
+    async def run_smoke() -> None:
+        loop = asyncio.get_running_loop()
+        counting = asyncio.Event()
+        finish_counting = Event()
+
+        def slow_count(self, ref, repo_path):
+            loop.call_soon_threadsafe(counting.set)
+            assert finish_counting.wait(5), "Initial diff did not appear during commit counting"
+            return get_ahead_behind(self, ref, repo_path)
+
+        monkeypatch.setattr(branchdiff.GitHelper, "get_ahead_behind", slow_count)
+        app = _header_app(monkeypatch, tmp_path)
+        async with app.run_test():
+            try:
+                await asyncio.wait_for(counting.wait(), 1)
+                table = app.screen.query_one("#file-list", DataTable)
+                assert table.row_count == 1
+                assert table.get_row_at(0) == ["a.py"]
+                assert app.screen.query_one("#diff-view", DiffView).code_modified == "new\n"
+            finally:
+                finish_counting.set()
+            await app.screen._context_worker.wait()
+            header = app.screen.query_one("#branch-header", Static)
+            assert "branch: feature  main (+1/-0)" in str(header.render())
+
+    asyncio.run(run_smoke())
 
 
 def test_branchdiff_header_keeps_sha_counts_and_ci_failure_visible_with_long_names(
@@ -633,72 +709,67 @@ def test_branchdiff_header_keeps_sha_counts_and_ci_failure_visible_with_long_nam
 def test_branchdiff_refresh_cancels_a_slow_initial_context_load(
     monkeypatch, tmp_path: Path
 ) -> None:
-    from workdash.branchinfo import BranchContext
-    from workdash.github_client import BranchPullRequestFacts
+    import json
 
-    def context(title: str) -> BranchContext:
-        return BranchContext(
-            repo="owner/repo",
-            branch="feature",
-            head_sha="0123456789abcdef",
-            upstream=None,
-            ahead=None,
-            behind=None,
-            pull_request=BranchPullRequestFacts(
-                number=7,
-                title=title,
-                url="https://github.com/owner/repo/pull/7",
-                state="OPEN",
-                is_draft=False,
-            ),
-            ci_state=None,
-            review_decision=None,
-            review_requested=False,
-            error=None,
-        )
+    from workdash import github_client
 
-    calls = 0
-
+    _make_feature_repo_with_origin(tmp_path)
     initial_started = asyncio.Event()
     initial_cancelled = asyncio.Event()
 
-    async def fake_collect(self):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+    async def lookup(command):
+        if command[2] == "graphql":
+            return json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "closingIssuesReferences": {"nodes": []},
+                            }
+                        }
+                    }
+                }
+            )
+        if not initial_started.is_set():
             initial_started.set()
             try:
-                await asyncio.sleep(10)
+                await asyncio.Future()
             finally:
                 initial_cancelled.set()
-            return context("STALE")
-        return context("FRESH")
+        return json.dumps(
+            [
+                {
+                    "number": 7,
+                    "title": "Refreshed PR",
+                    "html_url": "https://github.com/owner/repo/pull/7",
+                    "draft": False,
+                }
+            ]
+        )
 
-    monkeypatch.setattr(branchdiff.BranchDiffScreen, "_collect_context", fake_collect)
-    monkeypatch.setattr(
-        branchdiff.GitHelper, "get_file_diff", lambda self, *args: ("old\n", "new\n")
-    )
-    monkeypatch.setattr(
-        branchdiff.GitHelper, "get_changed_files", lambda self, base, repo: ["a.py"]
-    )
-    app = branchdiff.BranchDiffApp(["a.py"], tmp_path, "main")
+    monkeypatch.setattr(github_client, "_run_branch_lookup", lookup)
+    app = _header_app(monkeypatch, tmp_path)
 
     async def run_smoke() -> None:
         async with app.run_test(size=(100, 20)) as pilot:
             await asyncio.wait_for(initial_started.wait(), 1)
+            header = app.screen.query_one("#branch-header", Static)
+            assert "branch: feature" in str(header.render())
+            assert "PR: loading" in str(header.render())
             await pilot.press("r")
             await asyncio.wait_for(initial_cancelled.wait(), 1)
             await app.screen._context_worker.wait()
-            await pilot.pause()
-            header = app.screen.query_one("#branch-header", Static)
-            assert "FRESH" in str(header.render())
-            assert "STALE" not in str(header.render())
+            assert "Refreshed PR" in str(header.render())
 
     asyncio.run(run_smoke())
 
 
 @pytest.mark.parametrize("refreshes", [0, 2], ids=["initial", "overlapping-refreshes"])
 def test_branchdiff_quit_waits_for_cancelled_lookup_cleanup(monkeypatch, tmp_path, refreshes):
+    from workdash import github_client
+
+    _make_feature_repo_with_origin(tmp_path)
+
     async def run_smoke() -> None:
         started = asyncio.Queue()
         cleanup_started = [asyncio.Event() for _ in range(refreshes + 1)]
@@ -706,7 +777,7 @@ def test_branchdiff_quit_waits_for_cancelled_lookup_cleanup(monkeypatch, tmp_pat
         cleaned_up = set()
         launch_count = 0
 
-        async def collect_context(*args, **kwargs):
+        async def lookup(command):
             nonlocal launch_count
             launch = launch_count
             launch_count += 1
@@ -719,7 +790,7 @@ def test_branchdiff_quit_waits_for_cancelled_lookup_cleanup(monkeypatch, tmp_pat
                 await finish_cleanup.wait()
                 cleaned_up.add(launch)
 
-        monkeypatch.setattr(branchdiff, "collect_branch_context", collect_context)
+        monkeypatch.setattr(github_client, "_run_branch_lookup", lookup)
         monkeypatch.setattr(branchdiff.GitHelper, "get_changed_files", lambda *args: [])
         app = branchdiff.BranchDiffApp([], tmp_path, "main")
         exit_app = app.exit
@@ -764,10 +835,8 @@ def test_branchdiff_header_labels_the_sha_as_head_and_detached_only_when_detache
     app = _header_app(monkeypatch, tmp_path)
 
     async def run_smoke() -> None:
-        async with app.run_test(size=(100, 20)) as pilot:
-            await pilot.pause()
+        async with app.run_test(size=(100, 20)):
             await app.screen._context_worker.wait()
-            await pilot.pause()
             content = str(app.screen.query_one("#branch-header", Static).render())
             assert "branch: detached HEAD" in content
             assert "HEAD:" in content
@@ -795,6 +864,11 @@ def test_branchdiff_uses_one_replaceable_git_for_initial_display_and_refresh(mon
     git = MagicMock()
     git.get_repo_root.return_value = tmp_path
     git.get_base_branch.return_value = "main"
+    git.get_current_branch.return_value = "feature"
+    git.get_head_sha.return_value = "0123456789abcdef"
+    git.get_upstream.return_value = None
+    git.get_ahead_behind.return_value = 1, 0
+    git.remote_url.return_value = None
     git.get_changed_files.return_value = ["a.py"]
     git.get_file_diff.side_effect = [("old\n", "first\n"), ("old\n", "refreshed\n")]
     factory = MagicMock(return_value=git)

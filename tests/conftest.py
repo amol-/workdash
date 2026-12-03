@@ -174,7 +174,13 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
                 "head=owner:feature",
                 "-F",
                 "per_page=1",
+                "--hostname",
+                "github.com",
             ]
+        graphql = ["api", "graphql"]
+        if not refresh:
+            graphql.extend(["--hostname", "github.com"])
+        graphql.append("-f")
         slow_call = "metadata" if refresh else "graphql"
         pid_path = tmp_path / "slow-gh-pid"
         stall = tmp_path / "stall-gh"
@@ -194,7 +200,7 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
             "        payload['html_url'] = payload.pop('url')\n"
             "        payload['state'] = 'open'\n"
             "        payload = [payload]\n"
-            "elif args[:3] == ['api', 'graphql', '-f']:\n"
+            f"elif args[:-1] == {graphql!r}:\n"
             '    assert \'owner: "owner", name: "repo"\' in args[-1], args\n'
             "    assert 'pullRequest(number: 7)' in args[-1], args\n"
             "    call = 'graphql'\n"
@@ -256,7 +262,9 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
             action("write", "13")
             wait_for(dump, lambda screen: "new renderer" in screen)
             if refresh:
-                screen = wait_for(dump, lambda screen: "PR #7 OPEN" in screen)
+                screen = wait_for(
+                    dump, lambda screen: "PR #7 OPEN" in screen and "Changed Files" in screen
+                )
                 rows = screen.splitlines()
                 index = next(i for i, row in enumerate(rows) if "branch: feature" in row)
                 assert "PR #7 OPEN" in rows[index + 1] and "…" in rows[index + 1]
@@ -266,6 +274,9 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
                 stall.touch()
                 action("write-chars", "r")
             gh_pid = int(wait_for(lambda: pid_path.read_text() if pid_path.exists() else "", bool))
+            screen = wait_for(dump, lambda screen: "PR: loading" in screen)
+            assert "branch: feature" in screen and "HEAD:" in screen, screen
+            assert "PR #7" not in screen, screen
             fullscreen = any(panes().values())
             os.kill(gh_pid, 0)
             started = time.monotonic()
