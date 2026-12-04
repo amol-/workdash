@@ -1,0 +1,238 @@
+{
+  "version": 1,
+  "name": "first-video",
+  "terminal": {
+    "cols": 104,
+    "rows": 32
+  },
+  "limits": {
+    "run_seconds": 7200,
+    "step_seconds": 1800,
+    "max_agent_sessions": 3
+  },
+  "tools": [
+    "git",
+    "gh",
+    "zellij",
+    "workdash"
+  ],
+  "scenes": [
+    {
+      "id": "dashboard",
+      "steps": [
+        {
+          "type": "wait_ready",
+          "timeout": 60
+        },
+        {
+          "type": "marker",
+          "id": "dashboard_ready"
+        },
+        {
+          "type": "checkpoint",
+          "id": "root_before",
+          "requirements": [
+            {
+              "id": "root_issue",
+              "condition": "Show the parent issue goal and its approved repository."
+            },
+            {
+              "id": "baseline_list",
+              "condition": "Show the Workdash list and baseline treeproof list output before dispatch."
+            },
+            {
+              "id": "initial_issue_tree",
+              "condition": "Show the parent and existing children as an issue tree before dispatch."
+            },
+            {
+              "id": "initial_readiness",
+              "condition": "Show readiness of the parent and existing children before dispatch."
+            }
+          ]
+        },
+        {
+          "type": "cli",
+          "argv": [
+            "treeproof",
+            "list",
+            "examples/release"
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "ready_before",
+          "requirements": [
+            {
+              "id": "readiness_before_dispatch",
+              "condition": "Show parent issue readiness immediately before dispatch."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "delegate",
+      "steps": [
+        {
+          "type": "cli",
+          "argv": [
+            "workdash",
+            "autodispatch",
+            "${parent_issue}",
+            "--agent",
+            "${agent}"
+          ]
+        },
+        {
+          "type": "marker",
+          "id": "dispatch_started"
+        },
+        {
+          "type": "checkpoint",
+          "id": "agent_decomposing",
+          "requirements": [
+            {
+              "id": "observed_agent_decomposition_and_commands",
+              "condition": "Observe the agent decomposing the work and executing commands."
+            }
+          ]
+        },
+        {
+          "type": "wait_evidence",
+          "probe": "native_children",
+          "subject": "${parent_issue}",
+          "min_count": 2,
+          "timeout": 1200
+        },
+        {
+          "type": "checkpoint",
+          "id": "children_created",
+          "requirements": [
+            {
+              "id": "native_child_issues_and_readiness",
+              "condition": "Show at least two native child issues linked to the parent and the readiness of each child."
+            },
+            {
+              "id": "real_blockers_only",
+              "condition": "Confirm recorded blockers correspond to real issue dependencies."
+            }
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "first_child_started",
+          "requirements": [
+            {
+              "id": "ready_child_worktree",
+              "condition": "Observe work on a ready child issue in its dedicated worktree."
+            },
+            {
+              "id": "disclose_session_restart",
+              "condition": "Disclose whether and when the session was restarted, or that it was not restarted."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "steps": [
+        {
+          "type": "checkpoint",
+          "id": "operator_decision",
+          "requirements": [
+            {
+              "id": "attributed_operator_guidance_and_result",
+              "condition": "Record the operator decision and attribute it to a human or scripted operator; show the agent response and resulting test or diff."
+            }
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "pr_opened",
+          "requirements": [
+            {
+              "id": "linked_pr_current_head",
+              "condition": "Show the pull request linked to the child issue and its current head commit."
+            }
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "review_visible",
+          "requirements": [
+            {
+              "id": "observed_review",
+              "condition": "Show the actual review outcome on the linked pull request."
+            }
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "ci_verified",
+          "requirements": [
+            {
+              "id": "checks_on_pr_head",
+              "condition": "Show at least one CI check passing on the linked pull request current head; all checks must pass."
+            }
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "manual_merge",
+          "requirements": [
+            {
+              "id": "operator_authorized_merge",
+              "condition": "Review the diff and current head, then obtain operator authorization before the merge."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "outcome",
+      "steps": [
+        {
+          "type": "checkpoint",
+          "id": "parent_validation",
+          "requirements": [
+            {
+              "id": "parent_after_children_closed",
+              "condition": "Show the parent issue status after all children are closed."
+            }
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "final_behavior",
+          "requirements": [
+            {
+              "id": "clean_verification_in_temporary_copy",
+              "condition": "Verify the merged repository in a clean temporary copy and show detection of a modified artifact."
+            }
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "final_graph",
+          "requirements": [
+            {
+              "id": "final_issue_tree_and_completion",
+              "condition": "Show the final parent and child issue tree and their completion states."
+            }
+          ]
+        },
+        {
+          "type": "checkpoint",
+          "id": "final_checks",
+          "requirements": [
+            {
+              "id": "observed_final_checks",
+              "condition": "Show the observed results of the final checks."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

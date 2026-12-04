@@ -1,0 +1,67 @@
+# Video preflight
+
+`python video/generate.py validate video/scenarios/first.json --sandbox /path/to/manifest.json` checks the versioned,
+non-executable recipe. `python video/generate.py preflight video/scenarios/first.json
+--sandbox /path/to/manifest.json --allow-repo owner/repo` also checks the explicit
+repository allowlist, tools on PATH and local baseline. Validation requires a manifest for baseline CLI steps and checks their exact approved argv; it does not validate the rest of the manifest or enforce repository scope. Validation runs no recipe commands; preflight runs the approved baseline command.
+Run `uv sync --extra test` and use `uv run python` for preflight to make the
+repository's Workdash and PyYAML dependencies available to the invoking interpreter.
+
+Preflight requires `safety_attestations` in the manifest, with each of these keys set to JSON `true`: `isolated_environment_and_credentials` (disposable isolated environment and dedicated, repository-restricted credentials), `effective_endpoint_permissions` (effective grants sufficient for the required endpoints), `ci_safety_and_viability` (safe CI with pull-request and base-branch push triggers and an enabled pytest step), and `target_dashboard_scope` (the target dashboard identity and repository scope are approved). These are director declarations, not independently verified facts; review them before declaring them. Missing or false declarations fail preflight and no capture is started.
+
+The manifest is JSON with exactly these fields: `safety_attestations` (the director declarations above), `version` (1), `repo` (owner/name),
+`parent_issue` (owner/name#number), `expected_owner` (matching the repository owner),
+`expected_login` (GitHub login), `cost_ceiling` (positive amount in USD),
+`approval_policy` (non-empty description), `agent` (Workdash agent name),
+`agent_executable` (its configured launch executable), `baseline_dir`
+(absolute checkout path), `baseline_sha` (full commit SHA), `base_branch`, and
+`output_dir` (absolute path outside the checkout), `isolated_home` (the director-approved absolute HOME directory, matching the actual HOME), `baseline_command` (the explicitly approved literal argv for a baseline CLI step), `baseline_fixture` (a relative path appearing in that argv), and `baseline_expected_text` (nonempty literal text expected in command stdout). The baseline must be clean,
+checked out on that branch and have the named commit and a matching GitHub origin. Paths must not contain `..` or traverse symlinks. The effective Workdash configuration must be valid, select exactly the manifest repository, use an approved todo repository, and have no extra listeners. The configured agent launch executable, Git, declared tools, and executables used by recipe commands must be available on PATH. The manifest contains no credentials. Declaring `isolated_home` is the director's attestation that the HOME is isolated, not independent proof of isolation; the director must verify it. Preflight rejects an undeclared, mismatched, nonexistent, root, or symlink-traversing HOME.
+
+Preflight runs `.venv/bin/python -B -m pytest -o addopts= -q -p no:cacheprovider` in the baseline (which executes repository code), with only PATH and a temporary HOME in its environment, ignoring configured pytest addopts, then runs the approved baseline command with the same environment and rejects changes to tracked or untracked files. Tests can access files and modify ignored files or other accessible files without detection; use a disposable, isolated baseline and environment.
+The baseline must have its project and test dependencies installed in that environment. Preflight
+checks executable version commands and at least 1 GiB free in the existing output parent,
+and parses CI workflows with PyYAML (`pip install PyYAML`). It requires a workflow file and
+rejects detectable secret references, `pull_request_target`, and explicit write permissions.
+It does not interpret triggers or jobs, verify effective default permissions, or establish that
+workflows run, execute tests, or are safe. The director must manually verify that CI triggers on pull requests and base-branch pushes and has an enabled pytest step. Preflight checks the authenticated login and the approved repository’s reported pull/push permissions using read-only GitHub API calls. Use a dedicated fine-grained or GitHub App credential restricted to the approved repository. These reported permissions do not prove the credential's effective grants for specific endpoints, repository confinement, or access under organization and branch policies; the director must verify those separately. The cost ceiling and approval policy are not verified or enforced. Isolation, CI workflow test
+execution and viability, CI safety, and agent safety remain unverified. The local Workdash
+configuration does not establish the identity or repository scope of the target dashboard,
+which may be an existing server selected by `WORKDASH_HOST`. The director must verify the
+target dashboard identity and scope before capture. Passing local checks is not authorization
+for capture. For the first video, passing tests do not establish that the Treeproof package,
+list command, or synthetic fixture provide the required before-state. The director must verify
+that baseline behavior before capture. No capture is started.
+
+A non-Workdash CLI step must exactly match the manifest’s `baseline_command`. Its argv is
+literal, uses no shell, variables, absolute paths or parent traversal, and is scoped to the
+validated baseline checkout. Preflight checks that its executable is a regular executable file within `.venv/bin` and the fixture path exists within the baseline, without following symlinks. It runs the command without a shell, requires a successful exit and checks that stdout contains the expected text without displaying output. This does not establish full listing semantics or fixture contents; the director must verify them before capture. The first recipe requires `["treeproof", "list",
+"examples/release"]` as the approved baseline command.
+CLI steps allow `workdash list --refresh --json`, `workdash ready ISSUE --json`,
+and `workdash autodispatch ISSUE --agent AGENT`. ISSUE may be `${parent_issue}`
+or a literal issue in the approved repository; AGENT may be `${agent}` or an
+Workdash agent name matching the manifest. Arguments are separate argv elements, never shell commands.
+
+Checkpoint `requirements` name evidence the director must obtain, not actions performed
+by preflight. Each requirement has a lowercase `id` and a non-empty, director-readable
+`condition`. The director must review checkpoint prose; validation does not verify its
+meaning. Preflight cannot verify that evidence exists, that a merge is authorized,
+or that capture is safe.
+
+### Declarative capture actions
+
+Recipe version 1 can describe `keys` (one printable character), `wait_screen`
+(`contains`, `timeout`), `wait_evidence` (`probe: native_children`,
+`subject: ${parent_issue}`, `min_count`, `timeout`), and `focus_pane` (`pane`:
+`dashboard` or `agent`). Timeouts are positive seconds within the recipe's step
+limit. `hold` specifies `seconds`; `operator_pause` specifies a `prompt` and requires
+operator input; `workdash_write` specifies the `agent` pane, `message`, and
+`attribution` (`human` or `scripted operator`). These actions are validated only; validation and preflight do not execute
+or authorize capture.
+
+`wait_ready` declares a bounded dashboard readiness wait. An `autodispatch` CLI
+step with `--json` may declare `bind: session`; a later `wait_evidence` with
+`probe: autodispatch_session` can reference `${session.id}`. Bindings are unique,
+refer only to earlier JSON autodispatch results, and expose only the session ID;
+other fields and forward references are rejected. This is a declarative contract,
+not an implemented probe or capture runner.
