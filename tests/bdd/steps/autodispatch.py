@@ -1452,7 +1452,7 @@ def existing_coding_pane_stays_open(scenario_state):
 @when(
     "the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge` and repair setup is slow"
 )
-def start_with_slow_repair(scenario_state, monkeypatch, request):
+def start_with_slow_repair(scenario_state, monkeypatch, request, capsys):
     session = scenario_state["dashboard_session"]
     entered, release, returned = threading.Event(), threading.Event(), threading.Event()
     code = session._code
@@ -1468,6 +1468,7 @@ def start_with_slow_repair(scenario_state, monkeypatch, request):
 
     monkeypatch.setattr(session, "_code", slow_code)
     thread = threading.Thread(target=start)
+    capsys.readouterr()
     thread.start()
 
     def finish():
