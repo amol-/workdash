@@ -367,6 +367,7 @@ def keeps_settings_after_viewer_repair(setup_cli, settings_before_viewer_repair)
     saved = json.loads(setup_cli["path"].read_text())
     del saved["analysis_viewer"]
     del saved["editors"]
+    assert saved.pop("max_items") == 100
     assert saved == settings_before_viewer_repair
 
 
