@@ -44,7 +44,7 @@ def autodispatch_state(monkeypatch):
     calls = []
     panes = []
 
-    def dispatch(*, scope, agent, group, before_launch, on_ready, decompose=False):
+    def dispatch(*, scope, group, **_):
         calls.append((scope, group))
         if scope == "owner/empty":
             return {"status": "no_ready_task"}
@@ -1222,13 +1222,43 @@ def at_published_head(scenario_state):
     assert "has failing checks: tests" in prompt
 
 
-@when("another pull request is linked to the issue and the repair agent fixes the checks and exits")
-def finish_repair_after_link_change(scenario_state):
+@when(
+    "another pull request is linked to the issue and the checks pass while the repair agent is still working"
+)
+def checks_pass_during_repair(scenario_state):
     github = scenario_state["github"]
     repaired = github.pull_requests.pop("owner/repo#9")
     github.add_pull_request("owner/repo#10", closes=("owner/repo#1",))
     github.pull_requests["owner/repo#9"] = repaired
     repaired["checks"][repaired["head"]] = [check_run("tests")]
+
+
+@then("the original pull request stays open without starting review")
+def repair_pr_stays_open(scenario_state, monkeypatch):
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    [repair_pane] = scenario_state["panes"]
+    load_panes = launcher_module.zellij.load_zellij_panes
+    sightings = 0
+
+    def list_panes(name):
+        nonlocal sightings
+        panes = load_panes(name)
+        if repair_pane in panes:
+            sightings += 1
+        return panes
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher_module.zellij, "load_zellij_panes", list_panes)
+        # Observe repeated polling after CI turns green, not just a single claim check.
+        wait_for(
+            lambda: sightings >= 3 or scenario_state.get("review_started") or pr["state"] != "OPEN"
+        )
+    assert pr["state"] == "OPEN" and not scenario_state.get("review_started")
+    assert repair_pane in scenario_state["panes"]
+
+
+@when("the repair agent exits")
+def exit_repair(scenario_state):
     scenario_state["panes"].clear()
 
 
@@ -1300,6 +1330,23 @@ def subissue_before_merge(scenario_state):
     assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
 
 
+@when(parsers.parse("the user links an older pull request with failing checks to `{issue}`"))
+def link_older_failing_pr(scenario_state, issue):
+    github = scenario_state["github"]
+    original = github.pull_requests.pop("owner/repo#9")
+    other = github.add_pull_request(
+        "owner/repo#10", closes=(issue,), created="2026-01-02T00:00:00Z"
+    )
+    other["checks"][other["head"]] = [check_run("tests", "FAILURE")]
+    github.pull_requests["owner/repo#9"] = original
+
+
+@when("the sub-issue is closed and its coding agent exits")
+def close_dispatched_subissue(scenario_state):
+    scenario_state["github"].issues["owner/repo#11"]["state"] = "CLOSED"
+    scenario_state["panes"].clear()
+
+
 @then("the pull request waits for its checks without merging")
 def waits_for_checks(scenario_state):
     session = scenario_state["dashboard_session"]
@@ -1317,9 +1364,11 @@ def request_changes_while_waiting(scenario_state):
 
 
 @then("a coding agent is asked to address the review feedback")
-def address_review_briefing(scenario_state):
+@then("a coding agent is asked to address the original pull request's review feedback")
+def address_original_review_briefing(scenario_state):
     wait_for(lambda: scenario_state.get("agent_launches"))
     [(_, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "https://github.com/owner/repo/pull/9" in prompt
     assert "changes requested by reviewer" in prompt
 
 
@@ -1361,6 +1410,7 @@ def pass_resumed_review(scenario_state):
 
 
 @then("GitHub shows that pull request as merged")
+@then("GitHub shows the original parent pull request as merged")
 def resumed_merge(scenario_state):
     wait_for(lambda: scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "MERGED")
 

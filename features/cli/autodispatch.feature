@@ -77,7 +77,9 @@ Feature: Run and monitor autodispatch from the command line
     Given issue `owner/repo#ISSUE-1` has a pull request with failing checks
     When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
     Then a coding agent is asked to fix the failing checks
-    When another pull request is linked to the issue and the repair agent fixes the checks and exits
+    When another pull request is linked to the issue and the checks pass while the repair agent is still working
+    Then the original pull request stays open without starting review
+    When the repair agent exits
     And the Workdash review passes
     Then GitHub shows that pull request as merged
     And the newly linked pull request stays open
@@ -126,13 +128,18 @@ Feature: Run and monitor autodispatch from the command line
     Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks
     When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
     Then the pull request waits for its checks without merging
-    When a reviewer requests changes
-    Then a coding agent is asked to address the review feedback
+    When the user links an older pull request with failing checks to `owner/repo#1`
+    And a reviewer requests changes
+    Then a coding agent is asked to address the original pull request's review feedback
 
   @id:F-AUTODISPATCH-S043
-  Scenario: Defer a reconciled pull request when a new sub-issue needs work
+  Scenario: Automatically resume the reconciled parent pull request after its new sub-issue closes
     Given a targeted todo has an approved pull request and uncommitted changes in an existing coding pane
     When the user runs `workdash autodispatch testuser/todos#ISSUE-7 --automerge`
     Then a replacement coding agent opens the same checkout with local work intact and is asked to publish or discard it before merging
     When the user adds a sub-issue and the reconciliation agent discards its changes and exits
     Then the sub-issue is dispatched before the pull request can merge
+    When the user links an older pull request with failing checks to `testuser/todos#7`
+    And the sub-issue is closed and its coding agent exits
+    Then GitHub shows the original parent pull request as merged
+    And the newly linked pull request stays open
