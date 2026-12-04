@@ -24,6 +24,7 @@ from .steps.common import make_work_item
 @pytest.mark.usefixtures("dashboard_dispatch")
 def test_dashboard_reports_a_session_failure_after_start(scenario_state, monkeypatch):
     session = scenario_state["dashboard_session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
     session.work_items = [make_work_item(repo="other/repo", number=3)]
     release = threading.Event()
 
@@ -598,6 +599,7 @@ def test_cli_issue_readiness_failure_exits_nonzero(scenario_state, monkeypatch, 
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(side_effect=RuntimeError("readiness unavailable"))
     )
@@ -668,6 +670,7 @@ def test_cli_stops_failed_session_successfully(scenario_state, monkeypatch, caps
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(side_effect=RuntimeError("readiness unavailable"))
     )
@@ -698,3 +701,32 @@ def test_cli_stops_failed_session_successfully(scenario_state, monkeypatch, caps
     else:
         assert "failed" in output.out
         assert "readiness unavailable" in output.err
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("failing", [False, True])
+def test_resume_prepares_clean_behind_checkout(
+    scenario_state, monkeypatch, request, capsys, failing
+):
+    from .steps.autodispatch import (
+        at_published_head,
+        pass_resumed_review,
+        resumable_pull_request,
+        resume_with_automerge,
+        resumed_merge,
+        resumed_review,
+    )
+
+    condition = (
+        "pull request with failing checks and its checkout is behind"
+        if failing
+        else "clean pull request awaiting review and its checkout is behind"
+    )
+    resumable_pull_request(None, scenario_state, monkeypatch, request, condition)
+    resume_with_automerge("owner/repo#ISSUE-1")
+    if failing:
+        at_published_head(scenario_state)
+    else:
+        resumed_review(scenario_state, capsys)
+        pass_resumed_review(scenario_state)
+        resumed_merge(scenario_state)

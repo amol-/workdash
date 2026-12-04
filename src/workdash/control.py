@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
@@ -68,7 +68,7 @@ from .repo_worktree import (
 )
 from .review import review_pull_request
 from .work_instruction import NOTHING_TO_DO, autostart_briefing
-from .work_state import ReadyWork, ScopedReadyWork
+from .work_state import IssueWorkState, ReadyWork, ScopedReadyWork
 
 logger = logging.getLogger(__name__)
 
@@ -947,6 +947,7 @@ class WorkdashSession:
         decompose: bool = False,
         before_launch: Callable[[], None] | None = None,
         include_launch_reason: bool = False,
+        prompt_override: str | None = None,
     ) -> dict[str, object]:
         """Launch a coding agent for an explicit target unless one already works in its worktree.
 
@@ -1028,7 +1029,7 @@ class WorkdashSession:
                     f"GitHub lookup for {target!r} failed: {error}",
                     status=HTTPStatus.BAD_GATEWAY,
                 ) from error
-            if (fact := NOTHING_TO_DO.get(launch_reason)) is not None:
+            if prompt_override is None and (fact := NOTHING_TO_DO.get(launch_reason)) is not None:
                 raise WorkdashControlError(
                     "nothing_to_do",
                     f"{item.url} {fact}",
@@ -1037,15 +1038,6 @@ class WorkdashSession:
         selected_head = None
         if item.kind == WorkItemKind.AUTHORED_PR:
             selected_head = self.backend.github_client.fetch_worktree_head(item)
-
-        def verify_selected_head(path: str | Path) -> None:
-            if selected_head is not None:
-                branch, repo = selected_head
-                if not git.branch_tracks_repository(Path(path), branch, repo):
-                    raise RuntimeError(
-                        f"Cannot verify worktree {path} is on {repo}'s branch {branch}. "
-                        "Verify the checkout and configure its upstream to the PR head branch."
-                    )
 
         linked_pr_context = None
         if item.item_type == WorkItemType.ISSUE:
@@ -1065,35 +1057,35 @@ class WorkdashSession:
         with self._lock:
             panes = self._live_panes()
             # Reuse a live agent and verify its checkout before any pull.
-            repo_path = existing_worktree_path(self.config.workdir, item, git=git)
-            if (
-                selected_head is not None
-                and analysis_item is not None
-                and analysis_item.todo_target
-            ):
-                todo_path = existing_worktree_path(self.config.workdir, analysis_item, git=git)
-                if todo_path is not None:
-                    repo_path = todo_path
-            if repo_path is None and selected_head is not None:
-                branch, repo = selected_head
-                repo_path = existing_worktree_for_branch(self.config.workdir, repo, branch, git=git)
+            repo_path = self._code_checkout_path(item, analysis_item, selected_head)
             if repo_path is not None:
                 claimed = self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
                 if claimed is not None:
                     return claimed
+
+            def verify(path: str | Path) -> None:
+                if selected_head is not None and not self.git.branch_tracks_repository(
+                    Path(path), *selected_head
+                ):
+                    branch, repo = selected_head
+                    raise RuntimeError(
+                        f"Cannot verify worktree {path} is on {repo}'s branch {branch}. "
+                        "Verify the checkout and configure its upstream to the PR head branch."
+                    )
+
             if repo_path is not None:
-                verify_selected_head(repo_path)
+                verify(repo_path)
             repo_path = ensure_worktree(
                 self.config.workdir,
                 item,
-                git=git,
+                git=self.git,
                 github_client=self.backend.github_client,
                 todo_repository=self.config.todo_repository,
             )
+            verify(repo_path)
             claimed = self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
             if claimed is not None:
                 return claimed
-            verify_selected_head(repo_path)
             if before_launch is not None:
                 before_launch()
             launch_key = _normalized_path(repo_path)
@@ -1105,7 +1097,7 @@ class WorkdashSession:
                     or analysis_item.repo.lower() == self.config.todo_repository.lower()
                 )
             )
-            prompt = prepare_launch_agent_prompt(
+            prompt = prompt_override or prepare_launch_agent_prompt(
                 item,
                 repo_path,
                 analysis_path=(
@@ -1527,8 +1519,8 @@ class WorkdashSession:
             )
         return self.start_autodispatch(scope=scope, agent=agent)
 
-    def prepare_autodispatch(self, scope: str) -> None:
-        """Close the coding pane working on an exact issue that still has ready work.
+    def prepare_autodispatch(self, scope: str) -> IssueWorkState | None:
+        """Resolve an exact issue and close its coding panes if it still has ready work.
 
         An explicit issue (re)start intentionally interrupts that agent, accepting the
         rare race between its stop and the new launch. A scope without ready work leaves
@@ -1549,32 +1541,52 @@ class WorkdashSession:
             work = next(
                 (work for work in ready.items if format_work_item_id(work.item) == item_id), None
             )
-            if work is None:
-                return
-            # The agent may work in a worktree named after the pull request or a linked
-            # issue rather than the issue itself, so every claim of the work is a candidate.
-            paths = [
-                path
-                for claim in work.claims
-                if (path := existing_worktree_path(self.config.workdir, claim, git=self.git))
-                is not None
-            ]
-            if not paths:
-                return
-            live = self._live_panes()
-            pane_ids = sorted(
-                {pane["id"] for path in paths for pane in _agent_panes_in_worktree(live, path)}
-            )
-            for pane_id in pane_ids:
-                launcher.zellij.close_zellij_pane(
-                    self.zellij_session, launcher._format_zellij_pane_id(pane_id)
+            if work is not None:
+                self._close_coding_panes(
+                    path
+                    for claim in work.claims
+                    if (path := existing_worktree_path(self.config.workdir, claim, git=self.git))
+                    is not None
                 )
-            for _ in range(_LAUNCH_VISIBILITY_CHECKS):
-                live = self._live_panes()
-                if not any(_agent_panes_in_worktree(live, path) for path in paths):
-                    return
-                time.sleep(_LAUNCH_VISIBILITY_INTERVAL_SECONDS)
-            raise RuntimeError("Could not confirm existing coding pane was closed.")
+            return ready.scope_issue
+
+    def _close_coding_panes(self, paths: Iterable[Path]) -> None:
+        paths = set(paths)
+        if not paths:
+            return
+        live = self._live_panes()
+        pane_ids = sorted(
+            {pane["id"] for path in paths for pane in _agent_panes_in_worktree(live, path)}
+        )
+        if not pane_ids:
+            return
+        for pane_id in pane_ids:
+            launcher.zellij.close_zellij_pane(
+                self.zellij_session, launcher._format_zellij_pane_id(pane_id)
+            )
+        for _ in range(_LAUNCH_VISIBILITY_CHECKS):
+            live = self._live_panes()
+            if not any(_agent_panes_in_worktree(live, path) for path in paths):
+                return
+            time.sleep(_LAUNCH_VISIBILITY_INTERVAL_SECONDS)
+        raise RuntimeError("Could not confirm existing coding pane was closed.")
+
+    def _code_checkout_path(
+        self, item: WorkItem, issue: WorkItem | None, head: tuple[str, str] | None
+    ) -> Path | None:
+        if (
+            head is not None
+            and issue is not None
+            and issue.todo_target
+            and (path := existing_worktree_path(self.config.workdir, issue, git=self.git))
+            is not None
+        ):
+            return path
+        path = existing_worktree_path(self.config.workdir, item, git=self.git)
+        if path is None and head is not None:
+            branch, repo = head
+            return existing_worktree_for_branch(self.config.workdir, repo, branch, git=self.git)
+        return path
 
     def _scope_identity(self, scope: str) -> tuple[str, int] | str:
         """Return the key that matches equivalent scopes, such as a todo ID and its URL.

@@ -56,3 +56,61 @@ Feature: Run and monitor autodispatch from the command line
     When the user runs `workdash autodispatch owner/repo`
     Then the launched agent is briefed to decompose the dispatched issue into GitHub sub-issues via `workdash create` with the exact command prefilled for it
     And the briefing explains how to keep reused work in scope or hand it off explicitly
+
+  @id:F-AUTODISPATCH-S035
+  Scenario: Resume a clean pull request at review and merge when it passes
+    Given issue `owner/repo#ISSUE-1` has a clean pull request awaiting review
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then `workdash info` shows the issue being reviewed without launching a coding agent
+    When the review passes
+    Then GitHub shows that pull request as merged
+
+  @id:F-AUTODISPATCH-S036
+  Scenario: Resume an approved pull request with automerge
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with passing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then GitHub shows that pull request as merged
+    And the work directory stays empty
+
+  @id:F-AUTODISPATCH-S038
+  Scenario: Repair failing checks on a pull request
+    Given issue `owner/repo#ISSUE-1` has a pull request with failing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then a coding agent is asked to fix the failing checks
+
+  @id:F-AUTODISPATCH-S037
+  Scenario Outline: Publish a todo's local work before an approved pull request can merge
+    Given a targeted todo has an approved pull request and <local work> in an existing coding pane
+    When the user runs `workdash autodispatch testuser/todos#ISSUE-7 --automerge`
+    Then a replacement coding agent opens the same checkout with local work intact and is asked to publish or discard it before merging
+    When the agent publishes the local changes and exits
+    Then GitHub shows that pull request as merged
+
+    Examples:
+      | local work           |
+      | uncommitted changes  |
+      | an unpublished commit |
+      | changes on close      |
+
+  @id:F-AUTODISPATCH-S039
+  Scenario: Resume a rejected pull request and wait for the requested re-review
+    Given issue `owner/repo#ISSUE-1` has a pull request with changes requested
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then a coding agent is asked to address the review feedback
+    When the agent requests re-review and exits
+    And the Workdash review passes
+    Then the session waits without merging the pull request
+    When the requested reviewer approves the pull request
+    Then GitHub shows that pull request as merged
+
+  @id:F-AUTODISPATCH-S041
+  Scenario: Leave an approved pull request with a clean behind checkout to a human
+    Given issue `owner/repo#ISSUE-1` has an approved pull request and its checkout is behind
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then the session finishes without launching an agent or merging the pull request
+
+  @id:F-AUTODISPATCH-S040
+  Scenario: Leave an approved pull request to a human without automerge
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with passing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then the session finishes without launching an agent or merging the pull request

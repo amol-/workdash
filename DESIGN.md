@@ -16,6 +16,10 @@ green and free of unresolved review threads. If the only cost of a wasted
 pass is time or tokens, that cost is acceptable: prefer simple code that
 converges over complex heuristics that aim for a perfect result.
 
+When GitHub already provides an answer through `gh`, use it instead of reconstructing it locally. For example, use GitHub’s reported PR mergeability rather than simulating a merge to detect conflicts. Use local Git for facts GitHub cannot see, such as unpublished work.
+
+Do not add complex code to handle corner cases that do not matter in practice or that the agent doing the work can recover from on its own.
+
 ## Session and host rules
 
 - The Zellij session name of a Workdash dashboard is a function of the control

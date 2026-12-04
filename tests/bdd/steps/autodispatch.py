@@ -1,9 +1,13 @@
 """Autodispatch behavior at the dispatch and pane boundaries."""
 
 import json
+import re
+import shutil
 import subprocess
 import threading
 import time
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -14,7 +18,7 @@ from webob import Request
 
 import workdash.control as control_module
 import workdash.launcher as launcher_module
-from gh_work_state_fake import install_fake_github
+from gh_work_state_fake import AFTER_PUSH, check_run, install_fake_github, review
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession, _make_turbogears_app
 from workdash.github_client import GitHubClient
@@ -1029,3 +1033,286 @@ def failed_session_disappears(autodispatch_state):
     assert "Failed:" not in autodispatch_state["progress_after_stop"]
     assert "Failed:" not in autodispatch_state["progress_after_poll"]
     assert autodispatch_state["session"].autodispatch_sessions()[0]["status"] == "failed"
+
+
+@given(parsers.re(r"issue `owner/repo#ISSUE-1` has an? (?P<condition>.+)"))
+def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, request, condition):
+    github = scenario_state["github"]
+    issue = github.add_issue("owner/repo#1")
+    github.pull_requests.clear()
+    pr = github.add_pull_request("owner/repo#9", closes=("owner/repo#1",))
+    session = scenario_state["dashboard_session"]
+    _enable_resume(scenario_state, monkeypatch, issue, pr)
+    if condition.endswith("checkout is behind"):
+        _real_pr_checkout(scenario_state, monkeypatch, pr, behind=True)
+        if "failing checks" in condition:
+            pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
+            return
+    if condition == "pull request with failing checks":
+        pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
+        return
+    if condition.startswith("approved"):
+        from workdash.git import GitHelper
+        from workdash.repo_worktree import ensure_worktree, existing_worktree_path
+
+        pr["review_decision"] = "APPROVED"
+        if condition.endswith("checkout is behind"):
+            scenario_state["git"]("fetch", "-q", "origin")
+            return
+        (session.config.workdir / "owner_repo_9").rmdir()
+        monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
+        monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
+        session.git = GitHelper()
+        assert not list(session.config.workdir.iterdir())
+        return
+    if condition == "pull request with changes requested":
+        pr.update(
+            review_decision="CHANGES_REQUESTED",
+            reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+        )
+    release = threading.Event()
+    request.addfinalizer(release.set)
+
+    def run_agent(*, prompt, **kwargs):
+        assert "https://github.com/owner/repo/pull/9" in prompt
+        scenario_state["review_started"] = True
+        assert release.wait(5)
+        document = Path(re.search(r"completion document at (\S+)", prompt).group(1))
+        document.write_text("Review outcome: success\nReviewed the head.")
+        return ""
+
+    if "git" not in scenario_state:
+        session.git.has_unpublished_work.return_value = False
+        session.git.get_git_path.return_value = session.config.workdir / "exclude"
+    session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_launch_context", lambda _: {"state": "OPEN"}
+    )
+    monkeypatch.setattr(control_module.agent_execution.executor, "run_in_pane", run_agent)
+    scenario_state["finish_review"] = release.set
+
+
+def _enable_resume(scenario_state, monkeypatch, issue, pr):
+    session = scenario_state["dashboard_session"]
+
+    def merge(repo, number, head):
+        assert (repo, number, head) == ("owner/repo", 9, pr["head"])
+        pr["state"], issue["state"] = "MERGED", "CLOSED"
+
+    monkeypatch.setattr(session.backend.github_client, "merge_pull_request", merge)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    _install_cli(monkeypatch, session)
+
+
+@given(
+    parsers.parse(
+        "a targeted todo has an approved pull request and {local_work} in an existing coding pane"
+    )
+)
+def unpublished_todo(dashboard_dispatch, scenario_state, monkeypatch, local_work):
+    github = scenario_state["github"]
+    session = scenario_state["dashboard_session"]
+    session.config = replace(session.config, todo_repository="testuser/todos")
+    issue = github.add_issue("testuser/todos#7", body='```json\n{"target":"owner/repo"}\n```')
+    github.add_issue("owner/repo#8")
+    github.add_issue("owner/repo#7", blocked_by=("owner/repo#8",))
+    github.pull_requests.clear()
+    pr = github.add_pull_request(
+        "owner/repo#9", closes=("testuser/todos#7",), review_decision="APPROVED"
+    )
+    _enable_resume(scenario_state, monkeypatch, issue, pr)
+    worktree = _real_pr_checkout(scenario_state, monkeypatch, pr, todo=True)
+    if local_work != "changes on close":
+        (worktree / "local.txt").write_text("Unpublished work")
+    scenario_state["cleanup_worktree"] = worktree
+    if local_work == "an unpublished commit":
+        git = scenario_state["git"]
+        git("add", "local.txt")
+        git("commit", "-qm", "Local work")
+    panes = scenario_state["panes"]
+    panes.append({"id": 7, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+
+    def close(_session, pane_id):
+        assert pane_id == "terminal_7"
+        if local_work == "changes on close":
+            (worktree / "local.txt").write_text("Unpublished work")
+        panes.clear()
+
+    monkeypatch.setattr(launcher_module.zellij, "close_zellij_pane", close)
+
+
+def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=False):
+    from workdash.git import GitHelper
+    from workdash.repo_worktree import ensure_worktree, existing_worktree_path
+
+    session = scenario_state["dashboard_session"]
+    worktree = session.config.workdir / ("owner_repo_todo_7" if todo else "owner_repo_9")
+    worktree.mkdir(exist_ok=True)
+    origin = session.config.workdir / "published"
+
+    def git(*args, cwd=worktree):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    git("init", "-q", "-b", "branch")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("commit", "--allow-empty", "-qm", "Initial")
+    git("clone", "-q", "--bare", str(worktree), str(origin))
+    url = "https://github.com/owner/repo.git"
+    git("config", f"url.{origin}.insteadOf", url)
+    git("remote", "add", "origin", url)
+    git("fetch", "-q", "origin")
+    git("branch", "--set-upstream-to=origin/branch")
+    pr["head"] = git("rev-parse", "HEAD")
+    if todo:
+        main = session.config.workdir / "owner_repo"
+        git("clone", "-q", str(origin), str(main))
+        git("remote", "set-url", "origin", url, cwd=main)
+        git("config", f"url.{origin}.insteadOf", url, cwd=main)
+        shutil.rmtree(worktree)
+        git("checkout", "-q", "--detach", cwd=main)
+        git("worktree", "add", "-q", str(worktree), "branch", cwd=main)
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+        (session.config.workdir / "owner_repo_9").rmdir()
+    if behind:
+        publisher = session.config.workdir / "publisher"
+        git("clone", "-q", str(origin), str(publisher))
+        git(
+            "-c",
+            "user.name=Publisher",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Published change",
+            cwd=publisher,
+        )
+        pr["head"] = git("rev-parse", "HEAD", cwd=publisher)
+        git("push", "-q", "origin", "branch", cwd=publisher)
+    pr["checks"][pr["head"]] = next(iter(pr["checks"].values()))
+    monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
+    monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
+    session.git = GitHelper()
+    scenario_state["git"] = git
+    return worktree
+
+
+@then("a coding agent is asked to fix the failing checks")
+def at_published_head(scenario_state):
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
+    if "git" in scenario_state:
+        assert scenario_state["git"]("rev-parse", "HEAD", cwd=cwd) == pr["head"]
+    assert "has failing checks: tests" in prompt
+
+
+@when(parsers.parse("the user runs `workdash autodispatch {scope} --automerge`"))
+def resume_with_automerge(scope):
+    assert main(["autodispatch", scope, "--automerge"]) == 0
+
+
+@then("`workdash info` shows the issue being reviewed without launching a coding agent")
+def resumed_review(scenario_state, capsys):
+    wait_for(lambda: scenario_state.get("review_started"))
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    assert "scope=owner/repo#1 stage=reviewing" in capsys.readouterr().out
+    assert not scenario_state.get("agent_launches")
+    if "git" in scenario_state:
+        assert (
+            scenario_state["git"]("rev-parse", "HEAD")
+            == scenario_state["github"].pull_requests["owner/repo#9"]["head"]
+        )
+
+
+@then(
+    "a replacement coding agent opens the same checkout with local work intact and is asked to publish or discard it before merging"
+)
+def cleanup_briefing(scenario_state):
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    wait_for(lambda: scenario_state.get("agent_launches") or pr["state"] == "MERGED")
+    assert pr["state"] == "OPEN", "Merged the old head while the todo worktree was dirty"
+    [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
+    assert Path(cwd) == scenario_state["cleanup_worktree"]
+    assert (Path(cwd) / "local.txt").read_text() == "Unpublished work"
+    assert {pane["id"] for pane in scenario_state["panes"]} == {23}
+    assert "commit and push" in prompt and "discard" in prompt
+    assert "https://github.com/owner/repo/pull/9" in prompt
+
+
+@when("the agent publishes the local changes and exits")
+def publish_unpublished_work(scenario_state):
+    git = scenario_state["git"]
+    if git("status", "--porcelain"):
+        git("add", "local.txt")
+        git("commit", "-qm", "Publish")
+    git("push", "-q", "origin", "branch")
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    pr["checks"][git("rev-parse", "HEAD")] = pr["checks"][pr["head"]]
+    pr["head"] = git("rev-parse", "HEAD")
+    scenario_state["panes"].clear()
+
+
+@then("a coding agent is asked to address the review feedback")
+def address_review_briefing(scenario_state):
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    [(_, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "changes requested by reviewer" in prompt
+
+
+@when("the agent requests re-review and exits")
+def request_rereview(scenario_state):
+    scenario_state["github"].pull_requests["owner/repo#9"]["review_requests"] = ["reviewer"]
+    scenario_state["panes"].clear()
+
+
+@then("the session waits without merging the pull request")
+def wait_for_requested_reviewer(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["stage"] == "waiting")
+    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
+    assert len(scenario_state["agent_launches"]) == 1
+
+
+@when("the requested reviewer approves the pull request")
+def approve_after_repair(scenario_state):
+    scenario_state["github"].pull_requests["owner/repo#9"].update(
+        review_decision="APPROVED",
+        review_requests=[],
+        reviews=[review("reviewer", "APPROVED", created=AFTER_PUSH)],
+    )
+
+
+@when("the review passes")
+@when("the Workdash review passes")
+def pass_resumed_review(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(
+        lambda: (
+            scenario_state.get("review_started")
+            or session.autodispatch_sessions()[0]["status"] != "running"
+        )
+    )
+    assert scenario_state.get("review_started"), session.autodispatch_sessions()
+    scenario_state["finish_review"]()
+
+
+@then("GitHub shows that pull request as merged")
+def resumed_merge(scenario_state):
+    wait_for(lambda: scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "MERGED")
+
+
+@then("the work directory stays empty")
+def work_directory_stays_empty(scenario_state):
+    assert not list(scenario_state["dashboard_session"].config.workdir.iterdir())
+
+
+@then("the session finishes without launching an agent or merging the pull request")
+def approved_pr_stays_open(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
+    assert not scenario_state.get("agent_launches") and not scenario_state.get("review_started")

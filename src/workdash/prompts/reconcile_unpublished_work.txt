@@ -1,0 +1,6 @@
+TASK: Reconcile unpublished work
+
+Inspect the local changes and commits in this checkout for ${url} (published head ${head_sha}).
+If they belong in this pull request, validate them and commit and push them to its existing head branch.
+Discard changes that do not belong. Leave the worktree clean and with no unpublished commits.
+Do not merge the pull request or create another one. Report what you kept or discarded, then exit so autodispatch can recheck the pull request.

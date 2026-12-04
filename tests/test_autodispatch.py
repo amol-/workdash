@@ -577,17 +577,18 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
         zellij_session="workdash",
     )
     session.git = MagicMock()
+    session.git.has_unpublished_work.return_value = False
     scope = "https://github.com/testuser/todos/issues/1" if targeted_todo else "owner/repo"
     entered, release = threading.Event(), threading.Event()
-    dispatch = session.dispatch_once
+    code = session.code
 
     def hold_initial_check(**kwargs):
         entered.set()
         assert release.wait(5)
-        return dispatch(**kwargs)
+        return code(**kwargs)
 
     if targeted_todo:
-        monkeypatch.setattr(session, "dispatch_once", hold_initial_check)
+        monkeypatch.setattr(session, "code", hold_initial_check)
     session.start_autodispatch(scope=scope, group="project" if targeted_todo else None)
     app = WorkdashApp(session=session)
 
@@ -4353,3 +4354,59 @@ def test_stopping_session_releases_issue_cli_waiting_for_readiness(
     finally:
         release.set()
         thread.join(3)
+
+
+def test_cleanup_launch_failure_is_reported_before_initial_check(monkeypatch, tmp_path):
+    from workdash.autodispatch import _AutodispatchSession
+
+    owner = MagicMock()
+    owner.config.configured_code_agents.return_value = ["pi"]
+    owner.config.configured_analyze_agents.return_value = ["pi"]
+    issue = _issue_item(1)
+    owner.prepare_autodispatch.return_value = _clean_issue_state(issue, open_pull_requests=(2,))
+    pr = SimpleNamespace(
+        item=_issue_item(2),
+        state="OPEN",
+        head_writable=True,
+        head_sha="abc",
+        reasons=[],
+        review_decision="APPROVED",
+    )
+    owner.backend.github_client.work_pull_request.return_value = pr
+    owner.backend.github_client.fetch_worktree_head.return_value = ("branch", "owner/repo")
+    owner._code_checkout_path.return_value = tmp_path
+    owner.git.branch_tracks_repository.return_value = True
+    owner.git.has_unpublished_work.return_value = True
+    entry = _AutodispatchSession(owner, "owner/repo#1", None, "pi")
+    initial_check_during_launch = []
+
+    def fail_launch(**kwargs):
+        initial_check_during_launch.append(entry.initial_check.is_set())
+        raise RuntimeError("pane launch failed")
+
+    owner.code.side_effect = fail_launch
+    entry.run()
+    assert initial_check_during_launch == [False]
+    assert entry.initial_check.is_set()
+    assert entry.snapshot()["status"] == "failed"
+    assert entry.snapshot()["error"] == "pane launch failed"
+
+
+def test_multiple_linked_pull_requests_use_ordinary_dispatch():
+    from workdash.autodispatch import _AutodispatchSession
+
+    owner = MagicMock()
+    owner.config.configured_code_agents.return_value = ["pi"]
+    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner.prepare_autodispatch.return_value = _clean_issue_state(
+        _issue_item(1), open_pull_requests=(("owner/repo", 2), ("owner/repo", 3))
+    )
+    owner.dispatch_once.return_value = {"status": "no_ready_task"}
+    entry = _AutodispatchSession(owner, "owner/repo#1", None, "pi", automerge=True)
+
+    entry.run()
+
+    owner.dispatch_once.assert_called_once()
+    owner.backend.github_client.work_pull_request.assert_not_called()
+    owner.backend.github_client.merge_pull_request.assert_not_called()
+    assert entry.snapshot()["status"] == "finished"
