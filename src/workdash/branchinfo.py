@@ -80,8 +80,9 @@ class BranchContext:
                     error = "detached HEAD" if branch == "HEAD" else "branch unknown"
                 elif comparison := git.get_comparison_branch(base_ref, repo_path):
                     base_remote, base_branch = comparison
+                    tracking = git.get_tracking_branch(repo_path)
                     publishing = (
-                        git.get_comparison_branch(upstream, repo_path) if upstream else None
+                        git.get_comparison_branch(upstream, repo_path) if upstream else tracking
                     )
                     head_remote = git.get_push_remote(branch, repo_path) or (
                         publishing[0] if publishing and publishing != comparison else "origin"
@@ -92,7 +93,6 @@ class BranchContext:
                     if base_remote != "origin":
                         repo = _public_github_remote_repo(git, repo_path, base_remote)
                     lookup = (branch, base_branch, head_owner)
-                    tracking = git.get_tracking_branch(repo_path)
                     if (
                         tracking
                         and tracking[1] != branch

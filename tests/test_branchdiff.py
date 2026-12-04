@@ -591,6 +591,35 @@ def test_branchdiff_context_separates_origin_lookup_from_upstream_display(
     ]
 
 
+def test_branchdiff_finds_fork_pr_when_tracking_ref_is_not_fetched(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    _make_feature_repo_with_origin(tmp_path)
+    for args in (
+        ["remote", "add", "fork", "https://github.com/contributor/repo.git"],
+        ["config", "remote.fork.fetch", "+refs/heads/main:refs/remotes/fork/main"],
+        ["config", "branch.feature.remote", "fork"],
+        ["config", "branch.feature.merge", "refs/heads/feature"],
+    ):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    pr = Mock(number=7)
+    github = Mock(
+        open_branch_pull_request=AsyncMock(return_value=pr),
+        branch_ci_and_closing_issues=AsyncMock(return_value=("SUCCESS", "APPROVED", False, [])),
+    )
+
+    context = branchdiff.BranchContext.read(tmp_path, "main", branchdiff.GitHelper())
+    resolved = asyncio.run(context.resolve_pull_request(github))
+
+    assert context.upstream is None
+    assert context.loading
+    assert resolved.pull_request is pr
+    assert resolved.error is None
+    github.open_branch_pull_request.assert_awaited_once_with(
+        "owner/repo", "feature", base_branch="main", head_owner="contributor"
+    )
+
+
 @pytest.mark.parametrize("difference", ["github-head", "staged", "untracked"])
 def test_branchdiff_does_not_inherit_upstream_pr_for_different_work(
     tmp_path: Path, monkeypatch, difference: str
