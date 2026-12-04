@@ -302,9 +302,10 @@ class _AutodispatchSession:
         target = str(result.get("pr_id", result["item_id"]))
         if self.stop_event.is_set():
             return False
+        github = self.owner.backend.github_client
         approved = None
         if resumed and (path := resumed.checkout.reconciliation) is not None:
-            pr = self.owner.backend.github_client.work_pull_request(
+            pr = github.work_pull_request(
                 resumed.pr.item,
                 github_username=self.owner.config.github_username,
                 todo_repository=self.owner.config.todo_repository,
@@ -368,8 +369,17 @@ class _AutodispatchSession:
                     )
                 with self.lock:
                     merge = self.automerge and not self.stop_event.is_set()
-                if not merge or review.get("status") != "reviewed":
+                if review.get("status") != "reviewed" or self.stop_event.is_set():
                     return False
+                if not merge:
+                    if resumed is None:
+                        return False
+                    state = github.work_pull_request(
+                        resumed.pr.item,
+                        github_username=self.owner.config.github_username,
+                        todo_repository=self.owner.config.todo_repository,
+                    )
+                    return state is not None and state.ready
                 if not require_fresh:
                     continue
                 item = self.owner._require_item(str(review["item_id"]))
@@ -382,7 +392,7 @@ class _AutodispatchSession:
                     break
                 if resumed and self._wait_for_checkout_claim(resumed.checkout):
                     return True
-                state = self.owner.backend.github_client.work_pull_request(
+                state = github.work_pull_request(
                     item,
                     github_username=self.owner.config.github_username,
                     todo_repository=self.owner.config.todo_repository,
@@ -421,11 +431,24 @@ class _AutodispatchSession:
                 continue
             if state.reasons:
                 return True
+            if resumed:
+                if self.owner._has_unpublished_resume_work(resumed.issue, state):
+                    return True
+                issue = resumed.issue
+                linked = github.fetch_linked_issues_for_pull_request(item.repo, item.number)
+                if not any(
+                    repo.lower() == issue.repo.lower() and number == issue.number
+                    for repo, number in linked
+                ):
+                    raise RuntimeError(
+                        f"Cannot merge {item.repo}#{item.number}: "
+                        f"it no longer closes {issue.repo}#{issue.number}."
+                    )
             with self.lock:
                 if self.stop_event.is_set() or not self.automerge:
                     return False
             try:
-                self.owner.backend.github_client.merge_pull_request(item.repo, item.number, head)
+                github.merge_pull_request(item.repo, item.number, head)
             except MergeHeadChangedError:
                 if approved:
                     raise
@@ -434,7 +457,7 @@ class _AutodispatchSession:
             except MergeConflictError:
                 if self.stop_event.is_set():
                     raise
-                state = self.owner.backend.github_client.work_pull_request(
+                state = github.work_pull_request(
                     item,
                     github_username=self.owner.config.github_username,
                     todo_repository=self.owner.config.todo_repository,
@@ -500,6 +523,8 @@ class _AutodispatchSession:
             group = self.group or _default_group(resume.item)
             check_launch = partial(before_launch, issue_id)
             approved = resume.review_decision == "APPROVED"
+            if resume.ready:
+                self.initial_check.set()
             result, checkout = self.owner._launch_resumed_work(
                 issue=issue.item,
                 pr=resume,
@@ -512,12 +537,13 @@ class _AutodispatchSession:
             )
             if result["status"] != "no_ready_task":
                 result["pr_id"] = format_work_item_id(resume.item)
-            return _ResumedPullRequest(result, resume, checkout)
+            return _ResumedPullRequest(result, issue.item, resume, checkout)
         return None
 
 
 @dataclass(frozen=True)
 class _ResumedPullRequest:
     result: dict[str, object]
+    issue: WorkItem
     pr: PullRequestWorkState
     checkout: _ResumeCheckout

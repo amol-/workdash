@@ -1249,27 +1249,9 @@ class WorkdashSession:
             "session": self.zellij_session,
         }
         with self._lock:
-            issue_checkout = existing_worktree_path(self.config.workdir, issue, git=self.git)
-            pr_checkout = self._code_checkout_path(pr.item, None, head)
-            todo_checkout = issue_checkout if issue.todo_target else None
-            checkout = todo_checkout or pr_checkout
-            # A repair can claim a different checkout from the one preferred for cleanup.
-            paths = tuple(
-                dict.fromkeys(
-                    path
-                    for path in (
-                        checkout,
-                        pr_checkout,
-                        issue_checkout,
-                        *(
-                            existing_worktree_path(self.config.workdir, linked, git=self.git)
-                            for linked in pr.linked_issues
-                        ),
-                    )
-                    if path is not None
-                )
-            )
-            resume_checkout = _ResumeCheckout(item_id, paths, pr_checkout, todo_checkout)
+            resume_checkout = self._existing_resume_checkout(issue, pr, head)
+            paths = resume_checkout.paths
+            checkout = resume_checkout.todo_checkout or resume_checkout.pr_checkout
             if (
                 leave_if_clean
                 and not pr.reasons
@@ -1340,6 +1322,40 @@ class WorkdashSession:
             if repair_checkout not in paths:
                 return result, replace(resume_checkout, paths=(*paths, repair_checkout))
         return result, resume_checkout
+
+    def _has_unpublished_resume_work(self, issue: WorkItem, pr: PullRequestWorkState) -> bool:
+        """Re-discover and inspect existing checkouts without advancing or creating one."""
+        head = self.backend.github_client.fetch_worktree_head(pr.item)
+        with self._lock:
+            checkout = self._existing_resume_checkout(issue, pr, head)
+            return any(
+                self.git.has_unpublished_work(path, pr.head_sha, published_repo=head[1])
+                for path in checkout._pr_worktrees(self.git, head)
+            )
+
+    def _existing_resume_checkout(
+        self, issue: WorkItem, pr: PullRequestWorkState, head: tuple[str, str]
+    ) -> _ResumeCheckout:
+        issue_checkout = existing_worktree_path(self.config.workdir, issue, git=self.git)
+        pr_checkout = self._code_checkout_path(pr.item, None, head)
+        todo_checkout = issue_checkout if issue.todo_target else None
+        # A repair can claim a different checkout from the one preferred for cleanup.
+        paths = tuple(
+            dict.fromkeys(
+                path
+                for path in (
+                    todo_checkout,
+                    pr_checkout,
+                    issue_checkout,
+                    *(
+                        existing_worktree_path(self.config.workdir, linked, git=self.git)
+                        for linked in pr.linked_issues
+                    ),
+                )
+                if path is not None
+            )
+        )
+        return _ResumeCheckout(format_work_item_id(issue), paths, pr_checkout, todo_checkout)
 
     def _resumed_work_claim(self, checkout: _ResumeCheckout) -> dict[str, object] | None:
         with self._lock:

@@ -75,8 +75,9 @@ Feature: Run and monitor autodispatch from the command line
   @id:F-AUTODISPATCH-S038
   Scenario: Repair failing checks on a pull request
     Given issue `owner/repo#ISSUE-1` has a pull request with failing checks
-    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
-    Then a coding agent is asked to fix the failing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge` and repair setup is slow
+    Then the command reports the session has started without waiting for the repair agent to open
+    And a coding agent is asked to fix the failing checks
     When another pull request is linked to the issue and the checks pass while the repair agent is still working
     Then the original pull request stays open without starting review
     When the repair agent exits
@@ -143,3 +144,27 @@ Feature: Run and monitor autodispatch from the command line
     And the sub-issue is closed and its coding agent exits
     Then GitHub shows the original parent pull request as merged
     And the newly linked pull request stays open
+
+  @id:F-AUTODISPATCH-S044
+  Scenario: Publish local work added while checks are pending
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks and a clean checkout
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    And the user links an older pull request with failing checks to `owner/repo#1`
+    And the user edits the original checkout before the checks pass
+    Then the pull request stays open and a coding agent is asked to publish or discard the changes
+
+  @id:F-AUTODISPATCH-S045
+  Scenario: Leave a pull request open when it no longer closes the issue
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    And the user removes the closing link before the checks pass
+    Then the pull request stays open
+    And `workdash info` reports why the session could not merge it
+
+  @id:F-AUTODISPATCH-S046
+  Scenario: Continue fixing the resumed pull request without automerge
+    Given issue `owner/repo#ISSUE-1` has a pull request awaiting review
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    And the user links an older pull request with failing checks to `owner/repo#1` while Workdash reviews the original
+    And the review finds changes to make
+    Then a coding agent is asked to fix the original pull request
