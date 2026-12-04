@@ -184,6 +184,11 @@ def _agent_goes_idle(scenario_state: dict[str, Any]) -> None:
         scenario_state["api_session"].autoclose.poll_once()
 
 
+@when(parsers.parse("issue `{issue}` gains an open sub-issue `{sub_issue}`"))
+def _issue_gains_sub_issue(issue: str, sub_issue: str, scenario_state: dict[str, Any]) -> None:
+    scenario_state["github"].add_issue(sub_issue, parent=issue)
+
+
 @when(parsers.parse("pull request `{ref}` merges while the agent is still producing output"))
 def _active_pane_merges(ref: str, scenario_state: dict[str, Any]) -> None:
     scenario_state["screen_keeps_changing"] = True
@@ -211,3 +216,8 @@ def _agent_receives_message(task: str, scenario_state: dict[str, Any]) -> None:
 @then("the supervised pane is closed")
 def _supervised_pane_closed(scenario_state: dict[str, Any]) -> None:
     assert scenario_state.get("closed") == [scenario_state["supervised_pane_id"]]
+
+
+@then("the agent receives no message")
+def _agent_receives_no_message(scenario_state: dict[str, Any]) -> None:
+    assert not scenario_state.get("sent")

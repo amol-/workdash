@@ -229,8 +229,21 @@ class AutocloseSupervisor:
                 and self._github_client.linked_open_pull_request(entry.item) is not None
             ):
                 return
+            # An open issue deferred to sub-issues or blockers gets its idle pane closed
+            # rather than nudged, so autodispatch picks a sub-issue on its next dispatch.
+            deferred = False
+            if entry.item.item_type == WorkItemType.ISSUE:
+                scope = self._github_client.resolve_issue_scope(
+                    entry.item.repo,
+                    entry.item.number,
+                    todo_repository=self._config.todo_repository,
+                )[0]
+                deferred = scope.is_open and (scope.has_open_descendants or scope.blocked)
             with self._lock:
                 if time.monotonic() - entry.last_activity < IDLE_SECONDS:
+                    return
+                if deferred:
+                    self._close(entry, after_idle=True)
                     return
                 if entry.attempts >= 3:
                     if self._drop_unidentified(entry):

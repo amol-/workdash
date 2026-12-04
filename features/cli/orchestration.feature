@@ -191,6 +191,16 @@ Feature: CLI orchestration commands
     And pull request `owner/repo#51` merges while the agent is still producing output
     Then the supervised pane is closed
 
+  @id:F-CODING-AUTOCLOSE-S021
+  Scenario: Close an idle pane whose issue gained an open sub-issue instead of nudging it
+    Given a server-backed Workdash session is ready to answer
+    And GitHub repository `owner/repo` has open issue #42
+    When the user runs `workdash code owner/repo#ISSUE-42 --agent pi --autoclose`
+    And issue `owner/repo#42` gains an open sub-issue `owner/repo#43`
+    And the agent goes idle
+    Then the supervised pane is closed
+    And the agent receives no message
+
   @id:F-CODING-AUTOCLOSE-S006 @id:F-CODING-AUTOCLOSE-S008
   Scenario: Keep an idle agent working as failing checks and review feedback arrive
     Given a server-backed Workdash session is ready to answer

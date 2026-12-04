@@ -1289,3 +1289,57 @@ def test_blocked_autodispatch_advances_after_later_merge(monkeypatch, tmp_path):
     finally:
         supervision.session.stop_autodispatch(started["id"])
         supervision.session._autodispatch[started["id"]].thread.join(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "defer",
+    [
+        pytest.param(
+            lambda gh: gh.add_issue("owner/repo#43", parent="owner/repo#42"), id="sub-issue"
+        ),
+        pytest.param(
+            lambda gh: (
+                gh.add_issue("owner/repo#44"),
+                gh.issues["owner/repo#42"].update(blocked_by=("owner/repo#44",)),
+            ),
+            id="blocker",
+        ),
+    ],
+)
+def test_idle_pane_on_an_issue_deferred_to_open_dependencies_is_closed_without_a_nudge(
+    monkeypatch, tmp_path, defer
+):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.github.pull_requests.clear()
+    supervision.launch(autoclose=True)
+    defer(supervision.github)
+
+    supervision.poll(5)
+    assert supervision.closed == ["terminal_21"]
+    assert supervision.sent == []
+    assert supervision.enters == []
+
+
+def test_idle_pane_on_an_issue_without_dependencies_is_still_nudged(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.github.pull_requests.clear()
+    supervision.launch(autoclose=True)
+
+    supervision.poll(5)
+    assert not supervision.closed
+    assert len(supervision.sent) == 1
+    assert supervision.enters == ["terminal_21"]
+
+
+def test_closing_a_deferred_pane_is_postponed_while_its_screen_changes(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.github.pull_requests.clear()
+    supervision.launch(autoclose=True)
+    supervision.github.add_issue("owner/repo#43", parent="owner/repo#42")
+    supervision.poll(4)
+
+    # The screen changes between the idle check and the close decision.
+    supervision.sequence = ["idle\n", "agent typing\n"]
+    supervision.poll()
+    assert not supervision.closed
+    assert supervision.sent == []
