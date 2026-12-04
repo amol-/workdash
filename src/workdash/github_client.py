@@ -915,7 +915,10 @@ class GitHubClient:
         owner, _, name = repo.partition("/")
         query = (
             f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
-            f"{{ issueOrPullRequest(number: {number}) {{ __typename id url }} }} }}"
+            # issueOrPullRequest is a union: fields must be selected via an inline
+            # fragment, GitHub rejects selecting them directly on the union.
+            f"{{ issueOrPullRequest(number: {number}) "
+            f"{{ __typename ... on Issue {{ id url }} }} }} }}"
         )
         command = ["gh", "api", "graphql", "-f", f"query={query}"]
         try:

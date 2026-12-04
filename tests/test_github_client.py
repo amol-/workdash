@@ -2686,6 +2686,25 @@ def test_create_issue_rejects_a_missing_parent_before_creating(monkeypatch):
     assert not [cmd for cmd in recorded if cmd[:3] == ["gh", "issue", "create"]]
 
 
+def test_issue_node_id_selects_union_fields_via_an_inline_fragment(monkeypatch):
+    """GitHub rejects direct field selection on the issueOrPullRequest union, so
+    id/url must be selected through an inline fragment on Issue."""
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _fake_gh_create_run(recorded, nodes={"owner/repo#23": ("Issue", "I_parent_23")}),
+    )
+
+    assert GitHubClient().issue_node_id("owner/repo", 23) == "I_parent_23"
+
+    query = next(cmd for cmd in recorded if cmd[:3] == ["gh", "api", "graphql"])[-1]
+    union_selection = query.split("issueOrPullRequest(number: 23) {", 1)[1]
+    direct_fields, _, _ = union_selection.partition("... on Issue {")
+    assert direct_fields.strip() == "__typename"
+    assert "... on Issue { id url }" in union_selection
+
+
 def test_create_issue_closes_the_orphan_when_linking_fails(monkeypatch):
     recorded: list[list[str]] = []
     fake = _fake_gh_create_run(
