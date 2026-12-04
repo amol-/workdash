@@ -730,3 +730,39 @@ def test_resume_prepares_clean_behind_checkout(
         resumed_review(scenario_state, capsys)
         pass_resumed_review(scenario_state)
         resumed_merge(scenario_state)
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("change", ["approval", "head"])
+def test_approved_resume_cannot_merge_after_approval_or_head_changes(
+    scenario_state, monkeypatch, request, change
+):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import (
+        resumable_pull_request,
+        resume_with_automerge,
+        wait_for,
+        waits_for_checks,
+    )
+
+    resumable_pull_request(
+        None, scenario_state, monkeypatch, request, "approved pull request with pending checks"
+    )
+    resume_with_automerge("owner/repo#ISSUE-1")
+    waits_for_checks(scenario_state)
+
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    if change == "approval":
+        pr["review_decision"] = "REVIEW_REQUIRED"
+    else:
+        pr["head"] = "replacement-head"
+    pr["checks"][pr["head"]] = [check_run("tests")]
+
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert (
+        session.autodispatch_sessions()[0]["error"] == "Pull request approval changed before merge."
+    )
+    assert pr["state"] == "OPEN"
+    assert not scenario_state.get("agent_launches")

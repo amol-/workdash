@@ -77,6 +77,10 @@ Feature: Run and monitor autodispatch from the command line
     Given issue `owner/repo#ISSUE-1` has a pull request with failing checks
     When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
     Then a coding agent is asked to fix the failing checks
+    When another pull request is linked to the issue and the repair agent fixes the checks and exits
+    And the Workdash review passes
+    Then GitHub shows that pull request as merged
+    And the newly linked pull request stays open
 
   @id:F-AUTODISPATCH-S037
   Scenario Outline: Publish a todo's local work before an approved pull request can merge
@@ -108,9 +112,27 @@ Feature: Run and monitor autodispatch from the command line
     Given issue `owner/repo#ISSUE-1` has an approved pull request and its checkout is behind
     When the user runs `workdash autodispatch owner/repo#ISSUE-1`
     Then the session finishes without launching an agent or merging the pull request
+    And the checkout stays at its original commit
 
   @id:F-AUTODISPATCH-S040
   Scenario: Leave an approved pull request to a human without automerge
-    Given issue `owner/repo#ISSUE-1` has an approved pull request with passing checks
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with a clean checkout in an existing coding pane
     When the user runs `workdash autodispatch owner/repo#ISSUE-1`
     Then the session finishes without launching an agent or merging the pull request
+    And the existing coding pane stays open
+
+  @id:F-AUTODISPATCH-S042
+  Scenario: Address review feedback that arrives while waiting to merge an approved pull request
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then the pull request waits for its checks without merging
+    When a reviewer requests changes
+    Then a coding agent is asked to address the review feedback
+
+  @id:F-AUTODISPATCH-S043
+  Scenario: Defer a reconciled pull request when a new sub-issue needs work
+    Given a targeted todo has an approved pull request and uncommitted changes in an existing coding pane
+    When the user runs `workdash autodispatch testuser/todos#ISSUE-7 --automerge`
+    Then a replacement coding agent opens the same checkout with local work intact and is asked to publish or discard it before merging
+    When the user adds a sub-issue and the reconciliation agent discards its changes and exits
+    Then the sub-issue is dispatched before the pull request can merge

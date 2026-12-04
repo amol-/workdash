@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import subprocess
 import threading
 import time
 import uuid
@@ -119,7 +118,7 @@ class _AutodispatchSession:
             if match is None:
                 return False
             state = self.owner.backend.github_client.resolve_issue_scope(
-                match["repo"],
+                self.owner.config.todo_repository if match["todo"] else match["repo"],
                 int(match["number"]),
                 todo_repository=self.owner.config.todo_repository,
             )[0]
@@ -226,7 +225,7 @@ class _AutodispatchSession:
                             break
                     if self.stop_event.is_set():
                         return
-                    if not unpublished and self._development_revealed_dependencies(result):
+                    if self._development_revealed_dependencies(result):
                         continue
                 target = str(result.get("pr_id", result["item_id"]))
                 if unpublished:
@@ -273,7 +272,11 @@ class _AutodispatchSession:
                                 require_fresh=require_fresh,
                                 **review_options,
                             )
-                            if "pr_id" in result and review["status"] == "nothing_to_review":
+                            if (
+                                resume is None
+                                and "pr_id" in result
+                                and review["status"] == "nothing_to_review"
+                            ):
                                 target = str(result["item_id"])
                                 review = self.owner.review(
                                     target=target,
@@ -303,11 +306,11 @@ class _AutodispatchSession:
                             )
                             if not head or not state or state.state != "OPEN" or not state.head_sha:
                                 raise RuntimeError("Pull request head is unavailable after review.")
-                            if approved and (
-                                state.head_sha != head or state.review_decision != "APPROVED"
-                            ):
-                                raise RuntimeError("Pull request approval changed before merge.")
                             if state.head_sha != head:
+                                if approved:
+                                    raise RuntimeError(
+                                        "Pull request approval changed before merge."
+                                    )
                                 retry_head = True
                                 break
                             if not state.review_threads_complete:
@@ -320,6 +323,8 @@ class _AutodispatchSession:
                                         "Pull request needs fixes but its head is not writable."
                                     )
                                 break
+                            if approved and state.review_decision != "APPROVED":
+                                raise RuntimeError("Pull request approval changed before merge.")
                             if (
                                 not state.changes_requested
                                 and state.mergeability == "mergeable"
@@ -390,12 +395,24 @@ class _AutodispatchSession:
                 todo_repository=self.owner.config.todo_repository,
             )
         if resume and resume.state == "OPEN" and resume.head_writable and resume.head_sha:
-            path = self.owner._code_checkout_path(
-                resume.item, issue.item, github.fetch_worktree_head(resume.item)
-            )
+            head = github.fetch_worktree_head(resume.item)
+            path = self.owner._code_checkout_path(resume.item, issue.item, head)
+            approved = resume.review_decision == "APPROVED"
+            if (
+                approved
+                and not resume.reasons
+                and not self.automerge
+                and (
+                    path is None
+                    or not self.owner.git.has_unpublished_work(
+                        path, resume.head_sha, published_repo=head[1]
+                    )
+                )
+            ):
+                return {"status": "no_ready_task"}, resume, path, False
             if path is not None:
                 self.owner._close_coding_panes([path])
-            if path is not None and not resume.reasons and resume.review_decision != "APPROVED":
+            if path is not None and not resume.reasons and not approved:
                 ensure_worktree(
                     self.owner.config.workdir,
                     issue.item if issue.item.todo_target else resume.item,
@@ -406,24 +423,10 @@ class _AutodispatchSession:
             unpublished = (
                 not resume.reasons
                 and path is not None
-                and self.owner.git.has_unpublished_work(path, resume.head_sha)
-            )
-            if unpublished and resume.review_decision == "APPROVED":
-                local_head = subprocess.run(
-                    ["git", "rev-parse", "HEAD"],
-                    cwd=path,
-                    capture_output=True,
-                    text=True,
+                and self.owner.git.has_unpublished_work(
+                    path, resume.head_sha, published_repo=head[1] if approved else None
                 )
-                if local_head.returncode == 0 and not self.owner.git.has_unpublished_work(
-                    path, local_head.stdout.strip()
-                ):
-                    ancestor = subprocess.run(
-                        ["git", "merge-base", "--is-ancestor", "HEAD", resume.head_sha],
-                        cwd=path,
-                        capture_output=True,
-                    )
-                    unpublished = ancestor.returncode != 0
+            )
             if unpublished or resume.reasons:
                 result = self.owner.code(
                     target=format_work_item_id(issue.item),
@@ -440,7 +443,8 @@ class _AutodispatchSession:
                     if unpublished
                     else None,
                 )
-            elif resume.review_decision == "APPROVED" and not self.automerge:
+                result["pr_id"] = format_work_item_id(resume.item)
+            elif approved and not self.automerge:
                 result = {"status": "no_ready_task"}
             else:
                 result = {
@@ -451,4 +455,4 @@ class _AutodispatchSession:
                 }
 
             return result, resume, path, unpublished
-        return None, resume, None, False
+        return None, None, None, False

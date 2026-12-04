@@ -1050,14 +1050,27 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
             return
     if condition == "pull request with failing checks":
         pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
-        return
     if condition.startswith("approved"):
         from workdash.git import GitHelper
         from workdash.repo_worktree import ensure_worktree, existing_worktree_path
 
         pr["review_decision"] = "APPROVED"
         if condition.endswith("checkout is behind"):
-            scenario_state["git"]("fetch", "-q", "origin")
+            git = scenario_state["git"]
+            with pytest.raises(subprocess.CalledProcessError):
+                git("cat-file", "-e", pr["head"])
+            scenario_state["original_head"] = git("rev-parse", "HEAD")
+            return
+        if condition.endswith("an existing coding pane"):
+            worktree = _real_pr_checkout(scenario_state, monkeypatch, pr)
+            panes = scenario_state["panes"]
+            panes.append({"id": 7, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+            monkeypatch.setattr(
+                launcher_module.zellij, "close_zellij_pane", lambda *_: panes.clear()
+            )
+            return
+        if condition.endswith("pending checks"):
+            pr["checks"][pr["head"]] = [check_run("tests", None, "IN_PROGRESS")]
             return
         (session.config.workdir / "owner_repo_9").rmdir()
         monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
@@ -1209,6 +1222,21 @@ def at_published_head(scenario_state):
     assert "has failing checks: tests" in prompt
 
 
+@when("another pull request is linked to the issue and the repair agent fixes the checks and exits")
+def finish_repair_after_link_change(scenario_state):
+    github = scenario_state["github"]
+    repaired = github.pull_requests.pop("owner/repo#9")
+    github.add_pull_request("owner/repo#10", closes=("owner/repo#1",))
+    github.pull_requests["owner/repo#9"] = repaired
+    repaired["checks"][repaired["head"]] = [check_run("tests")]
+    scenario_state["panes"].clear()
+
+
+@then("the newly linked pull request stays open")
+def newly_linked_pr_stays_open(scenario_state):
+    assert scenario_state["github"].pull_requests["owner/repo#10"]["state"] == "OPEN"
+
+
 @when(parsers.parse("the user runs `workdash autodispatch {scope} --automerge`"))
 def resume_with_automerge(scope):
     assert main(["autodispatch", scope, "--automerge"]) == 0
@@ -1254,6 +1282,38 @@ def publish_unpublished_work(scenario_state):
     pr["checks"][git("rev-parse", "HEAD")] = pr["checks"][pr["head"]]
     pr["head"] = git("rev-parse", "HEAD")
     scenario_state["panes"].clear()
+
+
+@when("the user adds a sub-issue and the reconciliation agent discards its changes and exits")
+def add_subissue_during_reconciliation(scenario_state):
+    scenario_state["github"].add_issue("owner/repo#11", parent="testuser/todos#7")
+    worktree = scenario_state["cleanup_worktree"]
+    scenario_state["git"]("branch", "issue-11", cwd=worktree.parent / "owner_repo")
+    (worktree / "local.txt").unlink()
+    scenario_state["panes"].clear()
+
+
+@then("the sub-issue is dispatched before the pull request can merge")
+def subissue_before_merge(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["current_item"] == "owner/repo#ISSUE-11")
+    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
+
+
+@then("the pull request waits for its checks without merging")
+def waits_for_checks(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["stage"] == "waiting")
+    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
+    assert not scenario_state.get("agent_launches")
+
+
+@when("a reviewer requests changes")
+def request_changes_while_waiting(scenario_state):
+    scenario_state["github"].pull_requests["owner/repo#9"].update(
+        review_decision="CHANGES_REQUESTED",
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
 
 
 @then("a coding agent is asked to address the review feedback")
@@ -1316,3 +1376,15 @@ def approved_pr_stays_open(scenario_state):
     wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
     assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
     assert not scenario_state.get("agent_launches") and not scenario_state.get("review_started")
+
+
+@then("the checkout stays at its original commit")
+def original_checkout_remains(scenario_state):
+    git = scenario_state["git"]
+    assert git("rev-parse", "HEAD") == scenario_state["original_head"]
+    assert not git("status", "--porcelain")
+
+
+@then("the existing coding pane stays open")
+def existing_coding_pane_stays_open(scenario_state):
+    assert {pane["id"] for pane in scenario_state["panes"]} == {7}
