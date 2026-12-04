@@ -169,6 +169,7 @@ values.
 | `agents` | Agent tools for analysis and coding. | Map of name → `{"analyze": cmd, "launch": cmd}`; the first entry is the default |
 | `editors` | Editors for the edit menu and `workdash edit`. | Map of name → `{"command": cmd, "needs_pane": bool}`; `{worktree}` in the command is the item's worktree path |
 | `listens` | Extra LAN listeners for the control API. | List of `"HOST@IP1,IP2"` entries (trusted clients only) |
+| `max_items` | How many dashboard rows are kept; the oldest discovered work beyond this is dropped. | Positive integer; default `100` |
 
 Example with customized values:
 

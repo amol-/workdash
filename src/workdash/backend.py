@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .analysis_cache import AnalysisCache
 from .analyzer import Analyzer
-from .config import WorkdashConfig
+from .config import DEFAULT_MAX_ITEMS, WorkdashConfig
 from .github_client import (
     GitHubClient,
     TransientFetchError,
@@ -45,8 +45,9 @@ class IncludeResult:
 
 
 _SUGGESTION_MARKER = "*"
-# Rows the dashboard shows; the oldest discovered work beyond this is dropped.
-_MAX_WORK_ITEMS = 100
+# Rows the dashboard shows; the oldest discovered work beyond the configured
+# max_items is dropped.
+_MAX_WORK_ITEMS = DEFAULT_MAX_ITEMS
 _DEFAULT_CACHE_ROOT = Path.home() / ".config" / "workdash" / "cache"
 _DEFAULT_INCLUDED_STORE_PATH = Path.home() / ".config" / "workdash" / "included.json"
 
@@ -160,7 +161,7 @@ class WorkdashBackend:
                     item.updated_at > cutoff
                     for item in merge_discovered_items(review_items, suppressed_reviews)
                 )
-                >= _MAX_WORK_ITEMS
+                >= self.config.max_items
             )
 
         review_items, suppressed_reviews = self.github_client.list_actionable_review_prs(
@@ -174,13 +175,13 @@ class WorkdashBackend:
         # recently updated discovered items are kept. Todo and included items
         # are merged after the cap because the user asked for those by hand and
         # must not lose them to a busy week elsewhere.
-        if len(merged_items) > _MAX_WORK_ITEMS:
+        if len(merged_items) > self.config.max_items:
             report_progress(
-                f"Keeping the {_MAX_WORK_ITEMS} most recently updated "
+                f"Keeping the {self.config.max_items} most recently updated "
                 f"of {len(merged_items)} discovered work item(s)."
             )
             merged_items = sorted(merged_items, key=lambda item: item.updated_at, reverse=True)[
-                :_MAX_WORK_ITEMS
+                : self.config.max_items
             ]
         # Todo records go first so the target they carry survives dedupe against
         # the same issue found through the assigned-issue source.
