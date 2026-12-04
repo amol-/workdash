@@ -38,7 +38,7 @@ class BranchContext:
     ahead: int | None
     behind: int | None
     _pull_request_lookup: tuple[str, str, str] | int | None
-    _origin_tracking_branch: str | None = None
+    _tracking_branch: tuple[str, str] | None = None
     pull_request: BranchPullRequestFacts | None = None
     ci_state: str | None = None
     review_decision: str | None = None
@@ -80,18 +80,29 @@ class BranchContext:
                     error = "detached HEAD" if branch == "HEAD" else "branch unknown"
                 elif comparison := git.get_comparison_branch(base_ref, repo_path):
                     base_remote, base_branch = comparison
-                    head_owner = repo.split("/", 1)[0]
+                    publishing = (
+                        git.get_comparison_branch(upstream, repo_path) if upstream else None
+                    )
+                    head_remote = git.get_push_remote(branch, repo_path) or (
+                        publishing[0] if publishing and publishing != comparison else "origin"
+                    )
+                    head_owner = _public_github_remote_repo(git, repo_path, head_remote).split(
+                        "/", 1
+                    )[0]
                     if base_remote != "origin":
                         repo = _public_github_remote_repo(git, repo_path, base_remote)
                     lookup = (branch, base_branch, head_owner)
-                    origin_branch = git.get_origin_tracking_branch(repo_path)
+                    tracking = git.get_tracking_branch(repo_path)
                     if (
-                        origin_branch
-                        and origin_branch != branch
+                        tracking
+                        and tracking[1] != branch
                         and head_sha
                         and not git.has_unpublished_work(str(repo_path), head_sha)
                     ):
-                        tracking_branch = origin_branch
+                        tracking_owner = _public_github_remote_repo(
+                            git, repo_path, tracking[0]
+                        ).split("/", 1)[0]
+                        tracking_branch = (tracking[1], tracking_owner)
                 else:
                     error = "comparison target does not identify a base branch"
             except (RuntimeError, OSError, UnicodeDecodeError) as repo_error:
@@ -105,7 +116,7 @@ class BranchContext:
             ahead,
             behind,
             lookup,
-            _origin_tracking_branch=tracking_branch,
+            _tracking_branch=tracking_branch,
             error=error,
         )
 
@@ -125,13 +136,25 @@ class BranchContext:
                 pull_request = await github.open_branch_pull_request(
                     repo, branch, base_branch=base_branch, head_owner=head_owner
                 )
-                tracking_branch = self._origin_tracking_branch
-                if pull_request is None and tracking_branch:
+                tracking = self._tracking_branch
+                if pull_request is None and tracking:
                     pull_request = await github.open_branch_pull_request(
                         repo,
-                        tracking_branch,
+                        tracking[0],
                         base_branch=base_branch,
-                        head_owner=head_owner,
+                        head_owner=tracking[1],
+                        expected_head_sha=self.head_sha,
+                    )
+                if pull_request is None:
+                    pull_request = await github.open_branch_pull_request(
+                        repo, branch, base_branch=None, head_owner=head_owner
+                    )
+                if pull_request is None and tracking:
+                    pull_request = await github.open_branch_pull_request(
+                        repo,
+                        tracking[0],
+                        base_branch=None,
+                        head_owner=tracking[1],
                         expected_head_sha=self.head_sha,
                     )
             if pull_request is not None:
@@ -151,7 +174,7 @@ class BranchContext:
         return replace(
             self,
             _pull_request_lookup=None,
-            _origin_tracking_branch=None,
+            _tracking_branch=None,
             pull_request=pull_request,
             ci_state=ci_state,
             review_decision=review_decision,

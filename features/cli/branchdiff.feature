@@ -103,3 +103,16 @@ Feature: Review branch changes from the shell
     Given I started a follow-up branch that tracks a branch with an open pull request passing CI and edited the README
     When I run `workdash branchdiff`
     Then the header reports that there is no pull request
+
+  @id:F-BRANCHDIFF-S027
+  Scenario: Find a fork pull request when origin is the base repository
+    Given my fork branch has an approved pull request with passing CI into the upstream repository's main branch
+    And origin is the base repository and my branch tracks the fork
+    When I run `workdash branchdiff`
+    Then the header shows my fork's pull request in the upstream repository with passing CI and approval
+
+  @id:F-BRANCHDIFF-S028
+  Scenario: Find a pull request targeting a different base
+    Given my branch has an open pull request targeting release instead of main
+    When I run `workdash branchdiff`
+    Then the header shows pull request #7 with passing CI

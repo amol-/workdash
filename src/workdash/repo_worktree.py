@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from .git import GitHelper
@@ -130,14 +131,7 @@ def ensure_worktree(
     github = github_client if github_client is not None else GitHubClient()
     existing = existing_worktree_path(workdir, item, git=git)
     if existing is not None:
-        # Local divergence or missing upstream shouldn't block the user.
-        with contextlib.suppress(subprocess.CalledProcessError, OSError):
-            git.pull_ff_only(existing)
-        # A fork's base branches are only reachable through the upstream remote.
-        if item.item_type == WorkItemType.PR and not git.repository_matches(existing, item.repo):
-            with contextlib.suppress(RuntimeError):
-                git.fetch_remote(existing, "upstream")
-        return str(existing)
+        return _update_existing_worktree(existing, item, git=git)
 
     todo_target = item.todo_target
     repo, branch = worktree_branch(item, github_client=github)
@@ -176,34 +170,7 @@ def ensure_worktree(
     git.fetch_remote(main, "origin")
     git.fast_forward_default_branch(main)
     if item.item_type == WorkItemType.PR:
-        if repo.lower() != item.repo.lower():
-            git.ensure_upstream_remote(main, item.repo)
-            git.fetch_remote(main, "upstream")
-        local_branch = git.local_branch_exists(main, branch)
-        git.create_worktree(main, wt, branch, f"origin/{branch}")
-        if local_branch:
-            git.set_branch_upstream(main, branch)
-            try:
-                git.fast_forward_branch(wt, f"origin/{branch}")
-            except (subprocess.CalledProcessError, OSError) as exc:
-                try:
-                    subprocess.run(
-                        ["git", "worktree", "remove", str(wt)],
-                        cwd=main,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                except (subprocess.CalledProcessError, OSError) as cleanup_exc:
-                    raise RuntimeError(
-                        f"Failed to update {branch} from origin/{branch}; "
-                        f"remove or resolve the worktree at {wt} before retrying. "
-                        f"Cleanup failed: {cleanup_exc}"
-                    ) from exc
-                raise RuntimeError(
-                    f"Failed to update {branch} from origin/{branch}; "
-                    "reconcile the local branch with the pull request head before retrying."
-                ) from exc
+        _create_pull_request_worktree(main, wt, item, (branch, repo), git=git)
     elif todo_target is not None:
         git.create_worktree(main, wt, branch, "origin/HEAD")
     else:
@@ -226,6 +193,87 @@ def ensure_worktree(
                 git.fetch_origin_branch(main, branch)
         git.create_worktree(main, wt, branch, f"origin/{branch}")
     return str(wt)
+
+
+@dataclass(frozen=True)
+class PullRequestCheckout:
+    """The checkout selected for an exact PR and its observed head branch."""
+
+    path: Path
+    claim_paths: tuple[Path, ...]
+    _pr: WorkItem
+    _head: tuple[str, str]
+    _workdir: str
+    _git: GitHelper
+
+    def prepare(self, *, github_client: GitHubClient) -> str:
+        """Prepare only this checkout, keeping local work on divergence."""
+        git, path = self._git, self.path
+        if path.exists():
+            self.verify()
+            _update_existing_worktree(path, self._pr, git=git)
+        else:
+            _, repo = self._head
+            main = main_repo_path(self._workdir, repo)
+            _require_repository_paths(repo, main, path, git=git)
+            if path.exists():
+                raise RuntimeError(f"Worktree path {path} is already occupied.")
+            main.parent.mkdir(parents=True, exist_ok=True)
+            if not main.exists():
+                git.clone_github_repository(repo, main, github_client=github_client)
+            git.fetch_remote(main, "origin")
+            git.fast_forward_default_branch(main)
+            _create_pull_request_worktree(
+                main, path, self._pr, self._head, git=git, keep_on_divergence=True
+            )
+        self.verify()
+        return str(path)
+
+    def verify(self) -> None:
+        verify_pr_checkout(self.path, self._head, git=self._git)
+
+    def has_unpublished_work(self, head_sha: str, *, allow_behind: bool) -> bool:
+        return self._git.has_unpublished_work(
+            self.path, head_sha, published_repo=self._head[1] if allow_behind else None
+        )
+
+
+def select_pull_request_checkout(
+    workdir: str,
+    issue: WorkItem,
+    pr: WorkItem,
+    head: tuple[str, str],
+    *,
+    explicit: bool,
+    git: GitHelper,
+) -> PullRequestCheckout:
+    """Select the checkout to prepare and the paths that can hold a coding claim."""
+    repo, _ = worktree_branch(issue)
+    canonical = worktree_path(workdir, repo, issue.number, todo=issue.todo_target is not None)
+    selected = canonical
+    branch, head_repo = head
+    if (
+        explicit
+        and git.is_worktree_root(canonical)
+        and not git.branch_tracks_repository(canonical, *head)
+    ):
+        current = git.get_current_branch(canonical)
+        if current and current != branch and git.branch_tracks_repository(canonical, current, repo):
+            selected = worktree_path(workdir, head_repo, pr.number)
+    if not selected.exists():
+        selected = existing_worktree_for_branch(workdir, head_repo, branch, git=git) or selected
+    paths = (canonical,) if selected == canonical else (canonical, selected)
+    return PullRequestCheckout(selected, paths, pr, head, workdir, git)
+
+
+def verify_pr_checkout(path: str | Path, head: tuple[str, str] | None, *, git: GitHelper) -> None:
+    """Require a checkout to track the PR head when one is specified."""
+    if head is not None and not git.branch_tracks_repository(Path(path), *head):
+        branch, repo = head
+        raise RuntimeError(
+            f"Cannot verify worktree {path} is on {repo}'s branch {branch}. "
+            "Verify the checkout and configure its upstream to the PR head branch."
+        )
 
 
 @contextlib.contextmanager
@@ -295,6 +343,62 @@ def issue_branch_number(branch: str) -> int | None:
     """Return the issue number of a branch named the way ``ensure_worktree`` names an issue's."""
     match = _ISSUE_BRANCH_RE.match(branch)
     return int(match.group(1)) if match else None
+
+
+def _update_existing_worktree(existing: Path, item: WorkItem, *, git: GitHelper) -> str:
+    # Local divergence or missing upstream shouldn't block the user.
+    with contextlib.suppress(subprocess.CalledProcessError, OSError):
+        git.pull_ff_only(existing)
+    # A fork's base branches are only reachable through the upstream remote.
+    if item.item_type == WorkItemType.PR and not git.repository_matches(existing, item.repo):
+        with contextlib.suppress(RuntimeError):
+            git.fetch_remote(existing, "upstream")
+    return str(existing)
+
+
+def _create_pull_request_worktree(
+    main: Path,
+    wt: Path,
+    item: WorkItem,
+    head: tuple[str, str],
+    *,
+    git: GitHelper,
+    keep_on_divergence: bool = False,
+) -> None:
+    branch, repo = head
+    if repo.lower() != item.repo.lower():
+        git.ensure_upstream_remote(main, item.repo)
+        git.fetch_remote(main, "upstream")
+    local_branch = git.local_branch_exists(main, branch)
+    git.create_worktree(main, wt, branch, f"origin/{branch}")
+    if local_branch:
+        git.set_branch_upstream(main, branch)
+        try:
+            git.fast_forward_branch(wt, f"origin/{branch}")
+        except (subprocess.CalledProcessError, OSError) as exc:
+            if keep_on_divergence:
+                raise RuntimeError(
+                    f"Cannot update worktree {wt} to {repo}’s branch {branch}. "
+                    "Reconcile the local branch with the pull request head before retrying."
+                ) from exc
+            try:
+                subprocess.run(
+                    ["git", "worktree", "remove", str(wt)],
+                    cwd=main,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except (subprocess.CalledProcessError, OSError) as cleanup_exc:
+                raise RuntimeError(
+                    f"Failed to update {branch} from origin/{branch}; "
+                    f"remove or resolve the worktree at {wt} before retrying. "
+                    f"Cleanup failed: {cleanup_exc}"
+                ) from exc
+            raise RuntimeError(
+                f"Failed to update {branch} from origin/{branch}; "
+                "reconcile the local branch with the pull request head before retrying."
+            ) from exc
 
 
 def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:

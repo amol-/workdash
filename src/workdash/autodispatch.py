@@ -7,20 +7,38 @@ import logging
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING
 
 from . import launcher
 from .github_client import MergeConflictError, MergeHeadChangedError
 from .log_diagnostics import safe_error
+from .models import WorkItemKind
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+    from typing import Literal
+
     from .control import WorkdashSession
+    from .models import WorkItem
+    from .work_state import IssueWorkState, PullRequestWorkState
 
 logger = logging.getLogger(__name__)
 
 _AUTODISPATCH_POLL_SECONDS = 30.0
+
+
+@dataclass(frozen=True)
+class _ResumedPullRequestTarget:
+    """The exact PR to work on and the issue that scopes the session."""
+
+    issue: WorkItem
+    pr: WorkItem
+    explicit: bool
 
 
 class _AutodispatchSession:
@@ -39,9 +57,12 @@ class _AutodispatchSession:
         group: str | None,
         agent: str | None,
         automerge: bool = False,
+        *,
+        selected_pr: WorkItem | None = None,
     ):
         self.owner, self.scope, self.group, self.agent = owner, scope, group, agent
         self.automerge = automerge
+        self.selected_pr = selected_pr
         self.id = uuid.uuid4().hex
         self.started_at = datetime.now(UTC).isoformat()
         self.started = time.monotonic()
@@ -117,7 +138,7 @@ class _AutodispatchSession:
             if match is None:
                 return False
             state = self.owner.backend.github_client.resolve_issue_scope(
-                match["repo"],
+                self.owner.config.todo_repository if match["todo"] else match["repo"],
                 int(match["number"]),
                 todo_repository=self.owner.config.todo_repository,
             )[0]
@@ -133,7 +154,9 @@ class _AutodispatchSession:
         return False
 
     def run(self) -> None:
-        stage = "configuration"
+        from .control import format_work_item_id
+
+        self._diagnostic_stage = "configuration"
         try:
             logger.info("Session %s started", self.id)
             agents = self.owner.config.configured_code_agents()
@@ -142,14 +165,44 @@ class _AutodispatchSession:
                 raise RuntimeError(f"Coding agent {selected!r} has no launch command.")
             if selected not in self.owner.config.configured_analyze_agents():
                 raise RuntimeError(f"Coding agent {selected!r} has no analysis command.")
-            stage = "prepare"
-            self.owner.prepare_autodispatch(self.scope)
+            self._diagnostic_stage = "prepare"
+            issue = (
+                self.owner.prepare_autodispatch(self.scope, take_over=False)
+                if self.selected_pr is not None
+                else self.owner.prepare_autodispatch(self.scope)
+            )
+            github = self.owner.backend.github_client
+            scope_issue = issue.item if issue else None
+            pending_pr = self.selected_pr if scope_issue is not None else None
+            completed_pr = False
             previous = None
             consecutive = 0
 
             def check_limit(item_id: str) -> None:
                 if item_id == previous and consecutive >= 9:
                     raise RuntimeError(f"Issue {item_id} selected 10 consecutive times.")
+
+            def resume_parent(
+                pr: WorkItem,
+            ) -> tuple[WorkItem | None, _ResumedPullRequest | None]:
+                parent = (
+                    issue
+                    or github.resolve_issue_scope(
+                        scope_issue.repo,
+                        scope_issue.number,
+                        todo_repository=self.owner.config.todo_repository,
+                    )[0]
+                )
+                if parent.is_open and any(
+                    repo.lower() == pr.repo.lower() and number == pr.number
+                    for repo, number in parent.open_pull_requests
+                ):
+                    if parent.blocked or parent.has_open_descendants:
+                        return pr, None
+                    resumed = self._resume_issue(parent, selected, check_limit, pending_pr=pr)
+                    if resumed is not None:
+                        return pr, resumed
+                return None, None
 
             while not self.stop_event.is_set():
                 with self.lock:
@@ -159,19 +212,48 @@ class _AutodispatchSession:
                     self.current_item = None
                     self.pane = None
                     self.launch_reason = None
-                stage = "dispatch"
-                result = self.owner.dispatch_once(
-                    scope=self.scope,
-                    group=self.group,
-                    agent=selected,
-                    before_launch=check_limit,
-                    on_ready=self.initial_check.set,
-                    decompose=True,
-                )
+                self._diagnostic_stage = "dispatch"
+                if pending_pr is None:
+                    resumed = self._resume_issue(issue, selected, check_limit)
+                elif completed_pr:
+                    resumed = None
+                else:
+                    pending_pr, resumed = resume_parent(pending_pr)
+                issue = None
+                if resumed is None:
+                    dispatch = self.owner.dispatch_once
+                    if scope_issue is not None and (pending_pr is not None or self.selected_pr):
+                        dispatch = partial(
+                            self.owner._dispatch_once,
+                            exclude_item_id=format_work_item_id(scope_issue),
+                        )
+                    result = dispatch(
+                        scope=self.scope,
+                        group=self.group,
+                        agent=selected,
+                        before_launch=check_limit,
+                        on_ready=self.initial_check.set,
+                        decompose=True,
+                    )
+                    # The last child can close between the parent check and ordinary dispatch.
+                    if (
+                        result["status"] == "no_ready_task"
+                        and pending_pr is not None
+                        and not completed_pr
+                        and not self.stop_event.is_set()
+                    ):
+                        pending_pr, resumed = resume_parent(pending_pr)
+                        if pending_pr is None:
+                            # Readiness may have excluded the now-dispatchable parent.
+                            continue
+                if resumed is not None:
+                    # Keep this PR pinned across deferral and skipped launches.
+                    pending_pr = resumed.pr.item
+                    result = resumed.result
                 outcome = None
                 blocked_issue = result.get("blocked_issue")
                 if result["status"] == "no_ready_task" and blocked_issue:
-                    blockers = self.owner.backend.github_client.open_issue_blockers(*blocked_issue)
+                    blockers = github.open_issue_blockers(*blocked_issue)
                     if blockers:
                         outcome = f"blocked by {blockers[0]}"
                 with self.lock:
@@ -187,149 +269,43 @@ class _AutodispatchSession:
                         self.ended = time.monotonic()
                         self.initial_check.set()
                         return
-                    logger.info("Session %s launched pane %s", self.id, result["pane_id"])
                     self.current_item = str(result["item_id"])
-                    self.pane = (str(result["session"]), str(result["pane_id"]))
-                    self.selected_group = result.get("tab_name") or result.get("group")
-                    self.launch_reason = result.get("launch_reason")
-                    self.stage = "developing"
+                    skipped = result["status"] in {"already_running", "nothing_to_do"}
+                    if skipped:
+                        check_limit(self.current_item)
+                    if result["status"] in {"launched", "already_running"}:
+                        self.stage = "developing"
+                    if result["status"] == "launched":
+                        logger.info("Session %s launched pane %s", self.id, result["pane_id"])
+                        self.pane = (str(result["session"]), str(result["pane_id"]))
+                        self.selected_group = (
+                            result.get("tab_name") or result.get("group") or self.group
+                        )
+                        self.launch_reason = result.get("launch_reason")
                     consecutive = consecutive + 1 if self.current_item == previous else 1
                     previous = self.current_item
-                    self.initial_check.set()
-                stage = "pane polling"
-                absent = 0
-                while not self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
-                    if (
-                        self.pane
-                        and getattr(self.owner, "autoclose", None)
-                        and self.owner.autoclose.blocked(*self.pane) is True
-                    ):
-                        absent = 0
-                        continue
-                    panes = launcher.zellij.list_workdash_panes(str(result["session"]))
-                    present = launcher.find_zellij_pane(panes, result["pane_id"]) is not None
-                    # A listing can miss a live pane, so one miss is not proof it is gone.
-                    absent = 0 if present else absent + 1
-                    if absent >= 2:
-                        break
-                if not self.stop_event.is_set():
-                    if self._development_revealed_dependencies(result):
-                        continue
-                    with self.lock:
-                        self.stage = "reviewing"
-                        self.pane = None
-                        self.launch_reason = None
-                    target = str(result.get("pr_id", result["item_id"]))
-                    retry_head = False
-                    for _ in range(4):
-                        if self.stop_event.is_set():
-                            return
-                        stage = "review"
-                        with self.lock:
-                            require_fresh = self.automerge
-
-                        def pane_callback(pane_id, session=str(result["session"])):
-                            with self.lock:
-                                if not self.stop_event.is_set():
-                                    self.pane = (session, pane_id) if pane_id else None
-
-                        review_options = {"require_agent": True, "pane_callback": pane_callback}
-                        if retry_head:
-                            review_options["detached"] = True
-                        review = self.owner.review(
-                            target=target,
-                            agent=selected,
-                            group=self.group,
-                            require_fresh=require_fresh,
-                            **review_options,
-                        )
-                        if "pr_id" in result and review["status"] == "nothing_to_review":
-                            target = str(result["item_id"])
-                            review = self.owner.review(
-                                target=target,
-                                agent=selected,
-                                group=self.group,
-                                require_fresh=require_fresh,
-                                **review_options,
-                            )
-                        with self.lock:
-                            merge = self.automerge and not self.stop_event.is_set()
-                        if not merge or review.get("status") != "reviewed":
-                            break
-                        if not require_fresh:
-                            continue
-                        item = self.owner._require_item(str(review["item_id"]))
-                        stage = "merge"
-                        head = review.get("head_sha")
-                        while True:
-                            with self.lock:
-                                merge = self.automerge and not self.stop_event.is_set()
-                            if not merge:
-                                break
-                            state = self.owner.backend.github_client.work_pull_request(
-                                item,
-                                github_username=self.owner.config.github_username,
-                                todo_repository=self.owner.config.todo_repository,
-                            )
-                            if not head or not state or state.state != "OPEN" or not state.head_sha:
-                                raise RuntimeError("Pull request head is unavailable after review.")
-                            if state.head_sha != head:
-                                retry_head = True
-                                break
-                            if not state.review_threads_complete:
-                                raise RuntimeError(
-                                    "Cannot verify all pull request review feedback."
-                                )
-                            if state.reasons:
-                                if not state.head_writable:
-                                    raise RuntimeError(
-                                        "Pull request needs fixes but its head is not writable."
-                                    )
-                                break
-                            if (
-                                not state.changes_requested
-                                and state.mergeability == "mergeable"
-                                and state.ci_status in {"passing", "no_checks"}
-                            ):
-                                break
-                            with self.lock:
-                                self.stage = "waiting"
-                            if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
-                                return
-                        with self.lock:
-                            merge = merge and self.automerge and not self.stop_event.is_set()
-                            self.stage = "reviewing"
-                        if not merge:
-                            break
-                        if state.head_sha != head:
-                            continue
-                        if state.reasons:
-                            break
-                        if self.stop_event.is_set():
-                            return
-                        try:
-                            self.owner.backend.github_client.merge_pull_request(
-                                item.repo, item.number, head
-                            )
-                        except MergeHeadChangedError:
-                            retry_head = True
-                            continue
-                        except MergeConflictError:
-                            if self.stop_event.is_set():
-                                raise
-                            state = self.owner.backend.github_client.work_pull_request(
-                                item,
-                                github_username=self.owner.config.github_username,
-                                todo_repository=self.owner.config.todo_repository,
-                            )
-                            if not state or "fix_merge_conflicts" not in state.reasons:
-                                raise
-                        break
-                    else:
-                        raise RuntimeError("Pull request head changed too often to merge safely.")
+                    if result["status"] != "nothing_to_do":
+                        self.initial_check.set()
+                if result["status"] in {"launched", "already_running"}:
+                    self._diagnostic_stage = "pane polling"
+                    self._wait_for_pane(result)
+                    if self.stop_event.is_set():
+                        return
+                if skipped or (
+                    result["status"] == "launched"
+                    and self._development_revealed_dependencies(result)
+                ):
+                    continue
+                if not self._review_and_merge(result, resumed, selected) and resumed is not None:
+                    completed_pr = True
 
         except Exception as error:
-            logger.error("Session %s failed during %s: %s", self.id, stage, safe_error(error))
+            logger.error(
+                "Session %s failed during %s: %s",
+                self.id,
+                self._diagnostic_stage,
+                safe_error(error),
+            )
             with self.lock:
                 if not self.stop_event.is_set():
                     self.status = self.Status.FAILED
@@ -339,5 +315,353 @@ class _AutodispatchSession:
         finally:
             self.initial_check.set()
             with self.lock:
-                if stage in {"review", "merge"} and self.stop_event.is_set():
+                if self._diagnostic_stage in {"review", "merge"} and self.stop_event.is_set():
                     self.owner.completed_autodispatch_item(self.current_item)
+
+    def _review_and_merge(
+        self, result: dict[str, object], resumed: _ResumedPullRequest | None, selected: str
+    ) -> bool:
+        """Return whether the same PR needs another dispatch pass."""
+
+        target = str(result.get("pr_id", result["item_id"]))
+        if self.stop_event.is_set():
+            return False
+        github = self.owner.backend.github_client
+        approved = None
+        if resumed and (path := resumed.reconciliation) is not None:
+            pr = github.work_pull_request(
+                resumed.pr.item,
+                github_username=self.owner.config.github_username,
+                todo_repository=self.owner.config.todo_repository,
+            )
+            if pr is None:
+                raise RuntimeError("Pull request state is unavailable after reconciliation.")
+            if pr.review_decision == "APPROVED":
+                approved = pr
+            self.owner._verify_reconciled_checkout(path, pr)
+        elif (
+            resumed and result["status"] == "finished" and resumed.pr.review_decision == "APPROVED"
+        ):
+            approved = resumed.pr
+        elif resumed and result["status"] == "launched" and self.automerge:
+            pr = github.work_pull_request(
+                resumed.pr.item,
+                github_username=self.owner.config.github_username,
+                todo_repository=self.owner.config.todo_repository,
+            )
+            if pr and pr.state == "OPEN" and pr.review_decision == "APPROVED":
+                approved = pr
+        with self.lock:
+            if not approved:
+                self.stage = "reviewing"
+            self.pane = None
+            self.launch_reason = None
+
+        retry_head = False
+        for _ in range(4):
+            if self.stop_event.is_set():
+                return False
+            self._diagnostic_stage = "review"
+            if (
+                not approved
+                and resumed
+                and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target))
+            ):
+                return True
+            with self.lock:
+                require_fresh = self.automerge
+
+            if approved:
+                item, head = approved.item, approved.head_sha
+            else:
+
+                def pane_callback(pane_id, session=str(result["session"])):
+                    with self.lock:
+                        if not self.stop_event.is_set():
+                            self.pane = (session, pane_id) if pane_id else None
+
+                review_options = {"require_agent": True, "pane_callback": pane_callback}
+                if retry_head:
+                    review_options["detached"] = True
+                review_target = resumed.target if resumed else target
+                run_review = self.owner._review if resumed else self.owner.review
+                review = run_review(
+                    target=review_target,
+                    agent=selected,
+                    group=self.group,
+                    require_fresh=require_fresh,
+                    **review_options,
+                )
+                if (
+                    resumed is None
+                    and "pr_id" in result
+                    and review["status"] == "nothing_to_review"
+                ):
+                    target = str(result["item_id"])
+                    review = self.owner.review(
+                        target=target,
+                        agent=selected,
+                        group=self.group,
+                        require_fresh=require_fresh,
+                        **review_options,
+                    )
+                with self.lock:
+                    merge = self.automerge and not self.stop_event.is_set()
+                if review.get("status") != "reviewed" or self.stop_event.is_set():
+                    return False
+                if not merge:
+                    if resumed is None:
+                        return False
+                    state = github.work_pull_request(
+                        resumed.pr.item,
+                        github_username=self.owner.config.github_username,
+                        todo_repository=self.owner.config.todo_repository,
+                    )
+                    return state is not None and state.ready
+                if not require_fresh:
+                    continue
+                item = (
+                    resumed.target.pr
+                    if resumed
+                    else self.owner._require_item(str(review["item_id"]))
+                )
+                head = review.get("head_sha")
+            self._diagnostic_stage = "merge"
+            try:
+                while self._automerge_enabled():
+                    outcome = self._attempt_merge(
+                        item, head, resumed, require_approval=bool(approved)
+                    )
+                    if outcome == "done":
+                        return False
+                    if outcome == "redispatch":
+                        return True
+                    if outcome == "head_changed":
+                        retry_head = True
+                        break
+                    with self.lock:
+                        self.stage = "waiting"
+                    if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
+                        return False
+                else:
+                    return False
+            except MergeHeadChangedError:
+                if approved:
+                    raise
+                retry_head = True
+                continue
+            except MergeConflictError:
+                if self.stop_event.is_set():
+                    raise
+                state = github.work_pull_request(
+                    item,
+                    github_username=self.owner.config.github_username,
+                    todo_repository=self.owner.config.todo_repository,
+                )
+                if not state or "fix_merge_conflicts" not in state.reasons:
+                    raise
+                return True
+        raise RuntimeError("Pull request head changed too often to merge safely.")
+
+    def _attempt_merge(
+        self,
+        item: WorkItem,
+        head: str | None,
+        resumed: _ResumedPullRequest | None,
+        *,
+        require_approval: bool,
+    ) -> Literal["done", "redispatch", "head_changed", "waiting"]:
+        """Authorize and merge once, or tell the session why it should continue."""
+        if resumed and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target)):
+            return "redispatch"
+
+        github = self.owner.backend.github_client
+        state = github.work_pull_request(
+            item,
+            github_username=self.owner.config.github_username,
+            todo_repository=self.owner.config.todo_repository,
+        )
+        readiness = _merge_readiness(state, head, require_approval=require_approval)
+        if readiness == "ready":
+            with self.lock:
+                self.stage = "awaiting_merge" if require_approval else "reviewing"
+            if not self._automerge_enabled():
+                return "done"
+            if resumed:
+                if self._merge_revealed_dependencies(resumed):
+                    return "redispatch"
+                if not self._automerge_enabled():
+                    return "done"
+                # Dependency lookup can outlast an approval or check result.
+                state = github.work_pull_request(
+                    item,
+                    github_username=self.owner.config.github_username,
+                    todo_repository=self.owner.config.todo_repository,
+                )
+
+            guard = (
+                self.owner._protect_resumed_checkout(resumed.target, state.head_sha)
+                if resumed and state and state.state == "OPEN" and state.head_sha == head
+                else contextlib.nullcontext((None, False))
+            )
+            with guard as (claim, unpublished):
+                if unpublished:
+                    return "redispatch"
+                if not claim:
+                    if resumed:
+                        readiness = _merge_readiness(state, head, require_approval=require_approval)
+                    if readiness == "ready":
+                        if self._automerge_enabled():
+                            github.merge_pull_request(item.repo, item.number, head)
+                        return "done"
+            if self._wait_for_claim(claim):
+                return "redispatch"
+
+        if readiness == "head_changed":
+            if resumed and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target)):
+                return "redispatch"
+            if require_approval:
+                raise RuntimeError("Pull request approval changed before merge.")
+            return "head_changed"
+        if readiness == "repair":
+            return "redispatch" if self._automerge_enabled() else "done"
+        return "waiting"
+
+    def _automerge_enabled(self) -> bool:
+        with self.lock:
+            return self.automerge and not self.stop_event.is_set()
+
+    def _merge_revealed_dependencies(self, resumed: _ResumedPullRequest) -> bool:
+        github = self.owner.backend.github_client
+        issue, item = resumed.target.issue, resumed.target.pr
+        linked = github.fetch_linked_issues_for_pull_request(item.repo, item.number)
+        if not any(
+            repo.lower() == issue.repo.lower() and number == issue.number for repo, number in linked
+        ):
+            raise RuntimeError(
+                f"Cannot merge {item.repo}#{item.number}: "
+                f"it no longer closes {issue.repo}#{issue.number}."
+            )
+        parent = github.resolve_issue_scope(
+            issue.repo, issue.number, todo_repository=self.owner.config.todo_repository
+        )[0]
+        return parent.blocked or parent.has_open_descendants
+
+    def _wait_for_pane(self, result: dict[str, object]) -> None:
+        absent = 0
+        while not self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
+            if (
+                self.pane
+                and getattr(self.owner, "autoclose", None)
+                and self.owner.autoclose.blocked(*self.pane) is True
+            ):
+                absent = 0
+                continue
+            panes = launcher.zellij.list_workdash_panes(str(result["session"]))
+            pane = launcher.find_zellij_pane(panes, result["pane_id"])
+            present = pane is not None and (
+                result["status"] == "launched"
+                or (
+                    launcher.is_live_zellij_pane(pane) and pane.get("title") == result["pane_title"]
+                )
+            )
+            # A listing can miss a live pane, so one miss is not proof it is gone.
+            absent = 0 if present else absent + 1
+            if absent >= 2:
+                return
+
+    def _wait_for_claim(self, claim: dict[str, object] | None) -> bool:
+        if not claim:
+            return False
+        with self.lock:
+            self.pane = None
+            self.stage = "developing"
+        self._wait_for_pane(claim)
+        return True
+
+    def _resume_issue(
+        self,
+        issue: IssueWorkState | None,
+        selected: str,
+        before_launch: Callable[[str], None],
+        *,
+        pending_pr: WorkItem | None = None,
+    ) -> _ResumedPullRequest | None:
+        from .control import _default_group, format_work_item_id
+
+        if not issue or not issue.is_open or issue.blocked or issue.has_open_descendants:
+            return None
+
+        github = self.owner.backend.github_client
+        if pending_pr is not None:
+            resume = github.work_pull_request(
+                pending_pr,
+                github_username=self.owner.config.github_username,
+                todo_repository=self.owner.config.todo_repository,
+            )
+        elif issue.open_pull_requests:
+            (resume,) = github.evaluate_pull_requests(
+                issue.open_pull_requests[:1],
+                github_username=self.owner.config.github_username,
+                todo_repository=self.owner.config.todo_repository,
+            )
+            if resume.item.kind != WorkItemKind.AUTHORED_PR:
+                return None
+        else:
+            return None
+        if resume and resume.state == "OPEN" and resume.head_writable and resume.head_sha:
+            issue_id = format_work_item_id(issue.item)
+            group = self.group or _default_group(resume.item)
+            check_launch = partial(before_launch, issue_id)
+            approved = resume.review_decision == "APPROVED"
+            if resume.ready:
+                self.initial_check.set()
+            target = _ResumedPullRequestTarget(
+                issue.item, resume.item, explicit=self.selected_pr is not None
+            )
+            result, reconciliation = self.owner._launch_resumed_work(
+                target=target,
+                pr=resume,
+                agent=selected,
+                group=group,
+                before_launch=check_launch,
+                take_over=pending_pr is None,
+                allow_behind=approved,
+                leave_if_clean=approved and not self.automerge,
+            )
+            if result["status"] != "no_ready_task":
+                result["pr_id"] = format_work_item_id(resume.item)
+            return _ResumedPullRequest(result, target, resume, reconciliation)
+        return None
+
+
+@dataclass(frozen=True)
+class _ResumedPullRequest:
+    result: dict[str, object]
+    target: _ResumedPullRequestTarget
+    pr: PullRequestWorkState
+    reconciliation: Path | None
+
+
+def _merge_readiness(
+    state: PullRequestWorkState | None, head: str | None, *, require_approval: bool
+) -> Literal["head_changed", "repair", "ready", "waiting"]:
+    if not head or not state or state.state != "OPEN" or not state.head_sha:
+        raise RuntimeError("Pull request head is unavailable after review.")
+    if state.head_sha != head:
+        return "head_changed"
+    if not state.review_threads_complete:
+        raise RuntimeError("Cannot verify all pull request review feedback.")
+    if state.reasons:
+        if not state.head_writable:
+            raise RuntimeError("Pull request needs fixes but its head is not writable.")
+        return "repair"
+    if require_approval and state.review_decision != "APPROVED":
+        raise RuntimeError("Pull request approval changed before merge.")
+    if (
+        not state.changes_requested
+        and state.mergeability == "mergeable"
+        and state.ci_status in {"passing", "no_checks"}
+    ):
+        return "ready"
+    return "waiting"

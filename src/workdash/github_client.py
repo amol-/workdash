@@ -1057,7 +1057,7 @@ class GitHubClient:
         repo: str,
         branch: str,
         *,
-        base_branch: str,
+        base_branch: str | None,
         head_owner: str,
         expected_head_sha: str | None = None,
     ) -> BranchPullRequestFacts | None:
@@ -1075,13 +1075,13 @@ class GitHubClient:
             "state=open",
             "-f",
             f"head={head_owner}:{branch}",
-            "-f",
-            f"base={base_branch}",
             "-F",
             "per_page=1",
             "--hostname",
             "github.com",
         ]
+        if base_branch is not None:
+            command[9:9] = ["-f", f"base={base_branch}"]
         try:
             stdout = await _run_branch_lookup(command)
         except TimeoutError as error:

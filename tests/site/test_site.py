@@ -151,6 +151,42 @@ def test_site_check_reports_broken_images(site_copy, monkeypatch, capsys, image)
     assert f"img/{image}" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("page_name", "reference"),
+    [
+        ("work.html", 'src="img/viewer.gif"'),
+        ("work.html", 'data-full="img/viewer.gif"'),
+        ("work.html", 'src="img/analysis-viewer.gif"'),
+        ("work.html", 'href="img/analysis-viewer.gif"'),
+        ("agentic.html", 'srcset="img/loop.gif"'),
+        ("agentic.html", 'href="img/loop.gif"'),
+        ("agentic.html", 'src="img/dashboard-progress.gif"'),
+    ],
+)
+def test_site_check_rejects_wrong_demo_reference(
+    site_copy, monkeypatch, capsys, page_name, reference
+):
+    page = site_copy / page_name
+    asset = reference.split('"')[1]
+    page.write_text(
+        page.read_text().replace(reference, reference.replace(asset, "img/dashboard.gif"), 1)
+    )
+    capsys.readouterr()
+    assert _run_site_command(site_copy, monkeypatch, "--check") == 1
+    output = capsys.readouterr().out
+    assert f"{page_name}#" in output
+    assert reference in output
+
+
+@pytest.mark.parametrize("name", ["viewer", "analysis-viewer", "loop", "dashboard-progress"])
+def test_site_check_rejects_replaced_demo_gif(site_copy, monkeypatch, capsys, name):
+    image = site_copy / "img" / f"{name}.gif"
+    shutil.copyfile(site_copy / "img/dashboard.gif", image)
+    capsys.readouterr()
+    assert _run_site_command(site_copy, monkeypatch, "--check") == 1
+    assert f"img/{name}.gif: capture digest mismatch" in capsys.readouterr().out
+
+
 def test_site_check_reports_missing_navigation_and_metadata(site_copy, monkeypatch, capsys):
     page = site_copy / "index.html"
     page.write_text(
@@ -221,7 +257,7 @@ def test_site_staging(tmp_path, news_site):
     assert "workdash list --json" in (published_site / "control.html").read_text()
 
 
-def test_full_site_build_regenerates_news(site_copy, tmp_path, monkeypatch):
+def test_full_site_build_refreshes_news_and_demo_digests(site_copy, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(SITE))
     generate = importlib.import_module("generate")
     monkeypatch.setattr(generate, "__file__", str(site_copy / "generate.py"))
@@ -233,7 +269,12 @@ def test_full_site_build_regenerates_news(site_copy, tmp_path, monkeypatch):
     capture = MagicMock()
     monkeypatch.setattr(generate, "capture", capture)
     monkeypatch.setattr(generate, "validate_capture", MagicMock())
-    monkeypatch.setattr(generate, "render", MagicMock())
+
+    def render(python, renderer, cast, output, animated, card):
+        if output.name == "viewer.gif":
+            output.write_bytes(output.read_bytes() + b"new render")
+
+    monkeypatch.setattr(generate, "render", render)
 
     (site_copy / "news/2026-04-04-example.md").write_text("A **complete** update.\n")
     assert generate.main() == 0
@@ -245,6 +286,7 @@ def test_full_site_build_regenerates_news(site_copy, tmp_path, monkeypatch):
         "A <strong>complete</strong> update."
         in (site_copy / "news-2026-04-04-example.html").read_text()
     )
+    assert _run_site_command(site_copy, monkeypatch, "--check") == 0
 
 
 def test_capture_github_stub_rejects_unknown_calls(tmp_path):
@@ -382,7 +424,7 @@ def test_capture_world_dashboard_legend(tmp_path, monkeypatch):
             "native sub-issue title highlight",
         ),
         ("analyze-dialog", "(1) Analyze with claude", "(a) Open analysis"),
-        ("viewer", "Loaded 6 item(s).", "Make it easier to pick up work together."),
+        ("viewer", "Make it easier to pick up work together. Comments (0)", "Acceptance criteria"),
         (
             "analyze-dialog",
             "(1) Analyze with claude (a) Open analysis \ue0b0",

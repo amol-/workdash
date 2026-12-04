@@ -1056,3 +1056,43 @@ def _create_git_repo(tmp_path: Path, initial_commit: bool = True) -> Path:
         )
 
     return repo_path
+
+
+@given("origin is the base repository and my branch tracks the fork")
+def _origin_base_fork_tracking():
+    subprocess.run(["git", "remote", "rename", "origin", "fork"], check=True)
+    subprocess.run(["git", "remote", "rename", "upstream", "origin"], check=True)
+    subprocess.run(["git", "update-ref", "refs/remotes/fork/feature", "HEAD"], check=True)
+    subprocess.run(["git", "branch", "--set-upstream-to=fork/feature"], check=True)
+
+
+@given("my branch has an open pull request targeting release instead of main")
+def _release_only_pr(scenario_state, tmp_path, monkeypatch):
+    _header_repo_with_origin(scenario_state, tmp_path, monkeypatch)
+    _fake_gh(
+        monkeypatch,
+        pulls=[
+            {
+                "number": 7,
+                "title": "Release",
+                "html_url": "https://github.com/owner/repo/pull/7",
+                "state": "open",
+                "draft": False,
+                "head": {"label": "owner:feature"},
+                "base": {"ref": "release"},
+            }
+        ],
+        graphql_payload={
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "commits": {
+                            "nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]
+                        },
+                        "reviewRequests": {"totalCount": 0},
+                        "closingIssuesReferences": {"nodes": []},
+                    }
+                }
+            }
+        },
+    )

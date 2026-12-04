@@ -74,3 +74,32 @@ Feature: Control autodispatch from the dashboard
     Then the dashboard reports and displays both changes
     When its completed pull request has been reviewed successfully
     Then the pull request is left open
+
+  @id:F-AUTODISPATCH-S053
+  Scenario Outline: Review a selected pull request in its linked issue's checkout
+    Given an authored pull request awaiting review is selected and another pull request also closes its issue
+    And the linked issue's checkout is <checkout>
+    When the user presses d and chooses an autodispatch agent
+    Then the session is scoped to the linked issue and reviews the selected pull request
+    And the review runs in the linked issue's checkout
+
+    Examples:
+      | checkout                               |
+      | not yet created                        |
+      | already on the selected request branch |
+
+  @id:F-AUTODISPATCH-S055
+  Scenario: Review a selected pull request in its checkout created before linking the issue
+    Given an authored pull request awaiting review is selected and another pull request also closes its issue
+    And the selected pull request already has a checkout from before the issue was linked
+    When the user presses d and chooses an autodispatch agent
+    Then the session is scoped to the linked issue and reviews the selected pull request
+    And the review reuses the pull request's checkout
+
+  @id:F-AUTODISPATCH-S049
+  Scenario: Resume the selected pull request when two close the same issue
+    Given an authored pull request awaiting review is selected and another pull request also closes its issue
+    And the only local checkout is the issue checkout on the other pull request's branch
+    When the user presses d and chooses an autodispatch agent
+    Then the session is scoped to the linked issue and reviews the selected pull request
+    And the other pull request's checkout stays untouched

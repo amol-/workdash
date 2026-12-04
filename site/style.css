@@ -362,7 +362,7 @@ section h2 {
 .loop-demo img {
   display: block;
   width: 100%;
-  aspect-ratio: 1171 / 793;
+  aspect-ratio: 1075 / 882;
   object-fit: contain;
   background: #101719;
   border: 1px solid var(--border);

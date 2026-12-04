@@ -1,28 +1,57 @@
 #!/bin/sh
 # Deterministic stand-in for a configured agent, following the prompt it is given.
+set -e
 
 prompt=$1
 document=$(printf '%s' "$prompt" | sed -n 's|.*completion document at \(.*\) summarizing.*|\1|p')
 if [ -n "$document" ]; then
-    printf 'Reviewing the change to the shared workspace...\n'
+    printf 'Reviewing the contributor handoff guide...\n'
     sleep 3
     mkdir -p "$(dirname "$document")"
-    printf 'Review outcome: success\n\nReviewed the shared workspace change. No findings to post.\n' > "$document"
+    printf 'Review outcome: success\n\nThe README links to the guide, and the example covers all three template fields.\n' > "$document"
     printf 'No findings to post.\n'
     exit 0
 fi
 
 number=$(printf '%s' "$prompt" | sed -n 's|.*/issues/\([0-9][0-9]*\).*|\1|p' | head -1)
-printf 'Claude Code  |  demo session — staged transcript\n'
-printf 'Reading the issue and the checkout...\n'
+printf '\033[38;5;209m╭── Claude Code ────────────────────────────╮\033[0m\n'
+printf '\033[38;5;209m│ ▐▛███▜▌\033[0m  demo/project · issue-%s\n' "$number"
+printf '\033[38;5;209m│  ▘▘ ▝▝ \033[0m  Staged transcript\n'
+printf '\033[38;5;209m╰───────────────────────────────────────────╯\033[0m\n\n'
+printf '\033[48;5;237m ❯ Add a handoff guide for issue #%s \033[0m\n\n' "$number"
+printf '● Read(README.md)\n  └  The README has no handoff guide.\n'
+sleep 4
+cat > HANDOFF.md <<'EOF'
+# Contributor handoff
+
+After a pairing session, leave the next contributor a note using this template.
+
+## Template
+
+- **Summary:** What changed and why?
+- **Verification:** What did you check, and what was the result?
+- **Next step:** What should the next contributor do first?
+
+## Example
+
+- **Summary:** Added a guide so handoff notes have a home.
+- **Verification:** Followed the README link and checked all three fields.
+- **Next step:** Use this template to hand off the next pairing session.
+EOF
+printf '\nStart with the [contributor handoff guide](HANDOFF.md).\n' >> README.md
+printf '● Write(HANDOFF.md)\n  └  Added a template and a filled-in example.\n'
+printf '● Update(README.md)\n  └  Linked to the handoff guide.\n\n'
+printf '\033[38;5;209m✻ Checking the README link and the example…\033[0m\n'
 sleep 3
-printf 'Inspecting the shared workspace and its handoff notes...\n'
-printf 'Updating the shared workspace...\n'
-printf 'Shared workspace notes.\n' > NOTES.md
-git add NOTES.md
-git commit -q -m 'Describe the shared workspace'
+grep -q '(HANDOFF.md)' README.md
+for field in Summary Verification 'Next step'; do
+    test "$(grep -c "\*\*$field:" HANDOFF.md)" = 2
+done
+printf '● Verification passed\n'
+git add README.md HANDOFF.md
+git commit -q -m 'Add the contributor handoff guide'
 git push -q -u origin HEAD
-gh pr create --title 'Describe the shared workspace' --body "Fixes #${number}"
+gh pr create --title 'Add the contributor handoff guide' --body "Fixes #${number}"
 printf 'Published the pull request.\n'
 
 case "$prompt" in

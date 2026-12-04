@@ -471,7 +471,7 @@ def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[0] == "gh":
-            assert command == [
+            assert command[:9] == [
                 "gh",
                 "api",
                 "-X",
@@ -481,13 +481,11 @@ def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
                 "state=open",
                 "-f",
                 "head=owner:274",
-                "-f",
-                "base=main",
-                "-F",
-                "per_page=1",
-                "--hostname",
-                "github.com",
             ]
+            assert command[9:] in (
+                ["-f", "base=main", "-F", "per_page=1", "--hostname", "github.com"],
+                ["-F", "per_page=1", "--hostname", "github.com"],
+            )
             return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
         return real_run(command, **kwargs)
 
@@ -501,7 +499,7 @@ def test_collect_branch_context_looks_up_numeric_branch_as_an_open_pr_head(
 
 
 @pytest.mark.parametrize("base_ref", ["origin/release", "refs/remotes/origin/release"])
-def test_collect_branch_context_reports_no_pr_for_a_different_base(
+def test_collect_branch_context_finds_pr_for_a_different_base(
     tmp_path, monkeypatch, base_ref
 ) -> None:
     _make_repo_with_origin(tmp_path)
@@ -519,6 +517,10 @@ def test_collect_branch_context_reports_no_pr_for_a_different_base(
             }
             payload = [] if "base=release" in command else [main_pr]
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+        if command[:3] == ["gh", "api", "graphql"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps(_APPROVED_CI_GRAPHQL), stderr=""
+            )
         assert command[0] != "gh", f"Unexpected GitHub lookup: {command!r}"
         return real_run(command, *args, **kwargs)
 
@@ -526,8 +528,8 @@ def test_collect_branch_context_reports_no_pr_for_a_different_base(
 
     context = _branch_context(tmp_path, base_ref)
 
-    assert context.pull_request is None
-    assert context.ci_state is None
+    assert context.pull_request.number == 3
+    assert context.ci_state == "SUCCESS"
     assert context.error is None
 
 
@@ -565,6 +567,57 @@ def test_collect_branch_context_skips_pr_discovery_without_a_github_base_branch(
         if base_ref == "upstream/main"
         else "comparison target does not identify a base branch"
     )
+
+
+@pytest.mark.parametrize("base_ref", ["upstream/main", "refs/remotes/upstream/main"])
+def test_collect_branch_context_uses_origin_owner_when_tracking_comparison_base(
+    tmp_path, monkeypatch, base_ref
+) -> None:
+    _make_repo_with_origin(tmp_path, upstream=False)
+    subprocess.run(
+        ["git", "remote", "add", "upstream", "https://github.com/upstream/repo.git"],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/upstream/main", "main"], cwd=tmp_path, check=True
+    )
+    subprocess.run(
+        ["git", "branch", "--set-upstream-to=upstream/main", "feature"],
+        cwd=tmp_path,
+        check=True,
+    )
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        if command[:5] == ["gh", "api", "-X", "GET", "repos/upstream/repo/pulls"]:
+            payload = [
+                {
+                    "number": 7,
+                    "title": "Feature",
+                    "html_url": "https://github.com/upstream/repo/pull/7",
+                }
+            ]
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=json.dumps(payload if "head=owner:feature" in command else []),
+                stderr="",
+            )
+        if command[:3] == ["gh", "api", "graphql"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps(_APPROVED_CI_GRAPHQL), stderr=""
+            )
+        assert command[0] != "gh", f"Unexpected GitHub lookup: {command!r}"
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    context = _branch_context(tmp_path, base_ref)
+
+    assert context.repo == "upstream/repo"
+    assert context.pull_request is not None
+    assert context.pull_request.number == 7
+    assert context.error is None
 
 
 def test_collect_branch_context_finds_renamed_branch_pr_without_a_fetch_mapping(
@@ -858,3 +911,47 @@ def test_branchinfo_reports_pending_review_and_same_repo_issues(
         "PR: Implement renderer https://github.com/owner/repo/pull/5 ✓?",
         *expected_issues,
     ]
+
+
+def test_branch_context_uses_configured_push_remote_over_base_tracking(tmp_path):
+    from unittest.mock import AsyncMock
+
+    _make_repo_with_origin(tmp_path, upstream=False)
+    for args in (
+        ["remote", "add", "fork", "https://github.com/contributor/repo.git"],
+        ["branch", "--set-upstream-to=origin/main", "feature"],
+        ["config", "branch.feature.pushRemote", "fork"],
+    ):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    github = AsyncMock()
+    github.open_branch_pull_request.return_value = None
+    context = branchinfo.BranchContext.read(tmp_path, "origin/main", branchinfo.GitHelper())
+    asyncio.run(context.resolve_pull_request(github))
+    assert github.open_branch_pull_request.await_args_list[0].kwargs["head_owner"] == "contributor"
+
+
+def test_branch_context_finds_renamed_fork_tracking_branch(tmp_path):
+    from unittest.mock import AsyncMock
+
+    head_sha = _make_repo_with_origin(tmp_path, upstream=False)
+    for args in (
+        ["remote", "add", "fork", "https://github.com/contributor/repo.git"],
+        ["update-ref", "refs/remotes/fork/feature", "HEAD"],
+        ["switch", "-qc", "local-review", "--track", "fork/feature"],
+    ):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    from unittest.mock import Mock
+
+    github = AsyncMock()
+    pr = Mock(number=7)
+    github.open_branch_pull_request.side_effect = [None, pr]
+    github.branch_ci_and_closing_issues.return_value = (None, None, False, [])
+    context = branchinfo.BranchContext.read(tmp_path, "origin/main", branchinfo.GitHelper())
+    resolved = asyncio.run(context.resolve_pull_request(github))
+    assert resolved.pull_request is pr
+    assert any(
+        call.args == ("owner/repo", "feature")
+        and call.kwargs
+        == {"base_branch": "main", "head_owner": "contributor", "expected_head_sha": head_sha}
+        for call in github.open_branch_pull_request.await_args_list
+    )

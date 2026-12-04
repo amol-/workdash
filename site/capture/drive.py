@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import struct
+import subprocess
 import termios
 import time
 import uuid
@@ -36,6 +37,9 @@ def capture(env, size, steps, output):
         for action, value in steps:
             if action == "keys":
                 os.write(fd, value.encode())
+                continue
+            if action == "require-stacked-panes":
+                _require_stacked_panes(env, name, *value)
                 continue
             marker, duration = value if action == "until" else (None, value)
             deadline = time.monotonic() + duration
@@ -86,6 +90,24 @@ def capture(env, size, steps, output):
             teardown_zellij(shutil.which("zellij", path=env["PATH"]), env)
         finally:
             os.close(fd)
+
+
+def _require_stacked_panes(env, session, upper_title, lower_title):
+    zellij = ["zellij", "--session", session, "action"]
+    panes = json.loads(subprocess.check_output([*zellij, "list-panes", "-aj"], env=env, timeout=5))
+    tabs = json.loads(subprocess.check_output([*zellij, "list-tabs", "-sj"], env=env, timeout=5))
+    active = next(tab for tab in tabs if tab["active"])
+    geometry = {
+        pane["title"]: (pane["pane_x"], pane["pane_columns"], pane["pane_y"])
+        for pane in panes
+        if pane["tab_id"] == active["tab_id"]
+    }
+    upper, lower = geometry.get(upper_title), geometry.get(lower_title)
+    if not upper or not lower or upper[:2] != lower[:2] or upper[2] >= lower[2]:
+        raise RuntimeError(
+            f"Expected {upper_title!r} above {lower_title!r} in active tab {active['name']!r}; "
+            f"pane geometry (x, width, y): {geometry}"
+        )
 
 
 def _dashboard_ready(env):

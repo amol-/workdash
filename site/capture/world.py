@@ -37,7 +37,8 @@ def build(root: Path, work: Path):
     (config_dir / "config.json").write_text(json.dumps(config))
     zellij_config = work / "config.kdl"
     zellij_config.write_text(
-        "show_startup_tips false\nshow_release_notes false\nsimplified_ui true\n"
+        "show_setup_screen false\nshow_startup_tips false\nshow_release_notes false\n"
+        "simplified_ui true\nauto_layout false\n"
     )
     snapshot = work / "snapshot"
     snapshot.mkdir()
@@ -108,12 +109,14 @@ def build(root: Path, work: Path):
         [
             str(work / "venv/bin/python"),
             "-c",
+            "import sys\n"
             "from pathlib import Path\n"
             "from workdash.analysis_cache import AnalysisCache\n"
             "from workdash.github_client import GitHubClient\n"
             "item = GitHubClient().fetch_item('demo/project', 42, github_username='demo', todo_repository='demo/todos')\n"
             "AnalysisCache(Path.home() / '.config/workdash/cache').save(item, "
-            "'# Shared workspace analysis\\n\\nImprove the handoff notes and verify the contributor workflow.\\n')\n",
+            "Path(sys.argv[1]).read_text())\n",
+            str(root / "site/capture/handoff-analysis.md"),
         ],
         env=env,
         check=True,

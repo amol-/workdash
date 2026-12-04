@@ -56,3 +56,171 @@ Feature: Run and monitor autodispatch from the command line
     When the user runs `workdash autodispatch owner/repo`
     Then the launched agent is briefed to decompose the dispatched issue into GitHub sub-issues via `workdash create` with the exact command prefilled for it
     And the briefing explains how to keep reused work in scope or hand it off explicitly
+
+  @id:F-AUTODISPATCH-S035
+  Scenario: Resume a clean pull request at review and merge when it passes
+    Given issue `owner/repo#ISSUE-1` has a clean pull request awaiting review
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then `workdash info` shows the issue being reviewed without launching a coding agent
+    When the review passes
+    Then GitHub shows that pull request as merged
+
+  @id:F-AUTODISPATCH-S054
+  Scenario: Resume the first pull request GitHub lists for an issue
+    Given issue `owner/repo#ISSUE-1` has a clean pull request awaiting review
+    And GitHub lists an older pull request with failing checks after it for the same issue
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then `workdash info` shows the issue being reviewed without launching a coding agent
+    When the review passes
+    Then GitHub shows that pull request as merged
+    And the other pull request stays open
+
+  @id:F-AUTODISPATCH-S036
+  Scenario: Resume an approved pull request with automerge
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with passing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then GitHub shows that pull request as merged
+    And the work directory stays empty
+
+  @id:F-AUTODISPATCH-S038
+  Scenario: Repair failing checks on a pull request
+    Given issue `owner/repo#ISSUE-1` has a pull request with failing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge` and repair setup is slow
+    Then the command reports the session has started without waiting for the repair agent to open
+    And a coding agent is asked to fix the failing checks
+    When another pull request is linked to the issue and the checks pass while the repair agent is still working
+    Then the original pull request stays open without starting review
+    When the repair agent exits
+    And the Workdash review passes
+    Then GitHub shows that pull request as merged
+    And the newly linked pull request stays open
+
+  @id:F-AUTODISPATCH-S037
+  Scenario Outline: Publish a todo's local work before an approved pull request can merge
+    Given a targeted todo has an approved pull request and <local work> in an existing coding pane
+    When the user runs `workdash autodispatch testuser/todos#ISSUE-7 --automerge`
+    Then a replacement coding agent opens the same checkout with local work intact and is asked to publish PR work and preserve unrelated edits
+    When the agent publishes the local changes and exits
+    Then GitHub shows that pull request as merged
+
+    Examples:
+      | local work           |
+      | uncommitted changes  |
+      | an unpublished commit |
+      | changes on close      |
+
+  @id:F-AUTODISPATCH-S039
+  Scenario: Resume a rejected pull request and wait for the requested re-review
+    Given issue `owner/repo#ISSUE-1` has a pull request with changes requested
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then a coding agent is asked to address the review feedback
+    When the agent requests re-review and exits
+    And the Workdash review passes
+    Then the session waits without merging the pull request
+    When the requested reviewer approves the pull request
+    Then GitHub shows that pull request as merged
+
+  @id:F-AUTODISPATCH-S041
+  Scenario: Leave an approved pull request with a clean behind checkout to a human
+    Given issue `owner/repo#ISSUE-1` has an approved pull request and its checkout is behind
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then the session finishes without launching an agent or merging the pull request
+    And the checkout stays at its original commit
+
+  @id:F-AUTODISPATCH-S040
+  Scenario: Leave an approved first pull request to a human without automerge
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with a clean checkout in an existing coding pane
+    And GitHub lists an older pull request with failing checks after it for the same issue
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then the session finishes without launching an agent or merging the pull request
+    And the existing coding pane stays open
+
+  @id:F-AUTODISPATCH-S042
+  Scenario: Address review feedback that arrives while waiting to merge an approved pull request
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then the pull request waits for its checks without merging
+    When the user links an older pull request with failing checks to `owner/repo#1`
+    And a reviewer requests changes
+    Then a coding agent is asked to address the original pull request's review feedback
+
+  @id:F-AUTODISPATCH-S043
+  Scenario: Automatically resume the reconciled parent pull request after its new sub-issue closes
+    Given a targeted todo has an approved pull request and uncommitted changes in an existing coding pane
+    When the user runs `workdash autodispatch testuser/todos#ISSUE-7 --automerge`
+    Then a replacement coding agent opens the same checkout with local work intact and is asked to publish PR work and preserve unrelated edits
+    When the user adds a sub-issue and the reconciliation agent discards its changes and exits
+    Then the sub-issue is dispatched before the pull request can merge
+    When the user links an older pull request with failing checks to `testuser/todos#7`
+    And the sub-issue is closed and its coding agent exits
+    Then GitHub shows the original parent pull request as merged
+    And the newly linked pull request stays open
+
+  @id:F-AUTODISPATCH-S044
+  Scenario: Publish local work added while checks are pending
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks and a clean checkout
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    And the user links an older pull request with failing checks to `owner/repo#1`
+    And the user edits the original checkout before the checks pass
+    Then the pull request stays open and a coding agent is asked to reconcile the changes without discarding unrelated edits
+
+  @id:F-AUTODISPATCH-S045
+  Scenario: Leave a pull request open when it no longer closes the issue
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    And the user removes the closing link before the checks pass
+    Then the pull request stays open
+    And `workdash info` reports why the session could not merge it
+
+  @id:F-AUTODISPATCH-S046
+  Scenario: Continue fixing the resumed pull request without automerge
+    Given issue `owner/repo#ISSUE-1` has a pull request awaiting review
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    And the user links an older pull request with failing checks to `owner/repo#1` while Workdash reviews the original
+    And the review finds changes to make
+    Then a coding agent is asked to fix the original pull request
+
+  @id:F-AUTODISPATCH-S047
+  Scenario: Merge after repairing checks when GitHub still approves the pull request
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with failing checks and no checkout
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then a coding agent is asked to fix the failing checks
+    When the failing checks pass on rerun and the repair agent exits
+    Then GitHub shows that pull request as merged without another Workdash review
+
+  @id:F-AUTODISPATCH-S048
+  Scenario: Keep unrelated local work when it blocks automerge
+    Given a targeted todo has an approved pull request and uncommitted changes in an existing coding pane
+    When the user runs `workdash autodispatch testuser/todos#ISSUE-7 --automerge`
+    Then a replacement coding agent opens the same checkout with local work intact and is asked to publish PR work and preserve unrelated edits
+    When the agent exits leaving the unrelated changes in place
+    Then the changes remain and `workdash info` reports unpublished work instead of merging
+
+  @id:F-AUTODISPATCH-S050
+  Scenario: Wait for a coding pane opened in a new checkout during CI
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks and no checkout
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then the pull request waits for its checks without merging
+    When the user opens a coding pane with `workdash code owner/repo#PR-9` and the checks pass
+    Then the pull request stays open while the new coding pane is active, even without edits
+    When the coding pane exits without changes
+    Then GitHub shows that pull request as merged
+
+  @id:F-AUTODISPATCH-S051
+  Scenario: Finish a sub-issue opened during CI before merging its parent's pull request
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with pending checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then the pull request waits for its checks without merging
+    When the user adds a sub-issue and the checks pass
+    Then the sub-issue is dispatched before the pull request can merge
+    When the sub-issue is closed and its coding agent exits
+    Then GitHub shows the original parent pull request as merged
+
+  @id:F-AUTODISPATCH-S052
+  Scenario: Review a repaired pull request when GitHub approval was withdrawn during repair
+    Given issue `owner/repo#ISSUE-1` has an approved pull request with failing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then a coding agent is asked to fix the failing checks
+    When the reviewer withdraws approval while the repair agent is still working
+    And the failing checks pass on rerun and the repair agent exits
+    Then `workdash info` shows the pull request being reviewed instead of merging

@@ -580,6 +580,14 @@ def test_branchdiff_context_separates_origin_lookup_from_upstream_display(
             head_owner="owner",
             expected_head_sha=context.head_sha,
         ),
+        call("owner/repo", "local-review", base_branch=None, head_owner="owner"),
+        call(
+            "owner/repo",
+            "feature",
+            base_branch=None,
+            head_owner="owner",
+            expected_head_sha=context.head_sha,
+        ),
     ]
 
 

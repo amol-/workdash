@@ -72,6 +72,7 @@ from .steps import (
 )
 from .steps import view_menu as _view_menu
 from .steps import viewer_links as _viewer_links
+from .steps import website_demos as _website_demos
 from .steps import (
     website_news as _website_news,
 )
@@ -105,6 +106,7 @@ for _step_module in (
     _view,
     _view_menu,
     _viewer_links,
+    _website_demos,
     _website_news,
 ):
     for _name in dir(_step_module):
