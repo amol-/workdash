@@ -668,6 +668,33 @@ def _menu_agents(app):
     return [str(options.get_option_at_index(index).prompt) for index in range(options.option_count)]
 
 
+def test_viewer_quits_while_dashboard_discovery_finishes(monkeypatch):
+    async def exercise():
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def discover(_call):
+            started.set()
+            await release.wait()
+            raise WorkdashControlError("server_unreachable", "No Workdash server")
+
+        monkeypatch.setattr(view, "_in_daemon", discover)
+        document = view.Document("# Issue", ISSUE_URL, view.parse_github_item_url(ISSUE_URL))
+        app = view._MarkdownApp(document, "test-browser", False)
+        close_all = app._close_all
+
+        async def close_and_finish_discovery():
+            await close_all()
+            release.set()
+            await app.workers.wait_for_complete()
+
+        monkeypatch.setattr(app, "_close_all", close_and_finish_discovery)
+        async with app.run_test():
+            await asyncio.wait_for(started.wait(), 2)
+
+    asyncio.run(exercise())
+
+
 def test_viewer_opens_a_github_item_link_without_launching_anything(
     document, dashboard_requests, monkeypatch
 ):

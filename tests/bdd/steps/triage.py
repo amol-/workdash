@@ -909,9 +909,12 @@ def _seed_dashboard_issue(work_items):
     )
 
 
-@given("the dashboard shows a pull request below the selected issue")
+@given("a listed pull request is below the visible dashboard items")
 def _seed_listed_pull_request(work_items):
     work_items.append(make_work_item(title="Fix the parser", updated_at=NOW_UTC))
+    work_items.extend(
+        make_work_item(number=n, updated_at=NOW_UTC - timedelta(days=1)) for n in range(2, 42)
+    )
     work_items.append(
         make_work_item(
             item_type=WorkItemType.PR,
@@ -935,6 +938,10 @@ def _submit_include(work_items, scenario_state, include_backend):
         if not already_listed:
             await _apply_search_filter(app, pilot, "parser")
             assert table.row_count == 1
+        else:
+            assert (
+                table._get_row_region(table.row_count - 1).y - table.scroll_y >= table.size.height
+            )
         assert str(table.get_row_at(table.cursor_row)[2]).removeprefix("* ") == "Fix the parser"
         await pilot.press("i")
         assert isinstance(app.screen, IncludeDialog)
@@ -950,6 +957,10 @@ def _submit_include(work_items, scenario_state, include_backend):
         selected = table.get_row_at(table.cursor_row)
         scenario_state["selected_include_label"] = type_column_label(selected[0])
         scenario_state["selected_include_title"] = str(selected[2]).removeprefix("* ")
+        row_y = table._get_row_region(table.cursor_row).y - table.scroll_y
+        scenario_state["selected_include_visible"] = (
+            table.header_height <= row_y < table.size.height
+        )
 
     run_app(
         work_items=work_items,
@@ -964,9 +975,10 @@ def _included_pr_selected(scenario_state):
     assert scenario_state["selected_include_title"] == "Off-dashboard pull request"
 
 
-@then("the dashboard selects the listed pull request")
+@then("the dashboard selects and shows the listed pull request")
 def _listed_pr_selected(scenario_state):
     assert scenario_state["selected_include_title"] == "Listed pull request"
+    assert scenario_state["selected_include_visible"]
 
 
 @given("the user included an off-dashboard pull request in a previous dashboard session")
@@ -1202,3 +1214,35 @@ def _autodispatch_stops(work_items: list[WorkItem], scenario_state: dict[str, An
 def _autodispatch_updated(scenario_state: dict[str, Any]) -> None:
     assert scenario_state["updated_title"] == "Finished leaf (closed)"
     assert not scenario_state["working_highlight"]
+
+
+@given("the dashboard shows work matching a search")
+def _work_for_refresh_search(work_items):
+    work_items[:] = [make_work_item(title="Fix parser", number=1)]
+
+
+@when("the user refreshes the dashboard")
+def _refresh_search(work_items, scenario_state):
+    refreshed = [
+        replace(work_items[0], title="Improve parser"),
+        replace(work_items[0], number=2, title="Update docs"),
+    ]
+
+    async def interact(app, pilot):
+        await pilot.press("/", "p", "a", "r", "s", "e", "r", "enter")
+        await pilot.press("r")
+        for _ in range(100):
+            if "Refreshed" in str(app.query_one("#status-footer", Static).render()):
+                break
+            await pilot.pause(0.05)
+        table = app.query_one("#work-items", DataTable)
+        scenario_state["refresh_search_titles"] = [
+            str(table.get_row_at(i)[2]) for i in range(table.row_count)
+        ]
+
+    run_app(work_items=work_items, refresh_callback=lambda: refreshed, interactions=interact)
+
+
+@then("the search remains active on the refreshed work")
+def _search_remains_active(scenario_state):
+    assert scenario_state["refresh_search_titles"] == ["* Improve parser"]

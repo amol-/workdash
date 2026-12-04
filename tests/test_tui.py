@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import threading
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, call
 
 import pytest
@@ -588,7 +588,7 @@ def test_workdash_app_keys_table_rows_by_work_item_identity_not_included_label()
             ]
 
             work_item.included = True
-            app._render_table()
+            app._sync_table()
 
             assert [key.value for key in table.rows] == [row_key]
             assert [str(c) for c in table.get_row(row_key)] == [
@@ -745,7 +745,7 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
     asyncio.run(run_smoke())
 
 
-def test_workdash_app_refresh_keybinding_clears_active_filter() -> None:
+def test_workdash_app_refresh_keybinding_preserves_active_filter() -> None:
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     initial_item = WorkItem(
         kind=WorkItemKind.TRACKED_ISSUE,
@@ -772,7 +772,9 @@ def test_workdash_app_refresh_keybinding_clears_active_filter() -> None:
 
     def refresh_callback() -> tuple[list[WorkItem], dict[tuple[WorkItemType, str, int], str]]:
         refresh_calls.append("called")
-        return [other_item, refreshed_item], {(WorkItemType.PR, "owner/repo", 33): "*"}
+        return [other_item, replace(refreshed_item, title="Ship parser")], {
+            (WorkItemType.PR, "owner/repo", 33): "*"
+        }
 
     app = WorkdashApp(
         work_items=[initial_item, other_item],
@@ -792,11 +794,11 @@ def test_workdash_app_refresh_keybinding_clears_active_filter() -> None:
 
             table = app.query_one("#work-items", DataTable)
             assert refresh_calls == ["called"]
-            assert _listed_titles(app) == ["* Ship refresh", "Update docs"]
+            assert _listed_titles(app) == ["* Ship parser"]
             assert [str(c) for c in table.get_row_at(0)] == [
                 "  VR 33",
                 "owner/repo",
-                "* Ship refresh",
+                "* Ship parser",
                 "0d",
             ]
 
@@ -2296,10 +2298,11 @@ def test_dashboard_exclusions_remain_after_refresh_and_search() -> None:
             assert _listed_titles(app) == []
 
             await pilot.press("r")
-            assert _listed_titles(app) == ["Unrelated chore", "Updated docs"]
+            assert _listed_titles(app) == []
             assert footer.render().plain == "Refreshed 2 item(s)."
             assert session.work_items == [hidden, refreshed, other]
 
+            await pilot.press("/")
             await _submit_search(app, pilot, "unrelated chore")
             assert _listed_titles(app) == ["Unrelated chore"]
 
@@ -2501,14 +2504,22 @@ def test_workdash_app_actions_use_the_row_selected_in_the_filtered_list() -> Non
     asyncio.run(run_smoke())
 
 
-def test_workdash_app_capture_todo_clears_the_search_filter() -> None:
+def test_workdash_app_capture_todo_preserves_the_search_filter() -> None:
     work_items = _search_work_items()
     session = MagicMock(work_items=work_items, suggestion_markers={})
     session.busy_message.return_value = None
+
+    def capture_todo(text, _target):
+        session.work_items = [
+            *work_items,
+            replace(work_items[0], repo="owner/todos", number=7, title=text),
+        ]
+        return {"item_id": "issue owner/todos#7"}
+
     app = WorkdashApp(
         work_items=work_items,
         session=session,
-        todo_callback=lambda _text, _target: {"item_id": "issue owner/todos#7"},
+        todo_callback=capture_todo,
         now_utc=_SEARCH_NOW_UTC,
     )
 
@@ -2517,14 +2528,16 @@ def test_workdash_app_capture_todo_clears_the_search_filter() -> None:
             await _submit_search(app, pilot, "parser")
             assert _listed_titles(app) == ["Fix the parser"]
 
-            # The captured todo joins the loaded list, so it must not stay hidden.
+            # Refreshing after capture keeps the active search.
             await app._perform_todo("Write the changelog", "")
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 "Captured todo issue owner/todos#7.",
                 pilot,
             )
-            assert _listed_titles(app) == _ALL_SEARCH_TITLES
+            assert _listed_titles(app) == ["Fix the parser"]
+            await pilot.press("/")
+            assert "Write the changelog" in _listed_titles(app)
             await pilot.press("q")
 
     asyncio.run(run_smoke())
@@ -2781,10 +2794,10 @@ def test_workdash_app_session_refresh_keeps_the_selected_item_while_filtered() -
             await pilot.press("down", "down")
             assert app._selected_item() is work_items[4]
 
-            # A control-server push clears the filter and re-renders with no keypress.
+            # A control-server push preserves the filter and selection.
             app.refresh_from_session()
             await pilot.pause()
-            assert _listed_titles(app) == _ALL_CURSOR_ANCHOR_TITLES
+            assert _listed_titles(app) == ["epsilon parser", "gamma parser", "alpha parser"]
             assert app._selected_item() is work_items[4]
             await pilot.press("q")
 
@@ -3278,7 +3291,7 @@ def test_autodispatch_refresh_preserves_scroll_away_from_selection() -> None:
     asyncio.run(run())
 
 
-def test_autodispatch_refresh_keeps_visible_search_selection_on_screen() -> None:
+def test_autodispatch_refresh_preserves_search_selection_and_viewport() -> None:
     from dataclasses import replace
 
     now = datetime(2026, 2, 26, tzinfo=UTC)
@@ -3320,7 +3333,6 @@ def test_autodispatch_refresh_keeps_visible_search_selection_on_screen() -> None
             await app._refresh_autodispatch_items()
             await pilot.pause()
             assert app._selected_item() == selected
-            assert table.scroll_y == scroll + 1
             assert table._get_row_region(table.cursor_row).y - table.scroll_y < table.size.height
 
     asyncio.run(run())
@@ -3377,7 +3389,7 @@ def test_autodispatch_refresh_updates_search_membership() -> None:
                 assert table.scroll_y == scroll
             assert table.row_count == 20
             assert all(str(table.get_row_at(i)[2]).startswith("Match") for i in range(20))
-            assert str(table.get_row_at(19)[2]) == "Match added"
+            assert str(table.get_row_at(0)[2]) == "Match added"
             await pilot.press("/")
             assert table.row_count == 21
             assert str(table.get_row("issue:owner/repo#1")[2]) == "Hidden"
@@ -3431,7 +3443,7 @@ def test_autodispatch_refresh_updates_all_displayed_linked_pull_requests() -> No
     asyncio.run(run())
 
 
-def test_autodispatch_refresh_preserves_order_selection_and_scroll() -> None:
+def test_autodispatch_refresh_sorts_and_preserves_selection_and_scroll() -> None:
     from dataclasses import replace
     from datetime import timedelta
 
@@ -3475,7 +3487,7 @@ def test_autodispatch_refresh_preserves_order_selection_and_scroll() -> None:
             await app._refresh_autodispatch_items()
             await pilot.pause()
             assert [str(table.get_row_at(i)[2]) for i in range(20)] == [
-                f"Issue {n}" for n in range(1, 21)
+                f"Issue {n}" for n in (20, *range(1, 20))
             ]
             assert app._selected_item() == selected
             assert table.scroll_y == scroll
@@ -3490,6 +3502,7 @@ def test_autodispatch_refresh_preserves_scrolled_selection_when_timestamp_change
     from datetime import timedelta
 
     now = datetime(2026, 2, 26, tzinfo=UTC)
+    updated_at = now
     items = [
         WorkItem(
             kind=WorkItemKind.TRACKED_ISSUE,
@@ -3504,7 +3517,7 @@ def test_autodispatch_refresh_preserves_scrolled_selection_when_timestamp_change
         for n in range(1, 21)
     ]
     backend = MagicMock()
-    backend.github_client.fetch_item.return_value = replace(items[-1], updated_at=now)
+    backend.github_client.fetch_item.return_value = replace(items[-1], updated_at=updated_at)
     session = WorkdashSession(
         config=_DEFAULT_TUI_CONFIG,
         backend=backend,
@@ -3525,12 +3538,13 @@ def test_autodispatch_refresh_preserves_scrolled_selection_when_timestamp_change
             app._update_autodispatch_progress()
             for _ in range(100):
                 await pilot.pause(0.02)
-                if app._selected_item().updated_at == now:
+                if app._selected_item().updated_at == updated_at:
                     break
             assert app._selected_item().number == 20
-            assert app._selected_item().updated_at == now
-            assert table.cursor_row == 19
-            assert table.scroll_y == scroll
+            assert app._selected_item().updated_at == updated_at
+            assert table.cursor_row == 0
+            await pilot.pause()
+            assert table._get_row_region(table.cursor_row).y - table.scroll_y >= table.header_height
 
     asyncio.run(run())
 
@@ -4938,5 +4952,83 @@ def test_progress_stops_selected_running_session_and_rejects_failed_merge():
             await pilot.press("s")
             session.stop_autodispatch.assert_called_with("failed", dismiss=True)
             assert not app.query_one("#autodispatch-scroll").display
+
+    asyncio.run(run())
+
+
+def test_sync_reconciles_rows_and_keeps_selection_by_identity() -> None:
+    items = _cursor_anchor_work_items()
+    app = WorkdashApp(work_items=items, now_utc=_SEARCH_NOW_UTC)
+
+    async def run() -> None:
+        async with app.run_test():
+            table = app.query_one("#work-items", DataTable)
+            table.move_cursor(row=2)
+            selected = app._selected_item()
+            updated = replace(selected, title="Updated parser", updated_at=_SEARCH_NOW_UTC)
+            added = replace(items[0], number=999, title="New parser")
+            app._set_items(
+                [updated, added], {(updated.item_type, updated.repo, updated.number): "*"}
+            )
+            assert table.row_count == 2
+            assert app._selected_item() == updated
+            assert str(table.get_row_at(0)[2]) == "* Updated parser"
+            assert str(table.get_row_at(1)[2]) == "New parser"
+            table.move_cursor(row=1)
+            assert app._selected_item() == added
+            app._set_items([updated], {})
+            assert table.row_count == 1
+            assert table.cursor_row == 0
+            assert app._selected_item() == updated
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("target_at_top", [False, True])
+def test_including_work_scrolls_selected_item_into_view(duplicate, target_at_top) -> None:
+    now = datetime(2026, 2, 26, tzinfo=UTC)
+    items = [
+        WorkItem(
+            kind=WorkItemKind.TRACKED_ISSUE,
+            item_type=WorkItemType.ISSUE,
+            repo="owner/repo",
+            number=n,
+            title=f"Issue {n}",
+            created_at=now,
+            updated_at=now,
+            url=f"https://github.com/owner/repo/issues/{n}",
+        )
+        for n in range(1, 41)
+    ]
+    if target_at_top:
+        items[0] = replace(items[0], updated_at=now + timedelta(seconds=1))
+    target = items[0] if target_at_top else items[-1]
+    result = (
+        IncludeResult(duplicate_identity=(target.item_type, target.repo, target.number))
+        if duplicate
+        else IncludeResult(fetched_item=target)
+    )
+    app = WorkdashApp(
+        work_items=items if duplicate else [item for item in items if item is not target],
+        include_callback=lambda *_: result,
+        now_utc=now,
+    )
+
+    async def run() -> None:
+        async with app.run_test(size=(80, 12)) as pilot:
+            table = app.query_one("#work-items", DataTable)
+            if target_at_top:
+                table.move_cursor(row=table.row_count - 1)
+                await pilot.pause()
+            await app._perform_include(target.url)
+            await pilot.pause()
+            assert app._selected_item() is target
+            for _ in range(100):
+                row_y = table._get_row_region(table.cursor_row).y - table.scroll_y
+                if table.header_height <= row_y < table.size.height:
+                    break
+                await asyncio.sleep(0.01)
+            assert table.header_height <= row_y < table.size.height
 
     asyncio.run(run())

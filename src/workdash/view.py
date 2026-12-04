@@ -399,6 +399,8 @@ class _MarkdownApp(App):
             failure, message = None, ""
         finally:
             self._launch_pending = False
+        if not self.is_running:
+            return
         self.refresh_bindings()
         if self._document is not document:
             # The reader moved on while the dashboard was answering.

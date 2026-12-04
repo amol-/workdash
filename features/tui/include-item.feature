@@ -12,9 +12,9 @@ Feature: Include a work item by URL
 
   @id:F-TRIAGE-INCLUDE-S003
   Scenario: Jump to work already on the dashboard by URL
-    Given the dashboard shows a pull request below the selected issue
+    Given a listed pull request is below the visible dashboard items
     When the user presses "i", pastes the listed pull request's URL, and confirms
-    Then the dashboard selects the listed pull request
+    Then the dashboard selects and shows the listed pull request
 
   @id:F-TRIAGE-INCLUDE-S005
   Scenario: Find included work after reopening the dashboard
