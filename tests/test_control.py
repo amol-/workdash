@@ -2459,9 +2459,9 @@ def test_autostarting_an_issue_with_an_authored_pull_request_repairs_that_pull_r
             },
             (
                 "full body of each changes-requested review",
-                "resolve every inline review thread",
+                "mark it resolved with `gh api graphql -f query=",
                 "request re-review from each reviewer whose changes-requested review you addressed",
-                "If a re-review request fails, report the blocker",
+                "report it once as the blocker and stop",
             ),
             id="requested-changes",
         ),
