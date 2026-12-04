@@ -1088,6 +1088,7 @@ class WorkdashApp(App[None]):
     def _sync_table(self, *, focus_item: WorkItem | None = None) -> None:
         table = self.query_one("#work-items", DataTable)
         table.cursor_type = "row"
+        scroll_x, scroll_y = table.scroll_x, table.scroll_y
         previous_row = table.cursor_row
         if focus_item is None:
             focus_item = self._selected_item()
@@ -1180,6 +1181,11 @@ class WorkdashApp(App[None]):
                     previous_row,
                 )
             table.move_cursor(row=min(max(target_row, 0), len(matched_items) - 1), scroll=False)
+            # Textual's cursor watcher may scroll after the next refresh even with scroll=False.
+            table.scroll_to(x=scroll_x, y=scroll_y, animate=False, force=True)
+            table.call_after_refresh(
+                table.scroll_to, x=scroll_x, y=scroll_y, animate=False, force=True
+            )
         self.query_one("#command-footer", Static).update(self._command_hint())
 
     def _selected_item(self) -> WorkItem | None:

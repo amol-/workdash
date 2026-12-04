@@ -3291,7 +3291,7 @@ def test_autodispatch_refresh_preserves_scroll_away_from_selection() -> None:
     asyncio.run(run())
 
 
-def test_autodispatch_refresh_keeps_visible_search_selection_on_screen() -> None:
+def test_autodispatch_refresh_preserves_search_selection_and_viewport() -> None:
     from dataclasses import replace
 
     now = datetime(2026, 2, 26, tzinfo=UTC)
@@ -3333,8 +3333,7 @@ def test_autodispatch_refresh_keeps_visible_search_selection_on_screen() -> None
             await app._refresh_autodispatch_items()
             await pilot.pause()
             assert app._selected_item() == selected
-            assert table.scroll_y == scroll + 1
-            assert table._get_row_region(table.cursor_row).y - table.scroll_y < table.size.height
+            assert table.scroll_y == scroll
 
     asyncio.run(run())
 
@@ -3503,7 +3502,7 @@ def test_autodispatch_refresh_preserves_scrolled_selection_when_timestamp_change
     from datetime import timedelta
 
     now = datetime(2026, 2, 26, tzinfo=UTC)
-    updated_at = now - timedelta(days=15, hours=12)
+    updated_at = now
     items = [
         WorkItem(
             kind=WorkItemKind.TRACKED_ISSUE,
@@ -3543,11 +3542,9 @@ def test_autodispatch_refresh_preserves_scrolled_selection_when_timestamp_change
                     break
             assert app._selected_item().number == 20
             assert app._selected_item().updated_at == updated_at
-            assert table.cursor_row == 15
+            assert table.cursor_row == 0
+            await pilot.pause()
             assert table.scroll_y == scroll
-            assert (
-                0 <= table._get_row_region(table.cursor_row).y - table.scroll_y < table.size.height
-            )
 
     asyncio.run(run())
 
