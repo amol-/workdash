@@ -29,6 +29,7 @@ from .control import (
     WorkdashSession,
     format_short_item_label,
     format_work_item_id,
+    parse_item_target,
     server_address,
     show_config_payload,
 )
@@ -40,7 +41,7 @@ from .launcher import (
     open_item_document,
     open_markdown,
 )
-from .models import WorkItem, format_type_label
+from .models import WorkItem, WorkItemType, format_type_label
 from .repo_worktree import ensure_worktree
 from .tui import WorkdashApp
 
@@ -95,7 +96,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.command == "branchdiff":
         from .branchdiff import run_branchdiff
 
-        return run_branchdiff(target=options.target)
+        inject_workdash_local_bin_into_path()
+        return run_branchdiff(target=options.target, pull_request_ref=options.pull_request_ref)
     if options.command == "branchinfo":
         from .branchinfo import run_branchinfo
 
@@ -217,6 +219,7 @@ class CLIOptions:
     command: str | None = None
     target: str | None = None
     view_target: str | None = None
+    pull_request_ref: tuple[str, int] | None = None
     agent: str | None = None
     editor: str | None = None
     group: str | None = None
@@ -1298,11 +1301,22 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         default=None,
         help="Branch to compare against (default: upstream).",
     )
+    branchdiff_parser.add_argument(
+        "--pull-request", metavar="OWNER/REPO#NUMBER", help=argparse.SUPPRESS
+    )
     subparsers.add_parser(
         "branchinfo",
         help="Show the open pull request and issue for the current branch.",
     )
     namespace = parser.parse_args(argv) if argv is not None else parser.parse_args()
+    pull_request_ref = None
+    if (pr_target := getattr(namespace, "pull_request", None)) is not None:
+        parsed = parse_item_target(pr_target)
+        if parsed is None or parsed[2] == WorkItemType.ISSUE or parsed[1] < 1:
+            branchdiff_parser.error(
+                "--pull-request expects a pull request reference (owner/repo#NUMBER)"
+            )
+        pull_request_ref = parsed[:2]
     if namespace.command == "birdview" and namespace.top < 1:
         birdview_parser.error("--top must be a positive integer")
     if namespace.command == "todo" and (
@@ -1368,6 +1382,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         command=namespace.command,
         target=getattr(namespace, "target", None),
         view_target=getattr(namespace, "view_target", None),
+        pull_request_ref=pull_request_ref,
         agent=getattr(namespace, "agent", None),
         editor=getattr(namespace, "editor", None),
         group=getattr(namespace, "group", None),

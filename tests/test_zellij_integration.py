@@ -696,7 +696,7 @@ def _wait_for_initial_pty_output(fd, marker, *, timeout):
 
 
 @contextmanager
-def _start_live_zellij_session(session_env, config):
+def _start_live_zellij_session(session_env, config, *, width=120):
     """Start one uniquely-named session in the given Zellij env and clean it up.
 
     Cleanup deletes only this session and its owned pane processes; it never
@@ -716,7 +716,7 @@ def _start_live_zellij_session(session_env, config):
     name = f"workdash-pane-test-{uuid.uuid4().hex[:8]}"
     pid, fd = pty.fork()
     if pid == 0:
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
         os.execve(zellij, [zellij, "--session", name], env)
     try:
         _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
@@ -734,11 +734,36 @@ def live_zellij_session(monkeypatch, *, config=None):
 
 
 @contextmanager
-def private_live_zellij_session(monkeypatch, *, config=None):
+def private_live_zellij_session(monkeypatch, *, config=None, width=120):
     """A uniquely-named session on a private per-test Zellij server."""
     with _private_zellij_env(monkeypatch) as session_env:
-        with _start_live_zellij_session(session_env, config) as name:
+        with _start_live_zellij_session(session_env, config, width=width) as name:
             yield name
+
+
+@pytest.mark.private_zellij_server
+def test_branchdiff_cleans_up_gh_on_quit_during_refresh(tmp_path, quit_branchdiff_in_zellij):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ["init", "-q", "-b", "main"],
+        [
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=dev@example.com",
+            "commit",
+            "-qm",
+            "Base",
+            "--allow-empty",
+        ],
+        ["switch", "-qc", "feature"],
+        ["remote", "add", "origin", "https://github.com/contributor/repo.git"],
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    (repo / "renderer.txt").write_text("new renderer\n")
+    fullscreen, restored = quit_branchdiff_in_zellij(repo, refresh=True)
+    assert fullscreen and restored
 
 
 @pytest.mark.parametrize("tab_name", ["epic", "-foo"])

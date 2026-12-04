@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import http.client
 import json
 import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -31,6 +33,7 @@ from .work_state import (
 )
 
 _RELEASE_SOCKET_TIMEOUT_SECONDS = 30
+_BRANCH_LOOKUP_TIMEOUT_SECONDS = 10
 # GitHub computes mergeability in the background after it is first asked for,
 # so an UNKNOWN answer is asked once more after this delay.
 _MERGEABILITY_RETRY_DELAY_SECONDS = 3.0
@@ -824,6 +827,17 @@ class ProjectPullDetails:
     review_requested: bool
 
 
+@dataclass(frozen=True, slots=True)
+class BranchPullRequestFacts:
+    """The pull request resolved by branch or by number for branch reporting."""
+
+    number: int
+    title: str
+    url: str
+    state: str
+    is_draft: bool = False
+
+
 class GitHubClient:
     """All GitHub interactions must go through this object."""
 
@@ -1007,63 +1021,128 @@ class GitHubClient:
             url=url,
         )
 
-    def branch_pull_request(self, repo: str, branch: str) -> _PullRequestInfo | None:
-        """Return the pull request for ``branch``, whatever its state, or ``None`` if there is none."""
-        command = ["gh", "pr", "view", branch, "--repo", repo, "--json", "number,title,url,state"]
+    async def branch_pull_request(
+        self, repo: str, branch: str | int
+    ) -> BranchPullRequestFacts | None:
+        """Look up a PR by branch or by number; only branch discovery can return no PR."""
+        lookup = f"{repo}#{branch}" if isinstance(branch, int) else f"branch {branch!r}"
+        command = [
+            "gh",
+            "pr",
+            "view",
+            str(branch),
+            "--repo",
+            repo,
+            "--json",
+            "number,title,url,state,isDraft",
+        ]
         try:
-            completed = subprocess.run(command, check=True, capture_output=True, text=True)
-        except FileNotFoundError as error:
-            raise RuntimeError("gh CLI is not installed or not on PATH.") from error
+            stdout = await _run_branch_lookup(command)
+        except TimeoutError as error:
+            raise RuntimeError(
+                f"Failed to look up the pull request for {lookup}: timed out"
+            ) from error
         except subprocess.CalledProcessError as error:
             stderr = (error.stderr or "").strip()
-            if "no pull requests found" in stderr.lower():
+            if isinstance(branch, str) and "no pull requests found" in stderr.lower():
                 return None
             raise RuntimeError(
-                f"Failed to look up the pull request for branch {branch!r}: "
+                f"Failed to look up the pull request for {lookup}: "
                 f"{stderr or f'gh exited with code {error.returncode}'}"
             ) from error
-        payload = _parse_json_object(completed.stdout, context="pull request lookup")
-        number, title, url, state = (
-            payload.get("number"),
-            payload.get("title"),
-            payload.get("url"),
-            payload.get("state"),
-        )
-        if (
-            not isinstance(number, int)
-            or not isinstance(title, str)
-            or not isinstance(url, str)
-            or not isinstance(state, str)
-        ):
-            raise RuntimeError(
-                "Invalid gh pull request payload: missing number, title, url, or state."
-            )
-        return _PullRequestInfo(number=number, title=title, url=url, state=state)
+        return _parse_branch_pull_request(_parse_json_object(stdout, context="pull request lookup"))
 
-    def branch_ci_and_closing_issues(
-        self, repo: str, number: int
+    async def open_branch_pull_request(
+        self,
+        repo: str,
+        branch: str,
+        *,
+        base_branch: str | None,
+        head_owner: str,
+        expected_head_sha: str | None = None,
+    ) -> BranchPullRequestFacts | None:
+        """Find an open PR in the base repository from the specified head owner and branch.
+
+        :param expected_head_sha: If provided, only accept a PR at this commit.
+        """
+        command = [
+            "gh",
+            "api",
+            "-X",
+            "GET",
+            f"repos/{repo}/pulls",
+            "-f",
+            "state=open",
+            "-f",
+            f"head={head_owner}:{branch}",
+            "-F",
+            "per_page=1",
+            "--hostname",
+            "github.com",
+        ]
+        if base_branch is not None:
+            command[9:9] = ["-f", f"base={base_branch}"]
+        try:
+            stdout = await _run_branch_lookup(command)
+        except TimeoutError as error:
+            raise RuntimeError(
+                f"Failed to list open pull requests for branch {branch!r}: timed out"
+            ) from error
+        except subprocess.CalledProcessError as error:
+            stderr = (error.stderr or "").strip()
+            raise RuntimeError(
+                f"Failed to list open pull requests for branch {branch!r}: "
+                f"{stderr or f'gh exited with code {error.returncode}'}"
+            ) from error
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"Failed to parse gh pull request list JSON: {error.msg}") from error
+        if not isinstance(payload, list) or (payload and not isinstance(payload[0], dict)):
+            raise RuntimeError(
+                "Invalid gh pull request list payload: expected an array of objects."
+            )
+        if not payload:
+            return None
+        pull = payload[0]
+        if expected_head_sha is not None:
+            head = pull.get("head")
+            if not isinstance(head, dict) or head.get("sha") != expected_head_sha:
+                return None
+        return _parse_branch_pull_request(
+            {**pull, "url": pull.get("html_url"), "state": "OPEN", "isDraft": pull.get("draft")}
+        )
+
+    async def branch_ci_and_closing_issues(
+        self, repo: str, number: int, *, public_github: bool = False
     ) -> tuple[str | None, str | None, bool, list[tuple[str, int]]]:
-        """Return CI state, review decision, pending review request, and closing issues."""
+        """Return CI state, review decision, pending review request, and closing issues.
+
+        :param public_github: The PR was discovered in a verified public GitHub repository.
+        """
         owner, _, name = repo.partition("/")
         query = (
             f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
             f"{{ pullRequest(number: {number}) "
             f"{{ {_AUTHORED_CI_SELECTION} {_CLOSING_ISSUES_SELECTION} }} }} }}"
         )
-        command = ["gh", "api", "graphql", "-f", f"query={query}"]
+        command = ["gh", "api", "graphql"]
+        if public_github:
+            command.extend(["--hostname", "github.com"])
+        command.extend(["-f", f"query={query}"])
         try:
-            completed = subprocess.run(command, check=True, capture_output=True, text=True)
-        except FileNotFoundError as error:
-            raise RuntimeError("gh CLI is not installed or not on PATH.") from error
+            stdout = await _run_branch_lookup(command)
+        except TimeoutError as error:
+            raise RuntimeError(
+                f"Failed to fetch CI status and closing issues for {repo}#{number}: timed out"
+            ) from error
         except subprocess.CalledProcessError as error:
             stderr = (error.stderr or "").strip()
             raise RuntimeError(
                 f"Failed to fetch CI status and closing issues for {repo}#{number}: "
                 f"{stderr or f'gh exited with code {error.returncode}'}"
             ) from error
-        payload = _parse_json_object(
-            completed.stdout, context="CI status and closing issues lookup"
-        )
+        payload = _parse_json_object(stdout, context="CI status and closing issues lookup")
         data = payload.get("data")
         repository = data.get("repository") if isinstance(data, dict) else None
         pull_request = repository.get("pullRequest") if isinstance(repository, dict) else None
@@ -1071,16 +1150,17 @@ class GitHubClient:
             raise RuntimeError(
                 f"Invalid gh GraphQL payload for {repo}#{number}: missing pullRequest."
             )
-        return (
-            _extract_ci_state(pull_request),
-            pull_request.get("reviewDecision"),
-            _extract_pending_review_request(pull_request),
-            _closing_issues(
-                pull_request,
-                references_error="Invalid gh GraphQL payload: missing closingIssuesReferences.",
-                issue_error="Invalid gh GraphQL payload: missing closing issue reference.",
-            ),
-        )
+        with _github_payload(f"{repo}#{number}"):
+            return (
+                _extract_ci_state(pull_request),
+                pull_request.get("reviewDecision"),
+                _extract_pending_review_request(pull_request),
+                _closing_issues(
+                    pull_request,
+                    references_error="Invalid gh GraphQL payload: missing closingIssuesReferences.",
+                    issue_error="Invalid gh GraphQL payload: missing closing issue reference.",
+                ),
+            )
 
     def branch_issue(self, repo: str, number: int) -> _IssueInfo:
         """Return the title and url of one issue."""
@@ -3427,16 +3507,6 @@ class GitHubClient:
 
 
 @dataclass(frozen=True, slots=True)
-class _PullRequestInfo:
-    """The pull request resolved for the current branch."""
-
-    number: int
-    title: str
-    url: str
-    state: str
-
-
-@dataclass(frozen=True, slots=True)
 class _IssueInfo:
     """An issue a pull request closes."""
 
@@ -3492,6 +3562,65 @@ def _closing_issues(
             raise RuntimeError(issue_error)
         issues.append((repo, number))
     return issues
+
+
+async def _run_branch_lookup(command: list[str]) -> str:
+    # Capture small gh replies in files so inherited output cannot hold up the wait.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        # Keep gh in the pane's process group so it stops when the pane closes.
+        spawn = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *command,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        )
+        try:
+            # Keep the process handle even if cancellation arrives during launch.
+            process = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            with suppress(OSError):
+                await _stop_branch_lookup(await spawn)
+            raise
+        except FileNotFoundError as error:
+            raise RuntimeError("gh CLI is not installed or not on PATH.") from error
+        try:
+            async with asyncio.timeout(_BRANCH_LOOKUP_TIMEOUT_SECONDS):
+                returncode = await process.wait()
+        except (asyncio.CancelledError, TimeoutError):
+            await _stop_branch_lookup(process)
+            raise
+        if returncode:
+            stderr.seek(0)
+            raise subprocess.CalledProcessError(returncode, command, stderr=stderr.read().decode())
+        stdout.seek(0)
+        return stdout.read().decode()
+
+
+async def _stop_branch_lookup(process: asyncio.subprocess.Process) -> None:
+    with suppress(ProcessLookupError):
+        process.kill()
+    await process.wait()
+
+
+def _parse_branch_pull_request(payload: dict[str, Any]) -> BranchPullRequestFacts:
+    number, title, url, state = (
+        payload.get("number"),
+        payload.get("title"),
+        payload.get("url"),
+        payload.get("state"),
+    )
+    if (
+        not isinstance(number, int)
+        or not isinstance(title, str)
+        or not isinstance(url, str)
+        or not isinstance(state, str)
+    ):
+        raise RuntimeError("Invalid gh pull request payload: missing number, title, url, or state.")
+    return BranchPullRequestFacts(
+        number=number, title=title, url=url, state=state, is_draft=bool(payload.get("isDraft"))
+    )
 
 
 def _parse_json_object(raw: str, *, context: str) -> dict[str, Any]:

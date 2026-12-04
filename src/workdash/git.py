@@ -43,14 +43,98 @@ class GitHelper:
     def get_current_branch(self, repo_path: Path) -> str:
         """Get the branch checked out at ``repo_path``."""
         result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            ["git", "rev-parse", "--symbolic-full-name", "HEAD"],
             cwd=repo_path,
             capture_output=True,
             text=True,
         )
         if result.returncode != 0:
             raise RuntimeError("Failed to determine the current branch.")
+        return result.stdout.strip().removeprefix("refs/heads/")
+
+    def get_head_sha(self, repo_path: Path) -> str:
+        """Get the full SHA of the commit checked out at ``repo_path``."""
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("Failed to determine the HEAD SHA.")
         return result.stdout.strip()
+
+    def get_upstream(self, repo_path: Path) -> str | None:
+        """Get the upstream ref of the current branch, or ``None`` if it cannot be resolved."""
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "@{upstream}"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip() or None
+
+    def get_tracking_branch(self, repo_path: Path) -> tuple[str, str] | None:
+        """Get the remote and branch that the checkout is configured to track."""
+        head = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if head.returncode != 0:
+            return None
+        branch = head.stdout.strip().removeprefix("refs/heads/")
+        remote = subprocess.run(
+            ["git", "config", "--get", f"branch.{branch}.remote"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if remote.returncode != 0 or not remote.stdout.strip() or remote.stdout.strip() == ".":
+            return None
+        merge = subprocess.run(
+            ["git", "config", "--get-all", f"branch.{branch}.merge"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        # Git uses the first merge ref as the upstream, but --get returns the last.
+        ref = merge.stdout.partition("\n")[0]
+        if merge.returncode == 0 and ref.startswith("refs/heads/"):
+            return remote.stdout.strip(), ref.removeprefix("refs/heads/")
+        return None
+
+    def get_push_remote(self, branch: str, repo_path: Path) -> str | None:
+        """Return an explicitly configured push remote, if any."""
+        for key in (f"branch.{branch}.pushRemote", "remote.pushDefault"):
+            result = subprocess.run(
+                ["git", "config", "--get", key],
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip()
+        return None
+
+    def get_ahead_behind(self, ref: str, repo_path: Path) -> tuple[int, int]:
+        """Return ``(ahead, behind)`` commit counts of HEAD against ``ref``."""
+        result = subprocess.run(
+            ["git", "rev-list", "--left-right", "--count", f"{ref}...HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to count commits against {ref}.")
+        try:
+            behind, ahead = result.stdout.strip().split("\t")
+            return int(ahead), int(behind)
+        except ValueError as error:
+            raise RuntimeError(f"Failed to count commits against {ref}.") from error
 
     def has_unpublished_work(
         self, worktree: str | Path, head_sha: str, *, published_repo: str | None = None
@@ -71,7 +155,9 @@ class GitHelper:
                 raise RuntimeError(f"Failed to inspect {worktree}: {result.stderr.strip()}")
             return result
 
-        if git("status", "--porcelain", "--", ".", ":(exclude).workdash").stdout.strip():
+        if git(
+            "status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude).workdash"
+        ).stdout.strip():
             return True
         if git("rev-parse", "HEAD").stdout.strip() == head_sha:
             return False
@@ -129,6 +215,34 @@ class GitHelper:
 
         finally:
             os.chdir(original_cwd)
+
+    def get_comparison_branch(self, ref: str, repo_path: Path) -> tuple[str, str] | None:
+        """Return the remote and branch for a comparison ref, using origin for local branches."""
+        if ref in {"HEAD", "@"} or "@{" in ref:
+            return None
+        result = subprocess.run(
+            [
+                "git",
+                "rev-parse",
+                "--symbolic-full-name",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                ref,
+            ],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            resolved = result.stdout.removesuffix("\n")
+            if resolved.startswith("refs/heads/"):
+                return "origin", resolved.removeprefix("refs/heads/")
+            if resolved.startswith("refs/remotes/"):
+                remote, _, branch = resolved.removeprefix("refs/remotes/").partition("/")
+                if branch:
+                    return remote, branch
+        return None
 
     def get_merge_base(self, base_branch: str, repo_path: Path | None = None) -> str:
         """Get the merge base between HEAD and the base branch."""

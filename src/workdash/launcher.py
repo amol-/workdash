@@ -841,6 +841,7 @@ def launch_branchdiff_context(
         branchdiff_command.append(
             _resolve_branchdiff_pr_base_ref(item, github_client=github_client)
         )
+        branchdiff_command.extend(["--pull-request", f"{item.repo}#{item.number}"])
 
     user_shell = os.environ.get("SHELL", "/bin/sh")
     command = [user_shell, "-ic", shlex.join(branchdiff_command)]

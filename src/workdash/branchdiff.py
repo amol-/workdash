@@ -16,8 +16,11 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import suppress
+from functools import partial
 from pathlib import Path
 
+from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -26,10 +29,14 @@ from textual.containers import Container, Horizontal
 from textual.screen import Screen
 from textual.style import Style
 from textual.widgets import DataTable, Footer, Static
+from textual.worker import WorkerCancelled
 from textual_diff_view import DiffView
 
 from . import launcher
+from .branchinfo import BranchContext
 from .git import GitHelper
+from .github_client import GitHubClient
+from .models import ci_status_symbol
 
 _SCROLL_DIFF_BINDING_GROUP = Binding.Group("Scroll diff", compact=True)
 
@@ -70,6 +77,11 @@ class BranchDiffScreen(Screen[None]):
     """
 
     DEFAULT_CSS = """
+    #branch-header {
+        height: 2;
+        padding: 0 1;
+    }
+
     #diff-layout {
         width: 1fr;
         height: 1fr;
@@ -135,18 +147,30 @@ class BranchDiffScreen(Screen[None]):
     ]
 
     def __init__(
-        self, files: list[str], repo_path: Path, base_branch: str, git: GitHelper | None = None
+        self,
+        files: list[str],
+        repo_path: Path,
+        base_branch: str,
+        git: GitHelper | None = None,
+        github_client: GitHubClient | None = None,
+        *,
+        pull_request_ref: tuple[str, int] | None = None,
     ) -> None:
         super().__init__()
         self._files = files
         self._repo_path = repo_path
         self._base_branch = base_branch
         self._git = git if git is not None else GitHelper()
+        self._github_client = github_client
+        self._pull_request_ref = pull_request_ref
+        self._branch_context: BranchContext | None = None
+        self._context_worker = None
         self._selected_index = 0
         self._cache: dict[str, tuple[str, str]] = {}
         self._replace_diff_view_lock = asyncio.Lock()
 
     def compose(self) -> ComposeResult:
+        yield Static(id="branch-header")
         with Horizontal(id="diff-layout"):
             yield FileListTable(id="file-list")
             with Container(id="diff-pane"):
@@ -161,6 +185,7 @@ class BranchDiffScreen(Screen[None]):
         file_list.focus()
         if self._files:
             file_list.move_cursor(row=0)
+        self._start_context_worker()
 
     async def action_next_file(self) -> None:
         file_list = self.query_one("#file-list", DataTable)
@@ -208,26 +233,34 @@ class BranchDiffScreen(Screen[None]):
 
     async def action_refresh_diff(self) -> None:
         previous_file = self._files[self._selected_index] if self._files else None
+        # Cancel only the latest lookup; older ones may still be reaping gh.
+        if self._context_worker is not None and not self._context_worker.is_finished:
+            self._context_worker.cancel()
+        context = await self._read_branch_context()
         self._files = self._git.get_changed_files(self._base_branch, self._repo_path)
         self._cache.clear()
 
-        file_list = self.query_one("#file-list", DataTable)
-        scroll_x = file_list.scroll_x
-        file_list.clear(columns=False)
-        for filepath in self._files:
-            file_list.add_row(filepath)
+        with self.app.batch_update():
+            file_list = self.query_one("#file-list", DataTable)
+            scroll_x = file_list.scroll_x
+            file_list.clear(columns=False)
+            for filepath in self._files:
+                file_list.add_row(filepath)
 
-        if previous_file in self._files:
-            next_index = self._files.index(previous_file)
-        else:
-            next_index = min(self._selected_index, len(self._files) - 1)
-        self._selected_index = max(next_index, 0)
+            if previous_file in self._files:
+                next_index = self._files.index(previous_file)
+            else:
+                next_index = min(self._selected_index, len(self._files) - 1)
+            self._selected_index = max(next_index, 0)
 
-        if self._files:
-            file_list.move_cursor(row=self._selected_index)
-            self._restore_file_list_scroll_x(file_list, scroll_x)
-        file_list.focus()
-        await self._replace_diff_view(self._selected_index)
+            if self._files:
+                file_list.move_cursor(row=self._selected_index)
+                self._restore_file_list_scroll_x(file_list, scroll_x)
+            file_list.focus()
+            self._branch_context = context
+            self._refresh_header()
+            await self._replace_diff_view(self._selected_index)
+        self._start_context_worker(context)
 
     async def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.data_table.id == "file-list":
@@ -245,7 +278,15 @@ class BranchDiffScreen(Screen[None]):
         if event.data_table.id == "file-list":
             await self._select_file(event.coordinate.row)
 
-    def action_quit(self) -> None:
+    async def action_quit(self) -> None:
+        if self._context_worker is not None and not self._context_worker.is_finished:
+            self._context_worker.cancel()
+        # Superseded lookups can still be cleaning up gh. Let them finish
+        # before Textual shutdown can cancel them again.
+        for worker in self.workers:
+            if worker.node is self and worker.group == "branch-context":
+                with suppress(WorkerCancelled):
+                    await worker.wait()
         self.app.exit()
 
     def on_resize(self, event: events.Resize) -> None:
@@ -255,6 +296,7 @@ class BranchDiffScreen(Screen[None]):
         # showing duplicated and stale rows. Erase the display so the repaint that
         # follows this resize has to draw every cell, the way vim redraws on SIGWINCH.
         self.app._driver.write("\x1b[2J")
+        self._refresh_header(event.size.width)
 
     # TODO(EVO-002): Handle binary files and encoding errors gracefully
     # Why: Some files cannot be displayed as text (binary, encoding issues).
@@ -288,6 +330,105 @@ class BranchDiffScreen(Screen[None]):
     def _diff_view(self) -> DiffView | None:
         widget = self.query_one("#diff-view")
         return widget if isinstance(widget, DiffView) else None
+
+    async def _read_branch_context(self) -> BranchContext:
+        return await asyncio.to_thread(
+            BranchContext.read,
+            self._repo_path,
+            self._base_branch,
+            self._git,
+            pull_request_ref=self._pull_request_ref,
+        )
+
+    def _start_context_worker(self, context: BranchContext | None = None) -> None:
+        self._context_worker = (
+            self.run_worker(
+                partial(self._load_branch_context, context),
+                name="branch-context",
+                group="branch-context",
+            )
+            if context is None or context.loading
+            else None
+        )
+
+    async def _load_branch_context(self, context: BranchContext | None) -> None:
+        if context is None:
+            context = await self._read_branch_context()
+            self._branch_context = context
+            self._refresh_header()
+        if context.loading:
+            github = self._github_client if self._github_client is not None else GitHubClient()
+            self._branch_context = await context.resolve_pull_request(github)
+            self._refresh_header()
+
+    def _refresh_header(self, screen_width: int | None = None) -> None:
+        header = self.query_one("#branch-header", Static)
+        width = self.size.width if screen_width is None else screen_width
+        header.update(self._header_content(max(width - header.styles.padding.width, 0)))
+
+    def _header_content(self, max_width: int) -> Text:
+        """Render the branch and pull request header above the diff, two lines at most."""
+        context = self._branch_context
+        if context is None:
+            return Text()
+        ref = context.upstream or self._base_branch
+        counts = (
+            f" (+{context.ahead}/-{context.behind})"
+            if context.ahead is not None and context.behind is not None
+            else ""
+        )
+        # The diff is merge-base vs the working tree, so the SHA labels the
+        # checked-out commit, not the revision shown on screen.
+        head = f"  HEAD: {context.head_sha[:12]}" if context.head_sha else ""
+        if context.branch is None:
+            branch_label = "unknown"
+        elif context.branch == "HEAD":
+            branch_label = "detached HEAD"
+        else:
+            branch_label = context.branch
+        branch_name = Text(branch_label)
+        ref_name = Text(ref)
+        suffix = f"{counts}{head}"
+        # Share the remaining cells between the two refs after reserving the fixed fields.
+        name_width = max(max_width - len("branch:   ") - len(suffix), 0)
+        branch_width = max(name_width // 2, name_width - ref_name.cell_len)
+        branch_name.truncate(branch_width, overflow="ellipsis" if branch_width else "crop")
+        ref_width = name_width - branch_name.cell_len
+        ref_name.truncate(ref_width, overflow="ellipsis" if ref_width else "crop")
+        branch_line = Text(f"branch: {branch_name.plain}  {ref_name.plain}{suffix}", style="bold")
+
+        pull_request = context.pull_request
+        if context.loading:
+            pr_line = Text("PR: loading…")
+        elif pull_request is None:
+            detail = f" ({context.error})" if context.error else ""
+            state = "unknown" if context.error else "none"
+            pr_line = Text(f"PR: {state}{detail}", style="yellow" if context.error else "")
+        else:
+            draft = " [DRAFT]" if pull_request.is_draft else ""
+            pr_line = Text()
+            pr_line.append(f"PR #{pull_request.number}", style=f"link {pull_request.url}")
+            pr_line.append(f"{draft} {pull_request.state} ")
+            if context.error:
+                pr_line.append("CI: unknown", style="yellow")
+            else:
+                (ci_symbol, ci_color), (review_symbol, review_color) = ci_status_symbol(
+                    context.ci_state,
+                    context.review_decision,
+                    context.review_requested or context.review_decision == "REVIEW_REQUIRED",
+                )
+                pr_line.append(ci_symbol, style=ci_color)
+                pr_line.append(review_symbol, style=review_color)
+            pr_line.append(f" {pull_request.title} ")
+            pr_line.append(pull_request.url, style=f"link {pull_request.url}")
+
+        branch_line.truncate(max_width, overflow="ellipsis")
+        pr_line.truncate(max_width, overflow="ellipsis")
+        header = Text()
+        header.append_text(branch_line)
+        header.append("\n")
+        header.append_text(pr_line)
+        return header
 
     def _make_diff_view(self, index: int) -> DiffView | Static:
         if not self._files:
@@ -328,7 +469,14 @@ class BranchDiffApp(App[None]):
     TITLE = "workdash branchdiff"
 
     def __init__(
-        self, files: list[str], repo_path: Path, base_branch: str, git: GitHelper | None = None
+        self,
+        files: list[str],
+        repo_path: Path,
+        base_branch: str,
+        git: GitHelper | None = None,
+        github_client: GitHubClient | None = None,
+        *,
+        pull_request_ref: tuple[str, int] | None = None,
     ) -> None:
         os.environ.setdefault("COLORTERM", "truecolor")
         super().__init__()
@@ -336,14 +484,25 @@ class BranchDiffApp(App[None]):
         self._repo_path = repo_path
         self._base_branch = base_branch
         self._git = git if git is not None else GitHelper()
+        self._github_client = github_client
+        self._pull_request_ref = pull_request_ref
 
     def on_mount(self) -> None:
         self.push_screen(
-            BranchDiffScreen(self._files, self._repo_path, self._base_branch, self._git)
+            BranchDiffScreen(
+                self._files,
+                self._repo_path,
+                self._base_branch,
+                self._git,
+                self._github_client,
+                pull_request_ref=self._pull_request_ref,
+            )
         )
 
 
-def run_branchdiff(target: str | None = None) -> int:
+def run_branchdiff(
+    target: str | None = None, *, pull_request_ref: tuple[str, int] | None = None
+) -> int:
     """Run the branchdiff TUI for the current git repository."""
     git = GitHelper()
     try:
@@ -361,7 +520,9 @@ def run_branchdiff(target: str | None = None) -> int:
         print("No changes found.")
         return 0
 
-    app = BranchDiffApp(files, repo_path, target, git)
+    app = BranchDiffApp(
+        files, repo_path, target, git, GitHubClient(), pull_request_ref=pull_request_ref
+    )
     with launcher.zellij.zellij_fullscreen_pane():
         app.run()
     return 0

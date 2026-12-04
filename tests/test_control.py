@@ -1943,8 +1943,13 @@ def test_edit_branchdiff_resolves_the_base_ref_from_the_original_pull_request(
     assert repo_path == str(pr_worktree)
     assert result["cwd"] == str(pr_worktree)
     assert work_action == "diff"
-    # The PR's base ref, not the linked issue's: the pane runs `workdash branchdiff origin/release/2026`.
-    assert shlex.split(command[-1]) == ["workdash", "branchdiff", "origin/release/2026"]
+    assert shlex.split(command[-1]) == [
+        "workdash",
+        "branchdiff",
+        "origin/release/2026",
+        "--pull-request",
+        "owner/repo#7",
+    ]
 
 
 def test_edit_on_an_authored_pr_with_a_linked_issue_opens_the_issue_worktree(
