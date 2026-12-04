@@ -1090,6 +1090,7 @@ class WorkdashApp(App[None]):
         table.cursor_type = "row"
         scroll_x, scroll_y = table.scroll_x, table.scroll_y
         previous_row = table.cursor_row
+        explicit_focus = focus_item is not None
         if focus_item is None:
             focus_item = self._selected_item()
         listed_items = self._work_items
@@ -1180,12 +1181,16 @@ class WorkdashApp(App[None]):
                     ),
                     previous_row,
                 )
-            table.move_cursor(row=min(max(target_row, 0), len(matched_items) - 1), scroll=False)
-            # Textual's cursor watcher may scroll after the next refresh even with scroll=False.
-            table.scroll_to(x=scroll_x, y=scroll_y, animate=False, force=True)
-            table.call_after_refresh(
-                table.scroll_to, x=scroll_x, y=scroll_y, animate=False, force=True
-            )
+            target_row = min(max(target_row, 0), len(matched_items) - 1)
+            table.move_cursor(row=target_row, scroll=False)
+            if explicit_focus and matched_items[target_row] == focus_item:
+                table.call_after_refresh(table.move_cursor, scroll=True)
+            else:
+                # Textual's cursor watcher may scroll after the next refresh even with scroll=False.
+                table.scroll_to(x=scroll_x, y=scroll_y, animate=False, force=True)
+                table.call_after_refresh(
+                    table.scroll_to, x=scroll_x, y=scroll_y, animate=False, force=True
+                )
         self.query_one("#command-footer", Static).update(self._command_hint())
 
     def _selected_item(self) -> WorkItem | None:

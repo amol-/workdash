@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import threading
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, call
 
 import pytest
@@ -4980,5 +4980,51 @@ def test_sync_reconciles_rows_and_keeps_selection_by_identity() -> None:
             assert table.row_count == 1
             assert table.cursor_row == 0
             assert app._selected_item() == updated
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("target_at_top", [False, True])
+def test_including_work_scrolls_selected_item_into_view(duplicate, target_at_top) -> None:
+    now = datetime(2026, 2, 26, tzinfo=UTC)
+    items = [
+        WorkItem(
+            kind=WorkItemKind.TRACKED_ISSUE,
+            item_type=WorkItemType.ISSUE,
+            repo="owner/repo",
+            number=n,
+            title=f"Issue {n}",
+            created_at=now,
+            updated_at=now,
+            url=f"https://github.com/owner/repo/issues/{n}",
+        )
+        for n in range(1, 41)
+    ]
+    if target_at_top:
+        items[0] = replace(items[0], updated_at=now + timedelta(seconds=1))
+    target = items[0] if target_at_top else items[-1]
+    result = (
+        IncludeResult(duplicate_identity=(target.item_type, target.repo, target.number))
+        if duplicate
+        else IncludeResult(fetched_item=target)
+    )
+    app = WorkdashApp(
+        work_items=items if duplicate else [item for item in items if item is not target],
+        include_callback=lambda *_: result,
+        now_utc=now,
+    )
+
+    async def run() -> None:
+        async with app.run_test(size=(80, 12)) as pilot:
+            table = app.query_one("#work-items", DataTable)
+            if target_at_top:
+                table.move_cursor(row=table.row_count - 1)
+                await pilot.pause()
+            await app._perform_include(target.url)
+            await pilot.pause()
+            assert app._selected_item() is target
+            row_y = table._get_row_region(table.cursor_row).y - table.scroll_y
+            assert table.header_height <= row_y < table.size.height
 
     asyncio.run(run())

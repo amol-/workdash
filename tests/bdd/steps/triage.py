@@ -909,9 +909,12 @@ def _seed_dashboard_issue(work_items):
     )
 
 
-@given("the dashboard shows a pull request below the selected issue")
+@given("a listed pull request is below the visible dashboard items")
 def _seed_listed_pull_request(work_items):
     work_items.append(make_work_item(title="Fix the parser", updated_at=NOW_UTC))
+    work_items.extend(
+        make_work_item(number=n, updated_at=NOW_UTC - timedelta(days=1)) for n in range(2, 42)
+    )
     work_items.append(
         make_work_item(
             item_type=WorkItemType.PR,
@@ -935,6 +938,10 @@ def _submit_include(work_items, scenario_state, include_backend):
         if not already_listed:
             await _apply_search_filter(app, pilot, "parser")
             assert table.row_count == 1
+        else:
+            assert (
+                table._get_row_region(table.row_count - 1).y - table.scroll_y >= table.size.height
+            )
         assert str(table.get_row_at(table.cursor_row)[2]).removeprefix("* ") == "Fix the parser"
         await pilot.press("i")
         assert isinstance(app.screen, IncludeDialog)
@@ -950,6 +957,10 @@ def _submit_include(work_items, scenario_state, include_backend):
         selected = table.get_row_at(table.cursor_row)
         scenario_state["selected_include_label"] = type_column_label(selected[0])
         scenario_state["selected_include_title"] = str(selected[2]).removeprefix("* ")
+        row_y = table._get_row_region(table.cursor_row).y - table.scroll_y
+        scenario_state["selected_include_visible"] = (
+            table.header_height <= row_y < table.size.height
+        )
 
     run_app(
         work_items=work_items,
@@ -964,9 +975,10 @@ def _included_pr_selected(scenario_state):
     assert scenario_state["selected_include_title"] == "Off-dashboard pull request"
 
 
-@then("the dashboard selects the listed pull request")
+@then("the dashboard selects and shows the listed pull request")
 def _listed_pr_selected(scenario_state):
     assert scenario_state["selected_include_title"] == "Listed pull request"
+    assert scenario_state["selected_include_visible"]
 
 
 @given("the user included an off-dashboard pull request in a previous dashboard session")
