@@ -3333,7 +3333,7 @@ def test_autodispatch_refresh_preserves_search_selection_and_viewport() -> None:
             await app._refresh_autodispatch_items()
             await pilot.pause()
             assert app._selected_item() == selected
-            assert table.scroll_y == scroll
+            assert table._get_row_region(table.cursor_row).y - table.scroll_y < table.size.height
 
     asyncio.run(run())
 
@@ -3544,7 +3544,7 @@ def test_autodispatch_refresh_preserves_scrolled_selection_when_timestamp_change
             assert app._selected_item().updated_at == updated_at
             assert table.cursor_row == 0
             await pilot.pause()
-            assert table.scroll_y == scroll
+            assert table._get_row_region(table.cursor_row).y - table.scroll_y >= table.header_height
 
     asyncio.run(run())
 

@@ -1090,6 +1090,8 @@ class WorkdashApp(App[None]):
         table.cursor_type = "row"
         scroll_x, scroll_y = table.scroll_x, table.scroll_y
         previous_row = table.cursor_row
+        row_y = table._get_row_region(previous_row).y - scroll_y if table.row_count else -1
+        selection_visible = table.header_height <= row_y < table.size.height
         explicit_focus = focus_item is not None
         if focus_item is None:
             focus_item = self._selected_item()
@@ -1183,7 +1185,16 @@ class WorkdashApp(App[None]):
                 )
             target_row = min(max(target_row, 0), len(matched_items) - 1)
             table.move_cursor(row=target_row, scroll=False)
-            if explicit_focus and matched_items[target_row] == focus_item:
+            if (
+                focus_item is not None
+                and (explicit_focus or selection_visible)
+                and (
+                    matched_items[target_row].item_type,
+                    matched_items[target_row].repo,
+                    matched_items[target_row].number,
+                )
+                == (focus_item.item_type, focus_item.repo, focus_item.number)
+            ):
                 table.call_after_refresh(table.move_cursor, scroll=True)
             else:
                 # Textual's cursor watcher may scroll after the next refresh even with scroll=False.
