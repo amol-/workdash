@@ -539,7 +539,7 @@ class WorkItemsTable(DataTable):
         old_width = getattr(self, "_previous_width", 0)
         self._previous_width = event.size.width
         if old_width != event.size.width and self.columns:
-            self.app._render_table(preserve_view=True)
+            self.app._sync_table()
         old_app_size = getattr(self, "_previous_app_size", None)
         self._previous_height = event.size.height
         self._previous_app_size = self.app.size
@@ -650,7 +650,6 @@ class WorkdashApp(App[None]):
         self._work_items = sorted(work_items or (), key=lambda item: item.updated_at, reverse=True)
         self._sorted_work_items: list[WorkItem] = []
         self._listed_item_count = 0
-        # Cleared whenever the loaded list changes so new items are never hidden.
         self._search_filter = ""
         self._suggestion_markers = dict(suggestion_markers or {})
         self._open_callback = open_callback
@@ -687,7 +686,6 @@ class WorkdashApp(App[None]):
         # never take the session lock, which `code` and `analyze` hold for seconds.
         self._autodispatch_sessions: list[dict[str, object]] = []
         self._busy_screen: BusyScreen | None = None
-        self._row_keys: dict[tuple[WorkItemType, str, int], str] = {}
 
     def get_default_screen(self) -> Screen:
         return DashboardScreen(id="_default")
@@ -712,7 +710,7 @@ class WorkdashApp(App[None]):
             self._update_status(f"Loaded {self._listed_item_count} item(s).")
             self._update_autodispatch_progress(sessions)
         else:
-            self._render_table()
+            self._sync_table()
             self._update_status(f"Loaded {self._listed_item_count} item(s).")
 
     async def _sync_busy_screen(self) -> None:
@@ -775,22 +773,10 @@ class WorkdashApp(App[None]):
             for entry in running
             if entry["current_item"]
         }
-        changed = current ^ self._current_autodispatch
+        changed = current != self._current_autodispatch
         self._current_autodispatch = current
-        if changed and self._sorted_work_items:
-            table = self.query_one("#work-items", DataTable)
-            issue_rows = {
-                self._item_identity(item)
-                for item in self._sorted_work_items
-                if item.item_type == WorkItemType.ISSUE
-            }
-            current_without_rows = current - issue_rows
-            title_width = table.columns["title"].width
-            for item in self._sorted_work_items:
-                key = self._row_keys[(item.item_type, item.repo, item.number)]
-                table.update_cell(
-                    key, "title", self._title_cell(item, current_without_rows, title_width)
-                )
+        if changed:
+            self._sync_table()
         self._pending_autodispatch.update(self._session.take_completed_autodispatch_items())
         if self._pending_autodispatch and not self._autodispatch_refreshing:
             self._autodispatch_refreshing = True
@@ -1028,15 +1014,6 @@ class WorkdashApp(App[None]):
                         if error:
                             raise error
                         continue
-                    table = self.query_one("#work-items", DataTable)
-                    selected_item = self._selected_item()
-                    scroll_x, scroll_y = table.scroll_x, table.scroll_y
-                    row_y = (
-                        table._get_row_region(table.cursor_row).y - scroll_y
-                        if selected_item
-                        else -1
-                    )
-                    selection_visible = table.header_height <= row_y < table.size.height
                     for item in items:
                         for index, old in enumerate(self._work_items):
                             if (old.item_type, old.repo, old.number) == (
@@ -1046,12 +1023,7 @@ class WorkdashApp(App[None]):
                             ):
                                 self._work_items[index] = item
                                 break
-                    self._render_table(focus_item=selected_item, preserve_view=True)
-                    table.scroll_to(x=scroll_x, y=scroll_y, animate=False, force=True)
-                    table.call_after_refresh(
-                        table.scroll_to, x=scroll_x, y=scroll_y, animate=False, force=True
-                    )
-                    table.call_after_refresh(table.move_cursor, scroll=selection_visible)
+                    self._set_items(self._work_items, self._suggestion_markers)
                     if error:
                         raise error
                 except Exception as error:
@@ -1063,12 +1035,12 @@ class WorkdashApp(App[None]):
     def refresh_from_session(self) -> None:
         if self._session is None:
             return
-        self._search_filter = ""
-        self._work_items = sorted(
-            self._session.work_items, key=lambda item: item.updated_at, reverse=True
-        )
-        self._suggestion_markers = dict(self._session.suggestion_markers)
-        self._render_table()
+        self._set_items(self._session.work_items, self._session.suggestion_markers)
+
+    def _set_items(self, items, markers) -> None:
+        self._work_items = sorted(items, key=lambda item: item.updated_at, reverse=True)
+        self._suggestion_markers = dict(markers)
+        self._sync_table()
 
     def _update_status(self, message: str) -> None:
         self._status_message = message
@@ -1113,25 +1085,17 @@ class WorkdashApp(App[None]):
             hint.stylize("bold", 0, len(self.SEARCH_HINT_TEXT))
         return hint
 
-    def _render_table(
-        self, *, focus_item: WorkItem | None = None, preserve_view: bool = False
-    ) -> None:
+    def _sync_table(self, *, focus_item: WorkItem | None = None) -> None:
         table = self.query_one("#work-items", DataTable)
         table.cursor_type = "row"
-        previous_row = table.cursor_row if table.cursor_row is not None else 0
-        # Anchor on the selected item by default: the row set changes wholesale
-        # when a search filter is applied or cleared, so keeping the row index
-        # would silently move the selection to a different work item.
+        previous_row = table.cursor_row
         if focus_item is None:
             focus_item = self._selected_item()
         listed_items = self._work_items
         if self._session is not None:
             listed_items = dashboard_items(listed_items, self._session.config.excluded_repositories)
         self._listed_item_count = len(listed_items)
-        # Neither the suggestion marker nor the CI symbol is searchable.
         matched_items = [item for item in listed_items if self._matches_filter(item)]
-        table.clear(columns=True)
-        self._row_keys.clear()
         type_width = max(
             (
                 len(str(_type_column(item, bold=False, todo_repository=self._todo_repository)))
@@ -1139,8 +1103,6 @@ class WorkdashApp(App[None]):
             ),
             default=4,
         )
-        table.add_column("Type", key="type", width=max(4, type_width))
-        table.add_column("Repo", key="repo")
         repo_width = max((cell_len(_repo_column(item)) for item in matched_items), default=4)
         update_width = max(
             (
@@ -1158,9 +1120,21 @@ class WorkdashApp(App[None]):
             - max(4, repo_width)
             - max(7, update_width),
         )
-        table.add_column("Title", key="title", width=title_width)
-        table.add_column("Updated", key="last_update")
-        self._sorted_work_items = matched_items
+        widths = (max(4, type_width), max(4, repo_width), title_width, max(7, update_width))
+        columns = ("type", "repo", "title", "last_update")
+        if not table.columns:
+            for label, key, width in zip(
+                ("Type", "Repo", "Title", "Updated"), columns, widths, strict=True
+            ):
+                table.add_column(label, key=key, width=width)
+        else:
+            for key, width in zip(columns, widths, strict=True):
+                table.columns[key].width = width
+
+        keys = {f"{item.item_type.value}:{item.repo}#{item.number}" for item in matched_items}
+        for key in list(table.rows):
+            if key.value not in keys and key in table.rows:
+                table.remove_row(key)
         cutoff = self._now_utc - timedelta(hours=24)
         issue_rows = (
             {
@@ -1172,42 +1146,40 @@ class WorkdashApp(App[None]):
             else set()
         )
         current_without_rows = self._current_autodispatch - issue_rows
-        for item in self._sorted_work_items:
-            update_days = max(0, (self._now_utc - _to_utc(item.updated_at)).days)
-            row_key = f"{item.item_type.value}:{item.repo}#{item.number}"
-            self._row_keys[(item.item_type, item.repo, item.number)] = row_key
+        order = {}
+        for index, item in enumerate(matched_items):
+            key = f"{item.item_type.value}:{item.repo}#{item.number}"
+            bold = _to_utc(item.updated_at) >= cutoff
+            days = max(0, (self._now_utc - _to_utc(item.updated_at)).days)
             title = self._title_cell(item, current_without_rows, title_width)
-            if _to_utc(item.updated_at) >= cutoff:
-                table.add_row(
-                    _type_column(item, bold=True, todo_repository=self._todo_repository),
-                    Text(_repo_column(item), style="bold"),
-                    title,
-                    Text(f"{update_days}d", style="bold"),
-                    key=row_key,
-                )
+            cells = (
+                _type_column(item, bold=bold, todo_repository=self._todo_repository),
+                Text(_repo_column(item), style="bold") if bold else _repo_column(item),
+                title,
+                Text(f"{days}d", style="bold") if bold else f"{days}d",
+            )
+            order[id(title)] = index
+            if key in table.rows:
+                for column, value in zip(columns, cells, strict=True):
+                    if key in table.rows:
+                        table.update_cell(key, column, value)
             else:
-                table.add_row(
-                    _type_column(item, bold=False, todo_repository=self._todo_repository),
-                    _repo_column(item),
-                    title,
-                    f"{update_days}d",
-                    key=row_key,
-                )
-        if self._sorted_work_items:
+                table.add_row(*cells, key=key)
+        table.sort("title", key=lambda title: order[id(title)])
+        self._sorted_work_items = matched_items
+        if matched_items:
             target_row = previous_row
             if focus_item is not None:
-                for index, item in enumerate(self._sorted_work_items):
-                    if (
-                        item.item_type == focus_item.item_type
-                        and item.repo == focus_item.repo
-                        and item.number == focus_item.number
-                    ):
-                        target_row = index
-                        break
-            table.move_cursor(
-                row=min(max(target_row, 0), len(self._sorted_work_items) - 1),
-                scroll=not preserve_view,
-            )
+                identity = (focus_item.item_type, focus_item.repo, focus_item.number)
+                target_row = next(
+                    (
+                        i
+                        for i, item in enumerate(matched_items)
+                        if (item.item_type, item.repo, item.number) == identity
+                    ),
+                    previous_row,
+                )
+            table.move_cursor(row=min(max(target_row, 0), len(matched_items) - 1), scroll=False)
         self.query_one("#command-footer", Static).update(self._command_hint())
 
     def _selected_item(self) -> WorkItem | None:
@@ -1255,7 +1227,7 @@ class WorkdashApp(App[None]):
     async def action_search_items(self) -> None:
         if self._search_filter:
             self._search_filter = ""
-            self._render_table()
+            self._sync_table()
             self._update_status(f"Search cleared; {self._listed_item_count} item(s) shown.")
             return
 
@@ -1263,7 +1235,7 @@ class WorkdashApp(App[None]):
             if not query:
                 return
             self._search_filter = query
-            self._render_table()
+            self._sync_table()
             self._update_status(
                 f"Search matched {len(self._sorted_work_items)} of {self._listed_item_count} item(s)."
             )
@@ -1339,9 +1311,7 @@ class WorkdashApp(App[None]):
             else:
                 self._work_items = list(refreshed)
             if self._session is None:
-                self._work_items.sort(key=lambda item: item.updated_at, reverse=True)
-                self._search_filter = ""
-                self._render_table()
+                self._set_items(self._work_items, self._suggestion_markers)
         except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
             self._update_status(f"Refresh failed: {error}")
             self.notify(f"Refresh failed: {error}", severity="error", timeout=10)
@@ -1390,7 +1360,7 @@ class WorkdashApp(App[None]):
                 callback=lambda c=choice: self._analyze_callback(item, c),
             )
             if choice != "cached":
-                self._render_table()
+                self._sync_table()
         except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
             self._update_status(f"Analyze failed: {error}")
             self.notify(f"Analyze failed: {error}", severity="error", timeout=10, markup=False)
@@ -1756,7 +1726,7 @@ class WorkdashApp(App[None]):
                 return
             existing.included = True
             self._search_filter = ""
-            self._render_table(focus_item=existing)
+            self._sync_table(focus_item=existing)
             outcome = (
                 "moved cursor" if self._selected_item() is existing else "repository is excluded"
             )
@@ -1794,7 +1764,7 @@ class WorkdashApp(App[None]):
             self._suggestion_markers = compute_suggestion_markers(self._work_items)
             existing = fetched_item
         self._search_filter = ""
-        self._render_table(focus_item=existing)
+        self._sync_table(focus_item=existing)
         self._update_status(
             f"Included {fetched_item.item_type.value} {fetched_item.repo}#{fetched_item.number}."
         )

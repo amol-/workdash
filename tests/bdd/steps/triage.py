@@ -1202,3 +1202,35 @@ def _autodispatch_stops(work_items: list[WorkItem], scenario_state: dict[str, An
 def _autodispatch_updated(scenario_state: dict[str, Any]) -> None:
     assert scenario_state["updated_title"] == "Finished leaf (closed)"
     assert not scenario_state["working_highlight"]
+
+
+@given("the dashboard shows work matching a search")
+def _work_for_refresh_search(work_items):
+    work_items[:] = [make_work_item(title="Fix parser", number=1)]
+
+
+@when("the user refreshes the dashboard")
+def _refresh_search(work_items, scenario_state):
+    refreshed = [
+        replace(work_items[0], title="Improve parser"),
+        replace(work_items[0], number=2, title="Update docs"),
+    ]
+
+    async def interact(app, pilot):
+        await pilot.press("/", "p", "a", "r", "s", "e", "r", "enter")
+        await pilot.press("r")
+        for _ in range(100):
+            if "Refreshed" in str(app.query_one("#status-footer", Static).render()):
+                break
+            await pilot.pause(0.05)
+        table = app.query_one("#work-items", DataTable)
+        scenario_state["refresh_search_titles"] = [
+            str(table.get_row_at(i)[2]) for i in range(table.row_count)
+        ]
+
+    run_app(work_items=work_items, refresh_callback=lambda: refreshed, interactions=interact)
+
+
+@then("the search remains active on the refreshed work")
+def _search_remains_active(scenario_state):
+    assert scenario_state["refresh_search_titles"] == ["* Improve parser"]

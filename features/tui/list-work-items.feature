@@ -62,3 +62,9 @@ Feature: Triage work on the dashboard
     When the user opens the dashboard with these exclusions
     Then only `team/current` appears in the work table
     And no work item is marked as suggested
+
+  @id:F-TRIAGE-LIST-S023
+  Scenario: Refresh while searching for work
+    Given the dashboard shows work matching a search
+    When the user refreshes the dashboard
+    Then the search remains active on the refreshed work
