@@ -32,8 +32,16 @@ def video_state(tmp_path):
     (repo / ".gitignore").write_text(".venv/\n")
     (repo / ".venv/bin").mkdir(parents=True)
     (repo / ".venv/bin/python").symlink_to(Path(sys.executable).resolve())
-    shutil.copy(Path(sys.prefix) / "pyvenv.cfg", repo / ".venv/pyvenv.cfg")
-    (repo / ".venv/lib").symlink_to(Path(sys.prefix) / "lib", target_is_directory=True)
+    config = Path(sys.prefix) / "pyvenv.cfg"
+    if config.exists():
+        shutil.copy(config, repo / ".venv/pyvenv.cfg")
+        lib = Path(sys.prefix) / "lib"
+    else:
+        (repo / ".venv/pyvenv.cfg").write_text(
+            f"home = {Path(sys.executable).parent}\ninclude-system-site-packages = true\n"
+        )
+        lib = Path(pytest.__file__).resolve().parents[3]
+    (repo / ".venv/lib").symlink_to(lib, target_is_directory=True)
     executable = repo / ".venv/bin/treeproof"
     executable.write_text(
         f"#!{sys.executable}\nimport os, sys\n"
