@@ -5024,7 +5024,11 @@ def test_including_work_scrolls_selected_item_into_view(duplicate, target_at_top
             await app._perform_include(target.url)
             await pilot.pause()
             assert app._selected_item() is target
-            row_y = table._get_row_region(table.cursor_row).y - table.scroll_y
+            for _ in range(100):
+                row_y = table._get_row_region(table.cursor_row).y - table.scroll_y
+                if table.header_height <= row_y < table.size.height:
+                    break
+                await asyncio.sleep(0.01)
             assert table.header_height <= row_y < table.size.height
 
     asyncio.run(run())
