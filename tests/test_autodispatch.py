@@ -2273,7 +2273,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         prompt = agent.launches.get(timeout=3)
         assert "https://github.com/owner/repo/pull/51" in prompt
         assert feedback.url in prompt
-        assert "review feedback" in prompt and "resolve every inline review thread" in prompt
+        assert "review feedback" in prompt and "resolveReviewThread" in prompt
         assert zellij.polled.wait(3)
         entry = session.autodispatch_sessions()[0]
         assert (entry["stage"], entry["launch_reason"], entry["iteration"]) == (

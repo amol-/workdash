@@ -332,12 +332,16 @@ def test_review_instructions_require_fix_or_explanation_and_resolution() -> None
     text = _instruction("address_review", _state(feedback=(REVIEW,)))
     assert "Implement the valid changes" in text
     assert "reply in the relevant GitHub review thread" in text
-    assert "resolve every inline review thread after fixing it or replying" in text
+    assert "mark it resolved with `gh api graphql` `resolveReviewThread`" in text
+    assert "for EVERY thread you addressed" in text
+    assert "a reply alone does not resolve a thread" in text
+    assert "an unresolved thread keeps the pull request in address_review indefinitely" in text
     assert "full body of each changes-requested review" in text
     assert (
         "request re-review from each reviewer whose changes-requested review you addressed" in text
     )
-    assert "If a re-review request fails, report the blocker" in text
+    assert '422 "Review cannot be requested from pull request author"' in text
+    assert "do not retry it in a loop; report it once as the blocker and stop" in text
 
 
 def test_autonomous_implementation_distinguishes_todos_from_ordinary_issues() -> None:
