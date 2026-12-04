@@ -18,7 +18,19 @@ converges over complex heuristics that aim for a perfect result.
 
 When GitHub already provides an answer through `gh`, use it instead of reconstructing it locally. For example, use GitHub’s reported PR mergeability rather than simulating a merge to detect conflicts. Use local Git for facts GitHub cannot see, such as unpublished work.
 
-Do not add complex code to handle corner cases that do not matter in practice or that the agent doing the work can recover from on its own.
+Workdash does not open multiple pull requests to solve one issue. When starting
+from an issue, assume there is one PR solving it. If GitHub returns a list of
+matching PRs, use the first rather than adding disambiguation logic. This
+assumption does not override an explicitly selected PR.
+
+For work started by Workdash from an issue, assume there is at most one
+worktree for that work, created and named by Workdash for the issue. Do not
+add logic to discover or reconcile duplicate worktrees for that work.
+
+Exceptional conditions do not normally need automatic recovery. Prefer a clear
+error that says what went wrong, which issue, PR, or checkout was affected, and
+what the user can do next if known. Do not add recovery logic for rare cases
+that a person or the coding agent can resolve.
 
 ## Session and host rules
 

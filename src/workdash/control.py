@@ -20,7 +20,7 @@ import urllib.request
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
@@ -33,7 +33,7 @@ from wsgiref.simple_server import make_server
 from . import agent_execution, launcher
 from .analysis_cache import AnalysisCache
 from .autoclose import AutocloseSupervisor
-from .autodispatch import _AutodispatchSession
+from .autodispatch import _AutodispatchSession, _ResumedPullRequestTarget
 from .backend import IncludeResult, SuggestionMarkers, WorkdashBackend, compute_suggestion_markers
 from .birdview import DEFAULT_TOP, FORMATS, birdview
 from .config import WorkdashConfig
@@ -60,12 +60,16 @@ from .models import (
 from .prompt_templates import render_prompt
 from .repo_resolver import dashboard_items, validate_repository_selectors
 from .repo_worktree import (
+    PullRequestCheckout,
     analysis_worktree,
     ensure_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
     get_merge_base,
+    select_pull_request_checkout,
+    verify_pr_checkout,
     worktree_branch,
+    worktree_path,
 )
 from .review import review_pull_request
 from .work_instruction import NOTHING_TO_DO, autostart_briefing
@@ -651,8 +655,31 @@ class WorkdashSession:
         pane_callback=None,
     ) -> dict[str, object]:
         """Review an open pull request using a configured one-shot agent."""
+        return self._review(
+            target=target,
+            agent=agent,
+            background=background,
+            group=group,
+            require_fresh=require_fresh,
+            detached=detached,
+            require_agent=require_agent,
+            pane_callback=pane_callback,
+        )
+
+    def _review(
+        self,
+        *,
+        target: str | _ResumedPullRequestTarget,
+        agent: str | None = None,
+        background: bool = False,
+        group: str | None = None,
+        require_fresh: bool = False,
+        detached: bool = False,
+        require_agent: bool = False,
+        pane_callback=None,
+    ) -> dict[str, object]:
         _validate_group(group)
-        item = self._require_item(target)
+        item = self._require_item(target) if isinstance(target, str) else target.pr
         if item.item_type == WorkItemType.ISSUE:
             linked = self.backend.github_client.linked_open_pull_request(item)
             if linked is None:
@@ -687,13 +714,18 @@ class WorkdashSession:
                     )
                 selected_group = group or _default_group(item)
                 with self._lock:
-                    cwd = ensure_worktree(
-                        self.config.workdir,
-                        item,
-                        git=self.git,
-                        github_client=self.backend.github_client,
-                        todo_repository=self.config.todo_repository,
-                    )
+                    github = self.backend.github_client
+                    if isinstance(target, _ResumedPullRequestTarget):
+                        checkout = self._select_resumed_checkout(target)
+                        cwd = checkout.prepare(github_client=github)
+                    else:
+                        cwd = ensure_worktree(
+                            self.config.workdir,
+                            item,
+                            git=self.git,
+                            github_client=github,
+                            todo_repository=self.config.todo_repository,
+                        )
                 tokens = self.backend.resolve_analyze_command_tokens(selected)
                 document = Path(cwd) / ".workdash" / "reviews" / f"review-{uuid4().hex}.md"
                 active_documents = {
@@ -977,7 +1009,7 @@ class WorkdashSession:
     def _code(
         self,
         *,
-        target: str,
+        target: str | _ResumedPullRequestTarget,
         agent: str | None = None,
         autostart: bool = False,
         group: str | None = None,
@@ -985,7 +1017,6 @@ class WorkdashSession:
         decompose: bool = False,
         before_launch: Callable[[], None] | None = None,
         include_launch_reason: bool = False,
-        briefing_pr: WorkItem | None = None,
     ) -> dict[str, object]:
         _validate_group(group)
         if autoclose and not autostart:
@@ -994,7 +1025,14 @@ class WorkdashSession:
                 "An autoclosed pane must be autostarted: pass autostart with autoclose.",
                 status=HTTPStatus.BAD_REQUEST,
             )
-        item = self._require_item(target)
+        if isinstance(target, str):
+            resumed = None
+            item = self._require_item(target)
+            target_label = target
+        else:
+            resumed = target
+            item = resumed.issue
+            target_label = format_work_item_id(item)
         item_id = format_work_item_id(item)
         selected_agent = self._select_coding_agent(agent)
         git = self.git
@@ -1008,13 +1046,13 @@ class WorkdashSession:
                     item_id, repo_path, self._live_panes(), autoclose=autoclose
                 )
 
-        if autostart and (claimed := existing_claim(item, item_id)) is not None:
+        if autostart and resumed is None and (claimed := existing_claim(item, item_id)) is not None:
             return claimed
         analysis_item = (
             item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
         )
         if item.kind == WorkItemKind.AUTHORED_PR:
-            linked_item = self._linked_issue_for_pr(item, target)
+            linked_item = self._linked_issue_for_pr(item, target_label)
             if linked_item is not None:
                 item = linked_item
                 analysis_item = item
@@ -1033,7 +1071,7 @@ class WorkdashSession:
         if autostart:
             try:
                 item, work, launch_reason = autostart_briefing(
-                    briefing_pr or item,
+                    resumed.pr if resumed else item,
                     github_client=self.backend.github_client,
                     github_username=self.config.github_username,
                     todo_repository=self.config.todo_repository,
@@ -1041,7 +1079,7 @@ class WorkdashSession:
             except RuntimeError as error:
                 raise WorkdashControlError(
                     "github_error",
-                    f"GitHub lookup for {target!r} failed: {error}",
+                    f"GitHub lookup for {target_label!r} failed: {error}",
                     status=HTTPStatus.BAD_GATEWAY,
                 ) from error
             if (fact := NOTHING_TO_DO.get(launch_reason)) is not None:
@@ -1051,7 +1089,7 @@ class WorkdashSession:
                     status=HTTPStatus.CONFLICT,
                 )
         selected_head = None
-        if item.kind == WorkItemKind.AUTHORED_PR:
+        if resumed is None and item.kind == WorkItemKind.AUTHORED_PR:
             selected_head = self.backend.github_client.fetch_worktree_head(item)
 
         linked_pr_context = None
@@ -1065,29 +1103,35 @@ class WorkdashSession:
             except RuntimeError as error:
                 raise WorkdashControlError(
                     "github_error",
-                    f"GitHub lookup for {target!r} failed: {error}",
+                    f"GitHub lookup for {target_label!r} failed: {error}",
                     status=HTTPStatus.BAD_GATEWAY,
                 ) from error
 
         with self._lock:
             panes = self._live_panes()
-            # Reuse a live agent and verify its checkout before any pull.
-            repo_path = self._code_checkout_path(item, analysis_item, selected_head)
-            if repo_path is not None:
-                claimed = self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
-                if claimed is not None:
-                    return claimed
-
-            if repo_path is not None:
-                self._verify_pr_checkout(repo_path, selected_head)
-            repo_path = ensure_worktree(
-                self.config.workdir,
-                item,
-                git=self.git,
-                github_client=self.backend.github_client,
-                todo_repository=self.config.todo_repository,
-            )
-            self._verify_pr_checkout(repo_path, selected_head)
+            # Reuse a live agent before updating its checkout.
+            if resumed:
+                selection = self._select_resumed_checkout(resumed)
+                for path in selection.claim_paths:
+                    if claimed := self._claimed_launch(item_id, path, panes, autoclose=autoclose):
+                        return claimed
+                repo_path = selection.prepare(github_client=self.backend.github_client)
+            else:
+                repo_path = self._code_checkout_path(item, analysis_item, selected_head)
+                if repo_path is not None:
+                    if claimed := self._claimed_launch(
+                        item_id, repo_path, panes, autoclose=autoclose
+                    ):
+                        return claimed
+                    verify_pr_checkout(repo_path, selected_head, git=self.git)
+                repo_path = ensure_worktree(
+                    self.config.workdir,
+                    item,
+                    git=self.git,
+                    github_client=self.backend.github_client,
+                    todo_repository=self.config.todo_repository,
+                )
+                verify_pr_checkout(repo_path, selected_head, git=self.git)
             claimed = self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
             if claimed is not None:
                 return claimed
@@ -1230,7 +1274,7 @@ class WorkdashSession:
     def _launch_resumed_work(
         self,
         *,
-        issue: WorkItem,
+        target: _ResumedPullRequestTarget,
         pr: PullRequestWorkState,
         agent: str,
         group: str,
@@ -1238,128 +1282,120 @@ class WorkdashSession:
         take_over: bool,
         allow_behind: bool,
         leave_if_clean: bool,
-    ) -> tuple[dict[str, object], _ResumeCheckout]:
-        """Report the launch outcome and retain the checkout used for resumed work."""
-        head = self.backend.github_client.fetch_worktree_head(pr.item)
-        published_repo = head[1] if allow_behind else None
-        item_id = format_work_item_id(issue)
+    ) -> tuple[dict[str, object], Path | None]:
+        """Return the launch outcome and the path an agent was asked to reconcile, if any."""
+        item_id = format_work_item_id(target.issue)
         no_launch = {
             "status": "no_ready_task" if leave_if_clean else "finished",
             "item_id": item_id,
             "session": self.zellij_session,
         }
         with self._lock:
-            resume_checkout = self._existing_resume_checkout(issue, pr, head)
-            paths = resume_checkout.paths
-            checkout = resume_checkout.todo_checkout or resume_checkout.pr_checkout
+            selection = self._select_resumed_checkout(target)
+            checkout = selection.path
             if (
                 leave_if_clean
                 and not pr.reasons
-                and not any(
-                    self.git.has_unpublished_work(path, pr.head_sha, published_repo=published_repo)
-                    for path in resume_checkout._pr_worktrees(self.git, head)
+                and (
+                    not checkout.exists()
+                    or not selection.has_unpublished_work(pr.head_sha, allow_behind=allow_behind)
                 )
             ):
-                return no_launch, resume_checkout
+                return no_launch, None
             if take_over:
-                if checkout is not None:
-                    self._close_coding_panes([checkout])
-            elif claim := self._find_resumed_work_claim(item_id, paths):
-                return claim, resume_checkout
+                self._close_coding_panes([checkout])
+            if claim := self._find_resumed_work_claim(item_id, selection.claim_paths):
+                return claim, None
             if not pr.reasons:
-                if take_over and (claim := self._find_resumed_work_claim(item_id, paths)):
-                    return claim, resume_checkout
-                for checkout in resume_checkout._pr_worktrees(self.git, head):
-                    if not allow_behind and self.git.branch_tracks_repository(checkout, *head):
-                        # Try to catch up before treating a behind checkout as unpublished.
-                        with suppress(subprocess.CalledProcessError, OSError):
-                            self.git.pull_ff_only(checkout)
-                    if not self.git.has_unpublished_work(
-                        checkout, pr.head_sha, published_repo=published_repo
-                    ):
-                        continue
-                    _validate_group(group)
-                    selected_agent = self._select_coding_agent(agent)
-                    self._verify_pr_checkout(checkout, head)
-                    if allow_behind:
-                        # Local changes can obstruct a fast-forward without preventing cleanup.
-                        with suppress(subprocess.CalledProcessError, OSError):
-                            self.git.pull_ff_only(checkout)
-                    before_launch()
-                    prompt = render_prompt(
+                if not checkout.exists():
+                    return no_launch, None
+                selection.verify()
+                if not allow_behind:
+                    with suppress(subprocess.CalledProcessError, OSError):
+                        self.git.pull_ff_only(checkout)
+                if not selection.has_unpublished_work(pr.head_sha, allow_behind=allow_behind):
+                    return no_launch, None
+                _validate_group(group)
+                selected_agent = self._select_coding_agent(agent)
+                if allow_behind:
+                    # Local edits may obstruct the fast-forward that reconciliation would unblock.
+                    with suppress(subprocess.CalledProcessError, OSError):
+                        self.git.pull_ff_only(checkout)
+                before_launch()
+                result = self._launch_coding_pane(
+                    pr.item,
+                    item_id,
+                    str(checkout),
+                    render_prompt(
                         "reconcile_unpublished_work.txt", url=pr.item.url, head_sha=pr.head_sha
-                    )
-                    result = self._launch_coding_pane(
-                        pr.item,
-                        item_id,
-                        str(checkout),
-                        prompt,
-                        agent=selected_agent,
-                        group=group,
-                        autoclose=True,
-                        launch_reason=pr.action,
-                    )
-                    return result, replace(resume_checkout, reconciliation=checkout)
-                return no_launch, resume_checkout
+                    ),
+                    agent=selected_agent,
+                    group=group,
+                    autoclose=True,
+                    launch_reason=pr.action,
+                )
+                return result, checkout
 
         try:
             result = self._code(
-                target=item_id,
+                target=target,
                 group=group,
                 agent=agent,
                 autostart=True,
                 autoclose=True,
                 include_launch_reason=True,
                 before_launch=before_launch,
-                briefing_pr=pr.item,
             )
         except WorkdashControlError as error:
             if error.code != "nothing_to_do":
                 raise
             result = {"status": "nothing_to_do", "item_id": item_id}
-        if result["status"] == "launched":
-            repair_checkout = Path(str(result["cwd"]))
-            if repair_checkout not in paths:
-                return result, replace(resume_checkout, paths=(*paths, repair_checkout))
-        return result, resume_checkout
+        return result, None
 
-    def _has_unpublished_resume_work(self, issue: WorkItem, pr: PullRequestWorkState) -> bool:
-        """Re-discover and inspect existing checkouts without advancing or creating one."""
-        head = self.backend.github_client.fetch_worktree_head(pr.item)
+    @contextmanager
+    def _protect_resumed_checkout(
+        self, target: _ResumedPullRequestTarget, head_sha: str
+    ) -> Iterator[tuple[dict[str, object] | None, bool]]:
+        """Keep Workdash launches out until the caller finishes with the checked checkout."""
+        with self._scan_resumed_checkout(target) as (checkout, claim):
+            unpublished = False
+            if not claim and checkout.path.exists():
+                checkout.verify()
+                unpublished = checkout.has_unpublished_work(head_sha, allow_behind=True)
+            yield claim, unpublished
+
+    def _resumed_work_claim(self, target: _ResumedPullRequestTarget) -> dict[str, object] | None:
+        with self._scan_resumed_checkout(target) as (_, claim):
+            return claim
+
+    @contextmanager
+    def _scan_resumed_checkout(
+        self, target: _ResumedPullRequestTarget
+    ) -> Iterator[tuple[PullRequestCheckout, dict[str, object] | None]]:
         with self._lock:
-            checkout = self._existing_resume_checkout(issue, pr, head)
-            return any(
-                self.git.has_unpublished_work(path, pr.head_sha, published_repo=head[1])
-                for path in checkout._pr_worktrees(self.git, head)
-            )
-
-    def _existing_resume_checkout(
-        self, issue: WorkItem, pr: PullRequestWorkState, head: tuple[str, str]
-    ) -> _ResumeCheckout:
-        issue_checkout = existing_worktree_path(self.config.workdir, issue, git=self.git)
-        pr_checkout = self._code_checkout_path(pr.item, None, head)
-        todo_checkout = issue_checkout if issue.todo_target else None
-        # A repair can claim a different checkout from the one preferred for cleanup.
-        paths = tuple(
-            dict.fromkeys(
-                path
-                for path in (
-                    todo_checkout,
-                    pr_checkout,
-                    issue_checkout,
-                    *(
-                        existing_worktree_path(self.config.workdir, linked, git=self.git)
-                        for linked in pr.linked_issues
-                    ),
+            checkout = self._select_resumed_checkout(target)
+            linked = self._linked_issue_for_pr(target.pr, format_work_item_id(target.pr))
+            paths = checkout.claim_paths
+            if linked is not None:
+                repo, _ = worktree_branch(linked)
+                path = worktree_path(
+                    self.config.workdir, repo, linked.number, todo=linked.todo_target is not None
                 )
-                if path is not None
-            )
-        )
-        return _ResumeCheckout(format_work_item_id(issue), paths, pr_checkout, todo_checkout)
+                if path not in paths:
+                    paths += (path,)
+            yield checkout, self._find_resumed_work_claim(format_work_item_id(target.issue), paths)
 
-    def _resumed_work_claim(self, checkout: _ResumeCheckout) -> dict[str, object] | None:
-        with self._lock:
-            return self._find_resumed_work_claim(checkout.item_id, checkout.paths)
+    def _select_resumed_checkout(self, target: _ResumedPullRequestTarget) -> PullRequestCheckout:
+        """Rediscover the exact PR's checkout while holding the launch lock."""
+        head = self.backend.github_client.fetch_worktree_head(target.pr)
+        return select_pull_request_checkout(
+            self.config.workdir,
+            target.issue,
+            target.pr,
+            head,
+            explicit=target.explicit,
+            git=self.git,
+        )
 
     def _find_resumed_work_claim(
         self, item_id: str, paths: tuple[Path, ...]
@@ -1372,19 +1408,14 @@ class WorkdashSession:
                     return claim
         return None
 
-    def _verify_reconciled_checkout(
-        self, checkout: _ResumeCheckout, path: Path, pr: PullRequestWorkState
-    ) -> bool:
-        """Verify the cleaned checkout and report whether another PR checkout needs work."""
+    def _verify_reconciled_checkout(self, path: Path, pr: PullRequestWorkState) -> None:
         head = self.backend.github_client.fetch_worktree_head(pr.item)
+        verify_pr_checkout(path, head, git=self.git)
         published_repo = head[1] if pr.review_decision == "APPROVED" else None
         if self.git.has_unpublished_work(path, pr.head_sha, published_repo=published_repo):
-            raise RuntimeError("The coding worktree still has unpublished work.")
-        return any(
-            other != path
-            and self.git.has_unpublished_work(other, pr.head_sha, published_repo=published_repo)
-            for other in checkout._pr_worktrees(self.git, head)
-        )
+            raise RuntimeError(
+                f"The coding worktree still has unpublished work: {path} ({pr.item.url})."
+            )
 
     def _select_coding_agent(self, agent: str | None) -> str:
         agents = self.config.configured_code_agents()
@@ -1398,14 +1429,6 @@ class WorkdashSession:
                 status=HTTPStatus.CONFLICT,
             )
         return selected_agent
-
-    def _verify_pr_checkout(self, path: str | Path, head: tuple[str, str] | None) -> None:
-        if head is not None and not self.git.branch_tracks_repository(Path(path), *head):
-            branch, repo = head
-            raise RuntimeError(
-                f"Cannot verify worktree {path} is on {repo}'s branch {branch}. "
-                "Verify the checkout and configure its upstream to the PR head branch."
-            )
 
     def _launch_coding_pane(
         self,
@@ -1659,6 +1682,7 @@ class WorkdashSession:
         group: str | None = None,
         agent: str | None = None,
         automerge: bool = False,
+        _selected_pr: WorkItem | None = None,
     ) -> dict[str, object]:
         """Start an independent server-owned sequence of dispatches."""
         if (
@@ -1672,7 +1696,12 @@ class WorkdashSession:
                 status=HTTPStatus.BAD_REQUEST,
             )
         entry = _AutodispatchSession(
-            self, scope.strip(), group.strip() if group is not None else None, agent, automerge
+            self,
+            scope.strip(),
+            group.strip() if group is not None else None,
+            agent,
+            automerge,
+            selected_pr=_selected_pr,
         )
         with self._autodispatch_lock:
             identity = self._scope_identity(entry.scope)
@@ -1694,14 +1723,15 @@ class WorkdashSession:
     ) -> dict[str, object] | None:
         """Start an autodispatch session scoped to the item's issue.
 
-        An authored pull request dispatches the issue it closes, in whatever
-        repository that issue lives, picking the lowest repository name and then
-        issue number as coding the pull request does. It returns None when the
+        An authored pull request resumes that exact PR in the scope of the issue
+        it closes, picking the lowest repository name and then issue number as
+        coding the pull request does. It returns None when the
         pull request closes no issue, and raises when GitHub cannot report them.
 
         :param WorkItem item: The dashboard item the user dispatched.
         """
         scope = format_work_item_id(item)
+        selected_pr = None
         if item.kind == WorkItemKind.AUTHORED_PR:
             try:
                 linked = self.backend.github_client.fetch_linked_issues_for_pull_request(
@@ -1717,6 +1747,7 @@ class WorkdashSession:
                 return None
             repo, number = min(linked, key=lambda issue: (issue[0].lower(), issue[1]))
             scope = f"{repo}#ISSUE-{number}"
+            selected_pr = item
         # A session reviews its own work, so its agent must analyze as well as code.
         if agent is None:
             analyze_agents = self.config.configured_analyze_agents()
@@ -1724,27 +1755,33 @@ class WorkdashSession:
                 (name for name in self.config.configured_code_agents() if name in analyze_agents),
                 None,
             )
-        return self.start_autodispatch(scope=scope, agent=agent)
+        return self.start_autodispatch(scope=scope, agent=agent, _selected_pr=selected_pr)
 
-    def prepare_autodispatch(self, scope: str) -> IssueWorkState | None:
-        """Resolve an exact issue and close its coding panes if it still has ready work.
+    def prepare_autodispatch(self, scope: str, *, take_over: bool = True) -> IssueWorkState | None:
+        """Resolve an exact issue and take over ready implementation work.
 
-        An explicit issue (re)start intentionally interrupts that agent, accepting the
-        rare race between its stop and the new launch. A scope without ready work leaves
-        the pane alone, because no launch would replace it.
+        For an open PR, resumption decides whether to take over after selecting the PR.
         """
 
         with self._blocking("Starting autodispatch..."):
             try:
                 item = self._require_item(scope)
             except WorkdashControlError:
-                return
+                if take_over:
+                    return None
+                raise
             if item.item_type != WorkItemType.ISSUE:
-                return
+                return None
+            if not take_over:
+                return self.backend.github_client.resolve_issue_scope(
+                    item.repo, item.number, todo_repository=self.config.todo_repository
+                )[0]
             item_id = format_work_item_id(item)
             # Local panes are ignored: the pane this session is about to close must not
             # hide the work it holds.
             ready = self._ready(item_id, True, panes=[])
+            if ready.scope_issue and ready.scope_issue.open_pull_requests:
+                return ready.scope_issue
             work = next(
                 (work for work in ready.items if format_work_item_id(work.item) == item_id), None
             )
@@ -2275,23 +2312,6 @@ class WorkdashSession:
         if not self.zellij_session:
             raise RuntimeError("No Zellij session available for focusing panes.")
         launcher.zellij.focus_zellij_pane(self.zellij_session, pane_id)
-
-
-@dataclass(frozen=True)
-class _ResumeCheckout:
-    item_id: str
-    paths: tuple[Path, ...]
-    pr_checkout: Path | None
-    todo_checkout: Path | None
-    reconciliation: Path | None = None
-
-    def _pr_worktrees(self, git: GitHelper, head: tuple[str, str]) -> Iterator[Path]:
-        """Check known PR and targeted-todo checkouts even without a verified upstream."""
-        for path in self.paths:
-            if path in (self.pr_checkout, self.todo_checkout) or git.branch_tracks_repository(
-                path, *head
-            ):
-                yield path
 
 
 class WorkdashControlServer:

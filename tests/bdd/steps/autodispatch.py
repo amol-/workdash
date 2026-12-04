@@ -1038,17 +1038,17 @@ def failed_session_disappears(autodispatch_state):
 @given(parsers.re(r"issue `owner/repo#ISSUE-1` has an? (?P<condition>.+)"))
 def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, request, condition):
     github = scenario_state["github"]
-    issue = github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#1")
     github.pull_requests.clear()
     pr = github.add_pull_request("owner/repo#9", closes=("owner/repo#1",))
     session = scenario_state["dashboard_session"]
-    _enable_resume(scenario_state, monkeypatch, issue, pr)
+    _enable_resume(scenario_state, monkeypatch, pr)
     if condition.endswith("checkout is behind"):
         _real_pr_checkout(scenario_state, monkeypatch, pr, behind=True)
         if "failing checks" in condition:
             pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
             return
-    if condition == "pull request with failing checks":
+    if "pull request with failing checks" in condition:
         pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
     if condition.startswith("approved"):
         from workdash.git import GitHelper
@@ -1069,20 +1069,44 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
                 launcher_module.zellij, "close_zellij_pane", lambda *_: panes.clear()
             )
             return
+        if condition.endswith("no checkout"):
+            checkout = _real_pr_checkout(scenario_state, monkeypatch, pr)
+            origin = session.config.workdir / "published"
+            main_clone = session.config.workdir / "owner_repo"
+            git = scenario_state["git"]
+            branch = "pr-head" if "failing checks" in condition else "issue-1"
+            git("branch", branch, "branch", cwd=origin)
+            git("clone", "-q", str(origin), str(main_clone), cwd=origin)
+            url = "https://github.com/owner/repo.git"
+            git("remote", "set-url", "origin", url, cwd=main_clone)
+            git("config", f"url.{origin}.insteadOf", url, cwd=main_clone)
+            if branch == "issue-1":
+                git("branch", "--track", branch, f"origin/{branch}", cwd=main_clone)
+            monkeypatch.setattr(
+                session.backend.github_client,
+                "fetch_worktree_head",
+                lambda item: (branch, item.repo),
+            )
+            shutil.rmtree(checkout)
+            assert not checkout.exists()
+            scenario_state["new_issue_checkout"] = checkout, branch
         if condition.startswith("approved pull request with pending checks"):
             if condition.endswith("a clean checkout"):
                 scenario_state["cleanup_worktree"] = _real_pr_checkout(
                     scenario_state, monkeypatch, pr
                 )
+            elif not condition.endswith("no checkout"):
+                (session.config.workdir / "owner_repo_1").rmdir()
             pr["checks"][pr["head"]] = [check_run("tests", None, "IN_PROGRESS")]
             return
-        (session.config.workdir / "owner_repo_9").rmdir()
-        monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
-        monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
-        session.git = GitHelper()
-        assert not list(session.config.workdir.iterdir())
-        return
-    if condition == "pull request awaiting review":
+        if condition == "approved pull request with passing checks":
+            (session.config.workdir / "owner_repo_1").rmdir()
+            monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
+            monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
+            session.git = GitHelper()
+            assert not list(session.config.workdir.iterdir())
+            return
+    if condition.endswith("pull request awaiting review"):
         _real_pr_checkout(scenario_state, monkeypatch, pr)
     if condition == "pull request with changes requested":
         pr.update(
@@ -1094,11 +1118,12 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
 
     def run_agent(*, prompt, **kwargs):
         assert "https://github.com/owner/repo/pull/9" in prompt
+        document = Path(re.search(r"completion document at (\S+)", prompt).group(1))
+        scenario_state["review_worktree"] = Path(kwargs["cwd"])
         scenario_state["review_started"] = True
         assert release.wait(5)
         if condition == "pull request awaiting review":
             request_changes_while_waiting(scenario_state)
-        document = Path(re.search(r"completion document at (\S+)", prompt).group(1))
         document.write_text("Review outcome: success\nReviewed the head.")
         return ""
 
@@ -1113,12 +1138,17 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
     scenario_state["finish_review"] = release.set
 
 
-def _enable_resume(scenario_state, monkeypatch, issue, pr):
+def _enable_resume(scenario_state, monkeypatch, pr):
     session = scenario_state["dashboard_session"]
+
+    workdir = session.config.workdir
+    (workdir / "owner_repo_9").rename(workdir / "owner_repo_1")
 
     def merge(repo, number, head):
         assert (repo, number, head) == ("owner/repo", 9, pr["head"])
-        pr["state"], issue["state"] = "MERGED", "CLOSED"
+        pr["state"] = "MERGED"
+        for issue_ref in pr["closes"]:
+            scenario_state["github"].issues[issue_ref]["state"] = "CLOSED"
 
     monkeypatch.setattr(session.backend.github_client, "merge_pull_request", merge)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
@@ -1134,14 +1164,14 @@ def unpublished_todo(dashboard_dispatch, scenario_state, monkeypatch, local_work
     github = scenario_state["github"]
     session = scenario_state["dashboard_session"]
     session.config = replace(session.config, todo_repository="testuser/todos")
-    issue = github.add_issue("testuser/todos#7", body='```json\n{"target":"owner/repo"}\n```')
+    github.add_issue("testuser/todos#7", body='```json\n{"target":"owner/repo"}\n```')
     github.add_issue("owner/repo#8")
     github.add_issue("owner/repo#7", blocked_by=("owner/repo#8",))
     github.pull_requests.clear()
     pr = github.add_pull_request(
         "owner/repo#9", closes=("testuser/todos#7",), review_decision="APPROVED"
     )
-    _enable_resume(scenario_state, monkeypatch, issue, pr)
+    _enable_resume(scenario_state, monkeypatch, pr)
     worktree = _real_pr_checkout(scenario_state, monkeypatch, pr, todo=True)
     if local_work != "changes on close":
         (worktree / "local.txt").write_text("Unpublished work")
@@ -1164,10 +1194,13 @@ def unpublished_todo(dashboard_dispatch, scenario_state, monkeypatch, local_work
 
 def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=False):
     from workdash.git import GitHelper
-    from workdash.repo_worktree import ensure_worktree, existing_worktree_path
+    from workdash.repo_worktree import (
+        ensure_worktree,
+        existing_worktree_path,
+    )
 
     session = scenario_state["dashboard_session"]
-    worktree = session.config.workdir / ("owner_repo_todo_7" if todo else "owner_repo_9")
+    worktree = session.config.workdir / ("owner_repo_todo_7" if todo else "owner_repo_1")
     worktree.mkdir(exist_ok=True)
     origin = session.config.workdir / "published"
 
@@ -1195,7 +1228,7 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
         git("worktree", "add", "-q", str(worktree), "branch", cwd=main)
         git("config", "user.name", "Test")
         git("config", "user.email", "test@example.com")
-        (session.config.workdir / "owner_repo_9").rmdir()
+        (session.config.workdir / "owner_repo_1").rmdir()
     if behind:
         publisher = session.config.workdir / "publisher"
         git("clone", "-q", str(origin), str(publisher))
@@ -1226,7 +1259,13 @@ def at_published_head(scenario_state):
     wait_for(lambda: scenario_state.get("agent_launches"))
     [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
     if "git" in scenario_state:
-        assert scenario_state["git"]("rev-parse", "HEAD", cwd=cwd) == pr["head"]
+        git = scenario_state["git"]
+        assert git("rev-parse", "HEAD", cwd=cwd) == pr["head"]
+        if "new_issue_checkout" in scenario_state:
+            checkout, branch = scenario_state["new_issue_checkout"]
+            assert Path(cwd) == checkout
+            assert git("branch", "--show-current", cwd=cwd) == branch
+            assert git("rev-parse", "--abbrev-ref", "@{upstream}", cwd=cwd) == f"origin/{branch}"
     assert "has failing checks: tests" in prompt
 
 
@@ -1241,6 +1280,7 @@ def checks_pass_during_repair(scenario_state):
     repaired["checks"][repaired["head"]] = [check_run("tests")]
 
 
+@then("the pull request stays open while the new coding pane is active, even without edits")
 @then("the original pull request stays open without starting review")
 def repair_pr_stays_open(scenario_state, monkeypatch):
     pr = scenario_state["github"].pull_requests["owner/repo#9"]
@@ -1270,6 +1310,7 @@ def exit_repair(scenario_state):
     scenario_state["panes"].clear()
 
 
+@then("the other pull request stays open")
 @then("the newly linked pull request stays open")
 def newly_linked_pr_stays_open(scenario_state):
     assert scenario_state["github"].pull_requests["owner/repo#10"]["state"] == "OPEN"
@@ -1294,9 +1335,11 @@ def resumed_review(scenario_state, capsys):
         )
 
 
-@then("the pull request stays open and a coding agent is asked to publish or discard the changes")
 @then(
-    "a replacement coding agent opens the same checkout with local work intact and is asked to publish or discard it before merging"
+    "the pull request stays open and a coding agent is asked to reconcile the changes without discarding unrelated edits"
+)
+@then(
+    "a replacement coding agent opens the same checkout with local work intact and is asked to publish PR work and preserve unrelated edits"
 )
 def cleanup_briefing(scenario_state):
     pr = scenario_state["github"].pull_requests["owner/repo#9"]
@@ -1306,7 +1349,9 @@ def cleanup_briefing(scenario_state):
     assert Path(cwd) == scenario_state["cleanup_worktree"]
     assert (Path(cwd) / "local.txt").read_text() == "Unpublished work"
     assert {pane["id"] for pane in scenario_state["panes"]} == {23}
-    assert "commit and push" in prompt and "discard" in prompt
+    assert "commit and push" in prompt
+    assert "Preserve unrelated user edits" in prompt
+    assert "report a blocker" in prompt
     assert "https://github.com/owner/repo/pull/9" in prompt
 
 
@@ -1339,6 +1384,14 @@ def subissue_before_merge(scenario_state):
     assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
 
 
+@given("GitHub lists an older pull request with failing checks after it for the same issue")
+def add_later_failing_pr(scenario_state):
+    other = scenario_state["github"].add_pull_request(
+        "owner/repo#10", closes=("owner/repo#1",), created="2026-01-02T00:00:00Z"
+    )
+    other["checks"][other["head"]] = [check_run("tests", "FAILURE")]
+
+
 @when(parsers.parse("the user links an older pull request with failing checks to `{issue}`"))
 def link_older_failing_pr(scenario_state, issue):
     github = scenario_state["github"]
@@ -1362,6 +1415,30 @@ def waits_for_checks(scenario_state):
     wait_for(lambda: session.autodispatch_sessions()[0]["stage"] == "waiting")
     assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
     assert not scenario_state.get("agent_launches")
+
+
+@when("the user opens a coding pane with `workdash code owner/repo#PR-9` and the checks pass")
+def open_coding_pane_during_checks(scenario_state, capsys):
+    capsys.readouterr()
+    assert main(["code", "owner/repo#PR-9"]) == 0
+    assert "terminal_23" in capsys.readouterr().out
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    pr["checks"][pr["head"]] = [check_run("tests")]
+
+
+@when("the coding pane exits without changes")
+def exit_clean_coding_pane(scenario_state):
+    [(checkout, _, _, _)] = scenario_state["agent_launches"]
+    assert not scenario_state["git"]("status", "--porcelain", cwd=checkout)
+    scenario_state["panes"].clear()
+
+
+@when("the user adds a sub-issue and the checks pass")
+def add_subissue_during_checks(scenario_state):
+    github = scenario_state["github"]
+    github.add_issue("owner/repo#11", parent="owner/repo#1")
+    pr = github.pull_requests["owner/repo#9"]
+    pr["checks"][pr["head"]] = [check_run("tests")]
 
 
 @when("a reviewer requests changes")
@@ -1530,14 +1607,6 @@ def resume_without_automerge():
 def link_older_during_review(scenario_state):
     wait_for(lambda: scenario_state.get("review_started"))
     link_older_failing_pr(scenario_state, "owner/repo#1")
-    workdir = scenario_state["dashboard_session"].config.workdir
-    git = scenario_state["git"]
-    origin = workdir / "published"
-    checkout = workdir / "owner_repo_10"
-    git("clone", "-q", str(origin), str(checkout))
-    url = "https://github.com/owner/repo.git"
-    git("remote", "set-url", "origin", url, cwd=checkout)
-    git("config", f"url.{origin}.insteadOf", url, cwd=checkout)
 
 
 @when("the review finds changes to make")
@@ -1549,3 +1618,172 @@ def review_finds_changes(scenario_state):
 def fix_reviewed_pr(scenario_state):
     address_original_review_briefing(scenario_state)
     assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
+
+
+@when("the failing checks pass on rerun and the repair agent exits")
+def rerun_checks_and_exit(scenario_state):
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    pr["checks"][pr["head"]] = [check_run("tests")]
+    exit_repair(scenario_state)
+
+
+@then("GitHub shows that pull request as merged without another Workdash review")
+def merged_without_review(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "MERGED", (
+        session.autodispatch_sessions()
+    )
+    assert not scenario_state.get("review_started")
+
+
+@when("the reviewer withdraws approval while the repair agent is still working")
+def withdraw_approval_during_repair(scenario_state):
+    assert scenario_state["panes"]
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    assert pr["review_decision"] == "APPROVED"
+    pr["review_decision"] = None
+
+
+@then("`workdash info` shows the pull request being reviewed instead of merging")
+def review_after_approval_withdrawn(scenario_state, capsys):
+    session = scenario_state["dashboard_session"]
+    wait_for(
+        lambda: (
+            scenario_state.get("review_started")
+            or session.autodispatch_sessions()[0]["status"] != "running"
+        )
+    )
+    assert scenario_state.get("review_started"), session.autodispatch_sessions()
+    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    assert "scope=owner/repo#1 stage=reviewing" in capsys.readouterr().out
+
+
+@when("the agent exits leaving the unrelated changes in place")
+def leave_local_changes(scenario_state):
+    scenario_state["panes"].clear()
+
+
+@then("the changes remain and `workdash info` reports unpublished work instead of merging")
+def unpublished_work_reported(scenario_state, capsys):
+    unlinked_pr_stays_open(scenario_state)
+    assert (scenario_state["cleanup_worktree"] / "local.txt").read_text() == "Unpublished work"
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    assert "The coding worktree still has unpublished work:" in capsys.readouterr().out
+
+
+@given(
+    parsers.parse("an authored pull request awaiting review is selected and {linked_prs} its issue")
+)
+def dashboard_linked_prs(dashboard_dispatch, scenario_state, monkeypatch, request, linked_prs):
+    resumable_pull_request(
+        None, scenario_state, monkeypatch, request, "clean pull request awaiting review"
+    )
+    if linked_prs == "another pull request also closes":
+        github = scenario_state["github"]
+        selected = github.pull_requests.pop("owner/repo#9")
+        github.add_pull_request("owner/repo#10", closes=("owner/repo#1",))
+        github.pull_requests["owner/repo#9"] = selected
+    scenario_state["dashboard_item"] = make_work_item(
+        item_type=WorkItemType.PR,
+        kind=WorkItemKind.AUTHORED_PR,
+        number=9,
+        url="https://github.com/owner/repo/pull/9",
+    )
+
+
+@then("the session is scoped to the linked issue and reviews the selected pull request")
+def dashboard_reviews_selected_pr(scenario_state):
+    session = scenario_state["dashboard_session"]
+    pass_resumed_review(scenario_state)
+    assert session.autodispatch_sessions()[0]["scope"] == "owner/repo#ISSUE-1"
+    assert not scenario_state.get("agent_launches")
+
+
+@given(parsers.parse("the linked issue's checkout is {checkout}"))
+def linked_issue_checkout(scenario_state, checkout):
+    base = scenario_state["dashboard_session"].config.workdir
+    if checkout == "not yet created":
+        _prepare_main_clone(scenario_state)
+        shutil.rmtree(base / "owner_repo_1")
+
+
+@then("the review runs in the linked issue's checkout")
+def review_uses_issue_checkout(scenario_state):
+    base = scenario_state["dashboard_session"].config.workdir
+    assert scenario_state["review_worktree"] == base / "owner_repo_1"
+    assert not (base / "owner_repo_9").exists()
+
+
+@given("the selected pull request already has a checkout from before the issue was linked")
+def existing_pr_checkout(scenario_state):
+    main = _prepare_main_clone(scenario_state)
+    base = main.parent
+    git = scenario_state["git"]
+    shutil.rmtree(base / "owner_repo_1")
+    git("worktree", "add", "-qb", "branch", str(base / "owner_repo_9"), "origin/branch", cwd=main)
+
+
+@then("the review reuses the pull request's checkout")
+def review_uses_pr_checkout(scenario_state):
+    base = scenario_state["dashboard_session"].config.workdir
+    assert scenario_state["review_worktree"] == base / "owner_repo_9"
+    assert not (base / "owner_repo_1").exists()
+
+
+def _prepare_main_clone(scenario_state):
+    base = scenario_state["dashboard_session"].config.workdir
+    git = scenario_state["git"]
+    main_clone = base / "owner_repo"
+    origin = base / "published"
+    url = "https://github.com/owner/repo.git"
+    git("branch", "main", "branch", cwd=origin)
+    git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
+    git("clone", "-q", str(origin), str(main_clone), cwd=origin)
+    git("remote", "set-url", "origin", url, cwd=main_clone)
+    git("config", f"url.{origin}.insteadOf", url, cwd=main_clone)
+    return main_clone
+
+
+@given("the only local checkout is the issue checkout on the other pull request's branch")
+def competing_issue_checkout(scenario_state):
+    main_clone = _prepare_main_clone(scenario_state)
+    base = main_clone.parent
+    github = scenario_state["github"]
+    git = scenario_state["git"]
+    git("push", "-q", "origin", "HEAD:refs/heads/issue-1", cwd=main_clone)
+    checkout = base / "owner_repo_1"
+    shutil.rmtree(checkout)
+    git("worktree", "add", "-qb", "issue-1", str(checkout), "origin/issue-1", cwd=main_clone)
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Competing PR",
+        cwd=checkout,
+    )
+    git("push", "-q", "origin", "issue-1", cwd=checkout)
+    github.pull_requests["owner/repo#10"]["head"] = git("rev-parse", "HEAD", cwd=checkout)
+    scenario_state["competing_checkout"] = checkout
+
+
+@then("the other pull request's checkout stays untouched")
+def competing_checkout_untouched(scenario_state):
+    git = scenario_state["git"]
+    checkout = scenario_state["competing_checkout"]
+    pr = scenario_state["github"].pull_requests["owner/repo#10"]
+    assert git("branch", "--show-current", cwd=checkout) == "issue-1"
+    assert git("rev-parse", "HEAD", cwd=checkout) == pr["head"]
+    assert not git("status", "--porcelain", cwd=checkout)
+    session = scenario_state["dashboard_session"]
+    assert (
+        git("rev-parse", "HEAD", cwd=session.config.workdir / "owner_repo_9")
+        == (scenario_state["github"].pull_requests["owner/repo#9"]["head"])
+    )

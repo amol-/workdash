@@ -2986,16 +2986,32 @@ def test_tui_scrolling_remains_visible_when_progress_changes(size):
     asyncio.run(exercise())
 
 
+@pytest.fixture
+def merge_session():
+    session = WorkdashSession(
+        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="s",
+    )
+    session.prepare_autodispatch = MagicMock(return_value=None)
+    session.dispatch_once = MagicMock()
+    session.review = MagicMock()
+    session._require_item = MagicMock()
+    session.completed_autodispatch_item = MagicMock()
+    session.git = MagicMock()
+    return session
+
+
 @pytest.mark.parametrize(
     "automerge,reviewed,merge_error",
     [(False, True, False), (True, True, False), (True, False, False), (True, True, True)],
 )
-def test_automerge_after_review(monkeypatch, automerge, reviewed, merge_error):
+def test_automerge_after_review(monkeypatch, merge_session, automerge, reviewed, merge_error):
     from workdash.autodispatch import _AutodispatchSession
 
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.side_effect = [
         {
             "status": "launched",
@@ -3245,12 +3261,10 @@ def test_tui_refuses_ambiguous_automerge_toggle():
 
 
 @pytest.mark.parametrize("merge_fails", [False, True])
-def test_stopping_during_merge_refreshes_after_it_finishes(monkeypatch, merge_fails):
+def test_stopping_during_merge_refreshes_after_it_finishes(monkeypatch, merge_session, merge_fails):
     from workdash.autodispatch import _AutodispatchSession
 
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.return_value = {
         "status": "launched",
         "item_id": "owner/repo#ISSUE-1",
@@ -3481,13 +3495,11 @@ def test_review_feedback_redispatches_real_ready_work(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("change", ["during_review", "merge_rejected", "enabled_during_review"])
-def test_automerge_rereviews_head_when_needed(monkeypatch, change):
+def test_automerge_rereviews_head_when_needed(monkeypatch, merge_session, change):
     from workdash.autodispatch import _AutodispatchSession
     from workdash.github_client import MergeHeadChangedError
 
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.side_effect = [
         {
             "status": "launched",
@@ -3554,13 +3566,11 @@ def test_automerge_rereviews_head_when_needed(monkeypatch, change):
     ],
 )
 def test_automerge_rechecks_readiness_after_review(
-    monkeypatch, reasons, ci, mergeability, expected
+    monkeypatch, merge_session, reasons, ci, mergeability, expected
 ):
     from workdash.autodispatch import _AutodispatchSession
 
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.side_effect = [
         {
             "status": "launched",
@@ -3597,13 +3607,11 @@ def test_automerge_rechecks_readiness_after_review(
 
 @pytest.mark.parametrize("changes_requested,review_threads_complete", [(False, False)])
 def test_automerge_fails_when_feedback_is_not_cleared(
-    monkeypatch, changes_requested, review_threads_complete
+    monkeypatch, merge_session, changes_requested, review_threads_complete
 ):
     from workdash.autodispatch import _AutodispatchSession
 
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.side_effect = [
         {
             "status": "launched",
@@ -3636,12 +3644,10 @@ def test_automerge_fails_when_feedback_is_not_cleared(
     owner.backend.github_client.merge_pull_request.assert_not_called()
 
 
-def test_automerge_stops_retrying_a_continually_changing_head(monkeypatch):
+def test_automerge_stops_retrying_a_continually_changing_head(monkeypatch, merge_session):
     from workdash.autodispatch import _AutodispatchSession
 
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.return_value = {
         "status": "launched",
         "item_id": "owner/repo#ISSUE-1",
@@ -3809,7 +3815,7 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
 
 
 @pytest.mark.parametrize("incomplete", ["opinions", "thread"])
-def test_automerge_rejects_incomplete_github_feedback(monkeypatch, incomplete):
+def test_automerge_rejects_incomplete_github_feedback(monkeypatch, merge_session, incomplete):
     from gh_work_state_fake import AFTER_PUSH, review
     from workdash.autodispatch import _AutodispatchSession
 
@@ -3827,9 +3833,7 @@ def test_automerge_rejects_incomplete_github_feedback(monkeypatch, incomplete):
     state = GitHubClient().evaluate_pull_requests(
         [("owner/repo", 2)], github_username="testuser", todo_repository="testuser/todos"
     )[0]
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.return_value = {
         "status": "launched",
         "item_id": "owner/repo#ISSUE-1",
@@ -3853,12 +3857,10 @@ def test_automerge_rejects_incomplete_github_feedback(monkeypatch, incomplete):
 
 @pytest.mark.parametrize("pending", ["ci", "unknown_ci", "mergeability", "review"])
 @pytest.mark.parametrize("outcome", ["merge", "fix", "head", "stop", "toggle"])
-def test_automerge_waits_for_readiness(monkeypatch, pending, outcome):
+def test_automerge_waits_for_readiness(monkeypatch, merge_session, pending, outcome):
     from workdash.autodispatch import _AutodispatchSession
 
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.side_effect = [
         {
             "status": "launched",
@@ -3922,12 +3924,12 @@ def test_automerge_waits_for_readiness(monkeypatch, pending, outcome):
 
 
 @pytest.mark.parametrize("disable_before_lookup", [False, True])
-def test_automerge_does_not_resume_after_disabled_observation(monkeypatch, disable_before_lookup):
+def test_automerge_does_not_resume_after_disabled_observation(
+    monkeypatch, merge_session, disable_before_lookup
+):
     from workdash.autodispatch import _AutodispatchSession
 
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
+    owner = merge_session
     owner.dispatch_once.side_effect = [
         {
             "status": "launched",
@@ -4352,23 +4354,3 @@ def test_stopping_session_releases_issue_cli_waiting_for_readiness(
     finally:
         release.set()
         thread.join(3)
-
-
-def test_multiple_linked_pull_requests_use_ordinary_dispatch():
-    from workdash.autodispatch import _AutodispatchSession
-
-    owner = MagicMock()
-    owner.config.configured_code_agents.return_value = ["pi"]
-    owner.config.configured_analyze_agents.return_value = ["pi"]
-    owner.prepare_autodispatch.return_value = _clean_issue_state(
-        _issue_item(1), open_pull_requests=(("owner/repo", 2), ("owner/repo", 3))
-    )
-    owner.dispatch_once.return_value = {"status": "no_ready_task"}
-    entry = _AutodispatchSession(owner, "owner/repo#1", None, "pi", automerge=True)
-
-    entry.run()
-
-    owner.dispatch_once.assert_called_once()
-    owner.backend.github_client.work_pull_request.assert_not_called()
-    owner.backend.github_client.merge_pull_request.assert_not_called()
-    assert entry.snapshot()["status"] == "finished"
