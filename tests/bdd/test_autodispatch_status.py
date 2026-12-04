@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +25,7 @@ from .steps.common import make_work_item
 @pytest.mark.usefixtures("dashboard_dispatch")
 def test_dashboard_reports_a_session_failure_after_start(scenario_state, monkeypatch):
     session = scenario_state["dashboard_session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
     session.work_items = [make_work_item(repo="other/repo", number=3)]
     release = threading.Event()
 
@@ -598,6 +600,7 @@ def test_cli_issue_readiness_failure_exits_nonzero(scenario_state, monkeypatch, 
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(side_effect=RuntimeError("readiness unavailable"))
     )
@@ -668,6 +671,7 @@ def test_cli_stops_failed_session_successfully(scenario_state, monkeypatch, caps
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(side_effect=RuntimeError("readiness unavailable"))
     )
@@ -698,3 +702,740 @@ def test_cli_stops_failed_session_successfully(scenario_state, monkeypatch, caps
     else:
         assert "failed" in output.out
         assert "readiness unavailable" in output.err
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("failing", [False, True])
+def test_resume_prepares_clean_behind_checkout(
+    scenario_state, monkeypatch, request, capsys, failing
+):
+    from .steps.autodispatch import (
+        at_published_head,
+        pass_resumed_review,
+        resumable_pull_request,
+        resume_with_automerge,
+        resumed_merge,
+        resumed_review,
+    )
+
+    condition = (
+        "pull request with failing checks and its checkout is behind"
+        if failing
+        else "clean pull request awaiting review and its checkout is behind"
+    )
+    resumable_pull_request(None, scenario_state, monkeypatch, request, condition)
+    resume_with_automerge("owner/repo#ISSUE-1")
+    if failing:
+        at_published_head(scenario_state)
+    else:
+        resumed_review(scenario_state, capsys)
+        pass_resumed_review(scenario_state)
+        resumed_merge(scenario_state)
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("change", ["approval", "head"])
+def test_approved_resume_cannot_merge_after_approval_or_head_changes(
+    scenario_state, monkeypatch, request, change
+):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import (
+        resumable_pull_request,
+        resume_with_automerge,
+        wait_for,
+        waits_for_checks,
+    )
+
+    resumable_pull_request(
+        None, scenario_state, monkeypatch, request, "approved pull request with pending checks"
+    )
+    resume_with_automerge("owner/repo#ISSUE-1")
+    waits_for_checks(scenario_state)
+
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    if change == "approval":
+        pr["review_decision"] = "REVIEW_REQUIRED"
+    else:
+        pr["head"] = "replacement-head"
+    pr["checks"][pr["head"]] = [check_run("tests")]
+
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert (
+        session.autodispatch_sessions()[0]["error"] == "Pull request approval changed before merge."
+    )
+    assert pr["state"] == "OPEN"
+    assert not scenario_state.get("agent_launches")
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_cleanup_launch_failure_is_reported_before_initial_check(
+    scenario_state, monkeypatch, capsys
+):
+    from workdash import agent_execution
+    from workdash.workdash import main
+
+    from .steps.autodispatch import unpublished_todo
+
+    unpublished_todo(None, scenario_state, monkeypatch, "uncommitted changes")
+    session = scenario_state["dashboard_session"]
+    worktree = scenario_state["cleanup_worktree"]
+
+    def fail_launch(repo_path, prompt, **kwargs):
+        assert Path(repo_path) == worktree
+        assert (worktree / "local.txt").is_file()
+        assert not session.autodispatch_sessions()[0]["initial_check_complete"]
+        raise RuntimeError("pane launch failed")
+
+    monkeypatch.setattr(agent_execution.executor, "launch", fail_launch)
+    assert main(["autodispatch", "testuser/todos#ISSUE-7", "--automerge"]) == 1
+    output = capsys.readouterr()
+    assert ": failed " in output.out
+    assert "pane launch failed" in output.err
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("change", ["automerge_disabled", "approval_withdrawn"])
+def test_checkout_claim_check_precedes_final_merge_decision(scenario_state, monkeypatch, change):
+    from workdash.launcher import zellij
+
+    from .steps.autodispatch import cleanup_briefing, unpublished_todo, wait_for
+
+    unpublished_todo(None, scenario_state, monkeypatch, "uncommitted changes")
+    session = scenario_state["dashboard_session"]
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    load_panes = zellij.load_zellij_panes
+    changed = False
+
+    def list_panes(name):
+        nonlocal changed
+        panes = load_panes(name)
+        entry = session.autodispatch_sessions()[0]
+        if entry["pane_id"] is None and not changed:
+            if change == "automerge_disabled":
+                session.toggle_automerge(entry["id"])
+            else:
+                pr["review_decision"] = "REVIEW_REQUIRED"
+            changed = True
+        return panes
+
+    session.start_autodispatch(scope="testuser/todos#ISSUE-7", automerge=True)
+    cleanup_briefing(scenario_state)
+    wait_for(lambda: session.autodispatch_sessions()[0]["pane_id"] is not None)
+    monkeypatch.setattr(zellij, "load_zellij_panes", list_panes)
+    (scenario_state["cleanup_worktree"] / "local.txt").unlink()
+    scenario_state["panes"].clear()
+
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    entry = session.autodispatch_sessions()[0]
+    assert changed and pr["state"] == "OPEN"
+    if change == "automerge_disabled":
+        assert entry["status"] == "finished"
+    else:
+        assert entry["error"] == "Pull request approval changed before merge."
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_resume_can_merge_after_reconciliation_removes_obstructing_file(
+    scenario_state, monkeypatch
+):
+    from .steps.autodispatch import cleanup_briefing, unpublished_todo, wait_for
+
+    unpublished_todo(None, scenario_state, monkeypatch, "uncommitted changes")
+    session = scenario_state["dashboard_session"]
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    worktree = scenario_state["cleanup_worktree"]
+    git = scenario_state["git"]
+    old_head = git("rev-parse", "HEAD")
+    origin = worktree.parent / "published"
+    other = worktree.parent / "owner_repo_9"
+    git("clone", "-q", str(origin), str(other))
+    (other / "local.txt").write_text("Published work")
+    git("add", "local.txt", cwd=other)
+    git(
+        "-c",
+        "user.name=Publisher",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "Publish",
+        cwd=other,
+    )
+    git("push", "-q", "origin", "branch", cwd=other)
+    pr["head"] = git("rev-parse", "HEAD", cwd=other)
+    pr["checks"][pr["head"]] = pr["checks"][old_head]
+    shutil.rmtree(other)
+    with pytest.raises(subprocess.CalledProcessError):
+        git("pull", "--ff-only")
+
+    session.start_autodispatch(scope="testuser/todos#ISSUE-7", automerge=True)
+    cleanup_briefing(scenario_state)
+    (worktree / "local.txt").unlink()
+    scenario_state["panes"].clear()
+
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert pr["state"] == "MERGED", session.autodispatch_sessions()
+    assert git("rev-parse", "HEAD") == old_head
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("checkout_kind", ["pr", "targeted_todo"])
+@pytest.mark.parametrize("upstream", ["unset", "missing_ref"])
+def test_resume_refuses_to_merge_dirty_checkout_with_unverifiable_upstream(
+    scenario_state, monkeypatch, request, upstream, checkout_kind
+):
+    from .steps.autodispatch import resumable_pull_request, unpublished_todo, wait_for
+
+    session = scenario_state["dashboard_session"]
+    if checkout_kind == "targeted_todo":
+        unpublished_todo(None, scenario_state, monkeypatch, "uncommitted changes")
+        scope = "testuser/todos#ISSUE-7"
+        checkout = scenario_state["cleanup_worktree"]
+        git = scenario_state["git"]
+    else:
+        resumable_pull_request(
+            None,
+            scenario_state,
+            monkeypatch,
+            request,
+            "approved pull request with an existing coding pane",
+        )
+        scope = "owner/repo#ISSUE-1"
+        checkout = session.config.workdir / "owner_repo_1"
+        git = scenario_state["git"]
+    if upstream == "unset":
+        git("branch", "--unset-upstream")
+    else:
+        git("update-ref", "-d", "refs/remotes/origin/branch")
+    local_work = checkout / "local.txt"
+    local_work.write_text("Unpublished work")
+
+    session.start_autodispatch(scope=scope, automerge=True)
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    entry = session.autodispatch_sessions()[0]
+    assert entry["status"] == "failed", entry
+    assert f"Cannot verify worktree {checkout}" in entry["error"]
+    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
+    assert local_work.read_text() == "Unpublished work"
+    assert not scenario_state.get("agent_launches")
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("claim", [False, True])
+def test_resumed_repair_rechecks_pr_after_skipped_launch(
+    scenario_state, monkeypatch, request, claim
+):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import pass_resumed_review, resumable_pull_request, wait_for
+
+    resumable_pull_request(
+        None,
+        scenario_state,
+        monkeypatch,
+        request,
+        "clean pull request awaiting review and its checkout is behind",
+    )
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    pr = github.pull_requests["owner/repo#9"]
+    pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
+    panes = scenario_state["panes"]
+    worktree = session.config.workdir / "owner_repo_1"
+
+    def complete_checks():
+        pr["checks"][pr["head"]] = [check_run("tests")]
+        if claim:
+            panes.append({"id": 7, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+            pr["review_decision"] = "APPROVED"
+            repaired = github.pull_requests.pop("owner/repo#9")
+            github.add_pull_request(
+                "owner/repo#10", closes=("owner/repo#1",), review_decision="APPROVED"
+            )
+            github.pull_requests["owner/repo#9"] = repaired
+        else:
+            other = github.add_pull_request("owner/repo#10", closes=("owner/repo#1",))
+            other["checks"][other["head"]] = [check_run("tests", "FAILURE")]
+
+    _complete_ci_during_repair_lookup(session, monkeypatch, complete_checks, claim)
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    if claim:
+        _replace_waiting_pane(scenario_state, monkeypatch, pr, 7)
+        panes.clear()
+    else:
+        pass_resumed_review(scenario_state)
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert pr["state"] == "MERGED", session.autodispatch_sessions()
+    assert github.pull_requests["owner/repo#10"]["state"] == "OPEN"
+    assert not scenario_state.get("agent_launches")
+
+
+def _complete_ci_during_repair_lookup(session, monkeypatch, complete_checks, after_response):
+    github = session.backend.github_client
+    work_pull_request = github.work_pull_request
+    changed = False
+
+    def respond(item, **kwargs):
+        nonlocal changed
+        # The issue lookup selects the PR; the repair briefing asks for that PR directly.
+        if changed or (item.item_type, item.repo, item.number) != (
+            WorkItemType.PR,
+            "owner/repo",
+            9,
+        ):
+            return work_pull_request(item, **kwargs)
+        changed = True
+        # A passing response skips repair; a stale failure lets repair meet the new pane.
+        if not after_response:
+            complete_checks()
+        response = work_pull_request(item, **kwargs)
+        if after_response:
+            complete_checks()
+        return response
+
+    monkeypatch.setattr(github, "work_pull_request", respond)
+
+
+def _replace_waiting_pane(scenario_state, monkeypatch, pr, pane_id):
+    from workdash.launcher import zellij
+
+    from .steps.autodispatch import wait_for
+
+    session = scenario_state["dashboard_session"]
+    panes = scenario_state["panes"]
+    load_panes = zellij.load_zellij_panes
+    sightings = Counter()
+
+    def list_panes(name):
+        listed = load_panes(name)
+        sightings.update(pane["id"] for pane in listed)
+        return listed
+
+    monkeypatch.setattr(zellij, "load_zellij_panes", list_panes)
+    for claimed_id in (pane_id, pane_id + 1):
+        # Keep each pane visible long enough to distinguish waiting from a one-off claim check.
+        wait_for(
+            lambda: (
+                sightings[claimed_id] >= 5
+                or session.autodispatch_sessions()[0]["status"] != "running"
+            )
+        )
+        assert pr["state"] == "OPEN" and not scenario_state.get("review_started")
+        assert not scenario_state.get("agent_launches") and sightings[claimed_id] >= 5
+        assert [pane["id"] for pane in panes] == [claimed_id]
+        if claimed_id == pane_id:
+            panes[:] = [dict(panes[0], id=pane_id + 1)]
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("next_launch", ["repair", "cleanup"])
+def test_pinned_pr_stops_before_tenth_launch(scenario_state, monkeypatch, request, next_launch):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import resumable_pull_request, wait_for
+
+    resumable_pull_request(
+        None,
+        scenario_state,
+        monkeypatch,
+        request,
+        "pull request with failing checks and its checkout is behind",
+    )
+    session = scenario_state["dashboard_session"]
+    github = session.backend.github_client
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    launches = scenario_state.setdefault("agent_launches", [])
+    get_pr = github.work_pull_request
+    cleanup_next = False
+
+    def review_completed(**kwargs):
+        nonlocal cleanup_next
+        cleanup_next = next_launch == "cleanup" and len(launches) == 9
+        return {"status": "reviewed", "item_id": "owner/repo#PR-9", "head_sha": pr["head"]}
+
+    def check_pr(*args, **kwargs):
+        nonlocal cleanup_next
+        state = get_pr(*args, **kwargs)
+        if cleanup_next:
+            # The merge guard sees failed checks; by the next pass only local work remains.
+            cleanup_next = False
+            pr["checks"][pr["head"]] = [check_run("tests")]
+            pr["review_decision"] = "APPROVED"
+            (session.config.workdir / "owner_repo_1" / "local.txt").write_text("Unpublished work")
+        return state
+
+    monkeypatch.setattr(session, "_review", review_completed)
+    monkeypatch.setattr(github, "work_pull_request", check_pr)
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    for number in range(1, 10):
+        wait_for(lambda: len(launches) >= number and scenario_state["panes"])
+        wait_for(lambda: session.autodispatch_sessions()[0]["pane_id"] == f"terminal_{22 + number}")
+        scenario_state["panes"].clear()
+
+    def settled():
+        return len(launches) > 9 or session.autodispatch_sessions()[0]["status"] != "running"
+
+    wait_for(settled)
+    assert len(launches) == 9
+    assert session.autodispatch_sessions()[0]["error"] == (
+        "Issue owner/repo#ISSUE-1 selected 10 consecutive times."
+    )
+    assert pr["state"] == "OPEN"
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("parent_pr_change", ["none", "closed", "unlinked"])
+def test_deferred_parent_is_rechecked_when_child_closes(
+    scenario_state, monkeypatch, parent_pr_change
+):
+    from .steps.autodispatch import (
+        add_subissue_during_reconciliation,
+        cleanup_briefing,
+        link_older_failing_pr,
+        subissue_before_merge,
+        unpublished_todo,
+        wait_for,
+    )
+
+    unpublished_todo(None, scenario_state, monkeypatch, "uncommitted changes")
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    original_pr = github.pull_requests["owner/repo#9"]
+    session.start_autodispatch(scope="testuser/todos#ISSUE-7", automerge=True)
+    cleanup_briefing(scenario_state)
+    add_subissue_during_reconciliation(scenario_state)
+    subissue_before_merge(scenario_state)
+    if parent_pr_change == "none":
+        link_older_failing_pr(scenario_state, "testuser/todos#7")
+    run = subprocess.run
+
+    def close_child_after_parent_snapshot(command, *args, **kwargs):
+        response = run(command, *args, **kwargs)
+        query = command[-1]
+        if (
+            command[:3] == ["gh", "api", "graphql"]
+            and query.startswith("query=query ReadyIssueTree")
+            and 'name: "todos") { issue(number: 7)' in query
+        ):
+            github.issues["owner/repo#11"]["state"] = "CLOSED"
+            if parent_pr_change == "closed":
+                original_pr["state"] = "CLOSED"
+            elif parent_pr_change == "unlinked":
+                original_pr["closes"] = ()
+        return response
+
+    monkeypatch.setattr(subprocess, "run", close_child_after_parent_snapshot)
+    scenario_state["panes"].clear()
+
+    def finished():
+        return session.autodispatch_sessions()[0]["status"] != "running"
+
+    if parent_pr_change == "none":
+        wait_for(lambda: finished() or len(scenario_state["agent_launches"]) > 2)
+        assert len(scenario_state["agent_launches"]) == 2, session.autodispatch_sessions()
+        assert original_pr["state"] == "MERGED", session.autodispatch_sessions()
+        assert github.pull_requests["owner/repo#10"]["state"] == "OPEN"
+    else:
+        wait_for(
+            lambda: (
+                session.autodispatch_sessions()[0]["launch_reason"] == "implement"
+                and len(scenario_state["agent_launches"]) == 3
+                or finished()
+            )
+        )
+        assert len(scenario_state["agent_launches"]) == 3, session.autodispatch_sessions()
+        assert session.autodispatch_sessions()[0]["launch_reason"] == "implement"
+        assert original_pr["state"] == ("CLOSED" if parent_pr_change == "closed" else "OPEN")
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_automerge_keeps_pr_open_when_dependency_lookup_fails(scenario_state, monkeypatch, request):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import resumable_pull_request, wait_for, waits_for_checks
+
+    resumable_pull_request(
+        None, scenario_state, monkeypatch, request, "approved pull request with pending checks"
+    )
+    session = scenario_state["dashboard_session"]
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    waits_for_checks(scenario_state)
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("Cannot look up issue dependencies")
+
+    monkeypatch.setattr(session.backend.github_client, "resolve_issue_scope", unavailable)
+    pr["checks"][pr["head"]] = [check_run("tests")]
+
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert session.autodispatch_sessions()[0]["error"] == "Cannot look up issue dependencies"
+    assert pr["state"] == "OPEN"
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("change", ["none", "push"])
+def test_automerge_waits_for_pane_opened_during_merge_checks(
+    scenario_state, monkeypatch, request, change
+):
+    from gh_work_state_fake import check_run
+    from workdash.workdash import main
+
+    from .steps.autodispatch import (
+        exit_clean_coding_pane,
+        resumable_pull_request,
+        wait_for,
+        waits_for_checks,
+    )
+
+    resumable_pull_request(
+        None,
+        scenario_state,
+        monkeypatch,
+        request,
+        "approved pull request with pending checks and no checkout",
+    )
+    session = scenario_state["dashboard_session"]
+    fake_github = scenario_state["github"]
+    pr = fake_github.pull_requests["owner/repo#9"]
+    fake_github.add_issue("owner/repo#2")
+    pr["closes"] = ("owner/repo#1", "owner/repo#2")
+    if change == "none":
+        origin = session.config.workdir / "published"
+        scenario_state["git"]("branch", "feature", "branch", cwd=origin)
+        monkeypatch.setattr(
+            session.backend.github_client,
+            "fetch_worktree_head",
+            lambda item: ("feature", item.repo),
+        )
+    # The coding pane uses a different linked issue from the autodispatch scope.
+    session.start_autodispatch(scope="owner/repo#ISSUE-2", automerge=True)
+    waits_for_checks(scenario_state)
+    github = session.backend.github_client
+    lookup = github.work_pull_request
+    in_lookup = threading.Event()
+    return_lookup = threading.Event()
+    request.addfinalizer(return_lookup.set)
+
+    def pause_lookup(*args, **kwargs):
+        if threading.current_thread().name.startswith("autodispatch-") and not in_lookup.is_set():
+            in_lookup.set()
+            assert return_lookup.wait(5)
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(github, "work_pull_request", pause_lookup)
+    assert in_lookup.wait(2)
+    assert main(["code", "owner/repo#PR-9"]) == 0
+    [(cwd, _, _, _)] = scenario_state["agent_launches"]
+    assert Path(cwd) == session.config.workdir / "owner_repo_1"
+    assert not (session.config.workdir / "owner_repo_2").exists()
+    if change == "push":
+        git = scenario_state["git"]
+        git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Published change",
+            cwd=cwd,
+        )
+        git("push", "-q", "origin", "issue-1", cwd=cwd)
+        pr["head"] = git("rev-parse", "HEAD", cwd=cwd)
+    pr["checks"][pr["head"]] = [check_run("tests")]
+    return_lookup.set()
+
+    def paused_or_finished():
+        entry = session.autodispatch_sessions()[0]
+        return entry["stage"] == "developing" or entry["status"] != "running"
+
+    wait_for(paused_or_finished)
+    assert pr["state"] == "OPEN" and scenario_state["panes"]
+    exit_clean_coding_pane(scenario_state)
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert pr["state"] == "MERGED", session.autodispatch_sessions()
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+@pytest.mark.parametrize("withdraw_during", ["resolve_issue_scope", "work_pull_request"])
+def test_automerge_rechecks_approval_after_ci_passes(
+    scenario_state, monkeypatch, request, withdraw_during
+):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import at_published_head, resumable_pull_request, wait_for
+
+    resumable_pull_request(
+        None, scenario_state, monkeypatch, request, "approved pull request with failing checks"
+    )
+    session = scenario_state["dashboard_session"]
+    github = session.backend.github_client
+    lookup = getattr(github, withdraw_during)
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    withdrawn = False
+
+    def withdraw_approval(*args, **kwargs):
+        nonlocal withdrawn
+        if session.autodispatch_sessions()[0]["stage"] == "awaiting_merge":
+            pr["review_decision"] = "REVIEW_REQUIRED"
+            withdrawn = True
+        return lookup(*args, **kwargs)
+
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    at_published_head(scenario_state)
+    monkeypatch.setattr(github, withdraw_during, withdraw_approval)
+    pr["checks"][pr["head"]] = [check_run("tests")]
+    scenario_state["panes"].clear()
+
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert withdrawn and pr["state"] == "OPEN"
+    assert (
+        session.autodispatch_sessions()[0]["error"] == "Pull request approval changed before merge."
+    )
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_exact_pr_repair_leaves_the_other_prs_issue_checkout_untouched(
+    scenario_state, monkeypatch, request
+):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import (
+        competing_checkout_untouched,
+        competing_issue_checkout,
+        dashboard_linked_prs,
+        wait_for,
+    )
+
+    dashboard_linked_prs(
+        None, scenario_state, monkeypatch, request, "another pull request also closes"
+    )
+    competing_issue_checkout(scenario_state)
+    selected = scenario_state["github"].pull_requests["owner/repo#9"]
+    selected["checks"][selected["head"]] = [check_run("tests", "FAILURE")]
+    session = scenario_state["dashboard_session"]
+    monkeypatch.setattr(
+        session.backend.github_client,
+        "fetch_worktree_head",
+        lambda item: ("issue-1" if item.number == 10 else "branch", item.repo),
+    )
+
+    session.start_autodispatch_for_item(scenario_state["dashboard_item"])
+    wait_for(
+        lambda: (
+            scenario_state.get("agent_launches")
+            or session.autodispatch_sessions()[0]["status"] != "running"
+        )
+    )
+    assert scenario_state.get("agent_launches"), session.autodispatch_sessions()
+    [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "https://github.com/owner/repo/pull/9" in prompt
+    assert "has failing checks: tests" in prompt
+    assert Path(cwd) == session.config.workdir / "owner_repo_9"
+    assert scenario_state["git"]("branch", "--show-current", cwd=cwd) == "branch"
+    competing_checkout_untouched(scenario_state)
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_automerge_refuses_unpublished_work_in_detached_repair_checkout(
+    scenario_state, monkeypatch, request
+):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import (
+        at_published_head,
+        competing_checkout_untouched,
+        competing_issue_checkout,
+        dashboard_linked_prs,
+        rerun_checks_and_exit,
+        wait_for,
+    )
+
+    dashboard_linked_prs(
+        None, scenario_state, monkeypatch, request, "another pull request also closes"
+    )
+    competing_issue_checkout(scenario_state)
+    github = scenario_state["github"]
+    pr = github.pull_requests["owner/repo#9"]
+    pr["review_decision"] = "APPROVED"
+    pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
+    session = scenario_state["dashboard_session"]
+    monkeypatch.setattr(
+        session.backend.github_client,
+        "fetch_worktree_head",
+        lambda item: ("issue-1" if item.number == 10 else "branch", item.repo),
+    )
+
+    start = session.start_autodispatch_for_item(scenario_state["dashboard_item"])
+    at_published_head(scenario_state)
+    [(cwd, _, _, _)] = scenario_state["agent_launches"]
+    assert session.toggle_automerge(start["id"])
+    git = scenario_state["git"]
+    git("switch", "--detach", cwd=cwd)
+    local_work = Path(cwd) / "local.txt"
+    local_work.write_text("Unpublished repair")
+    rerun_checks_and_exit(scenario_state)
+
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    entry = session.autodispatch_sessions()[0]
+    assert pr["state"] == "OPEN", entry
+    assert entry["status"] == "failed", entry
+    assert f"Cannot verify worktree {cwd}" in entry["error"]
+    assert "configure its upstream to the PR head branch" in entry["error"]
+    assert local_work.read_text() == "Unpublished repair"
+    assert not git("branch", "--show-current", cwd=cwd)
+    assert len(scenario_state["agent_launches"]) == 1
+    assert not scenario_state.get("review_started")
+    competing_checkout_untouched(scenario_state)
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_autodispatch_finishes_when_an_approved_pr_is_manually_merged_during_repair(
+    scenario_state, monkeypatch, request
+):
+    from .steps.autodispatch import at_published_head, resumable_pull_request, wait_for
+
+    resumable_pull_request(
+        None, scenario_state, monkeypatch, request, "approved pull request with failing checks"
+    )
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    pr = github.pull_requests["owner/repo#9"]
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_launch_context", lambda _: {"state": pr["state"]}
+    )
+
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    at_published_head(scenario_state)
+    pr["state"] = "MERGED"
+    github.issues["owner/repo#1"]["state"] = "CLOSED"
+    scenario_state["panes"].clear()
+
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    entry = session.autodispatch_sessions()[0]
+    assert entry["status"] == "finished", entry
+    assert not scenario_state.get("review_started")
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_issue_start_keeps_first_pr_after_passing_review(scenario_state, monkeypatch, request):
+    from gh_work_state_fake import check_run
+
+    from .steps.autodispatch import pass_resumed_review, resumable_pull_request, wait_for
+
+    resumable_pull_request(
+        None, scenario_state, monkeypatch, request, "clean pull request awaiting review"
+    )
+    github = scenario_state["github"]
+    other = github.add_pull_request("owner/repo#10", closes=("owner/repo#1",))
+    other["checks"][other["head"]] = [check_run("tests", "FAILURE")]
+    session = scenario_state["dashboard_session"]
+    session.start_autodispatch(scope="owner/repo#ISSUE-1")
+    pass_resumed_review(scenario_state)
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert session.autodispatch_sessions()[0]["status"] == "finished"
+    assert not scenario_state.get("agent_launches")

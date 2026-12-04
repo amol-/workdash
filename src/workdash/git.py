@@ -52,24 +52,40 @@ class GitHelper:
             raise RuntimeError("Failed to determine the current branch.")
         return result.stdout.strip()
 
-    def has_unpublished_work(self, worktree: str, head_sha: str) -> bool:
-        """Whether a worktree still holds work GitHub does not: local changes or another HEAD.
+    def has_unpublished_work(
+        self, worktree: str | Path, head_sha: str, *, published_repo: str | None = None
+    ) -> bool:
+        """Whether a worktree has local changes or differs from the PR head.
 
         That includes a file the agent created but never added. Only the worktree's
         ``.workdash`` artifact directory is left out.
 
         :param str head_sha: The head commit GitHub reports for the worktree's pull request.
+        :param str published_repo: If supplied, count ancestors of the PR head as published,
+            fetching that commit from this repository if needed without advancing the checkout.
         """
 
-        def git(*args: str) -> str:
+        def git(*args: str, allow_failure: bool = False) -> subprocess.CompletedProcess[str]:
             result = subprocess.run(["git", "-C", worktree, *args], capture_output=True, text=True)
-            if result.returncode != 0:
+            if result.returncode != 0 and not allow_failure:
                 raise RuntimeError(f"Failed to inspect {worktree}: {result.stderr.strip()}")
-            return result.stdout
+            return result
 
-        return bool(git("status", "--porcelain", "--", ".", ":(exclude).workdash").strip()) or (
-            git("rev-parse", "HEAD").strip() != head_sha
-        )
+        if git("status", "--porcelain", "--", ".", ":(exclude).workdash").stdout.strip():
+            return True
+        if git("rev-parse", "HEAD").stdout.strip() == head_sha:
+            return False
+        if published_repo is None:
+            return True
+        if git("cat-file", "-e", f"{head_sha}^{{commit}}", allow_failure=True).returncode:
+            remote = "origin"
+            if (self.remote_repo(Path(worktree), remote) or "").lower() != published_repo.lower():
+                remote = f"https://github.com/{published_repo}.git"
+            git("fetch", "--no-tags", remote, head_sha)
+        ancestry = git("merge-base", "--is-ancestor", "HEAD", head_sha, allow_failure=True)
+        if ancestry.returncode not in (0, 1):
+            raise RuntimeError(f"Failed to inspect {worktree}: {ancestry.stderr.strip()}")
+        return ancestry.returncode == 1
 
     def get_base_branch(self, repo_path: Path | None = None) -> str:
         """Get the branch the current branch is compared against."""
