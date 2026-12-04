@@ -76,6 +76,8 @@ _AGENT_SECTION_HELP = {
     "launch": ("commands that start an interactive coding session", "claude"),
 }
 _DEFAULT_WORKDIR = "~/wrk"
+# Dashboard rows kept; the oldest discovered work beyond this is dropped.
+DEFAULT_MAX_ITEMS = 100
 
 
 def _default_open_command() -> str:
@@ -133,6 +135,7 @@ class WorkdashConfig:
     todo_repository: str = ""
     listens: tuple[str, ...] = ()
     excluded_repositories: object = field(default_factory=list)
+    max_items: int = DEFAULT_MAX_ITEMS
 
     def listener_addresses(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
         """Parse configured listeners and their accepted source networks."""
@@ -168,6 +171,12 @@ class WorkdashConfig:
             invalid.append(f"listens: {error}")
         if not isinstance(self.open_needs_pane, bool):
             invalid.append("open_needs_pane: expected a boolean")
+        if (
+            not isinstance(self.max_items, int)
+            or isinstance(self.max_items, bool)
+            or self.max_items < 1
+        ):
+            invalid.append("max_items: expected a positive integer")
         viewer_problem = _analysis_viewer_problem(self.analysis_viewer)
         if self.analysis_viewer and viewer_problem:
             invalid.append(f"analysis_viewer: {viewer_problem}")
@@ -264,6 +273,7 @@ def _config_to_json(config: WorkdashConfig) -> str:
                 "workdir": config.workdir,
                 "todo_repository": config.todo_repository,
                 "listens": list(config.listens),
+                "max_items": config.max_items,
             },
             indent=2,
             ensure_ascii=True,
@@ -375,6 +385,7 @@ def _config_from_json(raw: dict) -> WorkdashConfig:
         if isinstance(raw.get("listens"), list)
         else raw.get("listens", ()),
         excluded_repositories=raw.get("excluded_repositories", []),
+        max_items=raw.get("max_items", DEFAULT_MAX_ITEMS),
     )
 
 
@@ -864,6 +875,7 @@ def configure(
         todo_repository=todo_repository,
         listens=config.listens,
         excluded_repositories=config.excluded_repositories,
+        max_items=config.max_items,
     )
     save_config(new_config, path, create_only=create_only)
     print(

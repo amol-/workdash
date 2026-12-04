@@ -17,6 +17,7 @@ import pytest
 
 from workdash import launcher, workdash
 from workdash.config import (
+    DEFAULT_MAX_ITEMS,
     ZELLIJ_VERSION,
     AgentConfig,
     WorkdashAgentChoice,
@@ -93,6 +94,56 @@ def test_load_config_returns_empty_for_missing_keys(tmp_path):
     assert config.repositories == ()
 
 
+def test_load_config_defaults_max_items_when_missing(tmp_path):
+    config_path = tmp_path / "workdash.json"
+    config_path.write_text(json.dumps({"github_username": "octocat"}), encoding="utf-8")
+
+    config = load_config(config_path)
+
+    assert config.max_items == DEFAULT_MAX_ITEMS == 100
+
+
+def test_load_config_reads_max_items(tmp_path):
+    config_path = tmp_path / "workdash.json"
+    config_path.write_text(json.dumps({"max_items": 250}), encoding="utf-8")
+
+    config = load_config(config_path)
+
+    assert config.max_items == 250
+
+
+def test_save_config_round_trips_max_items(tmp_path):
+    config_path = tmp_path / "workdash.json"
+
+    save_config(WorkdashConfig(max_items=42), config_path)
+
+    assert json.loads(config_path.read_text(encoding="utf-8"))["max_items"] == 42
+    assert load_config(config_path).max_items == 42
+
+
+@pytest.mark.parametrize("bad_value", [0, -3, "100", 1.5, True])
+def test_require_valid_rejects_invalid_max_items(bad_value):
+    config = WorkdashConfig(
+        github_username="octocat",
+        open_command="xdg-open",
+        analysis_viewer={
+            "command": "workdash view",
+            "format": "markdown",
+            "needs_pane": True,
+        },
+        agents={"codex": AgentConfig(analyze="codex exec", launch="codex")},
+        repositories=("owner/repo",),
+        workdir="~/src",
+        todo_repository="octocat/todos",
+        max_items=bad_value,
+    )
+
+    with pytest.raises(
+        WorkdashConfigValidationError, match="max_items: expected a positive integer"
+    ):
+        config.require_valid()
+
+
 def test_load_config_raises_for_malformed_json(tmp_path):
     config_path = tmp_path / "workdash.json"
     config_path.write_text("{invalid json", encoding="utf-8")
@@ -153,6 +204,7 @@ def test_save_config_creates_parent_dirs_and_writes_json(tmp_path):
         "workdir": "~/src",
         "todo_repository": "octocat/todos",
         "listens": [],
+        "max_items": 100,
     }
 
 
@@ -1134,6 +1186,7 @@ def test_configure_restores_the_analysis_viewer_without_changing_other_settings(
         **settings,
         "analysis_viewer": {"command": "workdash view", "format": "markdown", "needs_pane": True},
         "editors": {},
+        "max_items": 100,
     }
 
 

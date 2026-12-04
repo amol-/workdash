@@ -503,6 +503,59 @@ def test_load_items_keeps_only_the_most_recently_updated_items(
     assert [item.number for item in work_items] == list(range(overflow - 1, 0, -1))
 
 
+def test_load_items_honors_a_configured_max_items(
+    tmp_path: Path,
+) -> None:
+    # A config.json max_items below the default drops the oldest discovered
+    # items beyond the configured cap.
+    cap = 5
+    overflow = cap + 3
+    tracked_payload = [
+        {
+            "id": f"ISSUE-{number}",
+            "repo": "owner/repo",
+            "number": number,
+            "title": f"Tracked {number}",
+            "url": f"https://example.com/{number}",
+            "created_at": "2026-02-01T00:00:00Z",
+            "updated_at": (datetime(2026, 2, 1, tzinfo=UTC) + timedelta(minutes=number)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "is_pull_request": False,
+            "state": "OPEN",
+        }
+        for number in range(overflow)
+    ]
+
+    class FakeGitHubClient:
+        def list_open_authored_prs(self, login, progress_callback=None):
+            return []
+
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            return [], set()
+
+        def list_open_assigned_issues(self, login, progress_callback=None):
+            return []
+
+        def list_open_todo_issues(self, repository, progress_callback=None):
+            return []
+
+        def list_recent_tracked_items(self, search_scope, progress_callback=None):
+            return tracked_payload
+
+    backend = WorkdashBackend(
+        github_client=FakeGitHubClient(),
+        config=WorkdashConfig(repositories=("owner/repo",), max_items=cap),
+        cache_root=tmp_path / "cache",
+        included_items_store=IncludedItemsStore(tmp_path / "included.json"),
+    )
+
+    work_items, _markers = backend.load_items(progress_callback=lambda _: None)
+
+    assert len(work_items) == cap
+    assert [item.number for item in work_items] == list(range(overflow - 1, overflow - 1 - cap, -1))
+
+
 def test_load_items_keeps_a_hand_picked_item_older_than_every_discovered_item(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
