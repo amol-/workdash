@@ -96,7 +96,7 @@ def _recipe(steps):
     }
 
 
-def _run(tmp_path, recipe, steps_env=None):
+def _run(tmp_path, recipe, steps_env=None, mode="live", label=None):
     work = Path(tempfile.mkdtemp(prefix="wdv-"))
     try:
         env = _stub_env(work)
@@ -107,9 +107,10 @@ def _run(tmp_path, recipe, steps_env=None):
             recipe,
             recipe_path,
             run_dir,
-            mode="live",
+            mode=mode,
             env=env,
             variables={"${parent_issue}": "demo/project#42"},
+            label=label,
         )
         return run_dir
     finally:
@@ -174,6 +175,28 @@ def test_capture_records_persistent_session_with_journals(tmp_path):
     sums = (run_dir / "raw/sha256sums.txt").read_text()
     assert "session-01.cast" in sums and "timeline.jsonl" in sums and "evidence.jsonl" in sums
     assert "../manifest.json" in sums
+
+
+def test_rehearsal_capture_is_labelled_so_it_cannot_pass_as_live(tmp_path):
+    recipe = _recipe(
+        [
+            {"type": "wait_ready", "timeout": 30},
+            {"type": "marker", "id": "ready"},
+        ]
+    )
+    run_dir = _run(tmp_path, recipe, mode="rehearsal", label=recorder.REHEARSAL_LABEL)
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["mode"] == "rehearsal"
+    assert manifest["status"] == "captured"
+    assert "TEST/REHEARSAL" in manifest["label"]
+    header, events = _read_cast(run_dir)
+    assert "TEST/REHEARSAL" in header["title"]
+    assert any("TEST/REHEARSAL" in event[2] for event in events)
+    timeline = _timeline(run_dir)
+    assert timeline[0]["kind"] == "start" and "t" in timeline[0] and "utc" in timeline[0]
+    assert timeline[-1]["kind"] == "capture_end"
+    evidence_kinds = [event["kind"] for event in _evidence(run_dir)]
+    assert "marker" in evidence_kinds
 
 
 def test_failed_step_preserves_valid_partial_recording(tmp_path):

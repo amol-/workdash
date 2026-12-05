@@ -67,16 +67,11 @@ from .steps import (
 from .steps import (
     triage as _triage,
 )
-from .steps import video as _video
 from .steps import (
     view as _view,
 )
 from .steps import view_menu as _view_menu
 from .steps import viewer_links as _viewer_links
-from .steps import website_demos as _website_demos
-from .steps import (
-    website_news as _website_news,
-)
 from .steps import (
     worktrees as _worktrees,
 )
@@ -107,9 +102,6 @@ for _step_module in (
     _view,
     _view_menu,
     _viewer_links,
-    _website_demos,
-    _website_news,
-    _video,
 ):
     for _name in dir(_step_module):
         if _name.startswith("pytestbdd_stepdef_") or _name in {
@@ -122,7 +114,6 @@ for _step_module in (
             "dashboard_dispatch",
             "setup_cli",
             "worktree_remote",
-            "video_state",
             "include_backend",
         }:
             globals()[_name] = getattr(_step_module, _name)
