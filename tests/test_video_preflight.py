@@ -228,6 +228,16 @@ def test_preflight_reports_home_attestation_not_proof(video_state):
 def test_preflight_reports_first_video_baseline_as_unverified(video_state):
     result = run_preflight(video_state)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert not video_state["capture_marker"].exists()
+    for requirement in (
+        "effective GitHub endpoint grants",
+        "isolation",
+        "CI workflow test execution and viability",
+        "manually verify CI triggers and enabled pytest execution",
+        "spending limits",
+        "approval policy",
+    ):
+        assert requirement in result.stdout
     assert "Baseline listing semantics and fixture contents are unverified" in result.stdout
     assert "director must verify the baseline" in result.stdout
     assert "before capture" in result.stdout
@@ -1046,6 +1056,15 @@ def test_preflight_requires_a_passing_baseline_test(video_state, skipped):
         assert "baseline tests failed" in result.stdout
 
 
+def test_preflight_rejects_failing_baseline_command_without_exposing_output(video_state):
+    repo = Path(json.loads(video_state["manifest"].read_text())["baseline_dir"])
+    (repo / ".venv/bin/treeproof").write_text("#!/bin/sh\necho secret >&2\nexit 1\n")
+    result = run_preflight(video_state)
+    assert result.returncode != 0
+    assert "baseline command failed" in result.stdout
+    assert "secret" not in result.stdout + result.stderr
+
+
 @pytest.mark.parametrize(
     ("user", "scopes", "permissions", "fails"),
     [
@@ -1211,6 +1230,7 @@ def test_validate_accepts_exact_manifest_approval_without_running_command(video_
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert not marker.exists()
+    assert not video_state["capture_marker"].exists()
 
 
 @pytest.mark.parametrize("missing", ["executable", "fixture", "escape"])
