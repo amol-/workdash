@@ -410,6 +410,16 @@ def _capture(args, recipe):
             # session; the dashboard is reached over WORKDASH_HOST, not Zellij.
             with tempfile.TemporaryDirectory(prefix="wdv-") as work:
                 env = os.environ.copy()
+                # Ambient Zellij variables make the client attach to the
+                # director's own session; strip them like the rehearsal world.
+                for key in (
+                    "ZELLIJ",
+                    "ZELLIJ_SESSION_NAME",
+                    "ZELLIJ_PANE_ID",
+                    "PYTHONPATH",
+                    "VIRTUAL_ENV",
+                ):
+                    env.pop(key, None)
                 sockets = Path(work) / "sockets"
                 sockets.mkdir()
                 env["ZELLIJ_SOCKET_DIR"] = str(sockets)

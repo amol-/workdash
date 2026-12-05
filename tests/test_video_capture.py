@@ -390,6 +390,82 @@ def test_journal_finalized_when_teardown_fails(tmp_path, monkeypatch):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_teardown_failure_does_not_mask_step_error(tmp_path, monkeypatch):
+    def fail_teardown(*args, **kwargs):
+        raise RuntimeError("teardown unverified")
+
+    monkeypatch.setattr(recorder, "teardown_zellij", fail_teardown)
+    recipe = _recipe(
+        [
+            {"type": "wait_ready", "timeout": 30},
+            {"type": "wait_screen", "contains": "NEVER-APPEARS", "timeout": 3},
+        ]
+    )
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    try:
+        env = _stub_env(work)
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        with pytest.raises(recorder.CaptureError, match="NEVER-APPEARS") as excinfo:
+            recorder.run_capture(
+                recipe,
+                recipe_path,
+                run_dir,
+                mode="live",
+                env=env,
+                variables={},
+            )
+        assert isinstance(excinfo.value.__cause__, RuntimeError)
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["status"] == "partial"
+        assert "finished_utc" in manifest
+        assert (run_dir / "raw/sha256sums.txt").exists()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_run_seconds_caps_workdash_write(tmp_path):
+    recipe = _recipe(
+        [
+            {"type": "wait_ready", "timeout": 30},
+            {
+                "type": "workdash_write",
+                "pane": "agent",
+                "message": "hello",
+                "attribution": "scripted operator",
+            },
+        ]
+    )
+    recipe["limits"] = {"run_seconds": 3, "step_seconds": 30, "max_agent_sessions": 1}
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    try:
+        env = _stub_env(work)
+        hanging_workdash = work / "workdash"
+        hanging_workdash.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+        hanging_workdash.chmod(0o755)
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        start = time.monotonic()
+        with pytest.raises(recorder.CaptureError):
+            recorder.run_capture(
+                recipe,
+                recipe_path,
+                run_dir,
+                mode="live",
+                env=env,
+                variables={},
+            )
+        # The hanging workdash info is clamped to the run deadline instead of
+        # its hardcoded 30s timeout.
+        assert time.monotonic() - start < 30
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["status"] == "partial"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def test_wait_evidence_timeout_fires_near_declared_limit(tmp_path):
     recipe = _recipe(
         [

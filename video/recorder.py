@@ -153,10 +153,11 @@ class Journal:
 class Recorder:
     """A single persistent Zellij client on a PTY, drained continuously."""
 
-    def __init__(self, env, size, journal):
+    def __init__(self, env, size, journal, run_deadline=None):
         self.env = {**env, "ZELLIJ_SOCKET_DIR": os.path.realpath(env["ZELLIJ_SOCKET_DIR"])}
         self.name = "wdv-" + uuid.uuid4().hex[:8]
         self.journal = journal
+        self.run_deadline = run_deadline
         self._decoder = codecs.getincrementaldecoder("utf-8")()
         pid, fd = pty.fork()
         if pid == 0:
@@ -198,7 +199,13 @@ class Recorder:
     def visible_screen(self):
         # The server can still be starting, so a failed dump just means no
         # visible content yet; the surrounding wait enforces the deadline.
-        result = self._zellij("dump-screen", timeout=5)
+        timeout = 5.0
+        if self.run_deadline is not None:
+            timeout = min(timeout, max(0.1, self.run_deadline - time.monotonic()))
+        try:
+            result = self._zellij("dump-screen", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return ""
         return result.stdout if result.returncode == 0 else ""
 
     def wait_visible(self, needle, timeout):
@@ -229,9 +236,13 @@ class Recorder:
                 return
         raise CaptureError("timed out waiting for the dashboard to become ready")
 
-    def focus_pane(self, kind):
-        panes = json.loads(self._zellij("list-panes", "-aj").stdout)
-        tabs = json.loads(self._zellij("list-tabs", "-sj").stdout)
+    def focus_pane(self, kind, deadline):
+        panes = json.loads(
+            self._zellij("list-panes", "-aj", timeout=min(10, _remaining(deadline))).stdout
+        )
+        tabs = json.loads(
+            self._zellij("list-tabs", "-sj", timeout=min(10, _remaining(deadline))).stdout
+        )
         active = next(tab for tab in tabs if tab["active"])
         candidates = [p for p in panes if p["tab_id"] == active["tab_id"] and p.get("title")]
         if kind == "dashboard":
@@ -240,7 +251,9 @@ class Recorder:
             match = next((p for p in candidates if "workdash" not in p["title"].lower()), None)
         if not match:
             raise CaptureError(f"no {kind} pane found in the active tab")
-        result = self._zellij("focus-pane-id", str(match["id"]))
+        result = self._zellij(
+            "focus-pane-id", str(match["id"]), timeout=min(10, _remaining(deadline))
+        )
         if result.returncode:
             raise CaptureError(f"could not focus the {kind} pane")
 
@@ -261,16 +274,16 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
     journal = Journal(run_dir, mode=mode, recipe_path=recipe_path, label=label)
     size = (recipe["terminal"]["cols"], recipe["terminal"]["rows"])
     title = REHEARSAL_LABEL if mode == "rehearsal" else recipe["name"]
-    recorder = Recorder(env, size, journal)
+    limits = recipe["limits"]
+    deadline = time.monotonic() + limits["run_seconds"]
+    recorder = Recorder(env, size, journal, run_deadline=deadline)
     journal.cast_header(size, title)
     if mode == "rehearsal":
         journal.output(REHEARSAL_LABEL + "\n")
     journal.event("start", mode=mode, recipe=recipe["name"])
     error = None
     status = "captured"
-    limits = recipe["limits"]
     sessions = {"agent_sessions": 0}
-    deadline = time.monotonic() + limits["run_seconds"]
     try:
         for scene in recipe["scenes"]:
             for index, step in enumerate(scene["steps"]):
@@ -291,10 +304,17 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
         journal.event("interruption", reason=f"{type(exc).__name__}: {exc}")
         raise
     finally:
+        close_error = None
         try:
             recorder.close()
-        finally:
-            journal.finish(status)
+        except BaseException as exc:
+            close_error = exc
+        journal.finish(status)
+        if close_error is not None:
+            # A teardown failure must not mask the step error that caused it.
+            if error is not None:
+                raise error from close_error
+            raise close_error
     if error:
         raise error
 
@@ -319,7 +339,7 @@ def _run_step(step, recorder, journal, env, variables, stdin, deadline, limits, 
     elif kind == "wait_evidence":
         _wait_evidence(step, recorder, journal, env, variables, remaining)
     elif kind == "focus_pane":
-        recorder.focus_pane(step["pane"])
+        recorder.focus_pane(step["pane"], deadline)
     elif kind == "hold":
         seconds = min(step["seconds"], remaining)
         recorder.drain(seconds)
@@ -331,7 +351,7 @@ def _run_step(step, recorder, journal, env, variables, stdin, deadline, limits, 
             raise CaptureError(f"operator input required: {step['prompt']}")
         journal.event("operator_input", prompt=step["prompt"])
     elif kind == "workdash_write":
-        _workdash_write(step, recorder, journal, env)
+        _workdash_write(step, recorder, journal, env, deadline)
     elif kind == "cli":
         _run_cli(step, recorder, journal, env, variables, remaining, limits, sessions)
     else:
@@ -340,6 +360,13 @@ def _run_step(step, recorder, journal, env, variables, stdin, deadline, limits, 
 
 def _resolve(value, variables):
     return variables.get(value, value) if value.startswith("${") else value
+
+
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise CaptureError("run time limit exceeded")
+    return left
 
 
 def _run_cli(step, recorder, journal, env, variables, remaining, limits, sessions):
@@ -448,16 +475,19 @@ def _satisfied(step, observation):
     return observation.get("session") is not None
 
 
-def _workdash_write(step, recorder, journal, env):
+def _workdash_write(step, recorder, journal, env, deadline):
     while recorder.pump(0):
         pass
-    info = subprocess.run(
-        ["workdash", "info", "--json", "--panes", "all"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        info = subprocess.run(
+            ["workdash", "info", "--json", "--panes", "all"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=min(30, _remaining(deadline)),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CaptureError(f"could not list live panes for the attributed write: {exc}") from None
     if info.returncode:
         raise CaptureError("could not list live panes for the attributed write")
     try:
@@ -474,13 +504,16 @@ def _workdash_write(step, recorder, journal, env):
     )
     if not pane or not pane.get("id"):
         raise CaptureError("no owned agent pane is accepting input")
-    result = subprocess.run(
-        ["workdash", "write", str(pane["id"]), step["message"]],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        result = subprocess.run(
+            ["workdash", "write", str(pane["id"]), step["message"]],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=min(30, _remaining(deadline)),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CaptureError(f"the attributed write did not finish: {exc}") from None
     journal.evidence(
         "attributed_write",
         pane=pane["id"],
