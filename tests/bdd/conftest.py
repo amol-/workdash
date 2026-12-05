@@ -67,6 +67,7 @@ from .steps import (
 from .steps import (
     triage as _triage,
 )
+from .steps import video as _video
 from .steps import (
     view as _view,
 )
@@ -108,6 +109,7 @@ for _step_module in (
     _viewer_links,
     _website_demos,
     _website_news,
+    _video,
 ):
     for _name in dir(_step_module):
         if _name.startswith("pytestbdd_stepdef_") or _name in {
@@ -120,6 +122,7 @@ for _step_module in (
             "dashboard_dispatch",
             "setup_cli",
             "worktree_remote",
+            "video_state",
             "include_backend",
         }:
             globals()[_name] = getattr(_step_module, _name)
