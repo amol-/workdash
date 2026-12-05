@@ -395,7 +395,7 @@ def _capture(args, recipe):
             if not args.sandbox:
                 raise Invalid("live capture requires --sandbox with an approved manifest")
             manifest = json.loads(Path(args.sandbox).read_text())
-            _validate_manifest(recipe, manifest, args.allow_repo)
+            baseline_dir, _ = _validate_manifest(recipe, manifest, args.allow_repo)
             try:
                 recorder.check_run_dir(
                     args.run_dir,
@@ -434,6 +434,14 @@ def _capture(args, recipe):
                         "${agent}": manifest["agent"],
                     },
                     stdin=sys.stdin,
+                    cli_baseline={
+                        "dir": baseline_dir,
+                        "command": manifest["baseline_command"],
+                        "env": {
+                            "PATH": os.environ.get("PATH", os.defpath),
+                            "HOME": manifest["isolated_home"],
+                        },
+                    },
                 )
         else:
             try:
@@ -441,6 +449,10 @@ def _capture(args, recipe):
             except recorder.CaptureError as exc:
                 print(f"Capture rejected before starting a session: {exc}.")
                 return 1
+            for scene in recipe["scenes"]:
+                for step in scene["steps"]:
+                    if step["type"] == "cli" and not _approved_command(step["argv"]):
+                        raise Invalid("rehearsal capture only runs approved workdash commands")
             root = Path(__file__).resolve().parent.parent
             sys.path.insert(0, str(root / "site"))
             from capture.world import build
@@ -459,6 +471,9 @@ def _capture(args, recipe):
                     label=recorder.REHEARSAL_LABEL,
                     stdin=sys.stdin,
                 )
+    except Invalid as exc:
+        print(f"Capture rejected before starting a session: {exc}.")
+        return 1
     except recorder.CaptureError as exc:
         print(f"Capture failed: {exc}. Partial recording preserved in {args.run_dir}.")
         return 1

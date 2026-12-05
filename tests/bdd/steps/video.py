@@ -362,9 +362,9 @@ def _run_capture(video_state, *extra):
     )
 
 
-@when("the director runs a capture without the live flag")
-def capture_without_live(video_state):
-    _run_capture(video_state)
+@when("the director runs a live capture without a sandbox manifest")
+def capture_live_without_sandbox(video_state):
+    _run_capture(video_state, "--live")
 
 
 @when("the director runs a live capture into an unapproved run directory")
@@ -426,6 +426,7 @@ def capture_rehearsal(video_state):
 @then("capture rejects the run before starting a session")
 def rejected_before_session(video_state):
     assert video_state["result"].returncode != 0
+    assert "live capture requires --sandbox" in video_state["result"].stdout
     assert not video_state["run_dir"].exists()
 
 

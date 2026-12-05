@@ -61,7 +61,8 @@ def check_run_dir(run_dir, *, live, output_dir=None, host=None):
             and output.resolve() not in run_dir.resolve().parents
         ):
             raise CaptureError("run directory is outside the approved output directory")
-        if not re.fullmatch(r"(127\.0\.0\.1|localhost)(:[0-9]{1,5})?", host or ""):
+        match = re.fullmatch(r"(127\.0\.0\.1|localhost):([0-9]{1,5})", host or "")
+        if not match or not 1 <= int(match.group(2)) <= 65535:
             raise CaptureError("live capture requires a loopback Workdash control address")
 
 
@@ -147,6 +148,8 @@ class Journal:
             if path.name == "sha256sums.txt":
                 continue
             lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
+        manifest_hash = hashlib.sha256((self.run_dir / "manifest.json").read_bytes()).hexdigest()
+        lines.append(f"{manifest_hash}  ../manifest.json")
         sums.write_text("\n".join(lines) + "\n")
 
 
@@ -267,7 +270,9 @@ class Recorder:
             os.close(self.fd)
 
 
-def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=None, stdin=None):
+def run_capture(
+    recipe, recipe_path, run_dir, *, mode, env, variables, label=None, stdin=None, cli_baseline=None
+):
     """Run all scenes in one persistent session; preserve partial output on failure."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -276,20 +281,33 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
     title = REHEARSAL_LABEL if mode == "rehearsal" else recipe["name"]
     limits = recipe["limits"]
     deadline = time.monotonic() + limits["run_seconds"]
-    recorder = Recorder(env, size, journal, run_deadline=deadline)
-    journal.cast_header(size, title)
-    if mode == "rehearsal":
-        journal.output(REHEARSAL_LABEL + "\n")
-    journal.event("start", mode=mode, recipe=recipe["name"])
+    recorder = None
     error = None
     status = "captured"
     sessions = {"agent_sessions": 0}
     try:
+        try:
+            recorder = Recorder(env, size, journal, run_deadline=deadline)
+            journal.cast_header(size, title)
+            if mode == "rehearsal":
+                journal.output(REHEARSAL_LABEL + "\n")
+            journal.event("start", mode=mode, recipe=recipe["name"])
+        except OSError as exc:
+            raise CaptureError(f"capture startup failed: {exc}") from None
         for scene in recipe["scenes"]:
             for index, step in enumerate(scene["steps"]):
                 journal.event("step_started", scene=scene["id"], step=index, type=step["type"])
                 _run_step(
-                    step, recorder, journal, env, variables, stdin, deadline, limits, sessions
+                    step,
+                    recorder,
+                    journal,
+                    env,
+                    variables,
+                    stdin,
+                    deadline,
+                    limits,
+                    sessions,
+                    cli_baseline,
                 )
                 journal.event("step_finished", scene=scene["id"], step=index, type=step["type"])
         journal.event("capture_end")
@@ -305,10 +323,11 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
         raise
     finally:
         close_error = None
-        try:
-            recorder.close()
-        except BaseException as exc:
-            close_error = exc
+        if recorder is not None:
+            try:
+                recorder.close()
+            except BaseException as exc:
+                close_error = exc
         journal.finish(status)
         if close_error is not None:
             # A teardown failure must not mask the step error that caused it.
@@ -319,7 +338,9 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
         raise error
 
 
-def _run_step(step, recorder, journal, env, variables, stdin, deadline, limits, sessions):
+def _run_step(
+    step, recorder, journal, env, variables, stdin, deadline, limits, sessions, cli_baseline
+):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise CaptureError("run time limit exceeded")
@@ -346,16 +367,30 @@ def _run_step(step, recorder, journal, env, variables, stdin, deadline, limits, 
         journal.event("hold_end", seconds=seconds)
     elif kind == "operator_pause":
         journal.event("operator_pause", prompt=step["prompt"])
-        answer = stdin.readline() if stdin is not None else ""
+        answer = _read_operator_line(stdin, remaining)
         if not answer:
             raise CaptureError(f"operator input required: {step['prompt']}")
         journal.event("operator_input", prompt=step["prompt"])
     elif kind == "workdash_write":
         _workdash_write(step, recorder, journal, env, deadline)
     elif kind == "cli":
-        _run_cli(step, recorder, journal, env, variables, remaining, limits, sessions)
+        _run_cli(step, recorder, journal, env, variables, remaining, limits, sessions, cli_baseline)
     else:
         raise CaptureError(f"unsupported step type: {kind}")
+
+
+def _read_operator_line(stdin, remaining):
+    if stdin is None:
+        return ""
+    try:
+        fd = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        # In-memory streams cannot be polled; read them directly.
+        return stdin.readline()
+    ready, _, _ = select.select([fd], [], [], max(0.0, remaining))
+    if not ready:
+        raise CaptureError("run time limit exceeded")
+    return stdin.readline()
 
 
 def _resolve(value, variables):
@@ -369,7 +404,7 @@ def _remaining(deadline):
     return left
 
 
-def _run_cli(step, recorder, journal, env, variables, remaining, limits, sessions):
+def _run_cli(step, recorder, journal, env, variables, remaining, limits, sessions, cli_baseline):
     argv = [_resolve(arg, variables) for arg in step["argv"]]
     journal.event("cli", argv=argv)
     if argv[:2] == ["workdash", "autodispatch"]:
@@ -378,8 +413,16 @@ def _run_cli(step, recorder, journal, env, variables, remaining, limits, session
             raise CaptureError(f"agent session limit exceeded: {limits['max_agent_sessions']}")
     while recorder.pump(0):
         pass
+    run_argv, run_env, run_cwd = argv, env, None
+    if cli_baseline is not None and argv == cli_baseline["command"]:
+        # Baseline steps run the preflight-verified executable, not ambient PATH.
+        run_argv = [str(Path(cli_baseline["dir"]) / ".venv/bin" / argv[0]), *argv[1:]]
+        run_env = cli_baseline["env"]
+        run_cwd = cli_baseline["dir"]
     try:
-        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=remaining)
+        result = subprocess.run(
+            run_argv, env=run_env, cwd=run_cwd, capture_output=True, text=True, timeout=remaining
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise CaptureError(f"command failed: {shlex.join(argv)}: {exc}") from None
     excerpt = (result.stdout or result.stderr)[-EXCERPT_LIMIT:]

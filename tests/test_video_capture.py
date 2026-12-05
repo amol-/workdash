@@ -173,6 +173,7 @@ def test_capture_records_persistent_session_with_journals(tmp_path):
     assert probe["count"] == 2 and probe["subject"] == "demo/project#42"
     sums = (run_dir / "raw/sha256sums.txt").read_text()
     assert "session-01.cast" in sums and "timeline.jsonl" in sums and "evidence.jsonl" in sums
+    assert "../manifest.json" in sums
 
 
 def test_failed_step_preserves_valid_partial_recording(tmp_path):
@@ -287,6 +288,20 @@ def test_live_boundaries_reject_unapproved_runs(tmp_path):
             output_dir=str(tmp_path / "approved"),
             host="0.0.0.0:8000",
         )
+    for bad_host in ("127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "localhost:99999"):
+        with pytest.raises(recorder.CaptureError, match="loopback"):
+            recorder.check_run_dir(
+                tmp_path / "approved" / "run",
+                live=True,
+                output_dir=str(tmp_path / "approved"),
+                host=bad_host,
+            )
+    recorder.check_run_dir(
+        tmp_path / "approved" / "run",
+        live=True,
+        output_dir=str(tmp_path / "approved"),
+        host="localhost:65535",
+    )
     rehearsal = tmp_path / "rehearsal-run"
     rehearsal.mkdir()
     (rehearsal / "manifest.json").write_text(json.dumps({"mode": "rehearsal"}))
@@ -462,6 +477,114 @@ def test_run_seconds_caps_workdash_write(tmp_path):
         assert time.monotonic() - start < 30
         manifest = json.loads((run_dir / "manifest.json").read_text())
         assert manifest["status"] == "partial"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_operator_pause_is_bounded_by_run_seconds(tmp_path):
+    recipe = _recipe(
+        [
+            {"type": "wait_ready", "timeout": 30},
+            {"type": "operator_pause", "prompt": "Review now"},
+        ]
+    )
+    recipe["limits"] = {"run_seconds": 3, "step_seconds": 30, "max_agent_sessions": 1}
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    read_fd, write_fd = os.pipe()
+    try:
+        env = _stub_env(work)
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        start = time.monotonic()
+        with pytest.raises(recorder.CaptureError, match="run time limit exceeded"):
+            recorder.run_capture(
+                recipe,
+                recipe_path,
+                run_dir,
+                mode="live",
+                env=env,
+                variables={},
+                stdin=os.fdopen(read_fd, "r"),
+            )
+        assert time.monotonic() - start < 30
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["status"] == "partial"
+    finally:
+        os.close(write_fd)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_startup_failure_still_finalizes_journal_and_tears_down(tmp_path, monkeypatch):
+    def fail_cast_header(self, *args, **kwargs):
+        raise OSError("cast unavailable")
+
+    monkeypatch.setattr(recorder.Journal, "cast_header", fail_cast_header)
+    recipe = _recipe([{"type": "wait_ready", "timeout": 30}])
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    try:
+        env = _stub_env(work)
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        with pytest.raises(recorder.CaptureError, match="capture startup failed"):
+            recorder.run_capture(
+                recipe,
+                recipe_path,
+                run_dir,
+                mode="live",
+                env=env,
+                variables={},
+            )
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["status"] == "partial"
+        assert "finished_utc" in manifest
+        assert (run_dir / "raw/sha256sums.txt").exists()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_baseline_cli_runs_the_verified_venv_executable(tmp_path):
+    recipe = _recipe(
+        [
+            {"type": "wait_ready", "timeout": 30},
+            {"type": "cli", "argv": ["stubproof", "list", "examples"]},
+        ]
+    )
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    try:
+        env = _stub_env(work)
+        baseline = work / "baseline"
+        venv_bin = baseline / ".venv/bin"
+        venv_bin.mkdir(parents=True)
+        (venv_bin / "stubproof").write_text(
+            f"#!{sys.executable}\nimport os\nprint('VENV-PROOF cwd=' + os.getcwd())\n"
+        )
+        (venv_bin / "stubproof").chmod(0o755)
+        # An ambient stubproof on PATH must not be the one that runs.
+        ambient = work / "stubproof"
+        ambient.write_text(f"#!{sys.executable}\nprint('AMBIENT-PROOF')\n")
+        ambient.chmod(0o755)
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        recorder.run_capture(
+            recipe,
+            recipe_path,
+            run_dir,
+            mode="live",
+            env=env,
+            variables={},
+            cli_baseline={
+                "dir": baseline,
+                "command": ["stubproof", "list", "examples"],
+                "env": {"PATH": os.environ["PATH"], "HOME": str(work / "home")},
+            },
+        )
+        cli_output = next(e for e in _evidence(run_dir) if e["kind"] == "cli_output")
+        assert "VENV-PROOF" in cli_output["excerpt"]
+        assert "AMBIENT-PROOF" not in cli_output["excerpt"]
+        assert f"cwd={baseline}" in cli_output["excerpt"]
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
