@@ -406,18 +406,25 @@ def _capture(args, recipe):
             except recorder.CaptureError as exc:
                 print(f"Capture rejected before starting a session: {exc}.")
                 return 1
-            recorder.run_capture(
-                recipe,
-                args.recipe,
-                args.run_dir,
-                mode="live",
-                env=os.environ.copy(),
-                variables={
-                    "${parent_issue}": manifest["parent_issue"],
-                    "${agent}": manifest["agent"],
-                },
-                stdin=sys.stdin,
-            )
+            # A private socket dir keeps teardown scoped to the owned capture
+            # session; the dashboard is reached over WORKDASH_HOST, not Zellij.
+            with tempfile.TemporaryDirectory(prefix="wdv-") as work:
+                env = os.environ.copy()
+                sockets = Path(work) / "sockets"
+                sockets.mkdir()
+                env["ZELLIJ_SOCKET_DIR"] = str(sockets)
+                recorder.run_capture(
+                    recipe,
+                    args.recipe,
+                    args.run_dir,
+                    mode="live",
+                    env=env,
+                    variables={
+                        "${parent_issue}": manifest["parent_issue"],
+                        "${agent}": manifest["agent"],
+                    },
+                    stdin=sys.stdin,
+                )
         else:
             try:
                 recorder.check_run_dir(args.run_dir, live=False)

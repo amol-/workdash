@@ -44,7 +44,7 @@ def check_run_dir(run_dir, *, live, output_dir=None, host=None):
     """Enforce fresh, approved run directories and the rehearsal/live boundary."""
     run_dir = Path(run_dir)
     manifest_path = run_dir / "manifest.json"
-    if manifest_path.exists():
+    if run_dir.exists():
         try:
             mode = json.loads(manifest_path.read_text()).get("mode")
         except (OSError, ValueError):
@@ -281,6 +281,11 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
         status = "partial"
         kind = "timeout" if str(exc).startswith("timed out") else "interruption"
         journal.event(kind, reason=str(exc))
+    except BaseException as exc:
+        # Any other failure still leaves a partial manifest, not a captured one.
+        status = "partial"
+        journal.event("interruption", reason=f"{type(exc).__name__}: {exc}")
+        raise
     finally:
         recorder.close()
         journal.finish(status)
@@ -289,11 +294,12 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
 
 
 def _run_step(step, recorder, journal, env, variables, stdin, deadline):
-    if time.monotonic() > deadline:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         raise CaptureError("run time limit exceeded")
     kind = step["type"]
     if kind == "wait_ready":
-        recorder.wait_dashboard(step["timeout"])
+        recorder.wait_dashboard(min(step["timeout"], remaining))
     elif kind == "marker":
         journal.marker(step["id"])
     elif kind == "checkpoint":
@@ -301,16 +307,17 @@ def _run_step(step, recorder, journal, env, variables, stdin, deadline):
         journal.evidence("checkpoint", id=step["id"], operator_review_required=True)
     elif kind == "keys":
         recorder.send_keys(step["value"])
-        recorder.drain(0.2)
+        recorder.drain(min(0.2, remaining))
     elif kind == "wait_screen":
-        recorder.wait_visible(step["contains"], step["timeout"])
+        recorder.wait_visible(step["contains"], min(step["timeout"], remaining))
     elif kind == "wait_evidence":
-        _wait_evidence(step, recorder, journal, env, variables)
+        _wait_evidence(step, recorder, journal, env, variables, remaining)
     elif kind == "focus_pane":
         recorder.focus_pane(step["pane"])
     elif kind == "hold":
-        recorder.drain(step["seconds"])
-        journal.event("hold_end", seconds=step["seconds"])
+        seconds = min(step["seconds"], remaining)
+        recorder.drain(seconds)
+        journal.event("hold_end", seconds=seconds)
     elif kind == "operator_pause":
         journal.event("operator_pause", prompt=step["prompt"])
         answer = stdin.readline() if stdin is not None else ""
@@ -320,7 +327,7 @@ def _run_step(step, recorder, journal, env, variables, stdin, deadline):
     elif kind == "workdash_write":
         _workdash_write(step, recorder, journal, env)
     elif kind == "cli":
-        _run_cli(step, recorder, journal, env, variables)
+        _run_cli(step, recorder, journal, env, variables, remaining)
     else:
         raise CaptureError(f"unsupported step type: {kind}")
 
@@ -329,13 +336,13 @@ def _resolve(value, variables):
     return variables.get(value, value) if value.startswith("${") else value
 
 
-def _run_cli(step, recorder, journal, env, variables):
+def _run_cli(step, recorder, journal, env, variables, remaining):
     argv = [_resolve(arg, variables) for arg in step["argv"]]
     journal.event("cli", argv=argv)
     while recorder.pump(0):
         pass
     try:
-        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=600)
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=remaining)
     except (OSError, subprocess.SubprocessError) as exc:
         raise CaptureError(f"command failed: {shlex.join(argv)}: {exc}") from None
     excerpt = (result.stdout or result.stderr)[-EXCERPT_LIMIT:]
@@ -350,9 +357,9 @@ def _run_cli(step, recorder, journal, env, variables):
             raise CaptureError("bound command did not return a session id") from None
 
 
-def _wait_evidence(step, recorder, journal, env, variables):
+def _wait_evidence(step, recorder, journal, env, variables, remaining):
     subject = _resolve(step["subject"], variables)
-    deadline = time.monotonic() + step["timeout"]
+    deadline = time.monotonic() + min(step["timeout"], remaining)
     while time.monotonic() < deadline:
         recorder.drain(POLL_INTERVAL)
         observation = _probe(step["probe"], subject, env)

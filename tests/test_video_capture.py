@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -59,7 +60,14 @@ def _stub_env(work: Path) -> dict:
     stub_json.write_text(f'#!{sys.executable}\nprint(\'{{"session": "abc123"}}\')\n')
     stub_json.chmod(0o755)
     env = os.environ.copy()
-    for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "PYTHONPATH", "VIRTUAL_ENV"):
+    for key in (
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
+        "PYTHONPATH",
+        "VIRTUAL_ENV",
+        "WORKDASH_HOST",
+    ):
         env.pop(key, None)
     env.update(
         HOME=str(home),
@@ -218,6 +226,50 @@ def test_operator_pause_requires_input(tmp_path):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_unexpected_failure_still_marks_partial(tmp_path):
+    recipe = _recipe([{"type": "wait_ready", "timeout": 30}])
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    try:
+        env = _stub_env(work)
+        # A host without a port makes wait_ready raise ValueError, not CaptureError.
+        env["WORKDASH_HOST"] = "127.0.0.1"
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        with pytest.raises(ValueError):
+            recorder.run_capture(
+                recipe,
+                recipe_path,
+                run_dir,
+                mode="live",
+                env=env,
+                variables={},
+            )
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["status"] == "partial"
+        kinds = [event["kind"] for event in _timeline(run_dir)]
+        assert "interruption" in kinds and "capture_end" not in kinds
+        assert (run_dir / "raw/sha256sums.txt").exists()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_run_seconds_clamps_step_timeouts(tmp_path):
+    recipe = _recipe(
+        [
+            {"type": "wait_ready", "timeout": 30},
+            {"type": "cli", "argv": ["sleep", "30"]},
+        ]
+    )
+    recipe["limits"] = {"run_seconds": 2, "step_seconds": 30, "max_agent_sessions": 1}
+    start = time.monotonic()
+    with pytest.raises(recorder.CaptureError):
+        _run(tmp_path, recipe)
+    assert time.monotonic() - start < 30
+    manifest = json.loads((tmp_path / "run" / "manifest.json").read_text())
+    assert manifest["status"] == "partial"
+
+
 def test_live_boundaries_reject_unapproved_runs(tmp_path):
     with pytest.raises(recorder.CaptureError, match="manifest output directory"):
         recorder.check_run_dir(tmp_path / "run", live=True, host="127.0.0.1:8000")
@@ -244,4 +296,8 @@ def test_live_boundaries_reject_unapproved_runs(tmp_path):
         )
     with pytest.raises(recorder.CaptureError, match="already exists"):
         recorder.check_run_dir(rehearsal, live=False)
+    existing = tmp_path / "existing-without-manifest"
+    existing.mkdir()
+    with pytest.raises(recorder.CaptureError, match="already exists"):
+        recorder.check_run_dir(existing, live=False)
     recorder.check_run_dir(tmp_path / "fresh", live=False)
