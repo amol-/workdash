@@ -196,10 +196,10 @@ class Recorder:
         os.write(self.fd, value.encode())
 
     def visible_screen(self):
+        # The server can still be starting, so a failed dump just means no
+        # visible content yet; the surrounding wait enforces the deadline.
         result = self._zellij("dump-screen", timeout=5)
-        if result.returncode:
-            raise CaptureError("could not dump the Zellij screen")
-        return result.stdout
+        return result.stdout if result.returncode == 0 else ""
 
     def wait_visible(self, needle, timeout):
         deadline = time.monotonic() + timeout
