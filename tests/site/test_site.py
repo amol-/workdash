@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -213,6 +214,130 @@ def test_site_check_validates_generated_news(news_site, monkeypatch, capsys):
     assert _run_site_command(news_site, monkeypatch, "--check") != 0
     assert f"{post.name}: missing page" in capsys.readouterr().out
     assert not post.exists()
+
+
+@pytest.fixture
+def dated_news_site(site_copy, monkeypatch):
+    (site_copy / "news/2026-04-04-alpha-update.md").write_text(
+        "The **latest** update & tips.\n\n## Details\n\nRead the [guide](work.html).\n\n"
+        "```sh\nworkdash --version\n```\n\n![Dashboard](img/dashboard.gif)\n"
+    )
+    (site_copy / "news/2026-03-05-zulu-update.md").write_text("An earlier update.\n")
+    assert _run_site_command(site_copy, monkeypatch, "--news") == 0
+    return site_copy
+
+
+def test_news_index_lists_dated_excerpts_newest_first(dated_news_site):
+    index = (dated_news_site / "news.html").read_text()
+    assert re.findall(r'<time datetime="([^"]+)">', index) == ["2026-04-04", "2026-03-05"]
+    assert re.search(
+        r"Alpha update.*The latest update &amp; tips\..*Zulu update.*An earlier update",
+        index,
+        re.S,
+    )
+    assert "workdash --version" not in index
+    link = re.search(r'<a href="([^"]+)">Alpha update</a>', index)[1]
+    post = (dated_news_site / link).read_text()
+    assert "<h1>Alpha update</h1>" in post
+    assert "The <strong>latest</strong> update &amp; tips." in post
+    assert '<a href="work.html">guide</a>' in post
+    assert '<pre><code class="language-sh">workdash --version' in post
+
+
+def test_check_names_missing_post_link_without_changing_site(dated_news_site, monkeypatch, capsys):
+    index = dated_news_site / "news.html"
+    link = '<a href="news-2026-04-04-alpha-update.html">Alpha update</a>'
+    original = index.read_text()
+    assert link in original
+    index.write_text(original.replace(link, "Alpha update"))
+    before = {path: path.read_bytes() for path in dated_news_site.glob("*.html")}
+    assert _run_site_command(dated_news_site, monkeypatch, "--check") != 0
+    output = capsys.readouterr().out
+    assert "news.html: missing post link news-2026-04-04-alpha-update.html" in output
+    assert {path: path.read_bytes() for path in dated_news_site.glob("*.html")} == before
+
+
+@pytest.mark.parametrize(
+    ("part", "before", "after"),
+    [
+        ("opening paragraph", "tips.", "shortcuts."),
+        ("post body", "Read the", "Open the"),
+    ],
+    ids=["opening-paragraph", "post-body"],
+)
+def test_check_reports_stale_news_until_regenerated(
+    dated_news_site, monkeypatch, capsys, part, before, after
+):
+    source = dated_news_site / "news/2026-04-04-alpha-update.md"
+    text = source.read_text()
+    assert before in text
+    source.write_text(text.replace(before, after))
+    unchanged = {path: path.read_bytes() for path in dated_news_site.glob("*.html")}
+    assert _run_site_command(dated_news_site, monkeypatch, "--check") != 0
+    output = capsys.readouterr().out
+    assert "news-2026-04-04-alpha-update.html: out of date" in output
+    assert ("news.html: out of date" in output) == (part == "opening paragraph")
+    assert "--news" in output
+    assert {path: path.read_bytes() for path in dated_news_site.glob("*.html")} == unchanged
+    assert _run_site_command(dated_news_site, monkeypatch, "--news") == 0
+    assert _run_site_command(dated_news_site, monkeypatch, "--check") == 0
+    assert after in (dated_news_site / "news-2026-04-04-alpha-update.html").read_text()
+    if part == "opening paragraph":
+        assert after in (dated_news_site / "news.html").read_text()
+
+
+def test_news_commands_reject_unpublished_image_reference(dated_news_site, monkeypatch, capsys):
+    shutil.copyfile(dated_news_site / "img/dashboard.gif", dated_news_site / "news/dashboard.gif")
+    source = dated_news_site / "news/2026-04-04-alpha-update.md"
+    source.write_text(source.read_text().replace("img/dashboard.gif", "news/dashboard.gif"))
+    for mode in ("--news", "--check"):
+        capsys.readouterr()
+        assert _run_site_command(dated_news_site, monkeypatch, mode) != 0, mode
+        output = capsys.readouterr().out
+        assert "news-2026-04-04-alpha-update.html: invalid link news/dashboard.gif" in output
+    source.write_text(source.read_text().replace("news/dashboard.gif", "img/dashboard.gif"))
+    for mode in ("--news", "--check"):
+        assert _run_site_command(dated_news_site, monkeypatch, mode) == 0, mode
+
+
+@pytest.mark.browser
+def test_news_post_image_fits_phone_width(dated_news_site, tmp_path):
+    browser = (
+        os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+    )
+    assert browser, "Chromium is required (set CHROME_BIN)"
+    post = escape((dated_news_site / "news-2026-04-04-alpha-update.html").read_text(), quote=True)
+    preview = dated_news_site / "preview.html"
+    preview.write_text(
+        f'<!doctype html><iframe width="390" height="800" srcdoc="{post}" '
+        'onload="check(this.contentDocument)"></iframe>'
+        """<script>
+        function check(doc) {
+            const img = doc.querySelector('img[alt="Dashboard"]');
+            const width = doc.documentElement.clientWidth;
+            const fits = width === 390 && doc.documentElement.scrollWidth === width &&
+                img.naturalWidth > width && img.width === img.parentElement.clientWidth &&
+                Math.abs(img.height - img.width * img.naturalHeight / img.naturalWidth) < 1;
+            document.body.dataset.imageFits = fits;
+        }
+        </script>"""
+    )
+    view = subprocess.run(
+        [
+            browser,
+            "--headless",
+            "--no-sandbox",
+            "--hide-scrollbars",
+            f"--user-data-dir={tmp_path / 'chrome'}",
+            "--dump-dom",
+            preview.as_uri(),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    ).stdout
+    assert 'data-image-fits="true"' in view
 
 
 def test_site_staging(tmp_path, news_site):

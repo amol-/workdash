@@ -15,6 +15,10 @@ an explicit user action at every step.
   formatting in plain tests, not in scenarios.
 - **Internal HTTP API** coverage belongs in plain tests. A real user journey
   should not become an API scenario just because the TUI or CLI uses HTTP.
+- **The website and videos are not Workdash.** Never cover `site/` or `video/`
+  in BDD scenarios; they are repository content, not product journeys. Test
+  them in plain tests (`tests/site/`, `tests/test_video_capture.py`,
+  `tests/test_video_preflight.py`).
 - **Everything else** goes in plain tests under `tests/`: corner cases,
   internal rules, failure handling that requires no user action, and layout
   regressions. Use the smallest test that proves the behavior; use a TUI or

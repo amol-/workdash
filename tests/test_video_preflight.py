@@ -1,12 +1,139 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from .steps.video import ROOT
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def video_state(tmp_path):
+    repo = tmp_path / "demo_project"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Demo"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "demo@example.test"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/demo/project.git"],
+        check=True,
+    )
+    workflow = repo / ".github/workflows/test.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "name: tests\non: [push, pull_request]\npermissions: read-all\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python -m pytest\n"
+    )
+    (repo / ".gitignore").write_text(".venv/\n")
+    (repo / ".venv/bin").mkdir(parents=True)
+    (repo / ".venv/bin/python").symlink_to(Path(sys.executable).resolve())
+    config = Path(sys.prefix) / "pyvenv.cfg"
+    if config.exists():
+        shutil.copy(config, repo / ".venv/pyvenv.cfg")
+        lib = Path(sys.prefix) / "lib"
+    else:
+        (repo / ".venv/pyvenv.cfg").write_text(
+            f"home = {Path(sys.executable).parent}\ninclude-system-site-packages = true\n"
+        )
+        lib = Path(pytest.__file__).resolve().parents[3]
+    (repo / ".venv/lib").symlink_to(lib, target_is_directory=True)
+    executable = repo / ".venv/bin/treeproof"
+    executable.write_text(
+        f"#!{sys.executable}\nimport os, sys\n"
+        "assert sys.argv[1] == 'list'\n"
+        "assert not {'GH_TOKEN', 'GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'} & os.environ.keys()\n"
+        "print('\\n'.join(sorted(os.listdir(sys.argv[2]))))\n"
+    )
+    executable.chmod(0o755)
+    (repo / "examples/release").mkdir(parents=True)
+    (repo / "examples/release/fixture").write_text("example")
+    (repo / "test_baseline.py").write_text("def test_baseline():\n    assert True\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "baseline"], check=True, capture_output=True
+    )
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    recipe = json.loads((ROOT / "video/scenarios/first.json").read_text())
+    recipe["tools"] = ["git"]
+    recipe_path = tmp_path / "recipe.json"
+    recipe_path.write_text(json.dumps(recipe))
+    manifest = {
+        "version": 1,
+        "repo": "demo/project",
+        "parent_issue": "demo/project#1",
+        "expected_owner": "demo",
+        "expected_login": "demo",
+        "cost_ceiling": 10,
+        "approval_policy": "operator approval required",
+        "agent": "demo-agent",
+        "agent_executable": "git",
+        "baseline_dir": str(repo),
+        "baseline_sha": sha,
+        "baseline_command": ["treeproof", "list", "examples/release"],
+        "baseline_fixture": "examples/release",
+        "baseline_expected_text": "fixture",
+        "base_branch": "main",
+        "output_dir": str(tmp_path / "run"),
+        "isolated_home": str(tmp_path / "home"),
+        "safety_attestations": {
+            "isolated_environment_and_credentials": True,
+            "effective_endpoint_permissions": True,
+            "ci_safety_and_viability": True,
+            "target_dashboard_scope": True,
+        },
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "git").symlink_to(shutil.which("git"))
+    capture_marker = tmp_path / "capture-invocations"
+    for tool in ("workdash", "zellij", "asciinema", "ffmpeg"):
+        executable = bindir / tool
+        executable.write_text(
+            f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+            f"if sys.argv[1:] != ['--version']: Path({str(capture_marker)!r}).open('a').write({tool!r} + '\\n')\n"
+            "else: print('test version')\n"
+        )
+        executable.chmod(0o755)
+    gh = bindir / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "if sys.argv[-1] == '--version': print('gh test'); sys.exit()\n"
+        "if os.environ.get('VIDEO_GH_FAIL'): sys.exit(1)\n"
+        "if sys.argv[-1] == '/user':\n"
+        "    print('HTTP/2 200 OK\\r\\n\\r\\n' + json.dumps({'login': 'demo'}), end='')\n"
+        "else: print(json.dumps({'permissions': {'pull': True, 'push': True}}))\n"
+    )
+    gh.chmod(0o755)
+    config = tmp_path / "home/.config/workdash/config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps(
+            {
+                "github_username": "demo",
+                "repositories": ["demo/project"],
+                "todo_repository": "demo/project",
+                "workdir": str(tmp_path),
+                "open": "git",
+                "analysis_viewer": {"command": "git", "format": "markdown", "needs_pane": False},
+                "agents": {"demo-agent": {"launch": "git"}},
+            }
+        )
+    )
+    return {
+        "tmp": tmp_path,
+        "recipe": recipe_path,
+        "manifest": manifest_path,
+        "path": str(bindir),
+        "home": str(tmp_path / "home"),
+        "capture_marker": capture_marker,
+    }
 
 
 def run_preflight(video_state):
@@ -1243,3 +1370,41 @@ def test_recipe_rejects_forward_and_duplicate_bindings(video_state):
     assert result.returncode != 0
     assert "invalid result binding" in result.stdout
     assert "session" not in result.stdout + result.stderr
+
+
+def test_live_capture_requires_sandbox_manifest(tmp_path):
+    recipe = json.loads((ROOT / "video/scenarios/first.json").read_text())
+    recipe_path = tmp_path / "recipe.json"
+    recipe_path.write_text(json.dumps(recipe))
+    run_dir = tmp_path / "run"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "video/generate.py"),
+            "capture",
+            str(recipe_path),
+            "--run-dir",
+            str(run_dir),
+            "--live",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "live capture requires --sandbox" in result.stdout
+    assert not run_dir.exists()
+
+
+def test_first_video_plan_lists_baseline_before_dispatch():
+    recipe = json.loads((ROOT / "video/scenarios/first.json").read_text())
+    commands = [
+        step["argv"]
+        for scene in recipe["scenes"]
+        for step in scene["steps"]
+        if step["type"] == "cli"
+    ]
+    listing = ["treeproof", "list", "examples/release"]
+    dispatches = [i for i, argv in enumerate(commands) if argv[:2] == ["workdash", "autodispatch"]]
+    assert listing in commands
+    assert dispatches
+    assert commands.index(listing) < dispatches[0]
