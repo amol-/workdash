@@ -223,6 +223,157 @@ def test_render_replays_prefix_and_is_repeatable(tmp_path, render_capture):
     )
 
 
+def test_render_timed_overlays(tmp_path, render_capture):
+    run, raw, events, beat, second, edl = render_capture
+    observation = {"t": 0.1, "kind": "probe", "value": "Observed"}
+    evidence = raw / "evidence.jsonl"
+    evidence.write_text(json.dumps(observation) + "\n")
+    sums = raw / "sha256sums.txt"
+    lines = sums.read_text().splitlines()
+    lines[2] = f"{hashlib.sha256(evidence.read_bytes()).hexdigest()}  evidence.jsonl"
+    sums.write_text("\n".join(lines) + "\n")
+    beat["evidence"] = [1]
+    beat["overlays"] = [
+        {
+            "type": kind,
+            "text": kind,
+            "nonfactual": True,
+            "start": start,
+            "end": end,
+            "x": 0.05,
+            "y": 0.5,
+            "width": 0.9,
+            "height": 0.4,
+        }
+        for kind, start, end in [
+            ("title", 0.1, 0.3),
+            ("lower-third", 0.3, 0.5),
+            ("callout", 0.5, 0.7),
+        ]
+    ] + [
+        {
+            "type": "key",
+            "observation": 1,
+            "text": "K  spaced",
+            "start": 0.7,
+            "end": 0.9,
+            "x": 0.05,
+            "y": 0.5,
+            "width": 0.9,
+            "height": 0.4,
+        }
+    ]
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat, second]}))
+    edit = subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)],
+        capture_output=True,
+        text=True,
+    )
+    assert edit.returncode == 0, edit.stdout + edit.stderr
+    output = tmp_path / "overlays.mp4"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(output),
+            "--agg",
+            str(AGG),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "overlay-%02d.png")], check=True
+    )
+    frames = [Image.open(tmp_path / f"overlay-{n:02d}.png").convert("RGB") for n in range(1, 11)]
+    beat["overlays"] = []
+    shutil.rmtree(run / "edit")
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat, second]}))
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)],
+        check=True,
+        capture_output=True,
+    )
+    baseline = tmp_path / "baseline.mp4"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(baseline),
+            "--agg",
+            str(AGG),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(baseline), str(tmp_path / "baseline-%02d.png")],
+        check=True,
+    )
+    font = ImageFont.load_default(size=18)
+    subprocess.run(
+        [str(AGG), str(raw / "session-01.cast"), str(tmp_path / "size.gif")],
+        check=True,
+        capture_output=True,
+    )
+    width = Image.open(tmp_path / "size.gif").width
+    height = frames[0].height
+    x, y = round(0.05 * width), 60 + round(0.5 * (height - 60))
+    w, h = round(0.9 * width), round(0.4 * (height - 60))
+    texts = [
+        None,
+        "title",
+        "title",
+        "lower-third",
+        "lower-third",
+        "callout",
+        "callout",
+        "Recorded observation: K  spaced",
+        "Recorded observation: K  spaced",
+        None,
+    ]
+    for n, (frame, text) in enumerate(zip(frames, texts), 1):
+        actual = frame.crop((x, y, x + w + 1, y + h + 1))
+        if text is None:
+            expected = (
+                Image.open(tmp_path / f"baseline-{n:02d}.png")
+                .convert("RGB")
+                .crop((x, y, x + w + 1, y + h + 1))
+            )
+        else:
+            expected = Image.new("RGB", (w + 1, h + 1), "black")
+            draw = ImageDraw.Draw(expected)
+            draw.rectangle((0, 0, w, h), outline="white")
+            draw.text((6, 6), text, font=font, fill="white")
+            text_box = (
+                6,
+                6,
+                6 + round(draw.textlength("Recorded observation: K  spaced", font=font)),
+                30,
+            )
+            assert (
+                sum(
+                    ImageStat.Stat(
+                        ImageChops.difference(actual.crop(text_box), expected.crop(text_box))
+                    ).mean
+                )
+                / 3
+                < 8
+            )
+        assert sum(ImageStat.Stat(ImageChops.difference(actual, expected)).mean) / 3 < (
+            2 if text is None else 8
+        )
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -230,7 +381,11 @@ def test_render_replays_prefix_and_is_repeatable(tmp_path, render_capture):
         "plan tamper",
         "unsampled",
         "crop",
-        "overlay",
+        "overlay overflow",
+        "unsupported glyph",
+        "overlay unsampled",
+        "overlay at rounded beat end",
+        "overlap",
         "highlight",
         "pan_zoom",
         "fade",
@@ -244,20 +399,42 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
         beats = [{**beat, "hold": 0.55}, {**beat, "id": "short", "hold": 0, "speed": 100}, second]
     elif case == "crop":
         beat["crop"] = {"x": 0, "y": 0, "width": 1, "height": 1}
-    elif case == "overlay":
-        beat["overlays"] = [
+    elif case in ("overlay overflow", "unsupported glyph", "overlay unsampled", "overlap"):
+        overlay = {
+            "type": "title",
+            "text": "Title",
+            "nonfactual": True,
+            "start": 0,
+            "end": 0.5,
+            "x": 0.1,
+            "y": 0.1,
+            "width": 0.8,
+            "height": 0.2,
+        }
+        if case == "overlay overflow":
+            overlay["text"] = "unreasonablylongword" * 10
+        elif case == "unsupported glyph":
+            overlay["text"] = "Hello 你好"
+        elif case == "overlay unsampled":
+            overlay.update(start=0.01, end=0.02)
+        beat["overlays"] = [overlay, dict(overlay)] if case == "overlap" else [overlay]
+    elif case == "overlay at rounded beat end":
+        beat.update(speed=10, hold=0)
+        middle = {**beat, "id": "middle", "speed": 5, "hold": 2.7755575615628914e-17}
+        middle["overlays"] = [
             {
                 "type": "title",
                 "text": "Title",
                 "nonfactual": True,
-                "start": 0,
-                "end": 0.5,
+                "start": 0.2,
+                "end": 0.20000000000000004,
                 "x": 0.1,
                 "y": 0.1,
                 "width": 0.8,
                 "height": 0.2,
             }
         ]
+        beats = [beat, middle, second]
     elif case == "highlight":
         beat["highlights"] = [
             {"start": 0, "end": 0.5, "column": 0, "row": 0, "width": 2, "height": 1}
@@ -311,6 +488,11 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
         "plan tamper": "provenance",
         "unsampled": "10 fps",
         "resize": "cast resize",
+        "overlay overflow": "does not fit",
+        "unsupported glyph": "unsupported",
+        "overlay unsampled": "no sample",
+        "overlay at rounded beat end": "no sample",
+        "overlap": "overlapping overlays",
     }.get(case, "unsupported visual edit")
     assert expected in rejected.stdout
     assert not output.exists()
@@ -415,3 +597,162 @@ def test_render_preserves_long_quiet_gap(tmp_path):
     assert difference(frames[0], frames[1]) < 0.3
     assert difference(frames[0], frames[2]) < 0.3
     assert difference(frames[2], frames[3]) > 0.3
+
+
+def test_render_later_beat_overlay_at_sample_boundary(tmp_path, render_capture):
+    run, raw, _, beat, second, edl = render_capture
+    beat.update(speed=10, hold=0)
+    second["overlays"] = [
+        {
+            "type": "title",
+            "text": "Boundary",
+            "nonfactual": True,
+            "start": 0.2,
+            "end": 0.21,
+            "x": 0.05,
+            "y": 0.5,
+            "width": 0.9,
+            "height": 0.4,
+        }
+    ]
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat, second]}))
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)],
+        check=True,
+        capture_output=True,
+    )
+    output = tmp_path / "boundary.mp4"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(output),
+            "--agg",
+            str(AGG),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "boundary-%02d.png")],
+        check=True,
+    )
+    frame = Image.open(tmp_path / "boundary-04.png").convert("RGB")
+    subprocess.run(
+        [str(AGG), str(raw / "session-01.cast"), str(tmp_path / "size.gif")],
+        check=True,
+        capture_output=True,
+    )
+    width = Image.open(tmp_path / "size.gif").width
+    height = frame.height
+    x, y = round(0.05 * width), 60 + round(0.5 * (height - 60))
+    w, h = round(0.9 * width), round(0.4 * (height - 60))
+    expected = Image.new("RGB", (w + 1, h + 1), "black")
+    draw = ImageDraw.Draw(expected)
+    draw.rectangle((0, 0, w, h), outline="white")
+    draw.text((6, 6), "Boundary", font=ImageFont.load_default(size=18), fill="white")
+    actual = frame.crop((x, y, x + w + 1, y + h + 1))
+    assert sum(ImageStat.Stat(ImageChops.difference(actual, expected)).mean) / 3 < 8
+
+
+def test_render_decodes_recorded_terminal_frames(tmp_path, render_capture):
+    run, raw, _, beat, _, edl = render_capture
+    cast = raw / "session-01.cast"
+    shutil.copyfile(Path(__file__).parent / "fixtures/video/terminal.cast", cast)
+    sums = raw / "sha256sums.txt"
+    lines = sums.read_text().splitlines()
+    lines[0] = f"{hashlib.sha256(cast.read_bytes()).hexdigest()}  session-01.cast"
+    evidence = raw / "evidence.jsonl"
+    evidence.write_text(json.dumps({"t": 0.1, "kind": "probe", "value": "Observed"}) + "\n")
+    lines[2] = f"{hashlib.sha256(evidence.read_bytes()).hexdigest()}  evidence.jsonl"
+    sums.write_text("\n".join(lines) + "\n")
+    beat.update(
+        **{"in": {"marker": "b", "offset": 0}, "out": {"marker": "c", "offset": 0}},
+        speed=1,
+        hold=0.4,
+        preview=False,
+        evidence=[1],
+        overlays=[
+            {
+                "type": "callout",
+                "observation": 1,
+                "text": "Observed",
+                "start": 0.2,
+                "end": 0.5,
+                "x": 0.05,
+                "y": 0.5,
+                "width": 0.9,
+                "height": 0.4,
+            }
+        ],
+    )
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat]}))
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)],
+        check=True,
+        capture_output=True,
+    )
+    output = tmp_path / "recorded.mp4"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(output),
+            "--agg",
+            str(AGG),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "recorded-%02d.png")],
+        check=True,
+    )
+    subprocess.run(
+        [str(AGG), str(cast), str(tmp_path / "recorded.gif")], check=True, capture_output=True
+    )
+    reference = Image.open(tmp_path / "recorded.gif")
+    reference.seek(1)
+    before = reference.convert("RGB")
+    reference.seek(reference.n_frames - 1)
+    after = reference.convert("RGB")
+    first = (
+        Image.open(tmp_path / "recorded-01.png")
+        .convert("RGB")
+        .crop((0, 60, before.width, 60 + before.height))
+    )
+    last = (
+        Image.open(sorted(tmp_path.glob("recorded-*.png"))[-1])
+        .convert("RGB")
+        .crop((0, 60, after.width, 60 + after.height))
+    )
+
+    def difference(a, b):
+        return sum(ImageStat.Stat(ImageChops.difference(a, b)).mean)
+
+    assert difference(first, before) < difference(first, after)
+    assert difference(last, after) < difference(last, before)
+
+    x, y = round(0.05 * before.width), round(0.5 * before.height)
+    w, h = round(0.9 * before.width), round(0.4 * before.height)
+    expected = Image.new("RGB", (w + 1, h + 1), "black")
+    draw = ImageDraw.Draw(expected)
+    draw.rectangle((0, 0, w, h), outline="white")
+    draw.text(
+        (6, 6), "Recorded observation: Observed", font=ImageFont.load_default(size=18), fill="white"
+    )
+    for number in (2, 3, 5, 6):
+        frame = Image.open(tmp_path / f"recorded-{number:02d}.png").convert("RGB")
+        actual = frame.crop((x, 60 + y, x + w + 1, 60 + y + h + 1))
+        if number in (3, 5):
+            assert difference(actual, expected) / 3 < 8
+        else:
+            assert difference(actual, before.crop((x, y, x + w + 1, y + h + 1))) / 3 < 8
