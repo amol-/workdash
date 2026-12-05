@@ -4,6 +4,7 @@ import json
 import math
 import subprocess
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 from editor import validated_edit_plan
@@ -14,7 +15,14 @@ def render_recording(run_dir, output, agg):
     plan, _ = validated_edit_plan(run_dir, run_dir / "edit/edl.json")
     if json.loads((run_dir / "edit/timeline.json").read_text()) != plan:
         raise ValueError("edit provenance or timing plan mismatch")
-    beats = plan["beats"]
+    beats = [
+        {
+            **beat,
+            "output_start": round(beat["output_start"], 9),
+            "output_end": round(beat["output_end"], 9),
+        }
+        for beat in plan["beats"]
+    ]
     frame_count = math.ceil(beats[-1]["output_end"] * 10 - 1e-9)
     for beat in beats:
         frame = math.ceil(beat["output_start"] * 10)
@@ -22,7 +30,6 @@ def render_recording(run_dir, output, agg):
             raise ValueError(f"beat {beat['id']} has no sample at 10 fps; extend its duration")
     if any(
         b["crop"] is not None
-        or b["overlays"]
         or b["highlights"]
         or b["pan_zoom"] is not None
         or b["section_transition"] is not None
@@ -86,11 +93,56 @@ def render_recording(run_dir, output, agg):
                 )
                 segments.append(Image.open(gif))
             images.append(segments)
-        width, terminal_height = images[0][0].size
+        terminal_width, terminal_height = images[0][0].size
         height = terminal_height + 60
-        width = max(480, width)
+        width = max(480, terminal_width)
         width += width % 2
         height += height % 2
+        rendered_overlays = []
+        for beat in beats:
+            items = []
+            for overlay in beat["overlays"]:
+                start = Decimal(str(beat["output_start"]))
+                first = math.ceil((start + Decimal(str(overlay["start"]))) * 10)
+                end = math.ceil((start + Decimal(str(overlay["end"]))) * 10)
+                if max(first, math.ceil(beat["output_start"] * 10)) >= min(
+                    end, frame_count, math.ceil(beat["output_end"] * 10)
+                ):
+                    raise ValueError("overlay has no sample at 10 fps; extend its duration")
+                for previous in beat["overlays"][: len(items)]:
+                    if (
+                        overlay["start"] < previous["end"]
+                        and previous["start"] < overlay["end"]
+                        and overlay["x"] < previous["x"] + previous["width"]
+                        and previous["x"] < overlay["x"] + overlay["width"]
+                        and overlay["y"] < previous["y"] + previous["height"]
+                        and previous["y"] < overlay["y"] + overlay["height"]
+                    ):
+                        raise ValueError("overlapping overlays are not supported")
+                x = round(overlay["x"] * terminal_width)
+                y = 60 + round(overlay["y"] * terminal_height)
+                w = round(overlay["width"] * terminal_width)
+                h = round(overlay["height"] * terminal_height)
+                text = overlay["text"]
+                if "observation" in overlay and not text.startswith("Recorded observation: "):
+                    text = "Recorded observation: " + text
+                missing = font.getmask("\U0010ffff")
+                if any(
+                    font.getmask(char).size == missing.size
+                    and bytes(font.getmask(char)) == bytes(missing)
+                    for char in text
+                    if char != "\n"
+                ):
+                    raise ValueError("overlay text contains unsupported glyphs")
+                if any(font.getlength(line) > w - 12 for line in text.split("\n")):
+                    raise ValueError("overlay text does not fit its rectangle")
+                bounds = ImageDraw.Draw(Image.new("RGB", (1, 1))).multiline_textbbox(
+                    (0, 0), text, font=font, spacing=4
+                )
+                if bounds[3] - min(bounds[1], 0) > h - 12:
+                    raise ValueError("overlay text does not fit its rectangle")
+                items.append((first, end, (x, y, x + w, y + h), text))
+            rendered_overlays.append(items)
         video = temp / "preview.mp4"
         process = subprocess.Popen(
             [
@@ -146,6 +198,12 @@ def render_recording(run_dir, output, agg):
                 draw.text((4, 2), label, font=font, fill="white")
                 if beat["elapsed_label"]:
                     draw.text((4, 30), beat["elapsed_label"], font=font, fill="white")
+                for first, end, rect, text in rendered_overlays[index]:
+                    if first <= frame < end:
+                        draw.rectangle(rect, fill="black", outline="white")
+                        draw.multiline_text(
+                            (rect[0] + 6, rect[1] + 6), text, font=font, fill="white", spacing=4
+                        )
                 process.stdin.write(image.tobytes())
             process.stdin.close()
             error = process.stderr.read()
