@@ -53,8 +53,24 @@ def main():
     mode = cap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--live", action="store_true")
     mode.add_argument("--rehearsal", action="store_true")
+    edit = sub.add_parser("edit")
+    edit.add_argument("edl")
+    edit.add_argument("--run-dir", required=True)
     args = parser.parse_args()
     try:
+        if args.action == "edit":
+            from editor import edit_recording
+
+            try:
+                edit_recording(Path(args.run_dir), Path(args.edl))
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise Invalid(f"invalid edit or capture: {exc}") from exc
+            print(
+                "Edit prepared; director review is required before rendering or export. "
+                "Evidence references and director review do not validate claim truth; "
+                "the tool cannot verify whether claims match observations."
+            )
+            return 0
         recipe = json.loads(Path(args.recipe).read_text())
         validate(recipe)
         if args.action == "capture":

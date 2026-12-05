@@ -76,3 +76,43 @@ step with `--json` may declare `bind: session`; a later `wait_evidence` with
 refer only to earlier JSON autodispatch results, and expose only the session ID;
 other fields and forward references are rejected. This is a declarative contract,
 not an implemented probe or capture runner.
+
+# Offline edit planning
+
+`python video/generate.py edit EDL.json --run-dir /safe/runs/first` checks the capture's original SHA-256 list and writes a new `edit/` directory; it never runs Workdash, contacts the network, renders, or exports. The run must be complete enough to have its capture checksum list. Existing edits are not overwritten. The copied EDL, capture hashes, checksum-list hash, source/output timing map and narration are retained; rehearsal mode and label remain attached. This does not authorize or implement production export.
+
+A beat after the first may declare `"section_transition":{"fade":0.5}` to mark an editorial section boundary and fade in from black over that many output seconds. The duration must be positive, at most one second, and no longer than the incoming beat including its hold. The timing plan retains the declaration for a future renderer; it does not render the fade or change beat timing. Without a declaration the transition is a hard cut. Section boundaries are never inferred from beats, scenes, cuts, or previews.
+
+The strict JSON version 1 format is `{"version":1,"reviewed":true,"beats":[...]}`.
+`reviewed` declares manual review, not automated truth verification. Each beat has `id`,
+`source` (`session-01`), `in` and `out` (`{"marker":"id","offset":0}` in seconds), `speed`
+(at least 1), `hold` (nonnegative), `narration`, `evidence` (1-based evidence journal lines),
+and `preview` (boolean). Markers must be unique and ranges must exist. A cold open shown
+before earlier footage is supported when marked as a preview; arbitrary later reordered
+previews may be rejected.
+
+Narration is an empty string, `{"observation": N}` for the complete recorded JSON observation,
+or `{"observation": N, "text": "director narration"}` for nonempty director-authored narration.
+The observation must reference a listed probe, CLI output or attributed write. Alternatively,
+`{"nonfactual":true,"text":"..."}` declares nonfactual narration without an observation;
+other unreferenced narration is rejected.
+
+The director must correctly classify narration as factual or nonfactual; factual text requires
+an observation, and the tool does not verify the classification. References and review do not
+establish truth: the director must assess narration against the evidence in context.
+
+Optional `crop` is a normalized rectangle (`x`, `y`, `width`, `height`). Optional `overlays`
+contain `type` (`key`, `title`, `lower-third`, or `callout`), `observation` (a listed
+observation line), output-relative `start` and `end`, and normalized rectangle fields.
+Alternatively, replace `observation` with `"nonfactual":true` and nonempty `text` for a
+director-declared nonfactual overlay.
+
+Optional nonempty overlay `text` supplies director-authored content; otherwise text is generated
+from the entire observation. The director must assess its semantic truth against the evidence
+in context; references and review do not verify it. Rectangles must fit within the unit frame,
+and overlay times within the beat including its hold. Other fields and edit types are rejected.
+Speed-ups receive an elapsed-time label in the plan.
+
+The timing map records motion and hold separately, reports cuts as source intervals not selected by any beat (including previews), and labels speed compression with the measured source elapsed seconds. It rejects partial captures and captures with timeline interruptions/timeouts or nonzero journaled CLI/write results; timestamp coverage does not establish that a failure is visible. Journals do not establish all failures or their significance. Recorded observations are not proof of truth or context: probes and command output can be misleading, so human review must assess observations in context. A preview declaration does not make an edit truthful; the director must review the full recording and evidence, including omitted material and ordering. Any later renderer must preserve observation labels, display compression and preview labels, honor holds and rehearsal restrictions, reconstruct terminal state and perform its own export and privacy checks.
+
+Optional `highlights` is a list of rectangles in zero-based terminal cells: each has integer `column`, `row`, `width`, and `height`, and output-relative `start` and `end` seconds within the beat including its hold. Rectangles must fit the cast header's recorded width and height; highlights are rejected if geometry is missing or the recording contains a resize. Optional `pan_zoom` has output-relative `start` and `end` within the beat and `from` and `to` normalized rectangles, each with `x`, `y`, `width`, and `height` bounded by the unit frame. These declarations are retained in the timing plan, not rendered; they do not prove that the selected cells contain the intended content.

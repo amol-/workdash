@@ -1,8 +1,10 @@
 """Deterministic capture tests against a real isolated Zellij session."""
 
+import hashlib
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import time
@@ -13,6 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "video"))
 
+import editor  # noqa: E402
 import recorder  # noqa: E402
 
 pytestmark = pytest.mark.private_zellij_server
@@ -175,6 +178,76 @@ def test_capture_records_persistent_session_with_journals(tmp_path):
     sums = (run_dir / "raw/sha256sums.txt").read_text()
     assert "session-01.cast" in sums and "timeline.jsonl" in sums and "evidence.jsonl" in sums
     assert "../manifest.json" in sums
+
+
+def test_recorded_markers_and_evidence_drive_offline_edit(tmp_path, monkeypatch):
+    run_dir = _run(
+        tmp_path,
+        _recipe(
+            [
+                {"type": "wait_ready", "timeout": 30},
+                {"type": "marker", "id": "start"},
+                {
+                    "type": "wait_evidence",
+                    "probe": "native_children",
+                    "subject": "${parent_issue}",
+                    "min_count": 2,
+                    "timeout": 15,
+                },
+                {"type": "hold", "seconds": 1},
+                {"type": "marker", "id": "end"},
+            ]
+        ),
+        mode="rehearsal",
+        label=recorder.REHEARSAL_LABEL,
+    )
+    _, events = _read_cast(run_dir)
+    markers = {event[2]: event[0] for event in events if event[1] == "m"}
+    evidence = _evidence(run_dir)
+    reference = next(i for i, event in enumerate(evidence, 1) if event["kind"] == "probe")
+    assert evidence[reference - 1]["count"] == 2
+    raw = run_dir / "raw"
+    original = {path.name: path.read_bytes() for path in raw.iterdir()}
+    manifest = (run_dir / "manifest.json").read_bytes()
+    edl = {
+        "version": 1,
+        "reviewed": True,
+        "beats": [
+            {
+                "id": "observed",
+                "source": "session-01",
+                "in": {"marker": "start", "offset": 0},
+                "out": {"marker": "end", "offset": 0},
+                "speed": 2,
+                "hold": 1,
+                "narration": {"observation": reference},
+                "evidence": [reference],
+                "preview": False,
+            }
+        ],
+    }
+    edl_path = tmp_path / "edl.json"
+    edl_path.write_text(json.dumps(edl))
+    monkeypatch.setattr(socket, "socket", lambda *args, **kwargs: pytest.fail("network access"))
+    editor.edit_recording(run_dir, edl_path)
+
+    plan = json.loads((run_dir / "edit/timeline.json").read_text())
+    beat = plan["beats"][0]
+    assert (beat["source_start"], beat["source_end"]) == (markers["start"], markers["end"])
+    assert beat["motion_end"] == pytest.approx((markers["end"] - markers["start"]) / 2)
+    assert beat["output_end"] == pytest.approx(beat["motion_end"] + 1)
+    assert beat["evidence"] == [reference]
+    assert (plan["mode"], plan["label"]) == ("rehearsal", recorder.REHEARSAL_LABEL)
+    assert (
+        plan["source_sha256"]["evidence.jsonl"]
+        == hashlib.sha256(original["evidence.jsonl"]).hexdigest()
+    )
+    assert plan["checksum_sha256"] == hashlib.sha256(original["sha256sums.txt"]).hexdigest()
+    assert plan["edl_sha256"] == hashlib.sha256(edl_path.read_bytes()).hexdigest()
+    assert (run_dir / "edit/edl.json").read_bytes() == edl_path.read_bytes()
+    assert '"count": 2' in (run_dir / "edit/narration.md").read_text()
+    assert {path.name: path.read_bytes() for path in raw.iterdir()} == original
+    assert (run_dir / "manifest.json").read_bytes() == manifest
 
 
 def test_rehearsal_capture_is_labelled_so_it_cannot_pass_as_live(tmp_path):
