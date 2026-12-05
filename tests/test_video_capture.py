@@ -301,3 +301,134 @@ def test_live_boundaries_reject_unapproved_runs(tmp_path):
     with pytest.raises(recorder.CaptureError, match="already exists"):
         recorder.check_run_dir(existing, live=False)
     recorder.check_run_dir(tmp_path / "fresh", live=False)
+
+
+def test_max_agent_sessions_limit_is_enforced(tmp_path):
+    recipe = _recipe(
+        [
+            {"type": "wait_ready", "timeout": 30},
+            {
+                "type": "cli",
+                "argv": [
+                    "workdash",
+                    "autodispatch",
+                    "${parent_issue}",
+                    "--agent",
+                    "claude",
+                    "--json",
+                ],
+                "bind": "first",
+            },
+            {
+                "type": "cli",
+                "argv": [
+                    "workdash",
+                    "autodispatch",
+                    "${parent_issue}",
+                    "--agent",
+                    "claude",
+                    "--json",
+                ],
+                "bind": "second",
+            },
+        ]
+    )
+    recipe["limits"]["max_agent_sessions"] = 1
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    try:
+        env = _stub_env(work)
+        fake_workdash = work / "workdash"
+        fake_workdash.write_text(f'#!{sys.executable}\nprint(\'{{"session": "abc123"}}\')\n')
+        fake_workdash.chmod(0o755)
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        with pytest.raises(recorder.CaptureError, match="agent session limit exceeded"):
+            recorder.run_capture(
+                recipe,
+                recipe_path,
+                run_dir,
+                mode="live",
+                env=env,
+                variables={"${parent_issue}": "demo/project#42"},
+            )
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["status"] == "partial"
+        # The second autodispatch was journaled but never executed.
+        assert len([e for e in _timeline(run_dir) if e["kind"] == "cli"]) == 2
+        assert len([e for e in _evidence(run_dir) if e["kind"] == "cli_output"]) == 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_journal_finalized_when_teardown_fails(tmp_path, monkeypatch):
+    def fail_teardown(*args, **kwargs):
+        raise RuntimeError("teardown unverified")
+
+    monkeypatch.setattr(recorder, "teardown_zellij", fail_teardown)
+    recipe = _recipe([{"type": "wait_ready", "timeout": 30}])
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    try:
+        env = _stub_env(work)
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        with pytest.raises(RuntimeError, match="teardown unverified"):
+            recorder.run_capture(
+                recipe,
+                recipe_path,
+                run_dir,
+                mode="live",
+                env=env,
+                variables={},
+            )
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["status"] == "captured"
+        assert "finished_utc" in manifest
+        assert (run_dir / "raw/sha256sums.txt").exists()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_wait_evidence_timeout_fires_near_declared_limit(tmp_path):
+    recipe = _recipe(
+        [
+            {"type": "wait_ready", "timeout": 30},
+            {
+                "type": "wait_evidence",
+                "probe": "native_children",
+                "subject": "${parent_issue}",
+                "min_count": 2,
+                "timeout": 3,
+            },
+        ]
+    )
+    work = Path(tempfile.mkdtemp(prefix="wdv-"))
+    try:
+        env = _stub_env(work)
+        hanging_gh = work / "gh"
+        hanging_gh.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+        hanging_gh.chmod(0o755)
+        run_dir = tmp_path / "run"
+        recipe_path = tmp_path / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe))
+        start = time.monotonic()
+        with pytest.raises(recorder.CaptureError, match="timed out waiting for evidence"):
+            recorder.run_capture(
+                recipe,
+                recipe_path,
+                run_dir,
+                mode="live",
+                env=env,
+                variables={"${parent_issue}": "demo/project#42"},
+            )
+        elapsed = time.monotonic() - start
+        # The hanging gh probe is clamped to the 3s step deadline instead of
+        # blocking for its full timeout plus the probe-interval sleep.
+        assert 2 <= elapsed < 15
+        kinds = [event["kind"] for event in _timeline(run_dir)]
+        assert "timeout" in kinds
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["status"] == "partial"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

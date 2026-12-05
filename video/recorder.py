@@ -268,12 +268,16 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
     journal.event("start", mode=mode, recipe=recipe["name"])
     error = None
     status = "captured"
-    deadline = time.monotonic() + recipe["limits"]["run_seconds"]
+    limits = recipe["limits"]
+    sessions = {"agent_sessions": 0}
+    deadline = time.monotonic() + limits["run_seconds"]
     try:
         for scene in recipe["scenes"]:
             for index, step in enumerate(scene["steps"]):
                 journal.event("step_started", scene=scene["id"], step=index, type=step["type"])
-                _run_step(step, recorder, journal, env, variables, stdin, deadline)
+                _run_step(
+                    step, recorder, journal, env, variables, stdin, deadline, limits, sessions
+                )
                 journal.event("step_finished", scene=scene["id"], step=index, type=step["type"])
         journal.event("capture_end")
     except CaptureError as exc:
@@ -287,13 +291,15 @@ def run_capture(recipe, recipe_path, run_dir, *, mode, env, variables, label=Non
         journal.event("interruption", reason=f"{type(exc).__name__}: {exc}")
         raise
     finally:
-        recorder.close()
-        journal.finish(status)
+        try:
+            recorder.close()
+        finally:
+            journal.finish(status)
     if error:
         raise error
 
 
-def _run_step(step, recorder, journal, env, variables, stdin, deadline):
+def _run_step(step, recorder, journal, env, variables, stdin, deadline, limits, sessions):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise CaptureError("run time limit exceeded")
@@ -327,7 +333,7 @@ def _run_step(step, recorder, journal, env, variables, stdin, deadline):
     elif kind == "workdash_write":
         _workdash_write(step, recorder, journal, env)
     elif kind == "cli":
-        _run_cli(step, recorder, journal, env, variables, remaining)
+        _run_cli(step, recorder, journal, env, variables, remaining, limits, sessions)
     else:
         raise CaptureError(f"unsupported step type: {kind}")
 
@@ -336,9 +342,13 @@ def _resolve(value, variables):
     return variables.get(value, value) if value.startswith("${") else value
 
 
-def _run_cli(step, recorder, journal, env, variables, remaining):
+def _run_cli(step, recorder, journal, env, variables, remaining, limits, sessions):
     argv = [_resolve(arg, variables) for arg in step["argv"]]
     journal.event("cli", argv=argv)
+    if argv[:2] == ["workdash", "autodispatch"]:
+        sessions["agent_sessions"] += 1
+        if sessions["agent_sessions"] > limits["max_agent_sessions"]:
+            raise CaptureError(f"agent session limit exceeded: {limits['max_agent_sessions']}")
     while recorder.pump(0):
         pass
     try:
@@ -360,17 +370,23 @@ def _run_cli(step, recorder, journal, env, variables, remaining):
 def _wait_evidence(step, recorder, journal, env, variables, remaining):
     subject = _resolve(step["subject"], variables)
     deadline = time.monotonic() + min(step["timeout"], remaining)
-    while time.monotonic() < deadline:
-        recorder.drain(POLL_INTERVAL)
-        observation = _probe(step["probe"], subject, env)
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        recorder.drain(min(POLL_INTERVAL, left))
+        left = deadline - time.monotonic()
+        observation = _probe(step["probe"], subject, env, max(0.1, left))
         if observation is not None and _satisfied(step, observation):
             journal.evidence("probe", probe=step["probe"], subject=subject, **observation)
             return
-        time.sleep(PROBE_INTERVAL)
+        left = deadline - time.monotonic()
+        if left > 0:
+            time.sleep(min(PROBE_INTERVAL, left))
     raise CaptureError(f"timed out waiting for evidence {step['probe']} on {subject!r}")
 
 
-def _probe(probe, subject, env):
+def _probe(probe, subject, env, timeout):
     if probe == "native_children":
         repo, _, number = subject.partition("#")
         try:
@@ -384,7 +400,7 @@ def _probe(probe, subject, env):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=timeout,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -418,7 +434,7 @@ def _probe(probe, subject, env):
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(request, timeout=5) as response:
+            with urllib.request.urlopen(request, timeout=min(5, timeout)) as response:
                 payload = json.loads(response.read())
         except (OSError, ValueError):
             return None
