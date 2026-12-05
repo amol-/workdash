@@ -128,6 +128,7 @@ def video_state(tmp_path):
         )
     )
     return {
+        "tmp": tmp_path,
         "recipe": recipe_path,
         "manifest": manifest_path,
         "path": str(bindir),
@@ -304,7 +305,7 @@ def rejected_authentication(video_state):
 
 @then("the first-video plan includes the baseline release listing")
 def baseline_listing(video_state):
-    recipe = json.loads(video_state["recipe"].read_text())
+    recipe = json.loads(Path(video_state["recipe"]).read_text())
     commands = [
         step["argv"]
         for scene in recipe["scenes"]
@@ -316,3 +317,166 @@ def baseline_listing(video_state):
     assert listing in commands
     assert dispatches
     assert commands.index(listing) < dispatches[0]
+
+
+@given("the offline rehearsal fixture")
+def rehearsal_fixture(video_state):
+    video_state["recipe"] = ROOT / "video/scenarios/rehearsal.json"
+
+
+@given("a video recipe with a screen wait that never succeeds")
+def never_succeeds(video_state):
+    recipe_path = Path(video_state["recipe"])
+    if recipe_path.is_relative_to(ROOT):
+        recipe_path = video_state["tmp"] / "recipe-fail.json"
+        recipe_path.write_text((ROOT / "video/scenarios/rehearsal.json").read_text())
+        video_state["recipe"] = recipe_path
+    recipe = json.loads(recipe_path.read_text())
+    recipe["scenes"][0]["steps"].append(
+        {"type": "wait_screen", "contains": "NEVER-APPEARS-7f3c", "timeout": 5}
+    )
+    recipe_path.write_text(json.dumps(recipe))
+
+
+def _run_capture(video_state, *extra):
+    run_dir = Path(video_state["tmp"]) / "capture-run"
+    video_state["run_dir"] = run_dir
+    video_state["result"] = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "video/generate.py"),
+            "capture",
+            str(video_state["recipe"]),
+            "--run-dir",
+            str(run_dir),
+            *extra,
+        ],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": video_state["path"],
+            "HOME": video_state["home"],
+            "WORKDASH_HOST": "127.0.0.1:9",
+        },
+    )
+
+
+@when("the director runs a capture without the live flag")
+def capture_without_live(video_state):
+    _run_capture(video_state)
+
+
+@when("the director runs a live capture into an unapproved run directory")
+def capture_unapproved_run_dir(video_state):
+    approved(video_state)
+    video_state["run_dir"] = Path(video_state["tmp"]) / "outside-run"
+    video_state["result"] = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "video/generate.py"),
+            "capture",
+            str(video_state["recipe"]),
+            "--run-dir",
+            str(video_state["run_dir"]),
+            "--live",
+            "--sandbox",
+            str(video_state["manifest"]),
+            "--allow-repo",
+            video_state["allow"],
+        ],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": video_state["path"],
+            "HOME": video_state["home"],
+            "WORKDASH_HOST": "127.0.0.1:9",
+        },
+    )
+
+
+@when("the director runs an offline rehearsal capture")
+def capture_rehearsal(video_state):
+    if not os.environ.get("WORKDASH_TEST_SITE_CAPTURES"):
+        pytest.skip(
+            "Set WORKDASH_TEST_SITE_CAPTURES=1 with pinned Zellij and uv to run the rehearsal capture"
+        )
+    assert shutil.which("zellij") and shutil.which("uv")
+    run_dir = Path(video_state["tmp"]) / "capture-run"
+    video_state["run_dir"] = run_dir
+    env = os.environ.copy()
+    env.pop("WORKDASH_HOST", None)
+    video_state["result"] = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "video/generate.py"),
+            "capture",
+            str(video_state["recipe"]),
+            "--run-dir",
+            str(run_dir),
+            "--rehearsal",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+@then("capture rejects the run before starting a session")
+def rejected_before_session(video_state):
+    assert video_state["result"].returncode != 0
+    assert not video_state["run_dir"].exists()
+
+
+@then("capture rejects the run directory before starting a session")
+def rejected_run_dir(video_state):
+    assert video_state["result"].returncode != 0
+    assert "outside the approved output directory" in video_state["result"].stdout
+    assert not video_state["run_dir"].exists()
+
+
+@then("the run keeps a labelled recording and a timestamped evidence journal")
+def labelled_recording(video_state):
+    run_dir = video_state["run_dir"]
+    cast_lines = (run_dir / "raw/session-01.cast").read_text().splitlines()
+    header = json.loads(cast_lines[0])
+    assert "TEST/REHEARSAL" in header["title"]
+    assert any("TEST/REHEARSAL" in json.loads(line)[2] for line in cast_lines[1:])
+    timeline = [
+        json.loads(line) for line in (run_dir / "raw/timeline.jsonl").read_text().splitlines()
+    ]
+    assert timeline[0]["kind"] == "start" and "t" in timeline[0] and "utc" in timeline[0]
+    assert timeline[-1]["kind"] == "capture_end"
+    evidence = [
+        json.loads(line) for line in (run_dir / "raw/evidence.jsonl").read_text().splitlines()
+    ]
+    assert any(event["kind"] == "marker" for event in evidence)
+    assert any(event["kind"] == "cli_output" for event in evidence)
+
+
+@then("the run manifest marks the rehearsal mode so it cannot pass as a live recording")
+def rehearsal_manifest(video_state):
+    manifest = json.loads((video_state["run_dir"] / "manifest.json").read_text())
+    assert manifest["mode"] == "rehearsal"
+    assert manifest["status"] == "captured"
+    assert "TEST/REHEARSAL" in manifest["label"]
+
+
+@then("the run exits nonzero and preserves a valid partial recording")
+def partial_recording(video_state):
+    assert video_state["result"].returncode != 0
+    cast_lines = (video_state["run_dir"] / "raw/session-01.cast").read_text().splitlines()
+    assert json.loads(cast_lines[0])["version"] == 2
+    assert len(cast_lines) > 1
+
+
+@then("the timeline records the timeout and the run manifest is partial")
+def partial_timeline(video_state):
+    timeline = [
+        json.loads(line)
+        for line in (video_state["run_dir"] / "raw/timeline.jsonl").read_text().splitlines()
+    ]
+    assert any(event["kind"] == "timeout" for event in timeline)
+    manifest = json.loads((video_state["run_dir"] / "manifest.json").read_text())
+    assert manifest["status"] == "partial"

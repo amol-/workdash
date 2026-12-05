@@ -1,3 +1,14 @@
+# Video capture
+
+`python video/generate.py capture video/scenarios/rehearsal.json --run-dir /safe/runs/rehearsal --rehearsal` rehearses the
+pipeline offline against the isolated `site/capture` fixture world and labels every artifact `TEST/REHEARSAL`. `python
+video/generate.py capture RECIPE --run-dir /safe/runs/first --live --sandbox /path/to/manifest.json --allow-repo owner/repo`
+records one persistent real Zellij session across all scenes: `raw/session-01.cast` (asciicast v2) plus timestamped
+`raw/timeline.jsonl` and `raw/evidence.jsonl` journals are streamed to disk incrementally, and a failed step exits nonzero
+while keeping a valid partial recording and a `partial` run manifest. Live capture requires the approved sandbox manifest, a
+fresh run directory inside its `output_dir` and a loopback `WORKDASH_HOST`; a rehearsal run can never be exported as live.
+Validation and preflight never execute capture steps.
+
 # Video preflight
 
 `python video/generate.py validate video/scenarios/first.json --sandbox /path/to/manifest.json` checks the versioned,
