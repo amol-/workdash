@@ -8,6 +8,18 @@ import re
 
 def edit_recording(run_dir, edl_path):
     """Validate director declarations and preserve an auditable timing plan."""
+    result, edl_bytes = validated_edit_plan(run_dir, edl_path)
+    dest = run_dir / "edit"
+    dest.mkdir(exist_ok=False)
+    (dest / "edl.json").write_bytes(edl_bytes)
+    (dest / "timeline.json").write_text(json.dumps(result, indent=2) + "\n")
+    (dest / "narration.md").write_text(
+        "\n\n".join(f"## {b['id']}\n\n{b['narration']}" for b in result["beats"]) + "\n"
+    )
+
+
+def validated_edit_plan(run_dir, edl_path):
+    """Build the timing plan from verified capture and reviewed EDL inputs."""
     manifest, hashes, sums_bytes = _verify_capture(run_dir)
     edl, edl_bytes = _load_edl(edl_path)
     markers, end, evidence, geometry = _load_capture(run_dir, manifest)
@@ -25,13 +37,7 @@ def edit_recording(run_dir, edl_path):
         "director_reviewed": True,
         "beats": beats,
     }
-    dest = run_dir / "edit"
-    dest.mkdir(exist_ok=False)
-    (dest / "edl.json").write_bytes(edl_bytes)
-    (dest / "timeline.json").write_text(json.dumps(result, indent=2) + "\n")
-    (dest / "narration.md").write_text(
-        "\n\n".join(f"## {b['id']}\n\n{b['narration']}" for b in beats) + "\n"
-    )
+    return result, edl_bytes
 
 
 def _verify_capture(run_dir):

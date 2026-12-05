@@ -56,8 +56,28 @@ def main():
     edit = sub.add_parser("edit")
     edit.add_argument("edl")
     edit.add_argument("--run-dir", required=True)
+    render = sub.add_parser("render")
+    render.add_argument("--run-dir", required=True)
+    render.add_argument("--output", required=True)
+    render.add_argument("--agg", required=True)
     args = parser.parse_args()
     try:
+        if args.action == "render":
+            try:
+                from render import render_recording
+
+                render_recording(Path(args.run_dir), Path(args.output), args.agg)
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                ImportError,
+                subprocess.SubprocessError,
+            ) as exc:
+                raise Invalid(f"invalid render: {exc}") from exc
+            print("TEST/REHEARSAL preview rendered; not a production export.")
+            return 0
         if args.action == "edit":
             from editor import edit_recording
 

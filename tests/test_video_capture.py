@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -472,68 +473,46 @@ def test_max_agent_sessions_limit_is_enforced(tmp_path):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def test_journal_finalized_when_teardown_fails(tmp_path, monkeypatch):
-    def fail_teardown(*args, **kwargs):
-        raise RuntimeError("teardown unverified")
+@pytest.fixture
+def failing_close_recorder(monkeypatch):
+    fake = MagicMock()
+    fake.close.side_effect = RuntimeError("teardown unverified")
+    monkeypatch.setattr(recorder, "Recorder", MagicMock(return_value=fake))
+    return fake
 
-    monkeypatch.setattr(recorder, "teardown_zellij", fail_teardown)
+
+def test_journal_finalized_when_teardown_fails(tmp_path, failing_close_recorder):
     recipe = _recipe([{"type": "wait_ready", "timeout": 30}])
-    work = Path(tempfile.mkdtemp(prefix="wdv-"))
-    try:
-        env = _stub_env(work)
-        run_dir = tmp_path / "run"
-        recipe_path = tmp_path / "recipe.json"
-        recipe_path.write_text(json.dumps(recipe))
-        with pytest.raises(RuntimeError, match="teardown unverified"):
-            recorder.run_capture(
-                recipe,
-                recipe_path,
-                run_dir,
-                mode="live",
-                env=env,
-                variables={},
-            )
-        manifest = json.loads((run_dir / "manifest.json").read_text())
-        assert manifest["status"] == "captured"
-        assert "finished_utc" in manifest
-        assert (run_dir / "raw/sha256sums.txt").exists()
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    run_dir = tmp_path / "run"
+    recipe_path = tmp_path / "recipe.json"
+    recipe_path.write_text(json.dumps(recipe))
+    with pytest.raises(RuntimeError, match="teardown unverified"):
+        recorder.run_capture(recipe, recipe_path, run_dir, mode="live", env={}, variables={})
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["status"] == "captured"
+    assert "finished_utc" in manifest
+    assert (run_dir / "raw/sha256sums.txt").exists()
 
 
-def test_teardown_failure_does_not_mask_step_error(tmp_path, monkeypatch):
-    def fail_teardown(*args, **kwargs):
-        raise RuntimeError("teardown unverified")
-
-    monkeypatch.setattr(recorder, "teardown_zellij", fail_teardown)
+def test_teardown_failure_does_not_mask_step_error(tmp_path, failing_close_recorder):
+    failing_close_recorder.wait_visible.side_effect = recorder.CaptureError("NEVER-APPEARS")
     recipe = _recipe(
         [
             {"type": "wait_ready", "timeout": 30},
             {"type": "wait_screen", "contains": "NEVER-APPEARS", "timeout": 3},
         ]
     )
-    work = Path(tempfile.mkdtemp(prefix="wdv-"))
-    try:
-        env = _stub_env(work)
-        run_dir = tmp_path / "run"
-        recipe_path = tmp_path / "recipe.json"
-        recipe_path.write_text(json.dumps(recipe))
-        with pytest.raises(recorder.CaptureError, match="NEVER-APPEARS") as excinfo:
-            recorder.run_capture(
-                recipe,
-                recipe_path,
-                run_dir,
-                mode="live",
-                env=env,
-                variables={},
-            )
-        assert isinstance(excinfo.value.__cause__, RuntimeError)
-        manifest = json.loads((run_dir / "manifest.json").read_text())
-        assert manifest["status"] == "partial"
-        assert "finished_utc" in manifest
-        assert (run_dir / "raw/sha256sums.txt").exists()
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    run_dir = tmp_path / "run"
+    recipe_path = tmp_path / "recipe.json"
+    recipe_path.write_text(json.dumps(recipe))
+    with pytest.raises(recorder.CaptureError, match="NEVER-APPEARS") as excinfo:
+        recorder.run_capture(recipe, recipe_path, run_dir, mode="live", env={}, variables={})
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    assert str(excinfo.value.__cause__) == "teardown unverified"
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["status"] == "partial"
+    assert "finished_utc" in manifest
+    assert (run_dir / "raw/sha256sums.txt").exists()
 
 
 def test_run_seconds_caps_workdash_write(tmp_path):
