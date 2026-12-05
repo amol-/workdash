@@ -50,6 +50,14 @@ def build(root: Path, work: Path):
     env = os.environ.copy()
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "PYTHONPATH", "VIRTUAL_ENV"):
         env.pop(key, None)
+    # The rehearsal fixture must never run with the director's ambient credentials.
+    for key in list(env):
+        if key.endswith("_TOKEN") or key in (
+            "SSH_AUTH_SOCK",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+        ):
+            env.pop(key, None)
     env.update(
         HOME=str(home),
         XDG_CACHE_HOME=str(work / "cache"),

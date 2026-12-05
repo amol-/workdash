@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "name": "offline-rehearsal",
+  "terminal": {
+    "cols": 104,
+    "rows": 32
+  },
+  "limits": {
+    "run_seconds": 600,
+    "step_seconds": 120,
+    "max_agent_sessions": 3
+  },
+  "tools": [
+    "git",
+    "gh",
+    "zellij",
+    "workdash"
+  ],
+  "scenes": [
+    {
+      "id": "dashboard",
+      "steps": [
+        {
+          "type": "wait_ready",
+          "timeout": 60
+        },
+        {
+          "type": "marker",
+          "id": "dashboard_ready"
+        },
+        {
+          "type": "wait_screen",
+          "contains": "Improve the shared workspace",
+          "timeout": 60
+        },
+        {
+          "type": "hold",
+          "seconds": 2
+        },
+        {
+          "type": "checkpoint",
+          "id": "root_before",
+          "requirements": [
+            {
+              "id": "root_issue",
+              "condition": "Show the parent issue goal and its approved repository."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "evidence",
+      "steps": [
+        {
+          "type": "cli",
+          "argv": [
+            "workdash",
+            "list",
+            "--refresh",
+            "--json"
+          ]
+        },
+        {
+          "type": "marker",
+          "id": "list_recorded"
+        },
+        {
+          "type": "focus_pane",
+          "pane": "dashboard"
+        }
+      ]
+    }
+  ]
+}

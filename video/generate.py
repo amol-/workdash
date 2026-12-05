@@ -45,10 +45,20 @@ def main():
     pre.add_argument("recipe")
     pre.add_argument("--sandbox", required=True)
     pre.add_argument("--allow-repo", action="append", required=True)
+    cap = sub.add_parser("capture")
+    cap.add_argument("recipe")
+    cap.add_argument("--run-dir", required=True)
+    cap.add_argument("--sandbox")
+    cap.add_argument("--allow-repo", action="append", default=[])
+    mode = cap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--live", action="store_true")
+    mode.add_argument("--rehearsal", action="store_true")
     args = parser.parse_args()
     try:
         recipe = json.loads(Path(args.recipe).read_text())
         validate(recipe)
+        if args.action == "capture":
+            return _capture(args, recipe)
         if args.action == "preflight":
             manifest = json.loads(Path(args.sandbox).read_text())
             preflight(recipe, manifest, args.allow_repo)
@@ -375,6 +385,100 @@ def preflight(recipe, manifest, allowed_repos):
     _verify_baseline_tests(
         baseline, git, manifest["baseline_command"], manifest["baseline_expected_text"]
     )
+
+
+def _capture(args, recipe):
+    import recorder
+
+    try:
+        if args.live:
+            if not args.sandbox:
+                raise Invalid("live capture requires --sandbox with an approved manifest")
+            manifest = json.loads(Path(args.sandbox).read_text())
+            baseline_dir, _ = _validate_manifest(recipe, manifest, args.allow_repo)
+            try:
+                recorder.check_run_dir(
+                    args.run_dir,
+                    live=True,
+                    output_dir=manifest["output_dir"],
+                    host=os.environ.get("WORKDASH_HOST"),
+                )
+            except recorder.CaptureError as exc:
+                print(f"Capture rejected before starting a session: {exc}.")
+                return 1
+            # A private socket dir keeps teardown scoped to the owned capture
+            # session; the dashboard is reached over WORKDASH_HOST, not Zellij.
+            with tempfile.TemporaryDirectory(prefix="wdv-") as work:
+                env = os.environ.copy()
+                # Ambient Zellij variables make the client attach to the
+                # director's own session; strip them like the rehearsal world.
+                for key in (
+                    "ZELLIJ",
+                    "ZELLIJ_SESSION_NAME",
+                    "ZELLIJ_PANE_ID",
+                    "PYTHONPATH",
+                    "VIRTUAL_ENV",
+                ):
+                    env.pop(key, None)
+                sockets = Path(work) / "sockets"
+                sockets.mkdir()
+                env["ZELLIJ_SOCKET_DIR"] = str(sockets)
+                recorder.run_capture(
+                    recipe,
+                    args.recipe,
+                    args.run_dir,
+                    mode="live",
+                    env=env,
+                    variables={
+                        "${parent_issue}": manifest["parent_issue"],
+                        "${agent}": manifest["agent"],
+                    },
+                    stdin=sys.stdin,
+                    cli_baseline={
+                        "dir": baseline_dir,
+                        "command": manifest["baseline_command"],
+                        "env": {
+                            "PATH": os.environ.get("PATH", os.defpath),
+                            "HOME": manifest["isolated_home"],
+                        },
+                    },
+                )
+        else:
+            try:
+                recorder.check_run_dir(args.run_dir, live=False)
+            except recorder.CaptureError as exc:
+                print(f"Capture rejected before starting a session: {exc}.")
+                return 1
+            for scene in recipe["scenes"]:
+                for step in scene["steps"]:
+                    if step["type"] == "cli" and not _approved_command(step["argv"]):
+                        raise Invalid("rehearsal capture only runs approved workdash commands")
+            root = Path(__file__).resolve().parent.parent
+            sys.path.insert(0, str(root / "site"))
+            from capture.world import build
+
+            # Zellij socket paths are limited to 108 bytes, so the rehearsal
+            # world lives beside a short scratch directory.
+            with tempfile.TemporaryDirectory(prefix="wdv-") as work:
+                env = build(root, Path(work) / "world")
+                recorder.run_capture(
+                    recipe,
+                    args.recipe,
+                    args.run_dir,
+                    mode="rehearsal",
+                    env=env,
+                    variables={"${parent_issue}": "demo/project#42", "${agent}": "claude"},
+                    label=recorder.REHEARSAL_LABEL,
+                    stdin=sys.stdin,
+                )
+    except Invalid as exc:
+        print(f"Capture rejected before starting a session: {exc}.")
+        return 1
+    except recorder.CaptureError as exc:
+        print(f"Capture failed: {exc}. Partial recording preserved in {args.run_dir}.")
+        return 1
+    print(f"Capture complete: {args.run_dir} (mode: {'live' if args.live else 'rehearsal'})")
+    return 0
 
 
 def _validate_manifest(recipe, manifest, allowed_repos):
