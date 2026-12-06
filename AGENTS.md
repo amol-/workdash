@@ -47,6 +47,10 @@ When using this, check the harness varies what it claims to vary (e.g. that the
 child process really receives the environment variable being tested), and run
 each variant more than once before concluding.
 
+## Test process cleanup
+
+- After every test run, confirm it left no test-owned processes running. Avoid killing the test terminal: doing so prevents proper teardown.
+
 ## Quick reminders
 
 - Feature files describe only the user experience and externally observable behavior, never how the software works internally.
