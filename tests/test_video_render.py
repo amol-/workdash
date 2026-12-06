@@ -1108,11 +1108,17 @@ def test_render_section_fade_on_recorded_frames(tmp_path, render_capture):
             draw = ImageDraw.Draw(expected)
             draw.rectangle((25, 89, 91, 108), outline="black", width=2)
             draw.rectangle((26, 90, 90, 107), outline="yellow")
-        region = (25, 89, 92, 109)
-        error = ImageStat.Stat(
-            ImageChops.difference(actual.crop(region), expected.crop(region))
-        ).mean
-        assert sum(error) / 3 < 40
+        for region in (
+            (25, 89, 92, 91),
+            (25, 107, 92, 109),
+            (25, 91, 27, 107),
+            (90, 91, 92, 107),
+            (28, 92, 89, 106),
+        ):
+            error = ImageStat.Stat(
+                ImageChops.difference(actual.crop(region), expected.crop(region))
+            ).mean
+            assert sum(error) / 3 < 40
 
     framed = Image.open(tmp_path / "cut-14.png").convert("RGB")
     baseline = Image.open(tmp_path / "baseline-14.png").convert("RGB")
