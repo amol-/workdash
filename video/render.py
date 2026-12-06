@@ -29,10 +29,7 @@ def render_recording(run_dir, output, agg):
         if frame >= frame_count or frame / 10 >= beat["output_end"]:
             raise ValueError(f"beat {beat['id']} has no sample at 10 fps; extend its duration")
     if any(
-        b["crop"] is not None
-        or b["highlights"]
-        or b["pan_zoom"] is not None
-        or b["section_transition"] is not None
+        b["crop"] is not None or b["pan_zoom"] is not None or b["section_transition"] is not None
         for b in beats
     ):
         raise ValueError("unsupported visual edit")
@@ -98,6 +95,42 @@ def render_recording(run_dir, output, agg):
         width = max(480, terminal_width)
         width += width % 2
         height += height % 2
+        rendered_highlights = []
+        if any(beat["highlights"] for beat in beats):
+            sizes = []
+            for cols, rows in ((100, 10), (200, 20)):
+                probe = temp / f"geometry-{cols}.gif"
+                subprocess.run(
+                    [str(agg), "--cols", str(cols), "--rows", str(rows), str(source), str(probe)],
+                    check=True,
+                    capture_output=True,
+                )
+                sizes.append(Image.open(probe).size)
+            cell_width = (sizes[1][0] - sizes[0][0]) / 100
+            cell_height = (sizes[1][1] - sizes[0][1]) / 10
+            padding_x = (sizes[0][0] - 100 * cell_width) / 2
+            padding_y = (sizes[0][1] - 10 * cell_height) / 2
+            for beat in beats:
+                items = []
+                for highlight in beat["highlights"]:
+                    start = Decimal(str(beat["output_start"]))
+                    first = math.ceil((start + Decimal(str(highlight["start"]))) * 10)
+                    end = math.ceil((start + Decimal(str(highlight["end"]))) * 10)
+                    if max(first, math.ceil(beat["output_start"] * 10)) >= min(
+                        end, frame_count, math.ceil(beat["output_end"] * 10)
+                    ):
+                        raise ValueError("highlight has no sample at 10 fps; extend its duration")
+                    col, row = highlight["column"], highlight["row"]
+                    rect = (
+                        round(padding_x + col * cell_width),
+                        60 + round(padding_y + row * cell_height),
+                        round(padding_x + (col + highlight["width"]) * cell_width) - 1,
+                        60 + round(padding_y + (row + highlight["height"]) * cell_height) - 1,
+                    )
+                    items.append((first, end, rect))
+                rendered_highlights.append(items)
+        else:
+            rendered_highlights = [[] for beat in beats]
         rendered_overlays = []
         for beat in beats:
             items = []
@@ -143,6 +176,18 @@ def render_recording(run_dir, output, agg):
                     raise ValueError("overlay text does not fit its rectangle")
                 items.append((first, end, (x, y, x + w, y + h), text))
             rendered_overlays.append(items)
+        for highlights, overlays in zip(rendered_highlights, rendered_overlays, strict=True):
+            for i, (first, end, rect) in enumerate(highlights):
+                for other_first, other_end, other_rect, *_ in [*highlights[:i], *overlays]:
+                    if (
+                        first < other_end
+                        and other_first < end
+                        and rect[0] <= other_rect[2]
+                        and other_rect[0] <= rect[2]
+                        and rect[1] <= other_rect[3]
+                        and other_rect[1] <= rect[3]
+                    ):
+                        raise ValueError("overlapping highlights or overlays are not supported")
         video = temp / "preview.mp4"
         process = subprocess.Popen(
             [
@@ -198,6 +243,12 @@ def render_recording(run_dir, output, agg):
                 draw.text((4, 2), label, font=font, fill="white")
                 if beat["elapsed_label"]:
                     draw.text((4, 30), beat["elapsed_label"], font=font, fill="white")
+                for first, end, rect in rendered_highlights[index]:
+                    if first <= frame < end:
+                        draw.rectangle(rect, outline="black", width=2)
+                        draw.rectangle(
+                            (rect[0] + 1, rect[1] + 1, rect[2] - 1, rect[3] - 1), outline="yellow"
+                        )
                 for first, end, rect, text in rendered_overlays[index]:
                     if first <= frame < end:
                         draw.rectangle(rect, fill="black", outline="white")
