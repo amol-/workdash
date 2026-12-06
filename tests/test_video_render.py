@@ -386,7 +386,9 @@ def test_render_timed_overlays(tmp_path, render_capture):
         "overlay unsampled",
         "overlay at rounded beat end",
         "overlap",
-        "highlight",
+        "highlight unsampled",
+        "highlight overlap",
+        "highlight observation overlap",
         "pan_zoom",
         "fade",
         "resize",
@@ -435,9 +437,38 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
             }
         ]
         beats = [beat, middle, second]
-    elif case == "highlight":
+    elif case == "highlight unsampled":
         beat["highlights"] = [
-            {"start": 0, "end": 0.5, "column": 0, "row": 0, "width": 2, "height": 1}
+            {"start": 0.01, "end": 0.02, "column": 0, "row": 0, "width": 2, "height": 1}
+        ]
+    elif case == "highlight overlap":
+        beat["highlights"] = [
+            {"start": 0, "end": 0.5, "column": 1, "row": 1, "width": 2, "height": 1},
+            {"start": 0, "end": 0.5, "column": 2, "row": 1, "width": 2, "height": 1},
+        ]
+    elif case == "highlight observation overlap":
+        evidence = raw / "evidence.jsonl"
+        evidence.write_text(json.dumps({"t": 0.1, "kind": "probe", "value": "Observed"}) + "\n")
+        sums = raw / "sha256sums.txt"
+        lines = sums.read_text().splitlines()
+        lines[2] = f"{hashlib.sha256(evidence.read_bytes()).hexdigest()}  evidence.jsonl"
+        sums.write_text("\n".join(lines) + "\n")
+        beat["evidence"] = [1]
+        beat["highlights"] = [
+            {"start": 0, "end": 0.5, "column": 2, "row": 1, "width": 8, "height": 2}
+        ]
+        beat["overlays"] = [
+            {
+                "type": "callout",
+                "observation": 1,
+                "text": "Observed",
+                "start": 0,
+                "end": 0.5,
+                "x": 0.05,
+                "y": 0.1,
+                "width": 0.9,
+                "height": 0.4,
+            }
         ]
     elif case == "pan_zoom":
         rect = {"x": 0, "y": 0, "width": 1, "height": 1}
@@ -493,6 +524,9 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
         "overlay unsampled": "no sample",
         "overlay at rounded beat end": "no sample",
         "overlap": "overlapping overlays",
+        "highlight unsampled": "no sample",
+        "highlight overlap": "overlapping highlights",
+        "highlight observation overlap": "overlapping highlights",
     }.get(case, "unsupported visual edit")
     assert expected in rejected.stdout
     assert not output.exists()
@@ -676,6 +710,7 @@ def test_render_decodes_recorded_terminal_frames(tmp_path, render_capture):
         hold=0.4,
         preview=False,
         evidence=[1],
+        highlights=[{"start": 0.2, "end": 0.5, "column": 2, "row": 1, "width": 8, "height": 1}],
         overlays=[
             {
                 "type": "callout",
@@ -756,3 +791,104 @@ def test_render_decodes_recorded_terminal_frames(tmp_path, render_capture):
             assert difference(actual, expected) / 3 < 8
         else:
             assert difference(actual, before.crop((x, y, x + w + 1, y + h + 1))) / 3 < 8
+
+
+@pytest.mark.parametrize("yellow_background", [False, True])
+@pytest.mark.parametrize(
+    "start,end,numbers", [(0.2, 0.5, (2, 3, 5, 6)), (0.8, 1.1, (8, 9, 11, 12))]
+)
+def test_render_highlight_recorded_cells(
+    tmp_path, render_capture, yellow_background, start, end, numbers
+):
+    run, raw, _, beat, _, edl = render_capture
+    cast = raw / "session-01.cast"
+    shutil.copyfile(Path(__file__).parent / "fixtures/video/terminal.cast", cast)
+    if yellow_background:
+        events = [json.loads(line) for line in cast.read_text().splitlines()]
+        events.insert(
+            1, [0, "o", "\u001b[103m\u001b[2;1H  CONTENT" + " " * 31 + "\u001b[1;1H\u001b[0m"]
+        )
+        cast.write_text("\n".join(map(json.dumps, events)) + "\n")
+    sums = raw / "sha256sums.txt"
+    lines = sums.read_text().splitlines()
+    lines[0] = f"{hashlib.sha256(cast.read_bytes()).hexdigest()}  session-01.cast"
+    sums.write_text("\n".join(lines) + "\n")
+    beat.update(
+        speed=1,
+        hold=0.4,
+        highlights=[{"start": start, "end": end, "column": 2, "row": 1, "width": 8, "height": 1}],
+    )
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat]}))
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    output = tmp_path / "highlight.mp4"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(output),
+            "--agg",
+            str(AGG),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "highlight-%02d.png")],
+        check=True,
+    )
+    beat["highlights"] = []
+    shutil.rmtree(run / "edit")
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat]}))
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    baseline = tmp_path / "baseline.mp4"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(baseline),
+            "--agg",
+            str(AGG),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(baseline), str(tmp_path / "baseline-%02d.png")],
+        check=True,
+    )
+    # This fixture uses agg's 8.4x19.6 cell raster with its measured padding.
+    rect = (25, 89, 91, 108)
+    for number in numbers:
+        frame = Image.open(tmp_path / f"highlight-{number:02d}.png").convert("RGB")
+        baseline_frame = Image.open(tmp_path / f"baseline-{number:02d}.png").convert("RGB")
+        expected = baseline_frame.copy()
+        if number in numbers[1:3]:
+            draw = ImageDraw.Draw(expected)
+            draw.rectangle(rect, outline="black", width=2)
+            draw.rectangle((26, 90, 90, 107), outline="yellow")
+        regions = [
+            (25, 89, 92, 91),
+            (25, 107, 92, 109),
+            (25, 91, 27, 107),
+            (90, 91, 92, 107),
+            (28, 92, 89, 106),
+            (0, 0, frame.width, 84),
+            (0, 112, frame.width, frame.height),
+            (0, 84, 21, 112),
+            (96, 84, frame.width, 112),
+        ]
+        for region in regions:
+            error = ImageStat.Stat(
+                ImageChops.difference(frame.crop(region), expected.crop(region))
+            ).mean
+            assert sum(error) / 3 < 40
