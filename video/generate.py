@@ -71,6 +71,9 @@ def main():
     review = sub.add_parser("review")
     review.add_argument("--run-dir", required=True)
     review.add_argument("--video", required=True)
+    quality = sub.add_parser("quality")
+    quality.add_argument("--run-dir", required=True)
+    quality.add_argument("--video", required=True)
     export = sub.add_parser("export")
     export.add_argument("--run-dir", required=True)
     export.add_argument("--output", required=True)
@@ -78,6 +81,17 @@ def main():
     export.add_argument("--privacy-reviewed", action="store_true")
     args = parser.parse_args()
     try:
+        if args.action == "quality":
+            from quality import measure_quality
+
+            try:
+                measure_quality(Path(args.run_dir), Path(args.video))
+            except (ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                raise Invalid(f"invalid quality report: {exc}") from exc
+            print(
+                "Quality report generated; privacy and audiovisual review remain required before release."
+            )
+            return 0
         if args.action == "review":
             from review import review_recording
 
