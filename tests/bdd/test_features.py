@@ -96,7 +96,7 @@ def review_run(tmp_path):
     return _build_review_run(tmp_path)
 
 
-def _build_review_run(tmp_path):
+def _build_review_run(tmp_path, *, size="1280x720", rate=30, duration=1.5):
     import hashlib
     import json
     import shutil
@@ -180,11 +180,11 @@ def _build_review_run(tmp_path):
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=s=64x36:r=30:d=1.5",
+            f"testsrc2=s={size}:r={rate}:d={duration}",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:sample_rate=44100:duration=1.5",
+            f"sine=frequency=440:sample_rate=44100:duration={duration}",
             "-c:v",
             "libx264",
             "-c:a",
@@ -286,13 +286,31 @@ def _thumbnail_bytes(frame):
 def review_report_status(review_run):
     import hashlib
     import json
+    import math
+
+    import pytest
 
     run, video = review_run
     report = json.loads((run / "review/qc.json").read_text())
     assert report["version"] == 1
     assert report["failures"] == []
     assert report["checks"]["decode"]["passed"] is True
-    assert report["checks"]["timing"]["passed"] is True
+    timing = report["checks"]["timing"]
+    assert timing["passed"] is True
+    assert timing["planned_seconds"] == 1.5
+    assert timing["stream_seconds"]["video"] == pytest.approx(1.5, abs=0.1)
+    assert timing["stream_seconds"]["audio"] == pytest.approx(1.5, abs=0.1)
+    assert timing["stream_start_seconds"]["video"] == pytest.approx(0, abs=0.1)
+    assert timing["stream_start_seconds"]["audio"] == pytest.approx(0, abs=0.1)
+    assert timing["video_frame_rate"] == "30/1"
+    assert timing["constant_30fps"] is True
+    assert report["checks"]["dimensions"] == {"passed": True, "width": 1280, "height": 720}
+    loudness = report["checks"]["loudness"]
+    assert set(loudness) == {"input_i", "input_tp", "input_lra"}
+    assert all(math.isfinite(float(value)) for value in loudness.values())
+    assert report["candidates"]["black"] == []
+    assert report["candidates"]["silence"] == []
+    assert float(report["candidates"]["clipping"]) <= 0
     assert report["video_sha256"] == hashlib.sha256(video.read_bytes()).hexdigest()
     assert report["manual_review"] == {"privacy": "pending", "audiovisual": "pending"}
 
@@ -326,33 +344,21 @@ def review_summary_is_sanitized(review_run):
 
 @given("a reviewed video edit with a mismatched rendered video", target_fixture="mismatched_run")
 def mismatched_run(tmp_path):
-    import subprocess
+    return _build_review_run(tmp_path, rate=25)
 
-    run, _ = _build_review_run(tmp_path)
-    mismatched = tmp_path / "mismatched.mp4"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=s=64x36:r=25:d=1.5",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=44100:duration=1.5",
-            "-c:v",
-            "libx264",
-            "-c:a",
-            "aac",
-            "-shortest",
-            str(mismatched),
-        ],
-        check=True,
-    )
-    return run, mismatched
+
+@given(
+    "a reviewed video edit with a wrong-duration rendered video", target_fixture="mismatched_run"
+)
+def wrong_duration_run(tmp_path):
+    return _build_review_run(tmp_path, duration=1.0)
+
+
+@given(
+    "a reviewed video edit with a wrong-resolution rendered video", target_fixture="mismatched_run"
+)
+def wrong_resolution_run(tmp_path):
+    return _build_review_run(tmp_path, size="128x72")
 
 
 @when("the director measures quality of the mismatched video")
@@ -379,3 +385,38 @@ def mismatched_report_status(mismatched_run):
     assert report["failures"] != []
     assert report["checks"]["timing"]["passed"] is False
     assert report["checks"]["decode"]["passed"] is True
+    assert report["checks"]["dimensions"]["passed"] is True
+
+
+@then("the timing report records the mismatched frame rate")
+def mismatched_report_frame_rate(mismatched_run):
+    import json
+
+    run, _ = mismatched_run
+    timing = json.loads((run / "review/qc.json").read_text())["checks"]["timing"]
+    assert timing["video_frame_rate"] == "25/1"
+    assert timing["constant_30fps"] is False
+
+
+@then("the timing report records the planned and measured durations")
+def mismatched_report_durations(mismatched_run):
+    import json
+
+    import pytest
+
+    run, _ = mismatched_run
+    timing = json.loads((run / "review/qc.json").read_text())["checks"]["timing"]
+    assert timing["planned_seconds"] == 1.5
+    assert timing["stream_seconds"]["video"] == pytest.approx(1.0, abs=0.1)
+    assert timing["video_frame_rate"] == "30/1"
+
+
+@then("the quality report records failures and marks the dimensions check failed")
+def mismatched_report_dimensions(mismatched_run):
+    import json
+
+    run, _ = mismatched_run
+    report = json.loads((run / "review/qc.json").read_text())
+    assert report["checks"]["timing"]["passed"] is True
+    assert report["checks"]["dimensions"] == {"passed": False, "width": 128, "height": 72}
+    assert "Video dimensions do not match a rendered edit" in report["failures"]
