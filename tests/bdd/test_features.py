@@ -176,9 +176,16 @@ def review_run(tmp_path):
             "-f",
             "lavfi",
             "-i",
-            "color=black:s=64x36:r=30:d=1.5",
+            "testsrc2=s=64x36:r=30:d=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1.5",
             "-c:v",
             "libx264",
+            "-c:a",
+            "aac",
+            "-shortest",
             str(video),
         ],
         check=True,
@@ -210,26 +217,70 @@ def review_package_contents(review_run):
 
     run, _ = review_run
     review = run / "review"
-    labels = {frame.stem for frame in (review / "frames").glob("*.png")}
-    assert any(label.startswith("beat-") for label in labels)
-    assert any(label.startswith("cut-") for label in labels)
-    assert (review / "contact-sheet.jpg").is_file()
+    frames = {frame.stem: frame for frame in (review / "frames").glob("*.png")}
+    assert set(frames) == {
+        "beat-001-start",
+        "beat-001-middle",
+        "beat-001-end",
+        "beat-002-start",
+        "beat-002-middle",
+        "beat-002-end",
+        "cut-001-before",
+        "cut-001-after",
+    }
+    with Image.open(review / "contact-sheet.jpg") as sheet:
+        sheet.verify()
     for number in (1, 2, 3):
         thumbnail = review / f"thumbnail-{number}.png"
         assert thumbnail.is_file()
         with Image.open(thumbnail) as image:
             assert image.size == (1280, 720)
+            pixels = image.convert("RGB").tobytes()
+        assert any(_thumbnail_bytes(frame) == pixels for frame in frames.values())
+
+
+def _thumbnail_bytes(frame):
+    from PIL import Image, ImageOps
+
+    with Image.open(frame) as image:
+        contained = ImageOps.contain(image.convert("RGB"), (1280, 720))
+        canvas = Image.new("RGB", (1280, 720), "black")
+        canvas.paste(contained, ((1280 - contained.width) // 2, (720 - contained.height) // 2))
+        return canvas.tobytes()
 
 
 @then("the quality report records measured checks and keeps manual review pending")
 def review_report_status(review_run):
+    import hashlib
     import json
 
-    run, _ = review_run
+    run, video = review_run
     report = json.loads((run / "review/qc.json").read_text())
     assert report["version"] == 1
-    assert report["checks"]
+    assert report["failures"] == []
+    assert report["checks"]["decode"]["passed"] is True
+    assert report["checks"]["timing"]["passed"] is True
+    assert report["video_sha256"] == hashlib.sha256(video.read_bytes()).hexdigest()
     assert report["manual_review"] == {"privacy": "pending", "audiovisual": "pending"}
+
+
+@then("the review package is private and cannot be overwritten")
+def review_package_is_private(review_run):
+    import stat
+    import subprocess
+    import sys
+
+    run, video = review_run
+    assert stat.S_IMODE((run / "review").stat().st_mode) == 0o700
+    assert stat.S_IMODE((run / "review/qc.json").stat().st_mode) == 0o600
+    script = Path(__file__).resolve().parents[2] / "video/generate.py"
+    for action in ("review", "quality"):
+        result = subprocess.run(
+            [sys.executable, str(script), action, "--run-dir", str(run), "--video", str(video)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
 
 
 @then("the sanitized evidence summary omits private evidence content")
