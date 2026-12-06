@@ -60,7 +60,7 @@ def narrate_recording(run_dir, narration_path, *, cache_dir=None):
                 "duration": duration,
                 "caption": phrase["caption"],
                 "spoken": phrase["spoken"],
-                "clip": str(clip),
+                "clip": str(clip.resolve()),
             }
             captions.append(entry)
             phrases.append({k: v for k, v in entry.items() if k != "index"})
@@ -92,6 +92,49 @@ def narrate_recording(run_dir, narration_path, *, cache_dir=None):
         + "\n"
     )
     (destination / "captions.srt").write_text(_format_srt(captions))
+
+
+def prepared_narration_clips(run_dir, plan):
+    """Load and validate prepared narration for production composition."""
+    path = run_dir / "edit/narration/phrases.json"
+    if not path.exists() and any(beat["narration"] for beat in plan["beats"]):
+        raise ValueError("prepared narration is required for production")
+    narration = (
+        json.loads(path.read_text())
+        if path.exists()
+        else {
+            "version": 1,
+            "beats": [{**beat, "phrases": []} for beat in plan["beats"]],
+        }
+    )
+    if narration["version"] != 1 or len(narration["beats"]) != len(plan["beats"]):
+        raise ValueError("narration plan mismatch")
+    clips = []
+    for beat, speech in zip(plan["beats"], narration["beats"], strict=True):
+        if (speech["id"], speech["output_start"], speech["output_end"]) != (
+            beat["id"],
+            beat["output_start"],
+            beat["output_end"],
+        ):
+            raise ValueError("narration plan mismatch")
+        phrases = speech["phrases"]
+        captions = [phrase["caption"] for phrase in phrases]
+        if beat["narration"] not in ("".join(captions), " ".join(c.strip() for c in captions)):
+            raise ValueError("narration captions do not match reviewed edit")
+        end = beat["output_start"]
+        for phrase in phrases:
+            clip = Path(phrase["clip"])
+            measured = _measure_wav_seconds(clip)
+            if (
+                not math.isclose(phrase["start"], end, abs_tol=1e-8)
+                or not math.isclose(phrase["duration"], measured, abs_tol=1e-8)
+                or not math.isclose(phrase["end"], end + measured, abs_tol=1e-8)
+                or phrase["end"] > beat["output_end"] + 1e-8
+            ):
+                raise ValueError("narration timing mismatch")
+            clips.append((clip, end))
+            end = phrase["end"]
+    return clips
 
 
 def _validate_narration_contract(plan, narration):

@@ -99,7 +99,9 @@ def _build_run(tmp_path, narration_text="First phrase. Second phrase."):
         ),
     ],
 )
-def test_narrate_with_wav_clips_writes_srt_and_phrase_plan(tmp_path, narration_text, spoken):
+def test_narrate_with_wav_clips_writes_srt_and_phrase_plan(
+    tmp_path, narration_text, spoken, monkeypatch
+):
     run = _build_run(tmp_path, narration_text=narration_text)
     clips = tmp_path / "clips"
     clips.mkdir()
@@ -144,6 +146,17 @@ def test_narrate_with_wav_clips_writes_srt_and_phrase_plan(tmp_path, narration_t
         (0.6, 1.1, "Second phrase."),
     ]
     assert [item["spoken"] for item in beat["phrases"]] == spoken
+    monkeypatch.syspath_prepend(str(ROOT / "video"))
+    from narration import prepared_narration_clips
+
+    plan = json.loads((run / "edit/timeline.json").read_text())
+    assert prepared_narration_clips(run, plan) == [
+        (clips / "first.wav", 0),
+        (clips / "second.wav", 0.6),
+    ]
+    _write_silence(clips / "first.wav", 700)
+    with pytest.raises(ValueError, match="narration timing mismatch"):
+        prepared_narration_clips(run, plan)
     assert (run / "edit/narration/captions.srt").read_text() == (
         "1\n"
         "00:00:00,000 --> 00:00:00,600\n"
