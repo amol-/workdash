@@ -1,0 +1,1 @@
+{"version":1,"reviewed":true,"beats":[{"id":"rehearsal","source":"session-01","in":{"marker":"dashboard_ready","offset":0},"out":{"marker":"list_recorded","offset":0},"speed":1,"hold":1,"narration":{"nonfactual":true,"text":"This is a rehearsal."},"evidence":[],"preview":false}]}

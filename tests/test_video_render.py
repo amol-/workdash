@@ -2446,3 +2446,68 @@ def test_production_checks_stream_durations_and_passes_loudness_measurements(
         "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-22.1:measured_TP=-4.2"
         ":measured_LRA=3.3:measured_thresh=-32.4:offset=0.5:linear=true"
     ]
+
+
+def test_rehearsal_renders_prepared_wav_audio(tmp_path, render_capture):
+    import struct
+    import wave
+
+    run, _, _, beat, _, edl = render_capture
+    edl.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "reviewed": True,
+                "beats": [{**beat, "narration": {"nonfactual": True, "text": "Hello."}}],
+            }
+        )
+    )
+    with wave.open(str(tmp_path / "voice.wav"), "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        wav.writeframes(
+            b"".join(struct.pack("<h", 4000 if i % 40 < 20 else -4000) for i in range(12000))
+        )
+    contract = tmp_path / "narration.json"
+    contract.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "beats": [
+                    {
+                        "id": "one",
+                        "phrases": [
+                            {"caption": "Hello.", "spoken": "Hello.", "clip": {"wav": "voice.wav"}}
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    for args in [
+        ("edit", edl),
+        ("narrate", contract),
+        ("render", "--output", tmp_path / "preview.mp4", "--agg", AGG),
+    ]:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), *map(str, args), "--run-dir", str(run)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+    audio = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(tmp_path / "preview.mp4"),
+            "-map",
+            "0:a",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert max(abs(x[0]) for x in struct.iter_unpack("<h", audio)) > 100

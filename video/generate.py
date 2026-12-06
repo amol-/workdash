@@ -53,6 +53,9 @@ def main():
     mode = cap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--live", action="store_true")
     mode.add_argument("--rehearsal", action="store_true")
+    fixture = sub.add_parser("fixture")
+    fixture.add_argument("--run-dir", required=True)
+    fixture.add_argument("--agg", required=True)
     edit = sub.add_parser("edit")
     edit.add_argument("edl")
     edit.add_argument("--run-dir", required=True)
@@ -81,6 +84,39 @@ def main():
     export.add_argument("--privacy-reviewed", action="store_true")
     args = parser.parse_args()
     try:
+        if args.action == "fixture":
+            root = Path(__file__).resolve().parent
+            run = Path(args.run_dir).absolute()
+            env = os.environ.copy()
+            env["UV_OFFLINE"] = "1"
+            env.setdefault("UV_CACHE_DIR", str(Path.home() / ".cache/uv"))
+            commands = [
+                [
+                    "capture",
+                    str(root / "scenarios/rehearsal.json"),
+                    "--run-dir",
+                    str(run),
+                    "--rehearsal",
+                ],
+                ["edit", str(root / "fixtures/edl.json"), "--run-dir", str(run)],
+                ["narrate", str(root / "fixtures/narration.json"), "--run-dir", str(run)],
+                [
+                    "render",
+                    "--run-dir",
+                    str(run),
+                    "--output",
+                    str(run / "rehearsal.mp4"),
+                    "--agg",
+                    args.agg,
+                ],
+                ["review", "--run-dir", str(run), "--video", str(run / "rehearsal.mp4")],
+                ["quality", "--run-dir", str(run), "--video", str(run / "rehearsal.mp4")],
+            ]
+            for command in commands:
+                result = subprocess.run([sys.executable, __file__, *command], env=env)
+                if result.returncode:
+                    return result.returncode
+            return 0
         if args.action == "quality":
             from quality import measure_quality
 
