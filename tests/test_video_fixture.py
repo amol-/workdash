@@ -211,3 +211,23 @@ def test_fixture_preserves_uv_cache_for_isolated_capture(
     for _, env in calls:
         assert env["UV_CACHE_DIR"] == (expected or str(tmp_path / "home/.cache/uv"))
         assert env["UV_OFFLINE"] == "1"
+
+
+@pytest.mark.parametrize("failed", range(6))
+def test_fixture_stops_after_failed_stage(tmp_path, monkeypatch, failed):
+    monkeypatch.syspath_prepend(str(ROOT / "video"))
+    import generate
+
+    stages = ["capture", "edit", "narrate", "render", "review", "quality"]
+    calls = []
+
+    def run(command, *, env):
+        calls.append(command[2])
+        return subprocess.CompletedProcess(command, 7 if command[2] == stages[failed] else 0)
+
+    monkeypatch.setattr(generate.subprocess, "run", run)
+    monkeypatch.setattr(
+        sys, "argv", ["generate.py", "fixture", "--run-dir", str(tmp_path / "run"), "--agg", "agg"]
+    )
+    assert generate.main() == 7
+    assert calls == stages[: failed + 1]
