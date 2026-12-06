@@ -68,6 +68,9 @@ def main():
     inspect.add_argument("--run-dir", required=True)
     inspect.add_argument("--output", required=True)
     inspect.add_argument("--agg", required=True)
+    review = sub.add_parser("review")
+    review.add_argument("--run-dir", required=True)
+    review.add_argument("--video", required=True)
     export = sub.add_parser("export")
     export.add_argument("--run-dir", required=True)
     export.add_argument("--output", required=True)
@@ -75,6 +78,24 @@ def main():
     export.add_argument("--privacy-reviewed", action="store_true")
     args = parser.parse_args()
     try:
+        if args.action == "review":
+            from review import review_recording
+
+            try:
+                review_recording(Path(args.run_dir), Path(args.video))
+            except (
+                ValueError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ImportError,
+                subprocess.SubprocessError,
+            ) as exc:
+                raise Invalid(f"invalid review: {exc}") from exc
+            print(
+                "Private review evidence generated; privacy inspection is required before publication."
+            )
+            return 0
         if args.action in ("render", "inspect", "export"):
             try:
                 from render import render_recording
