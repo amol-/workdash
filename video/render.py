@@ -28,11 +28,13 @@ def render_recording(run_dir, output, agg):
         frame = math.ceil(beat["output_start"] * 10)
         if frame >= frame_count or frame / 10 >= beat["output_end"]:
             raise ValueError(f"beat {beat['id']} has no sample at 10 fps; extend its duration")
-    if any(
-        b["crop"] is not None or b["pan_zoom"] is not None or b["section_transition"] is not None
-        for b in beats
-    ):
-        raise ValueError("unsupported visual edit")
+    for beat in beats:
+        if beat["section_transition"] is not None:
+            raise ValueError("unsupported visual edit: section transition")
+        if beat["crop"] and beat["pan_zoom"]:
+            raise ValueError("unsupported visual edit: crop with pan/zoom")
+        if (beat["crop"] or beat["pan_zoom"]) and beat["highlights"]:
+            raise ValueError("unsupported visual edit: framing with highlights")
     if output.exists():
         raise ValueError("output already exists")
     cast = [json.loads(line) for line in (run_dir / "raw/session-01.cast").read_text().splitlines()]
@@ -91,6 +93,23 @@ def render_recording(run_dir, output, agg):
                 segments.append(Image.open(gif))
             images.append(segments)
         terminal_width, terminal_height = images[0][0].size
+        for beat in beats:
+            for rect in ([beat["crop"]] if beat["crop"] else []) + (
+                [beat["pan_zoom"]["from"], beat["pan_zoom"]["to"]] if beat["pan_zoom"] else []
+            ):
+                if round((rect["x"] + rect["width"]) * terminal_width) <= round(
+                    rect["x"] * terminal_width
+                ) or round((rect["y"] + rect["height"]) * terminal_height) <= round(
+                    rect["y"] * terminal_height
+                ):
+                    raise ValueError("unsupported visual edit: framing is smaller than one pixel")
+            if beat["pan_zoom"]:
+                pan = beat["pan_zoom"]
+                start = Decimal(str(beat["output_start"]))
+                if math.ceil((start + Decimal(str(pan["start"]))) * 10) >= math.ceil(
+                    (start + Decimal(str(pan["end"]))) * 10
+                ):
+                    raise ValueError("pan/zoom has no sample at 10 fps; extend its duration")
         height = terminal_height + 60
         width = max(480, terminal_width)
         width += width % 2
@@ -236,8 +255,37 @@ def render_recording(run_dir, output, agg):
                     gif_frame += 1
                     gif.seek(gif_frame)
                     duration = gif.info.get("duration", 100) / 1000
+                terminal = gif.convert("RGB")
+                rect = beat["crop"]
+                if beat["pan_zoom"]:
+                    pan = beat["pan_zoom"]
+                    fraction = max(
+                        0,
+                        min(
+                            1,
+                            (t - beat["output_start"] - pan["start"]) / (pan["end"] - pan["start"]),
+                        ),
+                    )
+                    rect = {
+                        key: pan["from"][key] + fraction * (pan["to"][key] - pan["from"][key])
+                        for key in ("x", "y", "width", "height")
+                    }
+                if rect:
+                    box = (
+                        round(rect["x"] * terminal_width),
+                        round(rect["y"] * terminal_height),
+                        round((rect["x"] + rect["width"]) * terminal_width),
+                        round((rect["y"] + rect["height"]) * terminal_height),
+                    )
+                    if box[0] >= box[2] or box[1] >= box[3]:
+                        raise ValueError(
+                            "unsupported visual edit: framing is smaller than one pixel"
+                        )
+                    terminal = terminal.crop(box).resize(
+                        (terminal_width, terminal_height), Image.Resampling.LANCZOS
+                    )
                 image = Image.new("RGB", (width, height), "black")
-                image.paste(gif.convert("RGB"), (0, 60))
+                image.paste(terminal, (0, 60))
                 draw = ImageDraw.Draw(image)
                 label = "TEST/REHEARSAL" + ("  PREVIEW" if beat["preview"] else "")
                 draw.text((4, 2), label, font=font, fill="white")
