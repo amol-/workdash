@@ -32,7 +32,11 @@ jobs:
       - name: Install video rendering tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg strace
+          curl -fsSL https://archive.ubuntu.com/ubuntu/pool/main/f/fonts-dejavu/fonts-dejavu-mono_2.37-8_all.deb -o "$RUNNER_TEMP/dejavu.deb"
+          echo '8a599d6553307db7ecb795d2f0e5a301e03234afc75c7358b0ba43466454c89a  '"$RUNNER_TEMP/dejavu.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/dejavu.deb" "$RUNNER_TEMP/dejavu"
+          sudo install -Dm644 "$RUNNER_TEMP/dejavu/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf" /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
           python site/generate.py --setup
           ffmpeg -version
           ffprobe -version

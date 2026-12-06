@@ -15,7 +15,8 @@
 
 To run the video rendering tests, install ffmpeg and ffprobe on PATH and run
 `python site/generate.py --setup` to install the pinned agg renderer. Install
-`.[test]` for Pillow and the other test dependencies.
+`.[test]` for Pillow and the other test dependencies. Production video tests also
+require the pinned DejaVu Sans Mono font; see [video setup](video/README.md#production-export).
 
 ## Product behavior
 

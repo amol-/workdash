@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 def render_recording(
     run_dir, output, agg, *, production=False, privacy_reviewed=False, inspection=False
 ):
-    plan, _ = validated_edit_plan(run_dir, run_dir / "edit/edl.json")
+    plan, _, precise = validated_edit_plan(run_dir, run_dir / "edit/edl.json", precise_timing=True)
     if json.loads((run_dir / "edit/timeline.json").read_text()) != plan:
         raise ValueError("edit provenance or timing plan mismatch")
     if production and (
@@ -43,23 +43,17 @@ def render_recording(
                 "production font checksum mismatch; install the required DejaVu Sans Mono"
             )
     fps = 30 if production else 10
-    beats = [
-        {
-            **beat,
-            "output_start": round(beat["output_start"], 9),
-            "output_end": round(beat["output_end"], 9),
-        }
-        for beat in plan["beats"]
-    ]
-    frame_count = math.ceil(beats[-1]["output_end"] * fps - 1e-9)
+    cast = [json.loads(line) for line in (run_dir / "raw/session-01.cast").read_text().splitlines()]
+    beats = [{**beat, **timing} for beat, timing in zip(plan["beats"], precise, strict=True)]
+    frame_count = math.ceil(beats[-1]["output_end"] * fps)
     for beat in beats:
         frame = math.ceil(beat["output_start"] * fps)
-        if frame >= frame_count or frame / fps >= beat["output_end"]:
+        if frame >= min(frame_count, math.ceil(beat["output_end"] * fps)):
             raise ValueError(f"beat {beat['id']} has no sample at {fps} fps; extend its duration")
     for beat in beats:
         if beat["section_transition"] is not None:
-            start = Decimal(str(beat["output_start"]))
-            end = start + Decimal(str(beat["section_transition"]["fade"]))
+            start = beat["output_start"]
+            end = start + Fraction(str(beat["section_transition"]["fade"]))
             if math.floor(start * fps) + 1 >= min(
                 math.ceil(end * fps), math.ceil(beat["output_end"] * fps), frame_count
             ):
@@ -72,7 +66,6 @@ def render_recording(
             raise ValueError("unsupported visual edit: framing with highlights")
     if output.exists():
         raise ValueError("output already exists")
-    cast = [json.loads(line) for line in (run_dir / "raw/session-01.cast").read_text().splitlines()]
     if any(e[1] == "r" for e in cast[1:]):
         raise ValueError("cast resize is not supported")
     if any(e[1] == "o" and not isinstance(e[2], str) for e in cast[1:]):
@@ -88,7 +81,7 @@ def render_recording(
             min(
                 beat["source_start"]
                 + (
-                    (min(frame_count, math.ceil(beat["output_end"] * fps)) - 1) / fps
+                    Fraction(min(frame_count, math.ceil(beat["output_end"] * fps)) - 1, fps)
                     - beat["output_start"]
                 )
                 * beat["speed"],
@@ -97,7 +90,7 @@ def render_recording(
             for beat in beats
         )
         for event in cast[1:]:
-            if event[1] == "o" and event[0] <= last_source_time:
+            if event[1] == "o" and Fraction(str(event[0])) <= last_source_time:
                 for char in set(event[2]):
                     if ord(char) >= 32 and not 127 <= ord(char) < 160:
                         glyph = font.getmask(char)
@@ -124,9 +117,11 @@ def render_recording(
             event = next(outputs, None)
             events = []
             for frame in range(first_frame, last_frame):
-                source_time = min(start + (frame / fps - beat["output_start"]) * speed, stop)
+                source_time = min(
+                    start + (Fraction(frame, fps) - beat["output_start"]) * speed, stop
+                )
                 text = ""
-                while event is not None and event[0] <= source_time:
+                while event is not None and Fraction(str(event[0])) <= source_time:
                     text += event[2]
                     event = next(outputs, None)
                 if text or not events:
@@ -178,9 +173,9 @@ def render_recording(
                     raise ValueError("unsupported visual edit: framing is smaller than one pixel")
             if beat["pan_zoom"]:
                 pan = beat["pan_zoom"]
-                start = Decimal(str(beat["output_start"]))
-                if math.ceil((start + Decimal(str(pan["start"]))) * fps) >= math.ceil(
-                    (start + Decimal(str(pan["end"]))) * fps
+                start = beat["output_start"]
+                if math.ceil((start + Fraction(str(pan["start"]))) * fps) >= math.ceil(
+                    (start + Fraction(str(pan["end"]))) * fps
                 ):
                     raise ValueError(f"pan/zoom has no sample at {fps} fps; extend its duration")
         height = terminal_height + 60
@@ -216,9 +211,9 @@ def render_recording(
             for beat in beats:
                 items = []
                 for highlight in beat["highlights"]:
-                    start = Decimal(str(beat["output_start"]))
-                    first = math.ceil((start + Decimal(str(highlight["start"]))) * fps)
-                    end = math.ceil((start + Decimal(str(highlight["end"]))) * fps)
+                    start = beat["output_start"]
+                    first = math.ceil((start + Fraction(str(highlight["start"]))) * fps)
+                    end = math.ceil((start + Fraction(str(highlight["end"]))) * fps)
                     if max(first, math.ceil(beat["output_start"] * fps)) >= min(
                         end, frame_count, math.ceil(beat["output_end"] * fps)
                     ):
@@ -240,9 +235,9 @@ def render_recording(
         for beat in beats:
             items = []
             for overlay in beat["overlays"]:
-                start = Decimal(str(beat["output_start"]))
-                first = math.ceil((start + Decimal(str(overlay["start"]))) * fps)
-                end = math.ceil((start + Decimal(str(overlay["end"]))) * fps)
+                start = beat["output_start"]
+                first = math.ceil((start + Fraction(str(overlay["start"]))) * fps)
+                end = math.ceil((start + Fraction(str(overlay["end"]))) * fps)
                 if max(first, math.ceil(beat["output_start"] * fps)) >= min(
                     end, frame_count, math.ceil(beat["output_end"] * fps)
                 ):
@@ -334,8 +329,10 @@ def render_recording(
             current_index = None
             gif = None
             for frame in range(frame_count):
-                t = frame / fps
-                index = next(i for i, beat in enumerate(beats) if t < beat["output_end"])
+                t = Fraction(frame, fps)
+                index = next(
+                    i for i, beat in enumerate(beats) if frame < math.ceil(beat["output_end"] * fps)
+                )
                 beat = beats[index]
                 local = frame - math.ceil(beat["output_start"] * fps)
                 segment, local = divmod(local, 200)
@@ -360,11 +357,13 @@ def render_recording(
                         0,
                         min(
                             1,
-                            (t - beat["output_start"] - pan["start"]) / (pan["end"] - pan["start"]),
+                            (t - beat["output_start"] - Fraction(str(pan["start"])))
+                            / (Fraction(str(pan["end"])) - Fraction(str(pan["start"]))),
                         ),
                     )
                     rect = {
-                        key: pan["from"][key] + fraction * (pan["to"][key] - pan["from"][key])
+                        key: pan["from"][key]
+                        + float(fraction) * (pan["to"][key] - pan["from"][key])
                         for key in ("x", "y", "width", "height")
                     }
                 if rect:
@@ -383,10 +382,15 @@ def render_recording(
                     )
                 if beat["section_transition"] is not None:
                     fraction = min(
-                        1, max(0, (t - beat["output_start"]) / beat["section_transition"]["fade"])
+                        1,
+                        max(
+                            0,
+                            (t - beat["output_start"])
+                            / Fraction(str(beat["section_transition"]["fade"])),
+                        ),
                     )
                     terminal = Image.blend(
-                        Image.new("RGB", terminal.size, "black"), terminal, fraction
+                        Image.new("RGB", terminal.size, "black"), terminal, float(fraction)
                     )
                 image = Image.new("RGB", (width, height), "black")
                 image.paste(terminal, (0, 60))
