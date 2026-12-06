@@ -3,9 +3,12 @@
 import hashlib
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
+import wave
 from pathlib import Path
 
 import pytest
@@ -76,7 +79,23 @@ def test_offline_fixture_pipeline(tmp_path):
     assert qc["checks"]["dimensions"]["passed"]
     assert "passed" in qc["checks"]["timing"]
     assert json.loads((run / "manifest.json").read_text())["mode"] == "rehearsal"
-    assert "rehearsal" in (run / "edit/narration/captions.srt").read_text().lower()
+    captions = (run / "edit/narration/captions.srt").read_text()
+    match = re.fullmatch(
+        r"1\n00:00:(\d\d),(\d{3}) --> 00:00:(\d\d),(\d{3})\n([^\n]+)\n",
+        captions,
+    )
+    assert match, captions
+    start, end = int(match[1]) + int(match[2]) / 1000, int(match[3]) + int(match[4]) / 1000
+    edl = json.loads((run / "edit/edl.json").read_text())
+    assert match[5] == edl["beats"][0]["narration"]["text"]
+    summary = (run / "review/evidence-summary.md").read_text()
+    reviewed = re.search(r"Beat 1: ([\d.]+)–([\d.]+)s", summary)
+    assert reviewed, summary
+    assert float(reviewed[1]) <= start < end <= float(reviewed[2])
+    with wave.open(str(ROOT / "video/fixtures/rehearsal.wav"), "rb") as clip:
+        duration = clip.getnframes() / clip.getframerate()
+    assert start == pytest.approx(0, abs=0.001)
+    assert end - start == pytest.approx(duration, abs=0.001)
     assert (run / "review/contact-sheet.jpg").is_file()
     video = run / "rehearsal.mp4"
     streams = subprocess.run(
@@ -86,13 +105,37 @@ def test_offline_fixture_pipeline(tmp_path):
         text=True,
     )
     assert {s["codec_type"] for s in json.loads(streams.stdout)["streams"]} == {"video", "audio"}
-    audio = subprocess.run(
-        ["ffmpeg", "-i", str(video), "-af", "volumedetect", "-f", "null", "-"],
-        check=True,
-        capture_output=True,
-        text=True,
+    decoded = []
+    for source in (ROOT / "video/fixtures/rehearsal.wav", video):
+        pcm = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(source),
+                "-ac",
+                "1",
+                "-ar",
+                "22050",
+                "-f",
+                "s16le",
+                "-",
+            ]
+        )
+        decoded.append([sample[0] for sample in struct.iter_unpack("<h", pcm)])
+    original, rendered = decoded
+    excerpt = rendered[round(start * 22050) : round(start * 22050) + len(original)]
+    assert len(excerpt) == len(original)
+    correlation = (
+        sum(a * b for a, b in zip(original, excerpt, strict=True))
+        / (sum(a * a for a in original) * sum(b * b for b in excerpt)) ** 0.5
     )
-    assert "max_volume: -inf" not in audio.stderr
+    assert correlation > 0.9
+    outside = (
+        rendered[: max(0, round((start - 0.05) * 22050))] + rendered[round((end + 0.05) * 22050) :]
+    )
+    assert sum(sample * sample for sample in outside) < 0.01 * sum(b * b for b in excerpt)
     from PIL import Image, ImageDraw, ImageFont
 
     frame = tmp_path / "frame.png"
