@@ -15,7 +15,7 @@ def review_recording(run_dir, video):
     if json.loads((run_dir / "edit/timeline.json").read_text()) != plan:
         raise ValueError("edit provenance or timing plan mismatch")
     destination = run_dir / "review"
-    if destination.exists():
+    if destination.exists() and any(p.name != "qc.json" for p in destination.iterdir()):
         raise ValueError("review output already exists")
     probe = subprocess.run(
         [
@@ -102,4 +102,8 @@ def review_recording(run_dir, video):
                 + f"; [frames](frames/beat-{i:03d}-middle.png)"
             )
         (root / "evidence-summary.md").write_text("\n".join(lines) + "\n")
-        root.rename(destination)
+        if destination.exists():
+            for path in root.iterdir():
+                path.rename(destination / path.name)
+        else:
+            root.rename(destination)

@@ -142,3 +142,7 @@ Production inspection and export require the Linux x86-64 agg 1.5.0 binary insta
 # Private visual review evidence
 
 `python video/generate.py review --run-dir /safe/runs/first --video /safe/runs/inspection.mp4` generates a new private `review/` directory with beat and cut frames, a contact sheet, thumbnails and a sanitized evidence summary. The selected 30 fps video must be the matching edit; matching duration alone does not establish provenance. All images can contain sensitive material and require privacy inspection; inspect every frame and listen to all audio before production export. This command does not approve or publish anything, and does not replace the inspection/export gates.
+
+# Private quality report
+
+`python video/generate.py quality --run-dir /safe/runs/first --video /safe/runs/inspection.mp4` writes private `review/qc.json` against the verified edit without overwriting an existing report. It records full-decode and 30 fps/stream timing checks, plus black (at least 0.1s), silence (at least 0.1s below -50 dB), sample peak, integrated loudness and true-peak measurements as candidates for human judgment, not editorial defects. The video hash identifies the measured file but does not prove it matches the edit; inspect the actual video and audio for privacy and explicitly approve audiovisual quality before release. Both reviews remain pending in the report; automated checks are not approval.
