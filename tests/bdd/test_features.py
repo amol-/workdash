@@ -89,3 +89,152 @@ def phonetic_speech(video_run):
 @then('the caption remains "Echo"')
 def caption_unchanged(video_run):
     assert (video_run / "edit/narration/captions.srt").read_text().endswith("Echo\n")
+
+
+@given("a reviewed video edit with a rendered video", target_fixture="review_run")
+def review_run(tmp_path):
+    import hashlib
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    import pytest
+
+    pytest.importorskip("PIL")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe required")
+    script = Path(__file__).resolve().parents[2] / "video/generate.py"
+    run = tmp_path / "run"
+    raw = run / "raw"
+    raw.mkdir(parents=True)
+    (run / "manifest.json").write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "rehearsal"})
+    )
+    (raw / "session-01.cast").write_text(
+        "\n".join(map(json.dumps, [{"version": 2}, [0, "m", "a"], [1, "m", "b"], [2, "m", "c"]]))
+        + "\n"
+    )
+    (raw / "timeline.jsonl").write_text(json.dumps({"t": 2, "kind": "capture_end"}) + "\n")
+    (raw / "evidence.jsonl").write_text(
+        json.dumps({"t": 0, "kind": "probe", "secret": "SENSITIVE-SECRET"}) + "\n"
+    )
+    paths = [
+        raw / "session-01.cast",
+        raw / "timeline.jsonl",
+        raw / "evidence.jsonl",
+        run / "manifest.json",
+    ]
+    (raw / "sha256sums.txt").write_text(
+        "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {'../manifest.json' if p.parent == run else p.name}\n"
+            for p in paths
+        )
+    )
+    beat = {
+        "id": "one",
+        "source": "session-01",
+        "in": {"marker": "a", "offset": 0},
+        "out": {"marker": "b", "offset": 0},
+        "speed": 2,
+        "hold": 0,
+        "narration": {"nonfactual": True, "text": "PRIVATE SECRET"},
+        "evidence": [1],
+        "preview": False,
+    }
+    edl = tmp_path / "edl.json"
+    edl.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "reviewed": True,
+                "beats": [
+                    beat,
+                    {
+                        **beat,
+                        "id": "two",
+                        "speed": 1,
+                        "in": {"marker": "b", "offset": 0},
+                        "out": {"marker": "c", "offset": 0},
+                    },
+                ],
+            }
+        )
+    )
+    edit = subprocess.run(
+        [sys.executable, str(script), "edit", str(edl), "--run-dir", str(run)],
+        capture_output=True,
+        text=True,
+    )
+    assert edit.returncode == 0, edit.stdout + edit.stderr
+    video = tmp_path / "video.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=64x36:r=30:d=1.5",
+            "-c:v",
+            "libx264",
+            str(video),
+        ],
+        check=True,
+    )
+    return run, video
+
+
+@when("the director generates private review evidence and measures quality")
+def build_review_package(review_run):
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[2] / "video/generate.py"
+    run, video = review_run
+    for action in ("review", "quality"):
+        result = subprocess.run(
+            [sys.executable, str(script), action, "--run-dir", str(run), "--video", str(video)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@then(
+    "the review directory holds beat frames, cut frames, a contact sheet and real-frame thumbnails"
+)
+def review_package_contents(review_run):
+    from PIL import Image
+
+    run, _ = review_run
+    review = run / "review"
+    labels = {frame.stem for frame in (review / "frames").glob("*.png")}
+    assert any(label.startswith("beat-") for label in labels)
+    assert any(label.startswith("cut-") for label in labels)
+    assert (review / "contact-sheet.jpg").is_file()
+    for number in (1, 2, 3):
+        thumbnail = review / f"thumbnail-{number}.png"
+        assert thumbnail.is_file()
+        with Image.open(thumbnail) as image:
+            assert image.size == (1280, 720)
+
+
+@then("the quality report records measured checks and keeps manual review pending")
+def review_report_status(review_run):
+    import json
+
+    run, _ = review_run
+    report = json.loads((run / "review/qc.json").read_text())
+    assert report["version"] == 1
+    assert report["checks"]
+    assert report["manual_review"] == {"privacy": "pending", "audiovisual": "pending"}
+
+
+@then("the sanitized evidence summary omits private evidence content")
+def review_summary_is_sanitized(review_run):
+    run, _ = review_run
+    summary = (run / "review/evidence-summary.md").read_text()
+    assert "PRIVATE SECRET" not in summary
+    assert "SENSITIVE-SECRET" not in summary
