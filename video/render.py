@@ -422,7 +422,7 @@ def render_recording(
             if process.poll() is None:
                 process.kill()
                 process.wait()
-        if production:
+        if production or (run_dir / "edit/narration/phrases.json").exists():
             video = _compose_narration(run_dir, plan, video, temp, frame_count / fps)
         if inspection:
             video.chmod(0o600)
