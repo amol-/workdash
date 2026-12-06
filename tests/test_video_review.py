@@ -267,7 +267,7 @@ def edited_run(tmp_path):
             "-f",
             "lavfi",
             "-i",
-            "color=red:s=64x36:r=30:d=2",
+            "color=red:s=1280x720:r=30:d=2",
             "-f",
             "lavfi",
             "-i",
