@@ -233,6 +233,7 @@ def test_render_timed_overlays(tmp_path, render_capture):
     lines[2] = f"{hashlib.sha256(evidence.read_bytes()).hexdigest()}  evidence.jsonl"
     sums.write_text("\n".join(lines) + "\n")
     beat["evidence"] = [1]
+    beat["crop"] = {"x": 0, "y": 0, "width": 0.5, "height": 0.5}
     beat["overlays"] = [
         {
             "type": kind,
@@ -380,7 +381,11 @@ def test_render_timed_overlays(tmp_path, render_capture):
         "raw tamper",
         "plan tamper",
         "unsampled",
-        "crop",
+        "crop and pan",
+        "framing and highlight",
+        "pan and highlight",
+        "subpixel crop",
+        "subpixel pan",
         "overlay overflow",
         "unsupported glyph",
         "overlay unsampled",
@@ -389,7 +394,7 @@ def test_render_timed_overlays(tmp_path, render_capture):
         "highlight unsampled",
         "highlight overlap",
         "highlight observation overlap",
-        "pan_zoom",
+        "pan unsampled",
         "fade",
         "resize",
     ],
@@ -399,8 +404,27 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
     beats = [beat, second]
     if case == "unsampled":
         beats = [{**beat, "hold": 0.55}, {**beat, "id": "short", "hold": 0, "speed": 100}, second]
-    elif case == "crop":
-        beat["crop"] = {"x": 0, "y": 0, "width": 1, "height": 1}
+    elif case in ("crop and pan", "framing and highlight", "pan and highlight"):
+        rect = {"x": 0, "y": 0, "width": 1, "height": 1}
+        if case != "pan and highlight":
+            beat["crop"] = rect
+        if case != "framing and highlight":
+            beat["pan_zoom"] = {"start": 0, "end": 0.5, "from": rect, "to": rect}
+        if case != "crop and pan":
+            beat["highlights"] = [
+                {"start": 0, "end": 0.5, "column": 1, "row": 1, "width": 2, "height": 1}
+            ]
+    elif case in ("subpixel crop", "subpixel pan"):
+        rect = {"x": 0, "y": 0, "width": 0.0001, "height": 1}
+        if case == "subpixel crop":
+            beat["crop"] = rect
+        else:
+            beat["pan_zoom"] = {
+                "start": 0,
+                "end": 0.5,
+                "from": {"x": 0, "y": 0, "width": 1, "height": 1},
+                "to": rect,
+            }
     elif case in ("overlay overflow", "unsupported glyph", "overlay unsampled", "overlap"):
         overlay = {
             "type": "title",
@@ -470,9 +494,9 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
                 "height": 0.4,
             }
         ]
-    elif case == "pan_zoom":
+    elif case == "pan unsampled":
         rect = {"x": 0, "y": 0, "width": 1, "height": 1}
-        beat["pan_zoom"] = {"start": 0, "end": 0.5, "from": rect, "to": rect}
+        beat["pan_zoom"] = {"start": 0.01, "end": 0.02, "from": rect, "to": rect}
     elif case == "fade":
         second["section_transition"] = {"fade": 0.2}
     elif case == "resize":
@@ -519,6 +543,9 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
         "plan tamper": "provenance",
         "unsampled": "10 fps",
         "resize": "cast resize",
+        "pan unsampled": "no sample",
+        "subpixel crop": "framing is smaller than one pixel",
+        "subpixel pan": "framing is smaller than one pixel",
         "overlay overflow": "does not fit",
         "unsupported glyph": "unsupported",
         "overlay unsampled": "no sample",
@@ -892,3 +919,105 @@ def test_render_highlight_recorded_cells(
                 ImageChops.difference(frame.crop(region), expected.crop(region))
             ).mean
             assert sum(error) / 3 < 40
+
+
+@pytest.mark.parametrize("framing", ["crop", "pan_zoom"])
+def test_render_recorded_framing(tmp_path, render_capture, framing):
+    run, raw, _, beat, _, edl = render_capture
+    cast = raw / "session-01.cast"
+    shutil.copyfile(Path(__file__).parent / "fixtures/video/terminal.cast", cast)
+    sums = raw / "sha256sums.txt"
+    lines = sums.read_text().splitlines()
+    lines[0] = f"{hashlib.sha256(cast.read_bytes()).hexdigest()}  session-01.cast"
+    sums.write_text("\n".join(lines) + "\n")
+    full = {"x": 0.05, "y": 0.1, "width": 0.8, "height": 0.8}
+    crop = {"x": 0.25, "y": 0.2, "width": 0.5, "height": 0.5}
+    beat.update(speed=1, hold=0.8)
+    beat[framing] = (
+        crop if framing == "crop" else {"start": 0.2, "end": 1.0, "from": full, "to": crop}
+    )
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat]}))
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    if framing == "pan_zoom":
+        planned = json.loads((run / "edit/timeline.json").read_text())["beats"][0]
+        assert planned["motion_end"] < beat["pan_zoom"]["end"] < planned["output_end"]
+    output = tmp_path / "framed.mp4"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(output),
+            "--agg",
+            str(AGG),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "framed-%02d.png")], check=True
+    )
+    del beat[framing]
+    shutil.rmtree(run / "edit")
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat]}))
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(tmp_path / "base.mp4"),
+            "--agg",
+            str(AGG),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(tmp_path / "base.mp4"),
+            str(tmp_path / "base-%02d.png"),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [str(AGG), str(cast), str(tmp_path / "size.gif")], check=True, capture_output=True
+    )
+    w, h = Image.open(tmp_path / "size.gif").size
+    for n in (1, 3, 6, 9, 11, 12, 13, 14):
+        base = Image.open(tmp_path / f"base-{n:02d}.png").convert("RGB")
+        actual = Image.open(tmp_path / f"framed-{n:02d}.png").convert("RGB")
+        fraction = 1 if framing == "crop" else max(0, min(1, ((n - 1) / 10 - 0.2) / 0.8))
+        expected = base.crop(
+            (
+                round(w * (0.05 + 0.2 * fraction)),
+                60 + round(h * (0.1 + 0.1 * fraction)),
+                round(w * (0.85 - 0.1 * fraction)),
+                60 + round(h * (0.9 - 0.2 * fraction)),
+            )
+        ).resize((w, h), Image.Resampling.LANCZOS)
+        error = ImageStat.Stat(
+            ImageChops.difference(actual.crop((0, 60, w, 60 + h)), expected)
+        ).mean
+        assert sum(error) / 3 < 8
+        assert (
+            sum(
+                ImageStat.Stat(
+                    ImageChops.difference(actual.crop((0, 0, w, 60)), base.crop((0, 0, w, 60)))
+                ).mean
+            )
+            / 3
+            < 3
+        )
