@@ -30,7 +30,12 @@ def render_recording(run_dir, output, agg):
             raise ValueError(f"beat {beat['id']} has no sample at 10 fps; extend its duration")
     for beat in beats:
         if beat["section_transition"] is not None:
-            raise ValueError("unsupported visual edit: section transition")
+            start = Decimal(str(beat["output_start"]))
+            end = start + Decimal(str(beat["section_transition"]["fade"]))
+            if math.floor(start * 10) + 1 >= min(
+                math.ceil(end * 10), math.ceil(beat["output_end"] * 10), frame_count
+            ):
+                raise ValueError("fade has no intermediate sample at 10 fps; extend its duration")
         if beat["crop"] and beat["pan_zoom"]:
             raise ValueError("unsupported visual edit: crop with pan/zoom")
         if (beat["crop"] or beat["pan_zoom"]) and beat["highlights"]:
@@ -283,6 +288,13 @@ def render_recording(run_dir, output, agg):
                         )
                     terminal = terminal.crop(box).resize(
                         (terminal_width, terminal_height), Image.Resampling.LANCZOS
+                    )
+                if beat["section_transition"] is not None:
+                    fraction = min(
+                        1, max(0, (t - beat["output_start"]) / beat["section_transition"]["fade"])
+                    )
+                    terminal = Image.blend(
+                        Image.new("RGB", terminal.size, "black"), terminal, fraction
                     )
                 image = Image.new("RGB", (width, height), "black")
                 image.paste(terminal, (0, 60))
