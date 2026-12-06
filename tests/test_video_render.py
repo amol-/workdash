@@ -17,9 +17,15 @@ AGG = Path.home() / ".cache/workdash-site-capture/agg-1.5.0"
 
 
 @pytest.fixture
-def render_capture(tmp_path):
+def render_capture(tmp_path, monkeypatch):
     if not AGG.exists() or not shutil.which("ffmpeg"):
         pytest.skip("rendering tools unavailable")
+    bin_dir = tmp_path / "fake-ocr"
+    bin_dir.mkdir()
+    scanner = bin_dir / "tesseract"
+    scanner.write_text("#!/bin/sh\nexit 0\n")
+    scanner.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     run = tmp_path / "run"
     raw = run / "raw"
     raw.mkdir(parents=True)
@@ -2511,3 +2517,121 @@ def test_rehearsal_renders_prepared_wav_audio(tmp_path, render_capture):
         check=True,
     ).stdout
     assert max(abs(x[0]) for x in struct.iter_unpack("<h", audio)) > 100
+
+
+def test_export_rejects_private_capture_without_linking_output(tmp_path, render_capture):
+    run, raw, events, beat, second, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    events[1][2] = "Contact person@example.org"
+    (raw / "session-01.cast").write_text("\n".join(map(json.dumps, events)) + "\n")
+    files = [raw / "session-01.cast", raw / "timeline.jsonl", raw / "evidence.jsonl", manifest]
+    (raw / "sha256sums.txt").write_text(
+        "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {'../manifest.json' if p == manifest else p.name}\n"
+            for p in files
+        )
+    )
+    edit = subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)],
+        capture_output=True,
+        text=True,
+    )
+    assert edit.returncode == 0, edit.stdout + edit.stderr
+    output = tmp_path / "production.mp4"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "export",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(output),
+            "--agg",
+            str(AGG),
+            "--privacy-reviewed",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "privacy scan found" in result.stdout
+    assert "person@example.org" not in result.stdout + result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("ocr_result", ["clean", "unavailable", "private"])
+def test_export_privacy_scan_gate(tmp_path, render_capture, ocr_result):
+    run, raw, events, beat, second, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    sums = raw / "sha256sums.txt"
+    sums.write_text(
+        "\n".join(
+            f"{hashlib.sha256(manifest.read_bytes()).hexdigest()}  ../manifest.json"
+            if line.endswith("../manifest.json")
+            else line
+            for line in sums.read_text().splitlines()
+        )
+        + "\n"
+    )
+    edit = subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)],
+        capture_output=True,
+        text=True,
+    )
+    assert edit.returncode == 0, edit.stdout + edit.stderr
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "ocr-called"
+    scanner = bin_dir / "tesseract"
+    scanner.write_text(
+        f"#!/bin/sh\necho called >> '{marker}'\n"
+        + ("echo 'password=hunter22'\n" if ocr_result == "private" else "")
+        + f"exit {1 if ocr_result == 'unavailable' else 0}\n"
+    )
+    scanner.chmod(0o755)
+    output = tmp_path / "production.mp4"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "export",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(output),
+            "--agg",
+            str(AGG),
+            "--privacy-reviewed",
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+    assert marker.exists(), result.stdout + result.stderr
+    if ocr_result == "clean":
+        assert result.returncode == 0, result.stdout + result.stderr
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(output)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert [stream["codec_type"] for stream in json.loads(probe.stdout)["streams"]] == [
+            "video",
+            "audio",
+        ]
+    else:
+        assert result.returncode != 0
+        assert (
+            f"privacy scan {'unavailable' if ocr_result == 'unavailable' else 'found'}"
+            in result.stdout
+        )
+        assert "hunter22" not in result.stdout + result.stderr
+        assert not output.exists()
