@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -99,9 +100,12 @@ def test_private_review_uses_output_frames_and_sanitizes_summary(tmp_path):
                     ("magenta", 25, 34),
                     ("cyan", 35, 44),
                 ]
-            ),
+            )
+            + ",noise=alls=5:allf=t",
             "-c:v",
             "libx264",
+            "-g",
+            "10",
             str(video),
         ],
         check=True,
@@ -128,9 +132,51 @@ def test_private_review_uses_output_frames_and_sanitizes_summary(tmp_path):
     assert not (run / "review").exists()
     timeline.write_text(original_timeline)
 
-    result = subprocess.run(command, capture_output=True, text=True)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    log = tmp_path / "ffmpeg.jsonl"
+    wrapper = tools / "ffmpeg"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"with open({str(log)!r}, 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"os.execv({shutil.which('ffmpeg')!r}, [{shutil.which('ffmpeg')!r}, *sys.argv[1:]])\n"
+    )
+    wrapper.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(command, capture_output=True, text=True, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert all(call.index("-ss") < call.index("-i") for call in calls)
+    assert any(float(call[call.index("-ss") + 1]) > 0 for call in calls)
     frames = run / "review/frames"
+    for name, frame in [
+        ("beat-001-start", 0),
+        ("beat-001-middle", 7),
+        ("beat-001-end", 14),
+        ("beat-002-start", 15),
+        ("beat-002-middle", 29),
+        ("beat-002-end", 44),
+    ]:
+        reference = tmp_path / "reference.png"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(video),
+                "-vf",
+                f"select=eq(n\\,{frame})",
+                "-frames:v",
+                "1",
+                "-y",
+                str(reference),
+            ],
+            check=True,
+        )
+        with Image.open(reference) as expected, Image.open(frames / f"{name}.png") as actual:
+            assert actual.tobytes() == expected.tobytes()
     for name, expected in [
         ("beat-001-start", (1, 0, 0)),
         ("beat-001-middle", (0, 1, 0)),
