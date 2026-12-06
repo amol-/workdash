@@ -396,6 +396,39 @@ def test_quality_rejects_timestamp_gap(edited_run, tmp_path):
     assert "Media timing does not match the edit" in report["failures"]
 
 
+def test_quality_rejects_audio_timestamp_gap(edited_run, tmp_path):
+    run, video = edited_run
+    gap = tmp_path / "audio-gap.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(video),
+            "-af",
+            "aselect='not(between(t,0.7,1.2))'",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            str(gap),
+        ],
+        check=True,
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "quality", "--run-dir", str(run), "--video", str(gap)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads((run / "review/qc.json").read_text())
+    assert report["checks"]["decode"]["passed"]
+    assert report["checks"]["timing"]["stream_seconds"]["audio"] == pytest.approx(2, abs=0.1)
+    assert not report["checks"]["timing"]["passed"]
+    assert "Media timing does not match the edit" in report["failures"]
+
+
 def test_quality_rejects_shifted_audio(edited_run, tmp_path):
     run, video = edited_run
     command = [sys.executable, str(SCRIPT), "quality", "--run-dir", str(run), "--video", str(video)]

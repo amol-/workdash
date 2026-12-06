@@ -37,7 +37,7 @@ def measure_quality(run_dir, video):
             "-show_streams",
             "-show_frames",
             "-show_entries",
-            "stream=codec_type,start_time,duration,avg_frame_rate:frame=media_type,best_effort_timestamp_time",
+            "stream=codec_type,start_time,duration,avg_frame_rate,sample_rate:frame=media_type,best_effort_timestamp_time,nb_samples",
             "-of",
             "json",
             str(video),
@@ -99,8 +99,28 @@ def measure_quality(run_dir, video):
         constant = len(frames) > 0 and all(
             abs((b - a) - 1 / 30) < 0.001 for a, b in zip(frames, frames[1:], strict=False)
         )
+        audio_frames = [f for f in data.get("frames", []) if f["media_type"] == "audio"]
+        sample_rate = int(streams.get("audio", {}).get("sample_rate", 0))
+        audio_continuous = (
+            sample_rate > 0
+            and bool(audio_frames)
+            and all(
+                "best_effort_timestamp_time" in frame and "nb_samples" in frame
+                for frame in audio_frames
+            )
+            and all(
+                abs(
+                    float(b["best_effort_timestamp_time"])
+                    - float(a["best_effort_timestamp_time"])
+                    - int(a["nb_samples"]) / sample_rate
+                )
+                < 0.001
+                for a, b in zip(audio_frames, audio_frames[1:], strict=False)
+            )
+        )
         passed = (
             not extra_streams
+            and audio_continuous
             and set(durations) == {"video", "audio"}
             and set(starts) == {"video", "audio"}
             and all(
