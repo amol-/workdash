@@ -406,15 +406,39 @@ def test_quality_rejects_audio_timestamp_gap(edited_run, tmp_path):
             "error",
             "-i",
             str(video),
-            "-af",
-            "aselect='not(between(t,0.7,1.2))'",
-            "-c:v",
+            "-c",
             "copy",
-            "-c:a",
-            "aac",
+            "-bsf:a",
+            "noise=drop='between(pts*tb,0.7,1.2)'",
             str(gap),
         ],
         check=True,
+    )
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_frames",
+            "-show_entries",
+            "frame=best_effort_timestamp_time,nb_samples",
+            "-of",
+            "json",
+            str(gap),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    frames = json.loads(probe.stdout)["frames"]
+    assert any(
+        float(b["best_effort_timestamp_time"])
+        - float(a["best_effort_timestamp_time"])
+        - int(a["nb_samples"]) / 48000
+        > 0.3
+        for a, b in zip(frames, frames[1:], strict=False)
     )
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "quality", "--run-dir", str(run), "--video", str(gap)],
