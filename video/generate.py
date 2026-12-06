@@ -89,7 +89,10 @@ def main():
             run = Path(args.run_dir).absolute()
             env = os.environ.copy()
             env["UV_OFFLINE"] = "1"
-            env.setdefault("UV_CACHE_DIR", str(Path.home() / ".cache/uv"))
+            env.setdefault(
+                "UV_CACHE_DIR",
+                str(Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "uv"),
+            )
             commands = [
                 [
                     "capture",

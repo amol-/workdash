@@ -19,22 +19,33 @@ def test_offline_fixture_pipeline(tmp_path):
         pytest.skip("rehearsal tools are not installed")
     run = tmp_path / "run"
     uv_log = tmp_path / "uv.jsonl"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "uv").symlink_to(
+        Path(
+            os.environ.get("UV_CACHE_DIR")
+            or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "uv"
+        )
+    )
     uv = tmp_path / "uv"
     uv.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
         f"with open({str(uv_log)!r}, 'a') as log:\n"
-        "    log.write(json.dumps({'args': sys.argv[1:], 'offline': os.getenv('UV_OFFLINE')}) + '\\n')\n"
+        "    log.write(json.dumps({'args': sys.argv[1:], 'offline': os.getenv('UV_OFFLINE'), "
+        "'cache': os.getenv('UV_CACHE_DIR'), 'xdg': os.getenv('XDG_CACHE_HOME')}) + '\\n')\n"
         f"os.execv({shutil.which('uv')!r}, [{shutil.which('uv')!r}, *sys.argv[1:]])\n"
     )
     uv.chmod(0o755)
     env = {
         **os.environ,
         "UV_OFFLINE": "0",
+        "XDG_CACHE_HOME": str(cache),
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "HTTP_PROXY": "http://127.0.0.1:9",
         "HTTPS_PROXY": "http://127.0.0.1:9",
     }
+    env.pop("UV_CACHE_DIR", None)
     result = subprocess.run(
         [
             sys.executable,
@@ -55,6 +66,9 @@ def test_offline_fixture_pipeline(tmp_path):
     installs = [call for call in uv_calls if call["args"][:2] == ["pip", "install"]]
     assert len(installs) == 2
     assert all(call["offline"] == "1" for call in installs)
+    assert all(
+        call["cache"] == str(cache / "uv") and call["xdg"] != str(cache) for call in installs
+    )
     qc = json.loads((run / "review/qc.json").read_text())
     assert qc["manual_review"] == {"privacy": "pending", "audiovisual": "pending"}
     assert qc["video_sha256"] == hashlib.sha256((run / "rehearsal.mp4").read_bytes()).hexdigest()
@@ -117,3 +131,40 @@ def test_offline_fixture_pipeline(tmp_path):
     assert rejected.returncode != 0
     assert "live capture" in rejected.stdout
     assert not (tmp_path / "live.mp4").exists()
+
+
+@pytest.mark.parametrize(
+    "xdg,uv_cache,expected",
+    [
+        ("/custom/cache", None, "/custom/cache/uv"),
+        ("/custom/cache", "/explicit/uv", "/explicit/uv"),
+        (None, None, None),
+    ],
+)
+def test_fixture_preserves_uv_cache_for_isolated_capture(
+    tmp_path, monkeypatch, xdg, uv_cache, expected
+):
+    monkeypatch.syspath_prepend(str(ROOT / "video"))
+    import generate
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for key, value in (("XDG_CACHE_HOME", xdg), ("UV_CACHE_DIR", uv_cache)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    calls = []
+
+    def run(command, *, env):
+        calls.append((command, env.copy()))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(generate.subprocess, "run", run)
+    monkeypatch.setattr(
+        sys, "argv", ["generate.py", "fixture", "--run-dir", str(tmp_path / "run"), "--agg", "agg"]
+    )
+    assert generate.main() == 0
+    assert calls[0][0][2] == "capture"
+    for _, env in calls:
+        assert env["UV_CACHE_DIR"] == (expected or str(tmp_path / "home/.cache/uv"))
+        assert env["UV_OFFLINE"] == "1"
