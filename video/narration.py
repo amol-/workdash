@@ -138,7 +138,8 @@ def _validate_narration_contract(plan, narration):
 def _kokoro_request(value):
     return (
         isinstance(value, dict)
-        and set(value) == {"voice", "speed"}
+        and set(value) in ({"voice", "speed"}, {"voice", "speed", "is_phonemes"})
+        and type(value.get("is_phonemes", False)) is bool
         and isinstance(value["voice"], str)
         and value["voice"].strip()
         and type(value["speed"]) in (int, float)
@@ -159,6 +160,7 @@ def _resolve_clip(clip, spoken, contract_dir, cache_root):
         json.dumps(
             {
                 "spoken": spoken,
+                **({"is_phonemes": True} if request.get("is_phonemes", False) else {}),
                 "voice": request["voice"],
                 "speed": format(speed, ".15g"),
                 "model_repo": KOKORO_MODEL_REPO,
@@ -172,11 +174,13 @@ def _resolve_clip(clip, spoken, contract_dir, cache_root):
     target = cache_root / f"kokoro-{key}.wav"
     if target.exists():
         return target
-    _synthesize_kokoro(target, spoken, request["voice"], speed, cache_root)
+    _synthesize_kokoro(
+        target, spoken, request["voice"], speed, cache_root, request.get("is_phonemes", False)
+    )
     return target
 
 
-def _synthesize_kokoro(path, spoken, voice, speed, cache_root):
+def _synthesize_kokoro(path, spoken, voice, speed, cache_root, is_phonemes):
     _require_pinned_kokoro_dependencies()
     try:
         from kokoro_onnx import Kokoro
@@ -186,7 +190,9 @@ def _synthesize_kokoro(path, spoken, voice, speed, cache_root):
     voices = _required_kokoro_asset(cache_root, KOKORO_VOICES_FILE, KOKORO_VOICES_DOWNLOAD)
     try:
         engine = Kokoro(str(model), str(voices))
-        audio, sample_rate = engine.create(spoken, voice=voice, speed=float(speed))
+        audio, sample_rate = engine.create(
+            spoken, voice=voice, speed=float(speed), is_phonemes=is_phonemes
+        )
     except Exception as exc:
         raise ValueError(f"kokoro speech synthesis failed: {exc}") from exc
     _write_wav(path, audio, sample_rate)

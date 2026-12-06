@@ -278,7 +278,7 @@ def test_narrate_revalidates_saved_plan(tmp_path):
 
 
 def test_kokoro_narrate_uses_local_assets_and_cache(tmp_path, monkeypatch):
-    run = _build_run(tmp_path, narration_text="Echo Echo")
+    run = _build_run(tmp_path, narration_text="Echo Echo Echo")
     monkeypatch.syspath_prepend(str(ROOT / "video"))
     import narration
 
@@ -301,8 +301,8 @@ def test_kokoro_narrate_uses_local_assets_and_cache(tmp_path, monkeypatch):
         def __init__(self, model_path, voices_path):
             calls["kokoro_init"] = (model_path, voices_path)
 
-        def create(self, spoken, voice, speed):
-            calls.setdefault("kokoro_create", []).append((spoken, voice, speed))
+        def create(self, spoken, voice, speed, is_phonemes=False):
+            calls.setdefault("kokoro_create", []).append((spoken, voice, speed, is_phonemes))
             return [0.0, 0.1], 1000
 
     monkeypatch.setattr(narration.importlib.metadata, "version", fake_version)
@@ -322,12 +322,25 @@ def test_kokoro_narrate_uses_local_assets_and_cache(tmp_path, monkeypatch):
                             {
                                 "caption": "Echo",
                                 "spoken": "ˈɛkoʊ",
-                                "clip": {"kokoro": {"voice": "af_heart", "speed": 1}},
+                                "clip": {
+                                    "kokoro": {"voice": "af_heart", "speed": 1, "is_phonemes": True}
+                                },
                             },
                             {
                                 "caption": "Echo",
                                 "spoken": "ˈɛkoʊ",
-                                "clip": {"kokoro": {"voice": "af_heart", "speed": 1.0}},
+                                "clip": {
+                                    "kokoro": {
+                                        "voice": "af_heart",
+                                        "speed": 1.0,
+                                        "is_phonemes": True,
+                                    }
+                                },
+                            },
+                            {
+                                "caption": "Echo",
+                                "spoken": "ˈɛkoʊ",
+                                "clip": {"kokoro": {"voice": "af_heart", "speed": 1}},
                             },
                         ],
                     }
@@ -338,12 +351,17 @@ def test_kokoro_narrate_uses_local_assets_and_cache(tmp_path, monkeypatch):
 
     narration.narrate_recording(run, contract, cache_dir=cache)
 
-    assert calls["versions"] == ["kokoro-onnx"]
+    assert calls["versions"] == ["kokoro-onnx", "kokoro-onnx"]
     assert calls["kokoro_init"] == (str(model), str(voices))
-    assert len(calls["kokoro_create"]) == 1
-    assert calls["kokoro_create"][0] == ("ˈɛkoʊ", "af_heart", 1.0)
+    assert calls["kokoro_create"] == [
+        ("ˈɛkoʊ", "af_heart", 1.0, True),
+        ("ˈɛkoʊ", "af_heart", 1.0, False),
+    ]
     phrases = json.loads((run / "edit/narration/phrases.json").read_text())["beats"][0]["phrases"]
     assert phrases[0]["clip"] == phrases[1]["clip"]
+    assert phrases[0]["clip"] != phrases[2]["clip"]
+    assert [phrase["caption"] for phrase in phrases] == ["Echo"] * 3
+    assert (run / "edit/narration/captions.srt").read_text().count("Echo") == 3
 
 
 def test_kokoro_narrate_requires_pinned_dependencies(tmp_path, monkeypatch):
