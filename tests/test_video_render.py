@@ -1042,8 +1042,13 @@ def test_render_section_fade_on_recorded_frames(tmp_path, render_capture):
     evidence.write_text(json.dumps({"t": 0.1, "kind": "probe", "value": "Observed"}) + "\n")
     lines[2] = f"{hashlib.sha256(evidence.read_bytes()).hexdigest()}  evidence.jsonl"
     sums.write_text("\n".join(lines) + "\n")
-    beat.update(speed=1, hold=0.298)
+    beat.update(
+        speed=1,
+        hold=0.298,
+        highlights=[{"start": 0.2, "end": 0.5, "column": 2, "row": 1, "width": 8, "height": 1}],
+    )
     second["hold"] = 0.4
+    second["crop"] = {"x": 0.25, "y": 0.2, "width": 0.5, "height": 0.5}
     second["evidence"] = [1]
     second["overlays"] = [
         {
@@ -1059,7 +1064,7 @@ def test_render_section_fade_on_recorded_frames(tmp_path, render_capture):
         }
     ]
     second["section_transition"] = {"fade": 0.3}
-    for name in ("fade", "cut"):
+    for name in ("fade", "cut", "baseline"):
         edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat, second]}))
         subprocess.run(
             [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
@@ -1091,6 +1096,44 @@ def test_render_section_fade_on_recorded_frames(tmp_path, render_capture):
         )
         shutil.rmtree(run / "edit")
         second.pop("section_transition", None)
+        if name == "cut":
+            del beat["highlights"]
+            del second["crop"]
+            del second["overlays"]
+    for number in (2, 3, 5, 6):
+        actual = Image.open(tmp_path / f"cut-{number:02d}.png").convert("RGB")
+        baseline = Image.open(tmp_path / f"baseline-{number:02d}.png").convert("RGB")
+        expected = baseline.copy()
+        if number in (3, 5):
+            draw = ImageDraw.Draw(expected)
+            draw.rectangle((25, 89, 91, 108), outline="black", width=2)
+            draw.rectangle((26, 90, 90, 107), outline="yellow")
+        for region in (
+            (25, 89, 92, 91),
+            (25, 107, 92, 109),
+            (25, 91, 27, 107),
+            (90, 91, 92, 107),
+            (28, 92, 89, 106),
+        ):
+            error = ImageStat.Stat(
+                ImageChops.difference(actual.crop(region), expected.crop(region))
+            ).mean
+            assert sum(error) / 3 < 40
+
+    framed = Image.open(tmp_path / "cut-14.png").convert("RGB")
+    baseline = Image.open(tmp_path / "baseline-14.png").convert("RGB")
+    subprocess.run(
+        [str(AGG), str(cast), str(tmp_path / "size.gif")], check=True, capture_output=True
+    )
+    w, h = Image.open(tmp_path / "size.gif").size
+    expected = baseline.crop(
+        (round(w * 0.25), 60 + round(h * 0.2), round(w * 0.75), 60 + round(h * 0.7))
+    ).resize((w, h), Image.Resampling.LANCZOS)
+    region = (0, 0, w, round(h * 0.4))
+    error = ImageStat.Stat(
+        ImageChops.difference(framed.crop((0, 60, w, 60 + region[3])), expected.crop(region))
+    ).mean
+    assert sum(error) / 3 < 8
     for number, fraction in ((10, 1), (11, 0), (12, 1 / 3), (13, 2 / 3), (14, 1)):
         faded = Image.open(tmp_path / f"fade-{number:02d}.png").convert("RGB")
         cut = Image.open(tmp_path / f"cut-{number:02d}.png").convert("RGB")
@@ -1114,7 +1157,18 @@ def test_render_section_fade_on_recorded_frames(tmp_path, render_capture):
     # Observation text stays legible even at the fully black transition boundary.
     frame = Image.open(tmp_path / "fade-11.png").convert("RGB")
     cut = Image.open(tmp_path / "cut-11.png").convert("RGB")
+    label = Image.new("RGB", frame.size, "black")
+    ImageDraw.Draw(label).text(
+        (round(0.05 * w) + 6, 60 + round(0.5 * h) + 6),
+        "Recorded observation: Observed",
+        font=ImageFont.load_default(size=18),
+        fill="white",
+    )
     region = (25, 155, 310, 185)
+    assert (
+        sum(ImageStat.Stat(ImageChops.difference(frame.crop(region), label.crop(region))).mean) / 3
+        < 8
+    )
     assert (
         sum(ImageStat.Stat(ImageChops.difference(frame.crop(region), cut.crop(region))).mean) / 3
         < 5
