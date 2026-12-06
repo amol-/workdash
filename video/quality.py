@@ -37,7 +37,7 @@ def measure_quality(run_dir, video):
             "-show_streams",
             "-show_frames",
             "-show_entries",
-            "stream=codec_type,start_time,duration,avg_frame_rate,sample_rate:frame=media_type,best_effort_timestamp_time,nb_samples",
+            "stream=codec_type,start_time,duration,avg_frame_rate,sample_rate,width,height:frame=media_type,best_effort_timestamp_time,nb_samples",
             "-of",
             "json",
             str(video),
@@ -70,6 +70,7 @@ def measure_quality(run_dir, video):
     if probe.returncode:
         report["failures"].append("Media probing failed")
         report["checks"]["timing"] = {"passed": False, "planned_seconds": planned}
+        report["checks"]["dimensions"] = {"passed": False, "width": 0, "height": 0}
     else:
         data = json.loads(probe.stdout)
         media_streams = [
@@ -77,6 +78,16 @@ def measure_quality(run_dir, video):
         ]
         streams = {s["codec_type"]: s for s in media_streams}
         extra_streams = len(media_streams) != len(streams)
+        width = int(streams.get("video", {}).get("width", 0))
+        height = int(streams.get("video", {}).get("height", 0))
+        dimensions_passed = (width, height) in ((1280, 720), (1920, 1080))
+        report["checks"]["dimensions"] = {
+            "passed": dimensions_passed,
+            "width": width,
+            "height": height,
+        }
+        if not dimensions_passed:
+            report["failures"].append("Video dimensions do not match a rendered edit")
         if extra_streams:
             report["checks"]["decode"]["passed"] = False
             report["failures"].append("Extra audio or video streams are not supported")
