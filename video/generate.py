@@ -60,13 +60,29 @@ def main():
     render.add_argument("--run-dir", required=True)
     render.add_argument("--output", required=True)
     render.add_argument("--agg", required=True)
+    inspect = sub.add_parser("inspect")
+    inspect.add_argument("--run-dir", required=True)
+    inspect.add_argument("--output", required=True)
+    inspect.add_argument("--agg", required=True)
+    export = sub.add_parser("export")
+    export.add_argument("--run-dir", required=True)
+    export.add_argument("--output", required=True)
+    export.add_argument("--agg", required=True)
+    export.add_argument("--privacy-reviewed", action="store_true")
     args = parser.parse_args()
     try:
-        if args.action == "render":
+        if args.action in ("render", "inspect", "export"):
             try:
                 from render import render_recording
 
-                render_recording(Path(args.run_dir), Path(args.output), args.agg)
+                render_recording(
+                    Path(args.run_dir),
+                    Path(args.output),
+                    args.agg,
+                    production=args.action in ("inspect", "export"),
+                    privacy_reviewed=getattr(args, "privacy_reviewed", False),
+                    inspection=args.action == "inspect",
+                )
             except (
                 ValueError,
                 KeyError,
@@ -76,7 +92,13 @@ def main():
                 subprocess.SubprocessError,
             ) as exc:
                 raise Invalid(f"invalid render: {exc}") from exc
-            print("TEST/REHEARSAL preview rendered; not a production export.")
+            print(
+                "Production export rendered."
+                if args.action == "export"
+                else "Private inspection rendered; not for publication."
+                if args.action == "inspect"
+                else "TEST/REHEARSAL preview rendered; not a production export."
+            )
             return 0
         if args.action == "edit":
             from editor import edit_recording

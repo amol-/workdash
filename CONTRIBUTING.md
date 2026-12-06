@@ -13,6 +13,10 @@
 - **Keep changes focused.** One logical change per pull request.
 - **No unrelated cleanup.** Don't mix refactors with feature or bug fix PRs.
 
+To run the video rendering tests, install ffmpeg and ffprobe on PATH and run
+`python site/generate.py --setup` to install the pinned agg renderer. Install
+`.[test]` for Pillow and the other test dependencies.
+
 ## Product behavior
 
 Canonical product behavior is described in [`features/`](features/). The

@@ -1,20 +1,48 @@
 """Render a verified edit as an offline rehearsal preview."""
 
+import hashlib
 import json
 import math
+import os
+import shutil
 import subprocess
 import tempfile
 from decimal import Decimal
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 from editor import validated_edit_plan
 from PIL import Image, ImageDraw, ImageFont
 
 
-def render_recording(run_dir, output, agg):
+def render_recording(
+    run_dir, output, agg, *, production=False, privacy_reviewed=False, inspection=False
+):
     plan, _ = validated_edit_plan(run_dir, run_dir / "edit/edl.json")
     if json.loads((run_dir / "edit/timeline.json").read_text()) != plan:
         raise ValueError("edit provenance or timing plan mismatch")
+    if production and (
+        plan["mode"] != "live" or plan["status"] != "captured" or plan["label"] is not None
+    ):
+        raise ValueError("production export requires an unlabelled live capture")
+    if production and not inspection and not privacy_reviewed:
+        raise ValueError("human visual privacy inspection is required")
+    font_path = Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+    if production:
+        if (
+            hashlib.sha256(Path(agg).read_bytes()).hexdigest()
+            != "59673469d625df6f55c72159c84ffbb7af1348ac379d0e79db43f4b80fb986a3"
+        ):
+            raise ValueError("renderer checksum mismatch; use the pinned agg 1.5.0")
+        if (
+            not font_path.is_file()
+            or hashlib.sha256(font_path.read_bytes()).hexdigest()
+            != "c805f9436dbc268644c1d9584f01a601a653e028e08fd74b9b949f6cf8304d88"
+        ):
+            raise ValueError(
+                "production font checksum mismatch; install the required DejaVu Sans Mono"
+            )
+    fps = 30 if production else 10
     beats = [
         {
             **beat,
@@ -23,19 +51,21 @@ def render_recording(run_dir, output, agg):
         }
         for beat in plan["beats"]
     ]
-    frame_count = math.ceil(beats[-1]["output_end"] * 10 - 1e-9)
+    frame_count = math.ceil(beats[-1]["output_end"] * fps - 1e-9)
     for beat in beats:
-        frame = math.ceil(beat["output_start"] * 10)
-        if frame >= frame_count or frame / 10 >= beat["output_end"]:
-            raise ValueError(f"beat {beat['id']} has no sample at 10 fps; extend its duration")
+        frame = math.ceil(beat["output_start"] * fps)
+        if frame >= frame_count or frame / fps >= beat["output_end"]:
+            raise ValueError(f"beat {beat['id']} has no sample at {fps} fps; extend its duration")
     for beat in beats:
         if beat["section_transition"] is not None:
             start = Decimal(str(beat["output_start"]))
             end = start + Decimal(str(beat["section_transition"]["fade"]))
-            if math.floor(start * 10) + 1 >= min(
-                math.ceil(end * 10), math.ceil(beat["output_end"] * 10), frame_count
+            if math.floor(start * fps) + 1 >= min(
+                math.ceil(end * fps), math.ceil(beat["output_end"] * fps), frame_count
             ):
-                raise ValueError("fade has no intermediate sample at 10 fps; extend its duration")
+                raise ValueError(
+                    f"fade has no intermediate sample at {fps} fps; extend its duration"
+                )
         if beat["crop"] and beat["pan_zoom"]:
             raise ValueError("unsupported visual edit: crop with pan/zoom")
         if (beat["crop"] or beat["pan_zoom"]) and beat["highlights"]:
@@ -47,19 +77,54 @@ def render_recording(run_dir, output, agg):
         raise ValueError("cast resize is not supported")
     if any(e[1] == "o" and not isinstance(e[2], str) for e in cast[1:]):
         raise ValueError("invalid cast output")
-    font = ImageFont.load_default(size=18)
-    with tempfile.TemporaryDirectory() as temp:
+    font = (
+        ImageFont.truetype(str(font_path), size=18)
+        if production
+        else ImageFont.load_default(size=18)
+    )
+    if production:
+        missing = font.getmask("\U0010ffff")
+        last_source_time = max(
+            min(
+                beat["source_start"]
+                + (
+                    (min(frame_count, math.ceil(beat["output_end"] * fps)) - 1) / fps
+                    - beat["output_start"]
+                )
+                * beat["speed"],
+                beat["source_end"],
+            )
+            for beat in beats
+        )
+        for event in cast[1:]:
+            if event[1] == "o" and event[0] <= last_source_time:
+                for char in set(event[2]):
+                    if ord(char) >= 32 and not 127 <= ord(char) < 160:
+                        glyph = font.getmask(char)
+                        if glyph.size == missing.size and bytes(glyph) == bytes(missing):
+                            raise ValueError("terminal text contains unsupported glyphs")
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         temp = Path(temp)
+        agg_env = None
+        agg_options = []
+        if production:
+            fonts = temp / "fonts"
+            fonts.mkdir()
+            shutil.copyfile(font_path, fonts / font_path.name)
+            config = temp / "fonts.conf"
+            config.write_text(f"<fontconfig><dir>{escape(str(fonts))}</dir></fontconfig>")
+            agg_env = {**os.environ, "FONTCONFIG_FILE": str(config)}
+            agg_options = ["--font-family", "DejaVu Sans Mono"]
         images = []
         for i, beat in enumerate(beats):
             start, stop, speed = beat["source_start"], beat["source_end"], beat["speed"]
-            first_frame = math.ceil(beat["output_start"] * 10)
-            last_frame = min(frame_count, math.ceil(beat["output_end"] * 10))
+            first_frame = math.ceil(beat["output_start"] * fps)
+            last_frame = min(frame_count, math.ceil(beat["output_end"] * fps))
             outputs = iter(e for e in cast[1:] if e[1] == "o")
             event = next(outputs, None)
             events = []
             for frame in range(first_frame, last_frame):
-                source_time = min(start + (frame / 10 - beat["output_start"]) * speed, stop)
+                source_time = min(start + (frame / fps - beat["output_start"]) * speed, stop)
                 text = ""
                 while event is not None and event[0] <= source_time:
                     text += event[2]
@@ -85,6 +150,7 @@ def render_recording(run_dir, output, agg):
                 subprocess.run(
                     [
                         str(agg),
+                        *agg_options,
                         "--idle-time-limit",
                         "999999",
                         "--last-frame-duration",
@@ -94,10 +160,12 @@ def render_recording(run_dir, output, agg):
                     ],
                     check=True,
                     capture_output=True,
+                    env=agg_env,
                 )
-                segments.append(Image.open(gif))
+                segments.append(gif)
             images.append(segments)
-        terminal_width, terminal_height = images[0][0].size
+        with Image.open(images[0][0]) as image:
+            terminal_width, terminal_height = image.size
         for beat in beats:
             for rect in ([beat["crop"]] if beat["crop"] else []) + (
                 [beat["pan_zoom"]["from"], beat["pan_zoom"]["to"]] if beat["pan_zoom"] else []
@@ -111,10 +179,10 @@ def render_recording(run_dir, output, agg):
             if beat["pan_zoom"]:
                 pan = beat["pan_zoom"]
                 start = Decimal(str(beat["output_start"]))
-                if math.ceil((start + Decimal(str(pan["start"]))) * 10) >= math.ceil(
-                    (start + Decimal(str(pan["end"]))) * 10
+                if math.ceil((start + Decimal(str(pan["start"]))) * fps) >= math.ceil(
+                    (start + Decimal(str(pan["end"]))) * fps
                 ):
-                    raise ValueError("pan/zoom has no sample at 10 fps; extend its duration")
+                    raise ValueError(f"pan/zoom has no sample at {fps} fps; extend its duration")
         height = terminal_height + 60
         width = max(480, terminal_width)
         width += width % 2
@@ -125,11 +193,22 @@ def render_recording(run_dir, output, agg):
             for cols, rows in ((100, 10), (200, 20)):
                 probe = temp / f"geometry-{cols}.gif"
                 subprocess.run(
-                    [str(agg), "--cols", str(cols), "--rows", str(rows), str(source), str(probe)],
+                    [
+                        str(agg),
+                        *agg_options,
+                        "--cols",
+                        str(cols),
+                        "--rows",
+                        str(rows),
+                        str(source),
+                        str(probe),
+                    ],
                     check=True,
                     capture_output=True,
+                    env=agg_env,
                 )
-                sizes.append(Image.open(probe).size)
+                with Image.open(probe) as image:
+                    sizes.append(image.size)
             cell_width = (sizes[1][0] - sizes[0][0]) / 100
             cell_height = (sizes[1][1] - sizes[0][1]) / 10
             padding_x = (sizes[0][0] - 100 * cell_width) / 2
@@ -138,12 +217,14 @@ def render_recording(run_dir, output, agg):
                 items = []
                 for highlight in beat["highlights"]:
                     start = Decimal(str(beat["output_start"]))
-                    first = math.ceil((start + Decimal(str(highlight["start"]))) * 10)
-                    end = math.ceil((start + Decimal(str(highlight["end"]))) * 10)
-                    if max(first, math.ceil(beat["output_start"] * 10)) >= min(
-                        end, frame_count, math.ceil(beat["output_end"] * 10)
+                    first = math.ceil((start + Decimal(str(highlight["start"]))) * fps)
+                    end = math.ceil((start + Decimal(str(highlight["end"]))) * fps)
+                    if max(first, math.ceil(beat["output_start"] * fps)) >= min(
+                        end, frame_count, math.ceil(beat["output_end"] * fps)
                     ):
-                        raise ValueError("highlight has no sample at 10 fps; extend its duration")
+                        raise ValueError(
+                            f"highlight has no sample at {fps} fps; extend its duration"
+                        )
                     col, row = highlight["column"], highlight["row"]
                     rect = (
                         round(padding_x + col * cell_width),
@@ -160,12 +241,12 @@ def render_recording(run_dir, output, agg):
             items = []
             for overlay in beat["overlays"]:
                 start = Decimal(str(beat["output_start"]))
-                first = math.ceil((start + Decimal(str(overlay["start"]))) * 10)
-                end = math.ceil((start + Decimal(str(overlay["end"]))) * 10)
-                if max(first, math.ceil(beat["output_start"] * 10)) >= min(
-                    end, frame_count, math.ceil(beat["output_end"] * 10)
+                first = math.ceil((start + Decimal(str(overlay["start"]))) * fps)
+                end = math.ceil((start + Decimal(str(overlay["end"]))) * fps)
+                if max(first, math.ceil(beat["output_start"] * fps)) >= min(
+                    end, frame_count, math.ceil(beat["output_end"] * fps)
                 ):
-                    raise ValueError("overlay has no sample at 10 fps; extend its duration")
+                    raise ValueError(f"overlay has no sample at {fps} fps; extend its duration")
                 for previous in beat["overlays"][: len(items)]:
                     if (
                         overlay["start"] < previous["end"]
@@ -226,16 +307,24 @@ def render_recording(run_dir, output, agg):
                 "-video_size",
                 f"{width}x{height}",
                 "-framerate",
-                "10",
+                str(fps),
                 "-i",
                 "-",
                 "-an",
+                *(
+                    [
+                        "-vf",
+                        "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
+                    ]
+                    if production
+                    else []
+                ),
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
                 "yuv420p",
                 "-metadata",
-                f"comment=Rehearsal; capture checksum list SHA256 {plan['checksum_sha256']}; EDL SHA256 {plan['edl_sha256']}",
+                f"comment={'Private inspection; not for publication' if inspection else 'Production' if production else 'Rehearsal'}; capture checksum list SHA256 {plan['checksum_sha256']}; EDL SHA256 {plan['edl_sha256']}",
                 str(video),
             ],
             stdin=subprocess.PIPE,
@@ -243,14 +332,17 @@ def render_recording(run_dir, output, agg):
         )
         try:
             current_index = None
+            gif = None
             for frame in range(frame_count):
-                t = frame / 10
+                t = frame / fps
                 index = next(i for i, beat in enumerate(beats) if t < beat["output_end"])
                 beat = beats[index]
-                local = frame - math.ceil(beat["output_start"] * 10)
+                local = frame - math.ceil(beat["output_start"] * fps)
                 segment, local = divmod(local, 200)
-                gif = images[index][segment]
                 if (index, segment) != current_index:
+                    if gif is not None:
+                        gif.close()
+                    gif = Image.open(images[index][segment])
                     current_index = (index, segment)
                     elapsed = 0
                     gif_frame = 0
@@ -299,7 +391,9 @@ def render_recording(run_dir, output, agg):
                 image = Image.new("RGB", (width, height), "black")
                 image.paste(terminal, (0, 60))
                 draw = ImageDraw.Draw(image)
-                label = "TEST/REHEARSAL" + ("  PREVIEW" if beat["preview"] else "")
+                label = ("" if production else "TEST/REHEARSAL") + (
+                    "  PREVIEW" if beat["preview"] else ""
+                )
                 draw.text((4, 2), label, font=font, fill="white")
                 if beat["elapsed_label"]:
                     draw.text((4, 30), beat["elapsed_label"], font=font, fill="white")
@@ -321,7 +415,11 @@ def render_recording(run_dir, output, agg):
             if process.wait():
                 raise ValueError(f"video encoding failed: {error.decode(errors='replace')}")
         finally:
+            if gif is not None:
+                gif.close()
             if process.poll() is None:
                 process.kill()
                 process.wait()
-        output.write_bytes(video.read_bytes())
+        if inspection:
+            video.chmod(0o600)
+        os.link(video, output)

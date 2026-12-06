@@ -1173,3 +1173,446 @@ def test_render_section_fade_on_recorded_frames(tmp_path, render_capture):
         sum(ImageStat.Stat(ImageChops.difference(frame.crop(region), cut.crop(region))).mean) / 3
         < 5
     )
+
+
+def test_production_export_requires_live_and_privacy_attestation(tmp_path, render_capture):
+    run, raw, events, beat, second, edl = render_capture
+
+    def command(*args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *map(str, args)], capture_output=True, text=True
+        )
+
+    assert command("edit", edl, "--run-dir", run).returncode == 0
+    result = command(
+        "inspect", "--run-dir", run, "--output", tmp_path / "inspection.mp4", "--agg", AGG
+    )
+    assert result.returncode != 0
+    assert "production export requires an unlabelled live capture" in result.stdout
+    output = tmp_path / "production.mp4"
+    args = ("export", "--run-dir", run, "--output", output, "--agg", AGG)
+    for extra in ((), ("--privacy-reviewed",)):
+        result = command(*args, *extra)
+        assert result.returncode != 0
+        assert "production export requires an unlabelled live capture" in result.stdout
+    assert not output.exists()
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    sums = raw / "sha256sums.txt"
+    lines = sums.read_text().splitlines()
+    sums.write_text(
+        "\n".join(
+            f"{hashlib.sha256(manifest.read_bytes()).hexdigest()}  ../manifest.json"
+            if line.endswith("../manifest.json")
+            else line
+            for line in lines
+        )
+        + "\n"
+    )
+    shutil.rmtree(run / "edit")
+    assert command("edit", edl, "--run-dir", run).returncode == 0
+    result = command(*args)
+    assert result.returncode != 0
+    assert "human visual privacy inspection is required" in result.stdout
+    assert not output.exists()
+    for path, replacement, expected in (
+        (raw / "session-01.cast", "tampered", "checksum"),
+        (run / "edit/timeline.json", "{}", "provenance"),
+    ):
+        original = path.read_bytes()
+        path.write_text(replacement)
+        result = command(*args, "--privacy-reviewed")
+        assert result.returncode != 0
+        assert expected in result.stdout
+        assert not output.exists()
+        path.write_bytes(original)
+    result = command(*args, "--privacy-reviewed")
+    assert result.returncode == 0, result.stdout + result.stderr
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(output)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(probe.stdout)
+    assert [stream["codec_type"] for stream in info["streams"]] == ["video"]
+    stream = info["streams"][0]
+    assert stream["codec_name"] == "h264"
+    assert (stream["width"], stream["height"], stream["avg_frame_rate"]) == (1920, 1080, "30/1")
+    assert abs(float(stream["duration"]) - 1.4) <= 1 / 30
+    assert info["format"]["tags"]["comment"] == (
+        "Production; capture checksum list SHA256 "
+        + hashlib.sha256(sums.read_bytes()).hexdigest()
+        + "; EDL SHA256 "
+        + hashlib.sha256(edl.read_bytes()).hexdigest()
+    )
+    frames = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=best_effort_timestamp_time",
+            "-of",
+            "csv=p=0",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    times = [
+        float(line.strip().rstrip(","))
+        for line in frames.stdout.splitlines()
+        if line.strip().rstrip(",")
+    ]
+    assert len(times) == 42
+    assert all(abs((b - a) - 1 / 30) < 0.00001 for a, b in zip(times, times[1:]))
+    references = []
+    for i, text in enumerate(("PREFIX", "PREFIX SECOND", "PREFIX SECOND THIRD")):
+        cast = tmp_path / f"reference-{i}.cast"
+        cast.write_text("\n".join(map(json.dumps, [events[0], [0, "o", text]])) + "\n")
+        gif = tmp_path / f"reference-{i}.gif"
+        subprocess.run([str(AGG), str(cast), str(gif)], check=True, capture_output=True)
+        references.append(Image.open(gif).convert("RGB"))
+    width, height = references[0].size
+    canvas_width = max(480, width)
+    canvas_width += canvas_width % 2
+    canvas_height = height + 60
+    canvas_height += canvas_height % 2
+    scale = min(1920 / canvas_width, 1080 / canvas_height)
+    scaled_width = round(canvas_width * scale)
+    scaled_height = round(canvas_height * scale)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(output),
+            "-vf",
+            "select=eq(n\\,0)+eq(n\\,3)+eq(n\\,30)",
+            "-vsync",
+            "0",
+            str(tmp_path / "production-%d.png"),
+        ],
+        check=True,
+    )
+    for frame, expected in enumerate((1, 2, 0), start=1):
+        image = Image.open(tmp_path / f"production-{frame}.png").convert("RGB")
+        canvas = image.crop(
+            (
+                (1920 - scaled_width) // 2,
+                (1080 - scaled_height) // 2,
+                (1920 + scaled_width) // 2,
+                (1080 + scaled_height) // 2,
+            )
+        ).resize((canvas_width, canvas_height), Image.Resampling.LANCZOS)
+        terminal = canvas.crop((0, 60, width, 60 + height))
+        errors = [
+            sum(ImageStat.Stat(ImageChops.difference(terminal, ref)).mean) for ref in references
+        ]
+        assert errors[expected] < 15
+        assert errors[expected] == min(errors)
+    original = output.read_bytes()
+    result = command(*args, "--privacy-reviewed")
+    assert result.returncode != 0
+    assert "output already exists" in result.stdout
+    assert output.read_bytes() == original
+
+
+def test_privacy_inspection_matches_production_sampling(tmp_path, render_capture):
+    run, raw, events, beat, second, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    events = [
+        events[0],
+        [0, "m", "a"],
+        [0.04, "o", "SECRET"],
+        [0.08, "o", "\r\u001b[2K"],
+        [0.2, "m", "b"],
+    ]
+    cast = raw / "session-01.cast"
+    cast.write_text("\n".join(map(json.dumps, events)) + "\n")
+    sums = raw / "sha256sums.txt"
+    sums.write_text(
+        "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}\n"
+            for p, name in [
+                (cast, cast.name),
+                (raw / "timeline.jsonl", "timeline.jsonl"),
+                (raw / "evidence.jsonl", "evidence.jsonl"),
+                (manifest, "../manifest.json"),
+            ]
+        )
+    )
+    edl.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "reviewed": True,
+                "beats": [
+                    {
+                        **beat,
+                        "in": {"marker": "a", "offset": 0},
+                        "out": {"marker": "b", "offset": 0},
+                        "speed": 1,
+                        "hold": 0,
+                        "preview": False,
+                    }
+                ],
+            }
+        )
+    )
+
+    host_fonts = tmp_path / "host-fonts.conf"
+    host_fonts.write_text("<fontconfig><dir>/usr/share/fonts/truetype/dejavu</dir></fontconfig>")
+
+    def command(*args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *map(str, args)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "FONTCONFIG_FILE": str(host_fonts)} if args[0] == "export" else None,
+            preexec_fn=lambda: os.umask(0),
+        )
+
+    assert command("edit", edl, "--run-dir", run).returncode == 0
+    paths = [tmp_path / f"{name}.mp4" for name in ("preview", "inspection", "production")]
+    for action, path in zip(("render", "inspect", "export"), paths, strict=True):
+        result = command(
+            action,
+            "--run-dir",
+            run,
+            "--output",
+            path,
+            "--agg",
+            AGG,
+            *(["--privacy-reviewed"] if action == "export" else []),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    assert paths[1].stat().st_mode & 0o777 == 0o600
+
+    def frames(path):
+        output = subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "framemd5", "-"]
+        )
+        return [
+            line.rsplit(b",", 1)[-1].strip()
+            for line in output.splitlines()
+            if not line.startswith(b"#")
+        ]
+
+    preview, inspection, production = map(frames, paths)
+    assert len(preview) == 2 and len(inspection) == 6
+    for path in paths[:2]:
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), str(tmp_path / f"{path.stem}-%d.png")],
+            check=True,
+        )
+
+    def difference(a, b):
+        return sum(ImageStat.Stat(ImageChops.difference(Image.open(a), Image.open(b))).mean)
+
+    assert difference(tmp_path / "preview-1.png", tmp_path / "preview-2.png") < 1
+    assert difference(tmp_path / "inspection-1.png", tmp_path / "inspection-3.png") > 1
+    assert inspection == production
+    info = json.loads(
+        subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_format", "-of", "json", str(paths[1])]
+        )
+    )
+    assert info["format"]["tags"]["comment"].startswith("Private inspection; not for publication;")
+
+
+def test_production_rejects_unpinned_renderer(tmp_path, render_capture):
+    run, raw, _, _, _, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    sums = raw / "sha256sums.txt"
+    sums.write_text(
+        "\n".join(
+            f"{hashlib.sha256(manifest.read_bytes()).hexdigest()}  ../manifest.json"
+            if line.endswith("../manifest.json")
+            else line
+            for line in sums.read_text().splitlines()
+        )
+        + "\n"
+    )
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    fake = tmp_path / "agg"
+    fake.write_bytes(AGG.read_bytes() + b"modified")
+    fake.chmod(0o755)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "inspect",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(tmp_path / "out.mp4"),
+            "--agg",
+            str(fake),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "renderer checksum" in result.stdout
+
+
+def test_production_rejects_unpinned_font(tmp_path, render_capture, monkeypatch):
+    run, raw, _, _, _, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    sums = raw / "sha256sums.txt"
+    sums.write_text(
+        "\n".join(
+            f"{hashlib.sha256(manifest.read_bytes()).hexdigest()}  ../manifest.json"
+            if line.endswith("../manifest.json")
+            else line
+            for line in sums.read_text().splitlines()
+        )
+        + "\n"
+    )
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    from render import render_recording
+
+    read_bytes = Path.read_bytes
+    font = Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+    monkeypatch.setattr(
+        Path, "read_bytes", lambda path: b"modified" if path == font else read_bytes(path)
+    )
+    output = tmp_path / "production.mp4"
+    with pytest.raises(ValueError, match="production font checksum mismatch"):
+        render_recording(run, output, AGG, production=True, privacy_reviewed=True)
+    assert not output.exists()
+
+
+def test_render_many_beats_with_limited_file_descriptors(tmp_path, render_capture):
+    import resource
+
+    run, _, _, beat, _, edl = render_capture
+    beat.update(speed=10, hold=0.1)
+    edl.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "reviewed": True,
+                "beats": [{**beat, "id": f"beat_{i}"} for i in range(30)],
+            }
+        )
+    )
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(tmp_path / "out.mp4"),
+            "--agg",
+            str(AGG),
+        ],
+        capture_output=True,
+        text=True,
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (24, 24)),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_production_rejects_unsupported_terminal_text(tmp_path, render_capture):
+    run, raw, events, _, _, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    events[1][2] = "Issue: 漢字"
+    cast = raw / "session-01.cast"
+    cast.write_text("\n".join(map(json.dumps, events)) + "\n")
+    sums = raw / "sha256sums.txt"
+    sums.write_text(
+        "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}\n"
+            for p, name in [
+                (cast, cast.name),
+                (raw / "timeline.jsonl", "timeline.jsonl"),
+                (raw / "evidence.jsonl", "evidence.jsonl"),
+                (manifest, "../manifest.json"),
+            ]
+        )
+    )
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    for action in ("inspect", "export"):
+        output = tmp_path / f"{action}.mp4"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                action,
+                "--run-dir",
+                str(run),
+                "--output",
+                str(output),
+                "--agg",
+                str(AGG),
+                *(["--privacy-reviewed"] if action == "export" else []),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "terminal text contains unsupported glyphs" in result.stdout
+        assert not output.exists()
+
+    events[1][2] = "Issue: café \u001b[31mred\u001b[0m"
+    cast.write_text("\n".join(map(json.dumps, events)) + "\n")
+    sums.write_text(
+        sums.read_text().replace(
+            next(line for line in sums.read_text().splitlines() if line.endswith(cast.name)),
+            f"{hashlib.sha256(cast.read_bytes()).hexdigest()}  {cast.name}",
+        )
+    )
+    shutil.rmtree(run / "edit")
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "inspect",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(tmp_path / "supported.mp4"),
+            "--agg",
+            str(AGG),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
