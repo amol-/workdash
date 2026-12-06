@@ -113,10 +113,38 @@ def test_render_replays_prefix_and_is_repeatable(tmp_path, render_capture):
         )
 
     assert decode(outputs[0]) == decode(outputs[1])
+    stream = json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,avg_frame_rate",
+                "-of",
+                "json",
+                str(outputs[0]),
+            ]
+        )
+    )["streams"][0]
+    assert (stream["width"], stream["height"], stream["avg_frame_rate"]) == (1280, 720, "30/1")
     frames = [line for line in decode(outputs[0]).splitlines() if not line.startswith(b"#")]
-    assert len(frames) == 14
+    assert len(frames) == 42
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(outputs[0]), str(tmp_path / "frame-%02d.png")],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(outputs[0]),
+            "-vf",
+            "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "frame-%02d.png"),
+        ],
         check=True,
         env=env,
     )
@@ -142,7 +170,7 @@ def test_render_replays_prefix_and_is_repeatable(tmp_path, render_capture):
             ).mean
         )
         / 3
-        < 5
+        < 16
     )
     metadata = json.loads(
         subprocess.check_output(
@@ -290,7 +318,19 @@ def test_render_timed_overlays(tmp_path, render_capture):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "overlay-%02d.png")], check=True
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(output),
+            "-vf",
+            "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "overlay-%02d.png"),
+        ],
+        check=True,
     )
     frames = [Image.open(tmp_path / f"overlay-{n:02d}.png").convert("RGB") for n in range(1, 11)]
     beat["overlays"] = []
@@ -318,7 +358,18 @@ def test_render_timed_overlays(tmp_path, render_capture):
         capture_output=True,
     )
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(baseline), str(tmp_path / "baseline-%02d.png")],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(baseline),
+            "-vf",
+            "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "baseline-%02d.png"),
+        ],
         check=True,
     )
     font = ImageFont.load_default(size=18)
@@ -504,7 +555,8 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
     elif case == "fade ending at beat boundary":
         beat.update(speed=10, hold=0)
         middle = {**beat, "id": "middle"}
-        middle["section_transition"] = {"fade": 0.1}
+        middle.update(speed=30)
+        middle["section_transition"] = {"fade": 1 / 30}
         beats = [beat, middle, second]
     elif case == "resize":
         events.insert(2, [0.1, "r", "80x24"])
@@ -548,7 +600,7 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
     expected = {
         "raw tamper": "checksum",
         "plan tamper": "provenance",
-        "unsampled": "10 fps",
+        "unsampled": "30 fps",
         "resize": "cast resize",
         "pan unsampled": "no sample",
         "fade unsampled": "fade has no intermediate sample",
@@ -652,7 +704,7 @@ def test_render_preserves_long_quiet_gap(tmp_path):
             "-i",
             str(output),
             "-vf",
-            "select='eq(n,0)+eq(n,340)+eq(n,349)+eq(n,350)'",
+            "select='eq(n,0)+eq(n,1020)+eq(n,1047)+eq(n,1050)'",
             "-vsync",
             "0",
             str(tmp_path / "gap-%d.png"),
@@ -664,8 +716,8 @@ def test_render_preserves_long_quiet_gap(tmp_path):
     def difference(a, b):
         return sum(ImageStat.Stat(ImageChops.difference(a, b)).mean)
 
-    assert difference(frames[0], frames[1]) < 0.3
-    assert difference(frames[0], frames[2]) < 0.3
+    assert difference(frames[0], frames[1]) < 1
+    assert difference(frames[0], frames[2]) < 1
     assert difference(frames[2], frames[3]) > 0.3
 
 
@@ -708,10 +760,22 @@ def test_render_later_beat_overlay_at_sample_boundary(tmp_path, render_capture):
         capture_output=True,
     )
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "boundary-%02d.png")],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(output),
+            "-vf",
+            "select='between(n,8,10)',format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "boundary-%02d.png"),
+        ],
         check=True,
     )
-    frame = Image.open(tmp_path / "boundary-04.png").convert("RGB")
+    frames = [Image.open(tmp_path / f"boundary-{n:02d}.png").convert("RGB") for n in range(1, 4)]
+    frame = frames[1]
     subprocess.run(
         [str(AGG), str(raw / "session-01.cast"), str(tmp_path / "size.gif")],
         check=True,
@@ -725,8 +789,18 @@ def test_render_later_beat_overlay_at_sample_boundary(tmp_path, render_capture):
     draw = ImageDraw.Draw(expected)
     draw.rectangle((0, 0, w, h), outline="white")
     draw.text((6, 6), "Boundary", font=ImageFont.load_default(size=18), fill="white")
-    actual = frame.crop((x, y, x + w + 1, y + h + 1))
-    assert sum(ImageStat.Stat(ImageChops.difference(actual, expected)).mean) / 3 < 8
+    differences = [
+        sum(
+            ImageStat.Stat(
+                ImageChops.difference(f.crop((x, y, x + w + 1, y + h + 1)), expected)
+            ).mean
+        )
+        / 3
+        for f in frames
+    ]
+    assert differences[0] > 8
+    assert differences[1] < 8
+    assert differences[2] > 8
 
 
 def test_render_decodes_recorded_terminal_frames(tmp_path, render_capture):
@@ -783,8 +857,40 @@ def test_render_decodes_recorded_terminal_frames(tmp_path, render_capture):
         check=True,
         capture_output=True,
     )
+    repeated = tmp_path / "recorded-repeat.mp4"
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "recorded-%02d.png")],
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(repeated),
+            "--agg",
+            str(AGG),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    decoded = [
+        subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-f", "framemd5", "-"])
+        for path in (output, repeated)
+    ]
+    assert decoded[0] == decoded[1]
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(output),
+            "-vf",
+            "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "recorded-%02d.png"),
+        ],
         check=True,
     )
     subprocess.run(
@@ -874,7 +980,18 @@ def test_render_highlight_recorded_cells(
         check=True,
     )
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "highlight-%02d.png")],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(output),
+            "-vf",
+            "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "highlight-%02d.png"),
+        ],
         check=True,
     )
     beat["highlights"] = []
@@ -899,7 +1016,18 @@ def test_render_highlight_recorded_cells(
         check=True,
     )
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(baseline), str(tmp_path / "baseline-%02d.png")],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(baseline),
+            "-vf",
+            "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "baseline-%02d.png"),
+        ],
         check=True,
     )
     # This fixture uses agg's 8.4x19.6 cell raster with its measured padding.
@@ -968,7 +1096,19 @@ def test_render_recorded_framing(tmp_path, render_capture, framing):
         check=True,
     )
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(output), str(tmp_path / "framed-%02d.png")], check=True
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(output),
+            "-vf",
+            "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "framed-%02d.png"),
+        ],
+        check=True,
     )
     del beat[framing]
     shutil.rmtree(run / "edit")
@@ -997,6 +1137,10 @@ def test_render_recorded_framing(tmp_path, render_capture, framing):
             "error",
             "-i",
             str(tmp_path / "base.mp4"),
+            "-vf",
+            "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
             str(tmp_path / "base-%02d.png"),
         ],
         check=True,
@@ -1091,6 +1235,10 @@ def test_render_section_fade_on_recorded_frames(tmp_path, render_capture):
                 "error",
                 "-i",
                 str(tmp_path / f"{name}.mp4"),
+                "-vf",
+                "select=not(mod(n\\,3)),format=rgb24,crop=1280:629:0:44,scale=480:236",
+                "-fps_mode",
+                "vfr",
                 str(tmp_path / f"{name}-%02d.png"),
             ],
             check=True,
@@ -1494,7 +1642,7 @@ def test_privacy_inspection_matches_production_sampling(tmp_path, render_capture
         ]
 
     preview, inspection, production = map(frames, paths)
-    assert len(preview) == 2 and len(inspection) == 6
+    assert len(preview) == 6 and len(inspection) == 6
     for path in paths[:2]:
         subprocess.run(
             ["ffmpeg", "-v", "error", "-i", str(path), str(tmp_path / f"{path.stem}-%d.png")],
@@ -1504,7 +1652,10 @@ def test_privacy_inspection_matches_production_sampling(tmp_path, render_capture
     def difference(a, b):
         return sum(ImageStat.Stat(ImageChops.difference(Image.open(a), Image.open(b))).mean)
 
-    assert difference(tmp_path / "preview-1.png", tmp_path / "preview-2.png") < 1
+    # The 40 ms event first appears at 2/30 s and disappears at 3/30 s.
+    assert difference(tmp_path / "preview-1.png", tmp_path / "preview-2.png") < 0.1
+    assert difference(tmp_path / "preview-1.png", tmp_path / "preview-3.png") > 1
+    assert difference(tmp_path / "preview-1.png", tmp_path / "preview-4.png") < 0.1
     assert difference(tmp_path / "inspection-1.png", tmp_path / "inspection-3.png") > 1
     assert inspection == production
     info = json.loads(

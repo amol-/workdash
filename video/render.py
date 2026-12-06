@@ -42,7 +42,7 @@ def render_recording(
             raise ValueError(
                 "production font checksum mismatch; install the required DejaVu Sans Mono"
             )
-    fps = 30 if production else 10
+    fps = 30
     cast = [json.loads(line) for line in (run_dir / "raw/session-01.cast").read_text().splitlines()]
     beats = [{**beat, **timing} for beat, timing in zip(plan["beats"], precise, strict=True)]
     frame_count = math.ceil(beats[-1]["output_end"] * fps)
@@ -306,13 +306,11 @@ def render_recording(
                 "-i",
                 "-",
                 "-an",
-                *(
-                    [
-                        "-vf",
-                        "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
-                    ]
+                "-vf",
+                (
+                    "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
                     if production
-                    else []
+                    else "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2"
                 ),
                 "-c:v",
                 "libx264",
