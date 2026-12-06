@@ -9,3 +9,9 @@ Feature: Produce an evidence-backed private review package
     And the quality report records measured checks and keeps manual review pending
     And the review package is private and cannot be overwritten
     And the sanitized evidence summary omits private evidence content
+
+  @id:F-VIDEO-REVIEW-S002
+  Scenario: A video that does not match the edit fails the measured checks
+    Given a reviewed video edit with a mismatched rendered video
+    When the director measures quality of the mismatched video
+    Then the quality report records failures and marks the timing check failed

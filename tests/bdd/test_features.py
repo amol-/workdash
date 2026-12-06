@@ -93,6 +93,10 @@ def caption_unchanged(video_run):
 
 @given("a reviewed video edit with a rendered video", target_fixture="review_run")
 def review_run(tmp_path):
+    return _build_review_run(tmp_path)
+
+
+def _build_review_run(tmp_path):
     import hashlib
     import json
     import shutil
@@ -212,31 +216,60 @@ def build_review_package(review_run):
 @then(
     "the review directory holds beat frames, cut frames, a contact sheet and real-frame thumbnails"
 )
-def review_package_contents(review_run):
+def review_package_contents(review_run, tmp_path):
+    import subprocess
+
     from PIL import Image
 
-    run, _ = review_run
+    run, video = review_run
     review = run / "review"
     frames = {frame.stem: frame for frame in (review / "frames").glob("*.png")}
-    assert set(frames) == {
-        "beat-001-start",
-        "beat-001-middle",
-        "beat-001-end",
-        "beat-002-start",
-        "beat-002-middle",
-        "beat-002-end",
-        "cut-001-before",
-        "cut-001-after",
+    # Frame indices follow from the fixture EDL: beat one spans output 0-0.5s
+    # at 30 fps (frames 0-14), beat two spans 0.5-1.5s (frames 15-44).
+    expected = {
+        "beat-001-start": 0,
+        "beat-001-middle": 7,
+        "beat-001-end": 14,
+        "beat-002-start": 15,
+        "beat-002-middle": 29,
+        "beat-002-end": 44,
+        "cut-001-before": 14,
+        "cut-001-after": 15,
     }
+    assert set(frames) == set(expected)
+    contents = {}
+    for name, frame_number in expected.items():
+        reference = tmp_path / f"expected-{name}.png"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(video),
+                "-vf",
+                f"select=eq(n\\,{frame_number})",
+                "-frames:v",
+                "1",
+                str(reference),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        with Image.open(reference) as expected_image, Image.open(frames[name]) as frame:
+            assert frame.size == expected_image.size
+            contents[name] = frame.convert("RGB").tobytes()
+            assert contents[name] == expected_image.convert("RGB").tobytes()
+    assert len(set(contents.values())) > 1
     with Image.open(review / "contact-sheet.jpg") as sheet:
         sheet.verify()
-    for number in (1, 2, 3):
+    thumbnails = {1: "beat-001-start", 2: "beat-002-middle", 3: "cut-001-after"}
+    for number, name in thumbnails.items():
         thumbnail = review / f"thumbnail-{number}.png"
         assert thumbnail.is_file()
         with Image.open(thumbnail) as image:
             assert image.size == (1280, 720)
-            pixels = image.convert("RGB").tobytes()
-        assert any(_thumbnail_bytes(frame) == pixels for frame in frames.values())
+            assert image.convert("RGB").tobytes() == _thumbnail_bytes(frames[name])
 
 
 def _thumbnail_bytes(frame):
@@ -289,3 +322,60 @@ def review_summary_is_sanitized(review_run):
     summary = (run / "review/evidence-summary.md").read_text()
     assert "PRIVATE SECRET" not in summary
     assert "SENSITIVE-SECRET" not in summary
+
+
+@given("a reviewed video edit with a mismatched rendered video", target_fixture="mismatched_run")
+def mismatched_run(tmp_path):
+    import subprocess
+
+    run, _ = _build_review_run(tmp_path)
+    mismatched = tmp_path / "mismatched.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x36:r=25:d=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1.5",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(mismatched),
+        ],
+        check=True,
+    )
+    return run, mismatched
+
+
+@when("the director measures quality of the mismatched video")
+def measure_mismatched_quality(mismatched_run):
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[2] / "video/generate.py"
+    run, video = mismatched_run
+    result = subprocess.run(
+        [sys.executable, str(script), "quality", "--run-dir", str(run), "--video", str(video)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@then("the quality report records failures and marks the timing check failed")
+def mismatched_report_status(mismatched_run):
+    import json
+
+    run, _ = mismatched_run
+    report = json.loads((run / "review/qc.json").read_text())
+    assert report["failures"] != []
+    assert report["checks"]["timing"]["passed"] is False
+    assert report["checks"]["decode"]["passed"] is True
