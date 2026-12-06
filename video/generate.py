@@ -56,6 +56,10 @@ def main():
     edit = sub.add_parser("edit")
     edit.add_argument("edl")
     edit.add_argument("--run-dir", required=True)
+    narrate = sub.add_parser("narrate")
+    narrate.add_argument("narration")
+    narrate.add_argument("--run-dir", required=True)
+    narrate.add_argument("--cache-dir")
     render = sub.add_parser("render")
     render.add_argument("--run-dir", required=True)
     render.add_argument("--output", required=True)
@@ -112,6 +116,19 @@ def main():
                 "Evidence references and director review do not validate claim truth; "
                 "the tool cannot verify whether claims match observations."
             )
+            return 0
+        if args.action == "narrate":
+            from narration import narrate_recording
+
+            try:
+                narrate_recording(
+                    Path(args.run_dir),
+                    Path(args.narration),
+                    cache_dir=None if args.cache_dir is None else Path(args.cache_dir),
+                )
+            except (ValueError, KeyError, TypeError, AttributeError, ImportError) as exc:
+                raise Invalid(f"invalid narration: {exc}") from exc
+            print("Narration prepared offline with measured clip timing and phrase-level captions.")
             return 0
         recipe = json.loads(Path(args.recipe).read_text())
         validate(recipe)
