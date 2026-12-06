@@ -424,6 +424,10 @@ def render_recording(
                 process.wait()
         if production or (run_dir / "edit/narration/phrases.json").exists():
             video = _compose_narration(run_dir, plan, video, temp, frame_count / fps)
+        if production and not inspection:
+            from privacy import scan_privacy
+
+            scan_privacy(run_dir, video, temp)
         if inspection:
             video.chmod(0o600)
         os.link(video, output)
