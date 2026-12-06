@@ -47,9 +47,9 @@ When using this, check the harness varies what it claims to vary (e.g. that the
 child process really receives the environment variable being tested), and run
 each variant more than once before concluding.
 
-## Test process cleanup
+## Process cleanup
 
-- After every test run, confirm it left no test-owned processes running. Avoid killing the test terminal: doing so prevents proper teardown.
+- After every test run or video or website generator run, confirm it left no owned processes running, including Zellij processes. Avoid killing the terminal running the command: doing so prevents proper teardown.
 
 ## Quick reminders
 
