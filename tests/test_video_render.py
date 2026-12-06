@@ -395,7 +395,8 @@ def test_render_timed_overlays(tmp_path, render_capture):
         "highlight overlap",
         "highlight observation overlap",
         "pan unsampled",
-        "fade",
+        "fade unsampled",
+        "fade at rounded beat end",
         "resize",
     ],
 )
@@ -497,8 +498,13 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
     elif case == "pan unsampled":
         rect = {"x": 0, "y": 0, "width": 1, "height": 1}
         beat["pan_zoom"] = {"start": 0.01, "end": 0.02, "from": rect, "to": rect}
-    elif case == "fade":
-        second["section_transition"] = {"fade": 0.2}
+    elif case == "fade unsampled":
+        second["section_transition"] = {"fade": 0.01}
+    elif case == "fade at rounded beat end":
+        beat.update(speed=10, hold=0)
+        middle = {**beat, "id": "middle", "hold": 0.00000000001}
+        middle["section_transition"] = {"fade": 0.10000000001}
+        beats = [beat, middle, second]
     elif case == "resize":
         events.insert(2, [0.1, "r", "80x24"])
         cast = raw / "session-01.cast"
@@ -544,6 +550,8 @@ def test_render_rejects_unrenderable_edits(tmp_path, render_capture, case):
         "unsampled": "10 fps",
         "resize": "cast resize",
         "pan unsampled": "no sample",
+        "fade unsampled": "fade has no intermediate sample",
+        "fade at rounded beat end": "fade has no intermediate sample",
         "subpixel crop": "framing is smaller than one pixel",
         "subpixel pan": "framing is smaller than one pixel",
         "overlay overflow": "does not fit",
@@ -1021,3 +1029,93 @@ def test_render_recorded_framing(tmp_path, render_capture, framing):
             / 3
             < 3
         )
+
+
+def test_render_section_fade_on_recorded_frames(tmp_path, render_capture):
+    run, raw, _, beat, second, edl = render_capture
+    cast = raw / "session-01.cast"
+    shutil.copyfile(Path(__file__).parent / "fixtures/video/terminal.cast", cast)
+    sums = raw / "sha256sums.txt"
+    lines = sums.read_text().splitlines()
+    lines[0] = f"{hashlib.sha256(cast.read_bytes()).hexdigest()}  session-01.cast"
+    evidence = raw / "evidence.jsonl"
+    evidence.write_text(json.dumps({"t": 0.1, "kind": "probe", "value": "Observed"}) + "\n")
+    lines[2] = f"{hashlib.sha256(evidence.read_bytes()).hexdigest()}  evidence.jsonl"
+    sums.write_text("\n".join(lines) + "\n")
+    beat.update(speed=1, hold=0.298)
+    second["hold"] = 0.4
+    second["evidence"] = [1]
+    second["overlays"] = [
+        {
+            "type": "callout",
+            "observation": 1,
+            "text": "Observed",
+            "start": 0,
+            "end": 0.4,
+            "x": 0.05,
+            "y": 0.5,
+            "width": 0.9,
+            "height": 0.4,
+        }
+    ]
+    second["section_transition"] = {"fade": 0.3}
+    for name in ("fade", "cut"):
+        edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat, second]}))
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "render",
+                "--run-dir",
+                str(run),
+                "--output",
+                str(tmp_path / f"{name}.mp4"),
+                "--agg",
+                str(AGG),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(tmp_path / f"{name}.mp4"),
+                str(tmp_path / f"{name}-%02d.png"),
+            ],
+            check=True,
+        )
+        shutil.rmtree(run / "edit")
+        second.pop("section_transition", None)
+    for number, fraction in ((10, 1), (11, 0), (12, 1 / 3), (13, 2 / 3), (14, 1)):
+        faded = Image.open(tmp_path / f"fade-{number:02d}.png").convert("RGB")
+        cut = Image.open(tmp_path / f"cut-{number:02d}.png").convert("RGB")
+        expected = Image.blend(Image.new("RGB", cut.size, "black"), cut, fraction)
+        region = (0, 60, cut.width, 120)
+        error = ImageStat.Stat(
+            ImageChops.difference(faded.crop(region), expected.crop(region))
+        ).mean
+        assert sum(error) / 3 < 5
+        assert (
+            sum(
+                ImageStat.Stat(
+                    ImageChops.difference(
+                        faded.crop((0, 0, cut.width, 60)), cut.crop((0, 0, cut.width, 60))
+                    )
+                ).mean
+            )
+            / 3
+            < 5
+        )
+    # Observation text stays legible even at the fully black transition boundary.
+    frame = Image.open(tmp_path / "fade-11.png").convert("RGB")
+    cut = Image.open(tmp_path / "cut-11.png").convert("RGB")
+    region = (25, 155, 310, 185)
+    assert (
+        sum(ImageStat.Stat(ImageChops.difference(frame.crop(region), cut.crop(region))).mean) / 3
+        < 5
+    )
