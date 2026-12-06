@@ -26,7 +26,7 @@ def render_recording(
     ):
         raise ValueError("production export requires an unlabelled live capture")
     if production and not inspection and not privacy_reviewed:
-        raise ValueError("human visual privacy inspection is required")
+        raise ValueError("human visual and audio privacy inspection is required")
     font_path = Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
     if production:
         if (
@@ -422,6 +422,115 @@ def render_recording(
             if process.poll() is None:
                 process.kill()
                 process.wait()
+        if production:
+            video = _compose_narration(run_dir, plan, video, temp, frame_count / fps)
         if inspection:
             video.chmod(0o600)
         os.link(video, output)
+
+
+def _compose_narration(run_dir, plan, video, temp, duration):
+    from narration import prepared_narration_clips
+
+    clips = prepared_narration_clips(run_dir, plan)
+    inputs = ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=mono:d={duration:.9f}"]
+    filters = []
+    for i, (clip, start) in enumerate(clips, 1):
+        inputs.extend(["-i", str(clip)])
+        filters.append(f"[{i}:a]aresample=48000,adelay={round(start * 48000)}S:all=1[a{i}]")
+    filters.append(
+        "[0:a]"
+        + "".join(f"[a{i}]" for i in range(1, len(clips) + 1))
+        + f"amix=inputs={len(clips) + 1}:duration=first:normalize=0,atrim=duration={duration:.9f}[mix]"
+    )
+    mixed = temp / "narration.wav"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            *inputs,
+            "-filter_complex",
+            ";".join(filters),
+            "-map",
+            "[mix]",
+            "-ar",
+            "48000",
+            str(mixed),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    loudnorm = "loudnorm=I=-16:TP=-1.5:LRA=11"
+    if clips:
+        analysis = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-i",
+                str(mixed),
+                "-af",
+                loudnorm + ":print_format=json",
+                "-f",
+                "null",
+                "-",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stderr
+        stats = json.loads(analysis[analysis.rfind("{") : analysis.rfind("}") + 1])
+        if all(
+            math.isfinite(float(stats[k]))
+            for k in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        ):
+            loudnorm += (
+                f":measured_I={stats['input_i']}:measured_TP={stats['input_tp']}"
+                f":measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}"
+                f":offset={stats['target_offset']}:linear=true"
+            )
+    composed = temp / "composed.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(video),
+            "-i",
+            str(mixed),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            *(["-af", loudnorm] if clips else []),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-movflags",
+            "+faststart",
+            str(composed),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    probe = json.loads(
+        subprocess.run(
+            ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(composed)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    for kind in ("audio", "video"):
+        stream = next(s for s in probe["streams"] if s["codec_type"] == kind)
+        if abs(float(stream["duration"]) - duration) > 0.1:
+            raise ValueError(f"{kind} duration does not match planned timeline")
+    return composed

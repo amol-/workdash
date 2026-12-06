@@ -1476,7 +1476,7 @@ def test_production_export_requires_live_and_privacy_attestation(tmp_path, rende
     assert command("edit", edl, "--run-dir", run).returncode == 0
     result = command(*args)
     assert result.returncode != 0
-    assert "human visual privacy inspection is required" in result.stdout
+    assert "human visual and audio privacy inspection is required" in result.stdout
     assert not output.exists()
     for path, replacement, expected in (
         (raw / "session-01.cast", "tampered", "checksum"),
@@ -1533,7 +1533,7 @@ def test_production_export_requires_live_and_privacy_attestation(tmp_path, rende
         check=True,
     )
     info = json.loads(probe.stdout)
-    assert [stream["codec_type"] for stream in info["streams"]] == ["video"]
+    assert [stream["codec_type"] for stream in info["streams"]] == ["video", "audio"]
     stream = info["streams"][0]
     assert stream["codec_name"] == "h264"
     assert (stream["width"], stream["height"], stream["avg_frame_rate"]) == (1920, 1080, "30/1")
@@ -1714,10 +1714,23 @@ def test_privacy_inspection_matches_production_sampling(tmp_path, render_capture
         assert result.returncode == 0, result.stdout + result.stderr
 
     assert paths[1].stat().st_mode & 0o777 == 0o600
+    for path in paths[1:]:
+        streams = json.loads(
+            subprocess.check_output(
+                ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)]
+            )
+        )["streams"]
+        audio = next(s for s in streams if s["codec_type"] == "audio")
+        assert audio["codec_name"] == "aac" and audio["sample_rate"] == "48000"
+        assert abs(float(audio["duration"]) - 0.2) < 0.1
+        pcm = subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a", "-f", "s16le", "-"]
+        )
+        assert pcm and not any(pcm)
 
     def frames(path):
         output = subprocess.check_output(
-            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "framemd5", "-"]
+            ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v", "-f", "framemd5", "-"]
         )
         return [
             line.rsplit(b",", 1)[-1].strip()
@@ -2112,3 +2125,324 @@ def test_production_event_on_source_frame_boundary(tmp_path, render_capture):
         ["PREFIX SECOND THIRD", "PREFIX SECOND THIRD BOUNDARY EVENT"],
         [0, 1, 1],
     )
+
+
+def test_production_composes_measured_narration(tmp_path, render_capture):
+    import cmath
+    import math
+    import struct
+    import wave
+
+    run, raw, _, beat, second, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    sums = raw / "sha256sums.txt"
+    sums.write_text(
+        "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}\n"
+            for p, name in [
+                (raw / "session-01.cast", "session-01.cast"),
+                (raw / "timeline.jsonl", "timeline.jsonl"),
+                (raw / "evidence.jsonl", "evidence.jsonl"),
+                (manifest, "../manifest.json"),
+            ]
+        )
+    )
+    edl.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "reviewed": True,
+                "beats": [
+                    {**beat, "narration": {"nonfactual": True, "text": "A phrase."}},
+                    {**second, "narration": {"nonfactual": True, "text": "Next."}},
+                ],
+            }
+        )
+    )
+    clip = tmp_path / "voice.wav"
+    with wave.open(str(clip), "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        wav.writeframes(
+            b"".join(
+                struct.pack("<h", int(4000 * math.sin(2 * math.pi * 440 * i / 24000)))
+                for i in range(12000)
+            )
+        )
+    second_clip = tmp_path / "next.wav"
+    with wave.open(str(second_clip), "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        wav.writeframes(
+            b"".join(
+                struct.pack("<h", int(4000 * math.sin(2 * math.pi * 880 * i / 24000)))
+                for i in range(4800)
+            )
+        )
+    contract = tmp_path / "speech.json"
+    contract.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "beats": [
+                    {
+                        "id": "one",
+                        "phrases": [
+                            {
+                                "caption": "A phrase.",
+                                "spoken": "A phrase.",
+                                "clip": {"wav": clip.name},
+                            }
+                        ],
+                    },
+                    {
+                        "id": "two",
+                        "phrases": [
+                            {
+                                "caption": "Next.",
+                                "spoken": "Next.",
+                                "clip": {"wav": second_clip.name},
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+    )
+
+    def command(*args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *map(str, args)], capture_output=True, text=True
+        )
+
+    result = command("edit", edl, "--run-dir", run)
+    assert result.returncode == 0, result.stdout + result.stderr
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "narrate", contract.name, "--run-dir", run.name],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    audio_outputs = []
+    for action in ("inspect", "export"):
+        output = tmp_path / f"{action}.mp4"
+        result = command(
+            action,
+            "--run-dir",
+            run,
+            "--output",
+            output,
+            "--agg",
+            AGG,
+            *(["--privacy-reviewed"] if action == "export" else []),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        streams = json.loads(
+            subprocess.check_output(
+                ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(output)]
+            )
+        )["streams"]
+        video = next(s for s in streams if s["codec_type"] == "video")
+        audio = next(s for s in streams if s["codec_type"] == "audio")
+        assert video["codec_name"] == "h264" and video["r_frame_rate"] == "30/1"
+        assert audio["codec_name"] == "aac" and audio["sample_rate"] == "48000"
+        assert abs(float(video["duration"]) - 1.4) < 0.1
+        assert abs(float(audio["duration"]) - 1.4) < 0.1
+        analysis = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-i",
+                str(output),
+                "-af",
+                "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stderr
+        levels = json.loads(analysis[analysis.rfind("{") : analysis.rfind("}") + 1])
+        assert -17 <= float(levels["input_i"]) <= -15
+        assert float(levels["input_tp"]) <= -1.5
+        pcm = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(output),
+                "-map",
+                "0:a",
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-",
+            ]
+        )
+        audio_outputs.append(pcm)
+        samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+        assert max(map(abs, samples[30000:45000])) < 50
+        for window, expected in ((samples[:20000], 440), (samples[50000:56000], 880)):
+            powers = {
+                frequency: abs(
+                    sum(
+                        sample * cmath.exp(-2j * math.pi * frequency * i / 48000)
+                        for i, sample in enumerate(window)
+                    )
+                )
+                for frequency in (440, 880)
+            }
+            assert powers[expected] > 1000 * len(window)
+            assert powers[expected] > 10 * powers[1320 - expected]
+    assert audio_outputs[0] == audio_outputs[1]
+
+
+def test_production_rejects_stale_narration_timing(tmp_path, render_capture):
+    import wave
+
+    run, raw, _, beat, _, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    (raw / "sha256sums.txt").write_text(
+        "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}\n"
+            for p, name in [
+                (raw / "session-01.cast", "session-01.cast"),
+                (raw / "timeline.jsonl", "timeline.jsonl"),
+                (raw / "evidence.jsonl", "evidence.jsonl"),
+                (manifest, "../manifest.json"),
+            ]
+        )
+    )
+    edl.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "reviewed": True,
+                "beats": [{**beat, "narration": {"nonfactual": True, "text": "Hello."}}],
+            }
+        )
+    )
+    clip = tmp_path / "voice.wav"
+
+    def write_clip(frames):
+        with wave.open(str(clip), "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\0\0" * frames)
+
+    write_clip(12000)
+    contract = tmp_path / "speech.json"
+    contract.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "beats": [
+                    {
+                        "id": "one",
+                        "phrases": [
+                            {"caption": "Hello.", "spoken": "Hello.", "clip": {"wav": str(clip)}}
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+
+    def command(*args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *map(str, args)], capture_output=True, text=True
+        )
+
+    for args in [("edit", edl, "--run-dir", run), ("narrate", contract, "--run-dir", run)]:
+        result = command(*args)
+        assert result.returncode == 0, result.stdout + result.stderr
+    write_clip(6000)
+    output = tmp_path / "inspection.mp4"
+    result = command("inspect", "--run-dir", run, "--output", output, "--agg", AGG)
+    assert result.returncode != 0 and "narration timing mismatch" in result.stdout
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("bad_stream", [None, "audio", "video"])
+def test_production_checks_stream_durations_and_passes_loudness_measurements(
+    tmp_path, render_capture, monkeypatch, bad_stream
+):
+    import struct
+    import wave
+
+    run, raw, _, _, _, edl = render_capture
+    manifest = run / "manifest.json"
+    manifest.write_text(
+        json.dumps({"version": 1, "status": "captured", "mode": "live", "label": None})
+    )
+    sums = raw / "sha256sums.txt"
+    sums.write_text(
+        "\n".join(
+            f"{hashlib.sha256(manifest.read_bytes()).hexdigest()}  ../manifest.json"
+            if line.endswith("../manifest.json")
+            else line
+            for line in sums.read_text().splitlines()
+        )
+        + "\n"
+    )
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "edit", str(edl), "--run-dir", str(run)], check=True
+    )
+    clip = tmp_path / "voice.wav"
+    with wave.open(str(clip), "wb") as wav:
+        wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+        wav.writeframes(struct.pack("<h", 1000) * 4800)
+
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import narration
+    from render import render_recording
+
+    monkeypatch.setattr(narration, "prepared_narration_clips", lambda run_dir, plan: [(clip, 0)])
+    real_run = subprocess.run
+    measurements = {
+        "input_i": "-22.1",
+        "input_tp": "-4.2",
+        "input_lra": "3.3",
+        "input_thresh": "-32.4",
+        "target_offset": "0.5",
+    }
+    second_pass = []
+
+    def run_process(args, **kwargs):
+        if args[0] == "ffmpeg" and "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json" in args:
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr=json.dumps(measurements))
+        if args[0] == "ffmpeg" and "-af" in args:
+            second_pass.append(args[args.index("-af") + 1])
+        result = real_run(args, **kwargs)
+        if args[0] == "ffprobe" and bad_stream:
+            probe = json.loads(result.stdout)
+            stream = next(s for s in probe["streams"] if s["codec_type"] == bad_stream)
+            stream["duration"] = str(float(stream["duration"]) + 0.2)
+            result.stdout = json.dumps(probe)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", run_process)
+    output = tmp_path / "production.mp4"
+    if bad_stream:
+        with pytest.raises(
+            ValueError, match=f"{bad_stream} duration does not match planned timeline"
+        ):
+            render_recording(run, output, AGG, production=True, privacy_reviewed=True)
+        assert not output.exists()
+    else:
+        render_recording(run, output, AGG, production=True, privacy_reviewed=True)
+        assert output.exists()
+    assert second_pass == [
+        "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-22.1:measured_TP=-4.2"
+        ":measured_LRA=3.3:measured_thresh=-32.4:offset=0.5:linear=true"
+    ]
