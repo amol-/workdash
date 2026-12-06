@@ -803,6 +803,90 @@ def test_render_later_beat_overlay_at_sample_boundary(tmp_path, render_capture):
     assert differences[2] > 8
 
 
+def test_offline_edit_and_render_recorded_clip(tmp_path, render_capture):
+    run, raw, _, beat, second, edl = render_capture
+    cast = raw / "session-01.cast"
+    shutil.copyfile(Path(__file__).parent / "fixtures/video/terminal.cast", cast)
+    sums = raw / "sha256sums.txt"
+    lines = sums.read_text().splitlines()
+    lines[0] = f"{hashlib.sha256(cast.read_bytes()).hexdigest()}  session-01.cast"
+    sums.write_text("\n".join(lines) + "\n")
+    beat.update(speed=1, hold=0.4, preview=True)
+    second.update(
+        **{"in": {"marker": "a", "offset": 0}, "out": {"marker": "b", "offset": 0}},
+        speed=1,
+    )
+    edl.write_text(json.dumps({"version": 1, "reviewed": True, "beats": [beat, second]}))
+    trace = tmp_path / "offline.trace"
+    tracer = shutil.which("strace")
+    tracing = (
+        tracer
+        and subprocess.run([tracer, "-o", str(trace), "true"], capture_output=True).returncode == 0
+    )
+    if not tracing:
+        assert not os.environ.get("CI"), "strace is required and must be usable in CI"
+    outputs = [tmp_path / "first.mp4", tmp_path / "repeat.mp4"]
+    commands = [
+        ["edit", str(edl), "--run-dir", str(run)],
+        *[
+            ["render", "--run-dir", str(run), "--output", str(output), "--agg", str(AGG)]
+            for output in outputs
+        ],
+    ]
+    for command in commands:
+        prefix = [tracer, "-f", "-e", "trace=network,execve", "-o", str(trace)] if tracing else []
+        subprocess.run([*prefix, sys.executable, str(SCRIPT), *command], check=True)
+        if tracing:
+            calls = trace.read_text()
+            assert not re.search(r"\bAF_INET6?\b", calls), calls
+            executables = re.findall(r'execve\("([^"\n]+)"', calls)
+            assert not {Path(name).name for name in executables} & {
+                "workdash",
+                "gh",
+                "claude",
+                "codex",
+                "pi",
+                "vibe",
+            }
+    decoded = [
+        subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-f", "framemd5", "-"])
+        for path in outputs
+    ]
+    assert decoded[0] == decoded[1]
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(outputs[0]),
+            "-vf",
+            "select='eq(n,0)+eq(n,24)+eq(n,36)',format=rgb24,crop=1280:629:0:44,scale=480:236",
+            "-fps_mode",
+            "vfr",
+            str(tmp_path / "clip-%d.png"),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [str(AGG), str(cast), str(tmp_path / "reference.gif")], check=True, capture_output=True
+    )
+    reference = Image.open(tmp_path / "reference.gif")
+    references = []
+    for index in range(reference.n_frames):
+        reference.seek(index)
+        references.append(reference.convert("RGB"))
+    for number, expected in enumerate((1, 2, 0), start=1):
+        frame = Image.open(tmp_path / f"clip-{number}.png").convert("RGB")
+        width, height = references[0].size
+        terminal = frame.crop((0, 60, width, 60 + height))
+        errors = [
+            sum(ImageStat.Stat(ImageChops.difference(terminal, ref)).mean) for ref in references
+        ]
+        assert errors[expected] < 15
+        assert errors[expected] == min(errors)
+
+
 def test_render_decodes_recorded_terminal_frames(tmp_path, render_capture):
     run, raw, _, beat, _, edl = render_capture
     cast = raw / "session-01.cast"
