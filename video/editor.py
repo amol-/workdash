@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+from fractions import Fraction
 
 
 def edit_recording(run_dir, edl_path):
@@ -18,12 +19,12 @@ def edit_recording(run_dir, edl_path):
     )
 
 
-def validated_edit_plan(run_dir, edl_path):
+def validated_edit_plan(run_dir, edl_path, *, precise_timing=False):
     """Build the timing plan from verified capture and reviewed EDL inputs."""
     manifest, hashes, sums_bytes = _verify_capture(run_dir)
     edl, edl_bytes = _load_edl(edl_path)
     markers, end, evidence, geometry = _load_capture(run_dir, manifest)
-    beats, cuts = _plan_beats(edl, markers, end, evidence, geometry)
+    beats, cuts, precise = _plan_beats(edl, markers, end, evidence, geometry)
     result = {
         "version": 1,
         "mode": manifest["mode"],
@@ -37,6 +38,8 @@ def validated_edit_plan(run_dir, edl_path):
         "director_reviewed": True,
         "beats": beats,
     }
+    if precise_timing:
+        return result, edl_bytes, precise
     return result, edl_bytes
 
 
@@ -121,6 +124,9 @@ def _load_capture(run_dir, manifest):
 def _plan_beats(edl, markers, end, evidence, geometry):
     beats = []
     cuts = []
+    # Keep the saved float timing map compatible while rendering uses exact boundaries.
+    precise = []
+    precise_output = Fraction(0)
     output = 0
     last = 0
     ids = set()
@@ -140,6 +146,7 @@ def _plan_beats(edl, markers, end, evidence, geometry):
             raise ValueError("invalid beat")
         ids.add(beat["id"])
         points = []
+        precise_points = []
         for key in ("in", "out"):
             point = beat[key]
             if (
@@ -151,6 +158,9 @@ def _plan_beats(edl, markers, end, evidence, geometry):
             ):
                 raise ValueError("invalid marker range")
             points.append(markers[point["marker"]] + point["offset"])
+            precise_points.append(
+                Fraction(str(markers[point["marker"]])) + Fraction(str(point["offset"]))
+            )
         start, stop = points
         if not 0 <= start < stop <= end or (start < last and not beat["preview"]):
             raise ValueError("invalid or unmarked reordered range")
@@ -224,6 +234,21 @@ def _plan_beats(edl, markers, end, evidence, geometry):
                 else None,
             }
         )
+        precise_start, precise_stop = precise_points
+        speed = Fraction(str(beat["speed"]))
+        precise_end = (
+            precise_output + (precise_stop - precise_start) / speed + Fraction(str(beat["hold"]))
+        )
+        precise.append(
+            {
+                "source_start": precise_start,
+                "source_end": precise_stop,
+                "speed": speed,
+                "output_start": precise_output,
+                "output_end": precise_end,
+            }
+        )
+        precise_output = precise_end
         output += duration + beat["hold"]
         if not beat["preview"]:
             last = stop
@@ -239,7 +264,7 @@ def _plan_beats(edl, markers, end, evidence, geometry):
         covered = max(covered, beat["source_end"])
     if covered < end:
         cuts.append({"source_start": covered, "source_end": end})
-    return beats, cuts
+    return beats, cuts, precise
 
 
 def _plan_narration(beat, evidence):
