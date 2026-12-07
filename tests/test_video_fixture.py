@@ -1,6 +1,7 @@
 """Exercise the complete offline rehearsal using real capture and rendering tools."""
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +16,22 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 AGG = Path.home() / ".cache/workdash-site-capture/agg-1.5.0"
+
+
+def load_video_generate():
+    # Load under a unique name: tests/site/test_site.py caches site/generate.py
+    # as sys.modules["generate"], which would shadow this import in a shared worker.
+    spec = importlib.util.spec_from_file_location("video_generate", ROOT / "video/generate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Single source of truth: the stage table in video/generate.py's fixture branch.
+FIXTURE_STAGES = [
+    command[0]
+    for command in load_video_generate().fixture_commands(Path("root"), Path("run"), "agg")
+]
 
 
 def test_offline_fixture_pipeline(tmp_path):
@@ -187,8 +204,7 @@ def test_offline_fixture_pipeline(tmp_path):
 def test_fixture_preserves_uv_cache_for_isolated_capture(
     tmp_path, monkeypatch, xdg, uv_cache, expected
 ):
-    monkeypatch.syspath_prepend(str(ROOT / "video"))
-    import generate
+    generate = load_video_generate()
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for key, value in (("XDG_CACHE_HOME", xdg), ("UV_CACHE_DIR", uv_cache)):
@@ -211,3 +227,22 @@ def test_fixture_preserves_uv_cache_for_isolated_capture(
     for _, env in calls:
         assert env["UV_CACHE_DIR"] == (expected or str(tmp_path / "home/.cache/uv"))
         assert env["UV_OFFLINE"] == "1"
+
+
+@pytest.mark.parametrize("failed", range(len(FIXTURE_STAGES)))
+def test_fixture_stops_after_failed_stage(tmp_path, monkeypatch, failed):
+    generate = load_video_generate()
+
+    stages = FIXTURE_STAGES
+    calls = []
+
+    def run(command, *, env):
+        calls.append(command[2])
+        return subprocess.CompletedProcess(command, 7 if command[2] == stages[failed] else 0)
+
+    monkeypatch.setattr(generate.subprocess, "run", run)
+    monkeypatch.setattr(
+        sys, "argv", ["generate.py", "fixture", "--run-dir", str(tmp_path / "run"), "--agg", "agg"]
+    )
+    assert generate.main() == 7
+    assert calls == stages[: failed + 1]
