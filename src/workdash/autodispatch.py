@@ -699,8 +699,12 @@ class _AutodispatchSession:
             ):
                 continue
             resumed = self._resume_issue(entry, selected, before_launch)
-            if resumed is not None:
-                return resumed
+            if resumed is None or resumed.result["status"] == "no_ready_task":
+                # An approved, clean pull request without --automerge resumes as
+                # no_ready_task; keep scanning so a later descendant's pull
+                # request that does need work is still picked up.
+                continue
+            return resumed
         return None
 
 
