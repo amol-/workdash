@@ -4354,3 +4354,78 @@ def test_stopping_session_releases_issue_cli_waiting_for_readiness(
     finally:
         release.set()
         thread.join(3)
+
+
+def test_autodispatch_epic_scope_resumes_a_descendant_open_pr(monkeypatch, tmp_path):
+    from workdash.work_state import PullRequestWorkState
+
+    epic, child = _issue_item(285), _issue_item(330)
+    now = datetime.now(UTC)
+    pr_item = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=339,
+        title="Produce evidence-backed video review packages",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/339",
+        closing_issue_numbers=(330,),
+    )
+    pr_state = PullRequestWorkState(
+        item=pr_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    epic_state = _clean_issue_state(epic, has_sub_issues=True, has_open_descendants=True)
+    child_state = _clean_issue_state(
+        child, has_open_descendants=True, open_pull_requests=(("owner/repo", 339),)
+    )
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[epic, child, pr_item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [epic_state, child_state]
+    github.evaluate_pull_requests.return_value = [pr_state]
+    launch = MagicMock(
+        return_value=(
+            {"status": "finished", "item_id": "owner/repo#ISSUE-330", "session": "workdash"},
+            None,
+        )
+    )
+    monkeypatch.setattr(session, "_launch_resumed_work", launch)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
+    no_ready = MagicMock(return_value={"status": "no_ready_task"})
+    monkeypatch.setattr(session, "dispatch_once", no_ready)
+    monkeypatch.setattr(session, "_dispatch_once", no_ready)
+    started = session.start_autodispatch(scope="owner/repo#285", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        launch.assert_called_once()
+        assert launch.call_args.kwargs["target"].issue == child
+        assert launch.call_args.kwargs["pr"] is pr_state
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)

@@ -1183,6 +1183,21 @@ def test_ready_scopes_open_descendants_of_an_open_or_closed_parent(
     ]
 
 
+def test_ready_epic_scope_shows_a_descendant_open_pr_in_its_resume_stage(
+    monkeypatch, ready_session
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#99")
+    github.add_issue("owner/repo#100", parent="owner/repo#99")
+    github.add_pull_request("owner/repo#51", closes=("owner/repo#100",))
+
+    items = ready_session.ready(scope="owner/repo#ISSUE-99")["items"]
+
+    assert [(item["id"], item["action"], item["pr_id"]) for item in items] == [
+        ("owner/repo#ISSUE-100", "review", "owner/repo#PR-51")
+    ]
+
+
 def test_ready_url_scopes_only_eligible_descendants_across_repositories(monkeypatch, ready_session):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#99")

@@ -215,6 +215,8 @@ class _AutodispatchSession:
                 self._diagnostic_stage = "dispatch"
                 if pending_pr is None:
                     resumed = self._resume_issue(issue, selected, check_limit)
+                    if resumed is None:
+                        resumed = self._resume_scoped_pull_request(issue, selected, check_limit)
                 elif completed_pr:
                     resumed = None
                 else:
@@ -589,7 +591,12 @@ class _AutodispatchSession:
     ) -> _ResumedPullRequest | None:
         from .control import _default_group, format_work_item_id
 
-        if not issue or not issue.is_open or issue.blocked or issue.has_open_descendants:
+        if (
+            not issue
+            or not issue.is_open
+            or issue.blocked
+            or (issue.has_open_descendants and not issue.open_pull_requests)
+        ):
             return None
 
         github = self.owner.backend.github_client
@@ -632,6 +639,38 @@ class _AutodispatchSession:
             if result["status"] != "no_ready_task":
                 result["pr_id"] = format_work_item_id(resume.item)
             return _ResumedPullRequest(result, target, resume, reconciliation)
+        return None
+
+    def _resume_scoped_pull_request(
+        self,
+        scope_issue: IssueWorkState | None,
+        selected: str,
+        before_launch: Callable[[str], None],
+    ) -> _ResumedPullRequest | None:
+        """Resume the first actionable pull request among the scope's descendants.
+
+        An epic scope dispatches its sub-issues, but an open pull request linked to
+        one of them is the chain's next step, so the session picks it up in the
+        stage its GitHub state calls for instead of reporting no ready work.
+        """
+
+        if scope_issue is None or not scope_issue.is_open or scope_issue.blocked:
+            return None
+        github = self.owner.backend.github_client
+        tree = github.resolve_issue_scope(
+            scope_issue.item.repo,
+            scope_issue.item.number,
+            todo_repository=self.owner.config.todo_repository,
+        )
+        for entry in tree:
+            if (
+                entry.item.repo.lower() == scope_issue.item.repo.lower()
+                and entry.item.number == scope_issue.item.number
+            ):
+                continue
+            resumed = self._resume_issue(entry, selected, before_launch)
+            if resumed is not None:
+                return resumed
         return None
 
 

@@ -87,6 +87,17 @@ class PullRequestWorkState:
     def ready(self) -> bool:
         return self.state == "OPEN" and self.head_writable and bool(self.reasons)
 
+    @property
+    def resume_stage(self) -> WorkAction:
+        """The stage a scoped session resumes this open pull request in."""
+        if self.reasons:
+            return self.reasons[0]
+        if self.ci_status in {"pending", "unknown"}:
+            return WorkAction.AWAITING_CI
+        if self.review_decision == "APPROVED":
+            return WorkAction.AWAITING_MERGE
+        return WorkAction.REVIEW
+
 
 @dataclass(frozen=True, slots=True)
 class IssueWorkState:
@@ -123,6 +134,8 @@ class ReadyWork:
 
     @property
     def action(self) -> WorkAction:
+        if self.pull_request is not None and not self.pull_request.reasons:
+            return self.pull_request.resume_stage
         return self.reasons[0]
 
     @property
@@ -147,18 +160,30 @@ def select_ready_work(
     states: dict[tuple[str, int], PullRequestWorkState],
     github_username: str,
     include_shared_pr_issues: bool,
+    *,
+    resume_pr_stages: bool = False,
 ) -> list[ReadyWork]:
-    """Select and order actionable work from the resolved GitHub state."""
+    """Select and order actionable work from the resolved GitHub state.
+
+    ``resume_pr_stages`` marks a parent scope with open descendants: its chain's
+    open pull requests are actionable in any stage a session can continue,
+    including review and awaiting merge, and an issue with open descendants no
+    longer hides its own actionable pull request.
+    """
 
     ready = []
     for entry in issues:
-        if not entry.is_open or entry.has_open_descendants or entry.blocked:
+        if not entry.is_open or entry.blocked:
+            continue
+        if entry.has_open_descendants and not resume_pr_stages:
             continue
         linked = [states[(repo.lower(), number)] for repo, number in entry.open_pull_requests]
-        if not linked:
-            ready.append(ReadyWork(item=entry.item))
-        elif state := select_actionable_pull_request(linked, github_username):
+        if state := select_actionable_pull_request(
+            linked, github_username, all_stages=resume_pr_stages
+        ):
             ready.append(ReadyWork(item=entry.item, pull_request=state))
+        elif not linked and not entry.has_open_descendants:
+            ready.append(ReadyWork(item=entry.item))
     ready = sorted(
         ready,
         key=lambda work: (
@@ -185,13 +210,22 @@ def select_ready_work(
 
 
 def select_actionable_pull_request(
-    linked: list[PullRequestWorkState], github_username: str
+    linked: list[PullRequestWorkState], github_username: str, *, all_stages: bool = False
 ) -> PullRequestWorkState | None:
-    """Choose the oldest actionable repair when the user authored all linked open PRs."""
+    """Choose the oldest actionable repair when the user authored all linked open PRs.
+
+    With ``all_stages``, any open pull request whose head the user can push to is
+    actionable: a session can resume it in review, awaiting CI, or awaiting merge,
+    not only in a repair stage.
+    """
     if not all(pr.author and pr.author.lower() == github_username.lower() for pr in linked):
         return None
     return min(
-        (pr for pr in linked if pr.ready),
+        (
+            pr
+            for pr in linked
+            if pr.ready or (all_stages and pr.state == "OPEN" and pr.head_writable)
+        ),
         key=lambda pr: (pr.item.created_at, pr.item.repo.lower(), pr.item.number),
         default=None,
     )

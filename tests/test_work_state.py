@@ -1008,6 +1008,56 @@ def test_opinion_query_requests_pagination_metadata():
     assert "hasNextPage" in selection
 
 
+def _epic_with_pull_request(monkeypatch, **pr_fields) -> list:
+    """The "Why Workdash" shape: an epic, a child issue with an open PR, a blocked grandchild."""
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#285")
+    github.add_issue("owner/repo#330", parent="owner/repo#285")
+    github.add_issue("owner/repo#293", parent="owner/repo#330", blocked_by=("owner/repo#330",))
+    github.add_pull_request("owner/repo#339", closes=("owner/repo#330",), **pr_fields)
+    return (
+        GitHubClient()
+        .find_ready_work(
+            issue=("owner/repo", 285), github_username="testuser", todo_repository="testuser/todos"
+        )
+        .items
+    )
+
+
+def test_epic_scope_resumes_a_descendant_pr_with_unresolved_review_threads(monkeypatch) -> None:
+    ready = _epic_with_pull_request(
+        monkeypatch, threads=[thread(comment("reviewer", created=AFTER_PUSH))]
+    )
+
+    assert [(work.item.number, work.action, work.pull_request.item.number) for work in ready] == [
+        (330, "address_review", 339)
+    ]
+
+
+def test_epic_scope_resumes_a_clean_unapproved_descendant_pr_at_review(monkeypatch) -> None:
+    ready = _epic_with_pull_request(monkeypatch)
+
+    assert [(work.item.number, work.action, work.pull_request.item.number) for work in ready] == [
+        (330, "review", 339)
+    ]
+
+
+def test_epic_scope_resumes_an_approved_mergeable_descendant_pr_at_awaiting_merge(
+    monkeypatch,
+) -> None:
+    ready = _epic_with_pull_request(monkeypatch, review_decision="APPROVED")
+
+    assert [(work.item.number, work.action, work.pull_request.item.number) for work in ready] == [
+        (330, "awaiting_merge", 339)
+    ]
+
+
+def test_epic_scope_ignores_a_descendant_pr_that_needs_nothing_from_the_user(monkeypatch) -> None:
+    ready = _epic_with_pull_request(monkeypatch, author="someone-else")
+
+    assert ready == []
+
+
 def test_readiness_keeps_scope_issue_with_eligible_descendants(monkeypatch) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
