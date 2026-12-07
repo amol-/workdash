@@ -185,21 +185,38 @@ class _AutodispatchSession:
             def resume_parent(
                 pr: WorkItem,
             ) -> tuple[WorkItem | None, _ResumedPullRequest | None]:
-                parent = (
-                    issue
-                    or github.resolve_issue_scope(
+                if issue is not None:
+                    parent, tree = issue, None
+                else:
+                    tree = github.resolve_issue_scope(
                         scope_issue.repo,
                         scope_issue.number,
                         todo_repository=self.owner.config.todo_repository,
-                    )[0]
-                )
-                if parent.is_open and any(
-                    repo.lower() == pr.repo.lower() and number == pr.number
-                    for repo, number in parent.open_pull_requests
-                ):
-                    if parent.blocked or parent.has_open_descendants:
+                    )
+                    parent = tree[0]
+                if not parent.is_open:
+                    return None, None
+
+                def owns(state: IssueWorkState) -> bool:
+                    return any(
+                        repo.lower() == pr.repo.lower() and number == pr.number
+                        for repo, number in state.open_pull_requests
+                    )
+
+                # The pinned pull request can belong to a descendant of the scope, not
+                # only to the scope issue itself, so search the tree for its entry.
+                if tree is None:
+                    tree = github.resolve_issue_scope(
+                        parent.item.repo,
+                        parent.item.number,
+                        todo_repository=self.owner.config.todo_repository,
+                    )
+                for entry in tree:
+                    if not entry.is_open or not owns(entry):
+                        continue
+                    if entry.blocked or entry.has_open_descendants:
                         return pr, None
-                    resumed = self._resume_issue(parent, selected, check_limit, pending_pr=pr)
+                    resumed = self._resume_issue(entry, selected, check_limit, pending_pr=pr)
                     if resumed is not None:
                         return pr, resumed
                 return None, None
@@ -544,10 +561,19 @@ class _AutodispatchSession:
                 f"Cannot merge {item.repo}#{item.number}: "
                 f"it no longer closes {issue.repo}#{issue.number}."
             )
-        parent = github.resolve_issue_scope(
+        tree = github.resolve_issue_scope(
             issue.repo, issue.number, todo_repository=self.owner.config.todo_repository
-        )[0]
-        return parent.blocked or parent.has_open_descendants
+        )
+        parent = tree[0]
+        if parent.blocked:
+            return True
+        # Open descendants that are themselves blocked cannot be dispatched before
+        # this merge — merging closes the linked issue and unblocks them — so only
+        # open, unblocked descendants with no open descendants of their own defer it.
+        return any(
+            entry.is_open and not entry.blocked and not entry.has_open_descendants
+            for entry in tree[1:]
+        )
 
     def _wait_for_pane(self, result: dict[str, object]) -> None:
         absent = 0
