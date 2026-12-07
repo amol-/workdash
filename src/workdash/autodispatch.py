@@ -185,23 +185,51 @@ class _AutodispatchSession:
             def resume_parent(
                 pr: WorkItem,
             ) -> tuple[WorkItem | None, _ResumedPullRequest | None]:
-                parent = (
-                    issue
-                    or github.resolve_issue_scope(
+                if issue is not None:
+                    parent, tree = issue, None
+                else:
+                    tree = github.resolve_issue_scope(
                         scope_issue.repo,
                         scope_issue.number,
                         todo_repository=self.owner.config.todo_repository,
-                    )[0]
-                )
-                if parent.is_open and any(
-                    repo.lower() == pr.repo.lower() and number == pr.number
-                    for repo, number in parent.open_pull_requests
-                ):
-                    if parent.blocked or parent.has_open_descendants:
-                        return pr, None
-                    resumed = self._resume_issue(parent, selected, check_limit, pending_pr=pr)
+                    )
+                    parent = tree[0]
+                if not parent.is_open:
+                    return None, None
+
+                def owns(state: IssueWorkState) -> bool:
+                    return any(
+                        repo.lower() == pr.repo.lower() and number == pr.number
+                        for repo, number in state.open_pull_requests
+                    )
+
+                # The pinned pull request can belong to a descendant of the scope, not
+                # only to the scope issue itself, so search the tree for its entry.
+                if tree is None:
+                    tree = github.resolve_issue_scope(
+                        parent.item.repo,
+                        parent.item.number,
+                        todo_repository=self.owner.config.todo_repository,
+                    )
+                # The pinned pull request can close several issues in the same
+                # tree, so a blocked or deferring co-owner must not hide a later
+                # co-owner that can resume it.
+                deferred = False
+                for entry in tree:
+                    if not entry.is_open or not owns(entry):
+                        continue
+                    # The scope root defers to its open descendants (dispatched
+                    # first); a descendant owning this PR is judged solely by
+                    # `_resume_issue`, which accepts open descendants when the
+                    # entry owns an open PR.
+                    if entry.blocked or (entry is tree[0] and entry.has_open_descendants):
+                        deferred = True
+                        continue
+                    resumed = self._resume_issue(entry, selected, check_limit, pending_pr=pr)
                     if resumed is not None:
                         return pr, resumed
+                if deferred:
+                    return pr, None
                 return None, None
 
             while not self.stop_event.is_set():
@@ -215,6 +243,11 @@ class _AutodispatchSession:
                 self._diagnostic_stage = "dispatch"
                 if pending_pr is None:
                     resumed = self._resume_issue(issue, selected, check_limit)
+                    if resumed is None or resumed.result["status"] == "no_ready_task":
+                        # An approved, clean pull request without --automerge
+                        # resumes as no_ready_task; still scan the descendants
+                        # for a pull request that does need work.
+                        resumed = self._resume_scoped_pull_request(issue, selected, check_limit)
                 elif completed_pr:
                     resumed = None
                 else:
@@ -542,10 +575,19 @@ class _AutodispatchSession:
                 f"Cannot merge {item.repo}#{item.number}: "
                 f"it no longer closes {issue.repo}#{issue.number}."
             )
-        parent = github.resolve_issue_scope(
+        tree = github.resolve_issue_scope(
             issue.repo, issue.number, todo_repository=self.owner.config.todo_repository
-        )[0]
-        return parent.blocked or parent.has_open_descendants
+        )
+        parent = tree[0]
+        if parent.blocked:
+            return True
+        # Open descendants that are themselves blocked cannot be dispatched before
+        # this merge — merging closes the linked issue and unblocks them — so only
+        # open, unblocked descendants with no open descendants of their own defer it.
+        return any(
+            entry.is_open and not entry.blocked and not entry.has_open_descendants
+            for entry in tree[1:]
+        )
 
     def _wait_for_pane(self, result: dict[str, object]) -> None:
         absent = 0
@@ -589,7 +631,12 @@ class _AutodispatchSession:
     ) -> _ResumedPullRequest | None:
         from .control import _default_group, format_work_item_id
 
-        if not issue or not issue.is_open or issue.blocked or issue.has_open_descendants:
+        if (
+            not issue
+            or not issue.is_open
+            or issue.blocked
+            or (issue.has_open_descendants and not issue.open_pull_requests)
+        ):
             return None
 
         github = self.owner.backend.github_client
@@ -632,6 +679,42 @@ class _AutodispatchSession:
             if result["status"] != "no_ready_task":
                 result["pr_id"] = format_work_item_id(resume.item)
             return _ResumedPullRequest(result, target, resume, reconciliation)
+        return None
+
+    def _resume_scoped_pull_request(
+        self,
+        scope_issue: IssueWorkState | None,
+        selected: str,
+        before_launch: Callable[[str], None],
+    ) -> _ResumedPullRequest | None:
+        """Resume the first actionable pull request among the scope's descendants.
+
+        An epic scope dispatches its sub-issues, but an open pull request linked to
+        one of them is the chain's next step, so the session picks it up in the
+        stage its GitHub state calls for instead of reporting no ready work.
+        """
+
+        if scope_issue is None or not scope_issue.is_open or scope_issue.blocked:
+            return None
+        github = self.owner.backend.github_client
+        tree = github.resolve_issue_scope(
+            scope_issue.item.repo,
+            scope_issue.item.number,
+            todo_repository=self.owner.config.todo_repository,
+        )
+        for entry in tree:
+            if (
+                entry.item.repo.lower() == scope_issue.item.repo.lower()
+                and entry.item.number == scope_issue.item.number
+            ):
+                continue
+            resumed = self._resume_issue(entry, selected, before_launch)
+            if resumed is None or resumed.result["status"] == "no_ready_task":
+                # An approved, clean pull request without --automerge resumes as
+                # no_ready_task; keep scanning so a later descendant's pull
+                # request that does need work is still picked up.
+                continue
+            return resumed
         return None
 
 

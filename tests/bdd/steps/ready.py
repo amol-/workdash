@@ -254,6 +254,11 @@ def _pull_request_waiting(scenario_state: dict[str, Any], ci: str, mergeability:
     pull_request["mergeable"] = _MERGEABLE[mergeability]
 
 
+@given("pull request #51 is approved")
+def _pull_request_approved(scenario_state: dict[str, Any]) -> None:
+    _pull_request(scenario_state)["review_decision"] = "APPROVED"
+
+
 @given("check `tests` failed on the current head of pull request #51, which has no reviews")
 def _check_failed_on_head(scenario_state: dict[str, Any]) -> None:
     pull_request = _pull_request(scenario_state)

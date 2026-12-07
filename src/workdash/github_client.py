@@ -1332,10 +1332,13 @@ class GitHubClient:
         issues = list(
             {(entry.item.repo.lower(), entry.item.number): entry for entry in issues}.values()
         )
+        resume_pr_stages = issue is not None and scope_issue.has_open_descendants
         pull_requests = {
             (repo.lower(), number): (repo, number)
             for entry in issues
-            if entry.is_open and not entry.has_open_descendants and not entry.blocked
+            if entry.is_open
+            and not entry.blocked
+            and (resume_pr_stages or not entry.has_open_descendants)
             for repo, number in entry.open_pull_requests
         }
         states.update(
@@ -1349,7 +1352,13 @@ class GitHubClient:
             }
         )
         return ScopedReadyWork(
-            select_ready_work(issues, states, github_username, include_shared_pr_issues),
+            select_ready_work(
+                issues,
+                states,
+                github_username,
+                include_shared_pr_issues,
+                resume_pr_stages=resume_pr_stages,
+            ),
             scope_issue,
         )
 

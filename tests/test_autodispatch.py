@@ -4354,3 +4354,548 @@ def test_stopping_session_releases_issue_cli_waiting_for_readiness(
     finally:
         release.set()
         thread.join(3)
+
+
+def test_autodispatch_epic_scope_resumes_a_descendant_open_pr(monkeypatch, tmp_path):
+    from workdash.work_state import PullRequestWorkState
+
+    epic, child = _issue_item(285), _issue_item(330)
+    now = datetime.now(UTC)
+    pr_item = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=339,
+        title="Produce evidence-backed video review packages",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/339",
+        closing_issue_numbers=(330,),
+    )
+    pr_state = PullRequestWorkState(
+        item=pr_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    epic_state = _clean_issue_state(epic, has_sub_issues=True, has_open_descendants=True)
+    child_state = _clean_issue_state(
+        child, has_open_descendants=True, open_pull_requests=(("owner/repo", 339),)
+    )
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[epic, child, pr_item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [epic_state, child_state]
+    github.evaluate_pull_requests.return_value = [pr_state]
+    launch = MagicMock(
+        return_value=(
+            {"status": "finished", "item_id": "owner/repo#ISSUE-330", "session": "workdash"},
+            None,
+        )
+    )
+    monkeypatch.setattr(session, "_launch_resumed_work", launch)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
+    no_ready = MagicMock(return_value={"status": "no_ready_task"})
+    monkeypatch.setattr(session, "dispatch_once", no_ready)
+    monkeypatch.setattr(session, "_dispatch_once", no_ready)
+    started = session.start_autodispatch(scope="owner/repo#285", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        launch.assert_called_once()
+        assert launch.call_args.kwargs["target"].issue == child
+        assert launch.call_args.kwargs["pr"] is pr_state
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)
+
+
+def test_autodispatch_epic_scope_merges_approved_descendant_pr_with_automerge(
+    monkeypatch, tmp_path
+):
+    from contextlib import contextmanager
+
+    from workdash.work_state import PullRequestWorkState
+
+    epic, child, grandchild = _issue_item(285), _issue_item(330), _issue_item(293)
+    now = datetime.now(UTC)
+    pr_item = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=339,
+        title="Produce evidence-backed video review packages",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/339",
+        closing_issue_numbers=(330,),
+    )
+    pr_state = PullRequestWorkState(
+        item=pr_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision="APPROVED",
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    epic_state = _clean_issue_state(epic, has_sub_issues=True, has_open_descendants=True)
+    child_state = _clean_issue_state(
+        child, has_open_descendants=True, open_pull_requests=(("owner/repo", 339),)
+    )
+    # The child's only open descendant is blocked by the child, so nothing in the
+    # chain is dispatchable until the child's pull request merges.
+    grandchild_state = _clean_issue_state(grandchild, blocked=True)
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[epic, child, pr_item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
+    github = session.backend.github_client
+
+    def resolve_scope(repo, number, *, todo_repository, **kwargs):
+        if number == 285:
+            return [epic_state, child_state, grandchild_state]
+        if number == 330:
+            return [child_state, grandchild_state]
+        raise AssertionError(number)
+
+    github.resolve_issue_scope.side_effect = resolve_scope
+    github.evaluate_pull_requests.return_value = [pr_state]
+    github.work_pull_request.return_value = pr_state
+    github.fetch_linked_issues_for_pull_request.return_value = [("owner/repo", 330)]
+    launch = MagicMock(
+        return_value=(
+            {"status": "finished", "item_id": "owner/repo#ISSUE-330", "session": "workdash"},
+            None,
+        )
+    )
+    monkeypatch.setattr(session, "_launch_resumed_work", launch)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+
+    @contextmanager
+    def unprotected(target, head_sha):
+        yield None, False
+
+    monkeypatch.setattr(session, "_protect_resumed_checkout", unprotected)
+    no_ready = MagicMock(return_value={"status": "no_ready_task"})
+    monkeypatch.setattr(session, "dispatch_once", no_ready)
+    monkeypatch.setattr(session, "_dispatch_once", no_ready)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.001)
+    started = session.start_autodispatch(scope="owner/repo#285", agent="pi", automerge=True)
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        launch.assert_called_once()
+        github.merge_pull_request.assert_called_once_with("owner/repo", 339, "head")
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)
+
+
+def test_autodispatch_redispatch_resumes_scoped_pr_whose_issue_has_open_descendants(
+    monkeypatch, tmp_path
+):
+    from workdash.work_state import PullRequestWorkState
+
+    epic, child = _issue_item(285), _issue_item(330)
+    now = datetime.now(UTC)
+    pr_item = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=339,
+        title="Produce evidence-backed video review packages",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/339",
+        closing_issue_numbers=(330,),
+    )
+    pr_state = PullRequestWorkState(
+        item=pr_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    epic_state = _clean_issue_state(epic, has_sub_issues=True, has_open_descendants=True)
+    child_state = _clean_issue_state(
+        child, has_open_descendants=True, open_pull_requests=(("owner/repo", 339),)
+    )
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[epic, child, pr_item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [epic_state, child_state]
+    github.evaluate_pull_requests.return_value = [pr_state]
+    github.work_pull_request.return_value = pr_state
+    # Iteration 1 resumes via `_resume_scoped_pull_request` and skips; iteration 2
+    # must reach `_resume_issue` through `resume_parent` despite the child's open
+    # descendants, so the pinned PR is resumed again instead of dropping to
+    # ordinary dispatch and finishing with no ready work.
+    launch = MagicMock(
+        side_effect=[
+            ({"status": "nothing_to_do", "item_id": "owner/repo#ISSUE-330"}, None),
+            ({"status": "no_ready_task"}, None),
+        ]
+    )
+    monkeypatch.setattr(session, "_launch_resumed_work", launch)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    no_ready = MagicMock(return_value={"status": "no_ready_task"})
+    monkeypatch.setattr(session, "dispatch_once", no_ready)
+    monkeypatch.setattr(session, "_dispatch_once", no_ready)
+    started = session.start_autodispatch(scope="owner/repo#285", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        assert launch.call_count == 2
+        for resumed_call in launch.call_args_list:
+            assert resumed_call.kwargs["target"].issue == child
+            assert resumed_call.kwargs["pr"] is pr_state
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)
+
+
+def test_autodispatch_selected_pr_skips_blocked_coowner_and_resumes_open_one(monkeypatch, tmp_path):
+    from workdash.work_state import PullRequestWorkState
+
+    epic, blocked_child, open_child = _issue_item(285), _issue_item(330), _issue_item(331)
+    now = datetime.now(UTC)
+    pr_item = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=339,
+        title="Work on 330 and 331",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/339",
+        closing_issue_numbers=(330, 331),
+    )
+    pr_state = PullRequestWorkState(
+        item=pr_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(blocked_child, open_child),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="failing",
+        failing_checks=("ci",),
+        feedback=(),
+    )
+    epic_state = _clean_issue_state(epic, has_sub_issues=True, has_open_descendants=True)
+    blocked_state = _clean_issue_state(
+        blocked_child, blocked=True, open_pull_requests=(("owner/repo", 339),)
+    )
+    open_state = _clean_issue_state(open_child, open_pull_requests=(("owner/repo", 339),))
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[epic, blocked_child, open_child, pr_item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope, take_over=False: epic_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [epic_state, blocked_state, open_state]
+    github.work_pull_request.return_value = pr_state
+    # The pinned PR closes both the blocked child and the open child, so the
+    # scan must pass the blocked co-owner and resume the PR through the open
+    # one instead of reporting no ready work.
+    launch = MagicMock(
+        return_value=(
+            {"status": "finished", "item_id": "owner/repo#ISSUE-331", "session": "workdash"},
+            None,
+        )
+    )
+    monkeypatch.setattr(session, "_launch_resumed_work", launch)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
+    no_ready = MagicMock(return_value={"status": "no_ready_task"})
+    monkeypatch.setattr(session, "dispatch_once", no_ready)
+    monkeypatch.setattr(session, "_dispatch_once", no_ready)
+    started = session.start_autodispatch(scope="owner/repo#285", agent="pi", _selected_pr=pr_item)
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        assert launch.call_count == 1
+        assert launch.call_args.kwargs["target"].issue == open_child
+        assert launch.call_args.kwargs["pr"] is pr_state
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)
+
+
+def test_autodispatch_epic_scope_skips_clean_approved_pr_and_resumes_next_descendant(
+    monkeypatch, tmp_path
+):
+    from workdash.work_state import PullRequestWorkState
+
+    epic, child_a, child_b = _issue_item(285), _issue_item(330), _issue_item(331)
+    now = datetime.now(UTC)
+
+    def pr_item(number: int, closing: int) -> WorkItem:
+        return WorkItem(
+            kind=WorkItemKind.AUTHORED_PR,
+            item_type=WorkItemType.PR,
+            repo="owner/repo",
+            number=number,
+            title=f"Work on {closing}",
+            created_at=now,
+            updated_at=now,
+            url=f"https://github.com/owner/repo/pull/{number}",
+            closing_issue_numbers=(closing,),
+        )
+
+    pr_a_item, pr_b_item = pr_item(339, 330), pr_item(340, 331)
+    # Child A's pull request is approved, clean and mergeable, so without
+    # --automerge its resume launch reports no_ready_task; child B's pull
+    # request has failing CI and still needs address_review.
+    pr_a_state = PullRequestWorkState(
+        item=pr_a_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child_a,),
+        head_sha="head-a",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision="APPROVED",
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    pr_b_state = PullRequestWorkState(
+        item=pr_b_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child_b,),
+        head_sha="head-b",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="failing",
+        failing_checks=("ci",),
+        feedback=(),
+    )
+    epic_state = _clean_issue_state(epic, has_sub_issues=True, has_open_descendants=True)
+    child_a_state = _clean_issue_state(child_a, open_pull_requests=(("owner/repo", 339),))
+    child_b_state = _clean_issue_state(child_b, open_pull_requests=(("owner/repo", 340),))
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[epic, child_a, child_b, pr_a_item, pr_b_item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [epic_state, child_a_state, child_b_state]
+    github.evaluate_pull_requests.side_effect = [[pr_a_state], [pr_b_state]]
+    launch = MagicMock(
+        side_effect=[
+            ({"status": "no_ready_task", "item_id": "owner/repo#ISSUE-330"}, None),
+            (
+                {"status": "finished", "item_id": "owner/repo#ISSUE-331", "session": "workdash"},
+                None,
+            ),
+        ]
+    )
+    monkeypatch.setattr(session, "_launch_resumed_work", launch)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
+    no_ready = MagicMock(return_value={"status": "no_ready_task"})
+    monkeypatch.setattr(session, "dispatch_once", no_ready)
+    monkeypatch.setattr(session, "_dispatch_once", no_ready)
+    started = session.start_autodispatch(scope="owner/repo#285", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        # The clean approved PR of child A resumes as no_ready_task and is
+        # skipped; child B's PR with failing CI is resumed instead.
+        assert launch.call_count == 2
+        assert launch.call_args_list[0].kwargs["pr"] is pr_a_state
+        assert launch.call_args_list[0].kwargs["leave_if_clean"] is True
+        assert launch.call_args_list[1].kwargs["pr"] is pr_b_state
+        assert launch.call_args_list[1].kwargs["target"].issue == child_b
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)
+
+
+def test_autodispatch_scope_pr_no_ready_task_still_scans_descendant_prs(monkeypatch, tmp_path):
+    from workdash.work_state import PullRequestWorkState
+
+    epic, child = _issue_item(285), _issue_item(330)
+    now = datetime.now(UTC)
+
+    def pr_item(number: int, closing: int) -> WorkItem:
+        return WorkItem(
+            kind=WorkItemKind.AUTHORED_PR,
+            item_type=WorkItemType.PR,
+            repo="owner/repo",
+            number=number,
+            title=f"Work on {closing}",
+            created_at=now,
+            updated_at=now,
+            url=f"https://github.com/owner/repo/pull/{number}",
+            closing_issue_numbers=(closing,),
+        )
+
+    pr_epic_item, pr_child_item = pr_item(339, 285), pr_item(340, 330)
+    # The scope issue's own pull request is approved, clean and mergeable, so
+    # without --automerge its resume reports no_ready_task; the descendant's
+    # pull request has failing CI and still needs work.
+    pr_epic_state = PullRequestWorkState(
+        item=pr_epic_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(epic,),
+        head_sha="head-epic",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision="APPROVED",
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    pr_child_state = PullRequestWorkState(
+        item=pr_child_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha="head-child",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="failing",
+        failing_checks=("ci",),
+        feedback=(),
+    )
+    epic_state = _clean_issue_state(
+        epic,
+        has_sub_issues=True,
+        has_open_descendants=True,
+        open_pull_requests=(("owner/repo", 339),),
+    )
+    child_state = _clean_issue_state(child, open_pull_requests=(("owner/repo", 340),))
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[epic, child, pr_epic_item, pr_child_item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [epic_state, child_state]
+    github.evaluate_pull_requests.side_effect = [[pr_epic_state], [pr_child_state]]
+    launch = MagicMock(
+        side_effect=[
+            ({"status": "no_ready_task", "item_id": "owner/repo#ISSUE-285"}, None),
+            (
+                {"status": "finished", "item_id": "owner/repo#ISSUE-330", "session": "workdash"},
+                None,
+            ),
+        ]
+    )
+    monkeypatch.setattr(session, "_launch_resumed_work", launch)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
+    no_ready = MagicMock(return_value={"status": "no_ready_task"})
+    monkeypatch.setattr(session, "dispatch_once", no_ready)
+    monkeypatch.setattr(session, "_dispatch_once", no_ready)
+    started = session.start_autodispatch(scope="owner/repo#285", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        # The scope's own clean approved PR resumes as no_ready_task and must
+        # not block the scan: the descendant's failing-CI PR is resumed next.
+        assert launch.call_count == 2
+        assert launch.call_args_list[0].kwargs["pr"] is pr_epic_state
+        assert launch.call_args_list[0].kwargs["leave_if_clean"] is True
+        assert launch.call_args_list[1].kwargs["pr"] is pr_child_state
+        assert launch.call_args_list[1].kwargs["target"].issue == child
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)

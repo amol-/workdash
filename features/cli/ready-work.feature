@@ -115,3 +115,45 @@ Feature: Find ready work
     When base branch `main` moves to a new head and GitHub reports pull request #51 conflicts with it
     And the user runs `workdash ready owner/repo`
     Then ready shows `owner/repo#ISSUE-42` with action `fix_merge_conflicts`
+
+  @id:F-READY-S031
+  Scenario: An epic scope surfaces a descendant's clean pull request at review
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#100` is open and closed by authored open pull request `owner/repo#51`
+    And GitHub issue `owner/repo#99` is open with these sub-issues:
+      | sub-issue      | parent        | state |
+      | owner/repo#100 | owner/repo#99 | open  |
+    When the user runs `workdash ready owner/repo#99`
+    Then ready shows `owner/repo#ISSUE-100` with action `review`
+
+  @id:F-READY-S032
+  Scenario: An epic scope surfaces a descendant's pull request with review feedback
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#100` is open and closed by authored open pull request `owner/repo#51`
+    And GitHub issue `owner/repo#99` is open with these sub-issues:
+      | sub-issue      | parent        | state |
+      | owner/repo#100 | owner/repo#99 | open  |
+    And pull request #51 has passing CI and a reviewer requested changes
+    When the user runs `workdash ready owner/repo#99`
+    Then ready shows `owner/repo#ISSUE-100` with action `address_review`
+
+  @id:F-READY-S033
+  Scenario: An epic scope surfaces a descendant's approved pull request at awaiting merge
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#100` is open and closed by authored open pull request `owner/repo#51`
+    And GitHub issue `owner/repo#99` is open with these sub-issues:
+      | sub-issue      | parent        | state |
+      | owner/repo#100 | owner/repo#99 | open  |
+    And pull request #51 is approved
+    When the user runs `workdash ready owner/repo#99`
+    Then ready shows `owner/repo#ISSUE-100` with action `awaiting_merge`
+
+  @id:F-READY-S034
+  Scenario: An epic scope ignores a descendant's pull request that needs nothing from you
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#100` is open and closed by open pull request `owner/repo#51` of another author
+    And GitHub issue `owner/repo#99` is open with these sub-issues:
+      | sub-issue      | parent        | state |
+      | owner/repo#100 | owner/repo#99 | open  |
+    When the user runs `workdash ready owner/repo#99`
+    Then the system prints `No ready work found.`
