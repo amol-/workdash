@@ -27,6 +27,13 @@ def load_video_generate():
     return module
 
 
+# Single source of truth: the stage table in video/generate.py's fixture branch.
+FIXTURE_STAGES = [
+    command[0]
+    for command in load_video_generate().fixture_commands(Path("root"), Path("run"), "agg")
+]
+
+
 def test_offline_fixture_pipeline(tmp_path):
     if not all(shutil.which(x) for x in ("zellij", "ffmpeg", "ffprobe", "uv")) or not AGG.is_file():
         pytest.skip("rehearsal tools are not installed")
@@ -222,11 +229,11 @@ def test_fixture_preserves_uv_cache_for_isolated_capture(
         assert env["UV_OFFLINE"] == "1"
 
 
-@pytest.mark.parametrize("failed", range(6))
+@pytest.mark.parametrize("failed", range(len(FIXTURE_STAGES)))
 def test_fixture_stops_after_failed_stage(tmp_path, monkeypatch, failed):
     generate = load_video_generate()
 
-    stages = ["capture", "edit", "narrate", "render", "review", "quality"]
+    stages = FIXTURE_STAGES
     calls = []
 
     def run(command, *, env):

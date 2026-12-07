@@ -35,6 +35,31 @@ MANIFEST_FIELDS = {
 }
 
 
+def fixture_commands(root, run, agg):
+    return [
+        [
+            "capture",
+            str(root / "scenarios/rehearsal.json"),
+            "--run-dir",
+            str(run),
+            "--rehearsal",
+        ],
+        ["edit", str(root / "fixtures/edl.json"), "--run-dir", str(run)],
+        ["narrate", str(root / "fixtures/narration.json"), "--run-dir", str(run)],
+        [
+            "render",
+            "--run-dir",
+            str(run),
+            "--output",
+            str(run / "rehearsal.mp4"),
+            "--agg",
+            agg,
+        ],
+        ["review", "--run-dir", str(run), "--video", str(run / "rehearsal.mp4")],
+        ["quality", "--run-dir", str(run), "--video", str(run / "rehearsal.mp4")],
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -93,29 +118,7 @@ def main():
                 "UV_CACHE_DIR",
                 str(Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "uv"),
             )
-            commands = [
-                [
-                    "capture",
-                    str(root / "scenarios/rehearsal.json"),
-                    "--run-dir",
-                    str(run),
-                    "--rehearsal",
-                ],
-                ["edit", str(root / "fixtures/edl.json"), "--run-dir", str(run)],
-                ["narrate", str(root / "fixtures/narration.json"), "--run-dir", str(run)],
-                [
-                    "render",
-                    "--run-dir",
-                    str(run),
-                    "--output",
-                    str(run / "rehearsal.mp4"),
-                    "--agg",
-                    args.agg,
-                ],
-                ["review", "--run-dir", str(run), "--video", str(run / "rehearsal.mp4")],
-                ["quality", "--run-dir", str(run), "--video", str(run / "rehearsal.mp4")],
-            ]
-            for command in commands:
+            for command in fixture_commands(root, run, args.agg):
                 result = subprocess.run([sys.executable, __file__, *command], env=env)
                 if result.returncode:
                     return result.returncode
