@@ -4713,3 +4713,110 @@ def test_autodispatch_epic_scope_skips_clean_approved_pr_and_resumes_next_descen
     finally:
         session.stop_autodispatch(started["id"])
         entry.thread.join(3)
+
+
+def test_autodispatch_scope_pr_no_ready_task_still_scans_descendant_prs(monkeypatch, tmp_path):
+    from workdash.work_state import PullRequestWorkState
+
+    epic, child = _issue_item(285), _issue_item(330)
+    now = datetime.now(UTC)
+
+    def pr_item(number: int, closing: int) -> WorkItem:
+        return WorkItem(
+            kind=WorkItemKind.AUTHORED_PR,
+            item_type=WorkItemType.PR,
+            repo="owner/repo",
+            number=number,
+            title=f"Work on {closing}",
+            created_at=now,
+            updated_at=now,
+            url=f"https://github.com/owner/repo/pull/{number}",
+            closing_issue_numbers=(closing,),
+        )
+
+    pr_epic_item, pr_child_item = pr_item(339, 285), pr_item(340, 330)
+    # The scope issue's own pull request is approved, clean and mergeable, so
+    # without --automerge its resume reports no_ready_task; the descendant's
+    # pull request has failing CI and still needs work.
+    pr_epic_state = PullRequestWorkState(
+        item=pr_epic_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(epic,),
+        head_sha="head-epic",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision="APPROVED",
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    pr_child_state = PullRequestWorkState(
+        item=pr_child_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha="head-child",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="failing",
+        failing_checks=("ci",),
+        feedback=(),
+    )
+    epic_state = _clean_issue_state(
+        epic,
+        has_sub_issues=True,
+        has_open_descendants=True,
+        open_pull_requests=(("owner/repo", 339),),
+    )
+    child_state = _clean_issue_state(child, open_pull_requests=(("owner/repo", 340),))
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[epic, child, pr_epic_item, pr_child_item],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [epic_state, child_state]
+    github.evaluate_pull_requests.side_effect = [[pr_epic_state], [pr_child_state]]
+    launch = MagicMock(
+        side_effect=[
+            ({"status": "no_ready_task", "item_id": "owner/repo#ISSUE-285"}, None),
+            (
+                {"status": "finished", "item_id": "owner/repo#ISSUE-330", "session": "workdash"},
+                None,
+            ),
+        ]
+    )
+    monkeypatch.setattr(session, "_launch_resumed_work", launch)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
+    no_ready = MagicMock(return_value={"status": "no_ready_task"})
+    monkeypatch.setattr(session, "dispatch_once", no_ready)
+    monkeypatch.setattr(session, "_dispatch_once", no_ready)
+    started = session.start_autodispatch(scope="owner/repo#285", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        # The scope's own clean approved PR resumes as no_ready_task and must
+        # not block the scan: the descendant's failing-CI PR is resumed next.
+        assert launch.call_count == 2
+        assert launch.call_args_list[0].kwargs["pr"] is pr_epic_state
+        assert launch.call_args_list[0].kwargs["leave_if_clean"] is True
+        assert launch.call_args_list[1].kwargs["pr"] is pr_child_state
+        assert launch.call_args_list[1].kwargs["target"].issue == child
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)

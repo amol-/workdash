@@ -236,7 +236,10 @@ class _AutodispatchSession:
                 self._diagnostic_stage = "dispatch"
                 if pending_pr is None:
                     resumed = self._resume_issue(issue, selected, check_limit)
-                    if resumed is None:
+                    if resumed is None or resumed.result["status"] == "no_ready_task":
+                        # An approved, clean pull request without --automerge
+                        # resumes as no_ready_task; still scan the descendants
+                        # for a pull request that does need work.
                         resumed = self._resume_scoped_pull_request(issue, selected, check_limit)
                 elif completed_pr:
                     resumed = None
