@@ -211,6 +211,10 @@ class _AutodispatchSession:
                         parent.item.number,
                         todo_repository=self.owner.config.todo_repository,
                     )
+                # The pinned pull request can close several issues in the same
+                # tree, so a blocked or deferring co-owner must not hide a later
+                # co-owner that can resume it.
+                deferred = False
                 for entry in tree:
                     if not entry.is_open or not owns(entry):
                         continue
@@ -219,10 +223,13 @@ class _AutodispatchSession:
                     # `_resume_issue`, which accepts open descendants when the
                     # entry owns an open PR.
                     if entry.blocked or (entry is tree[0] and entry.has_open_descendants):
-                        return pr, None
+                        deferred = True
+                        continue
                     resumed = self._resume_issue(entry, selected, check_limit, pending_pr=pr)
                     if resumed is not None:
                         return pr, resumed
+                if deferred:
+                    return pr, None
                 return None, None
 
             while not self.stop_event.is_set():
