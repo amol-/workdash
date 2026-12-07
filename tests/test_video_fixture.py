@@ -1,6 +1,7 @@
 """Exercise the complete offline rehearsal using real capture and rendering tools."""
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +16,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 AGG = Path.home() / ".cache/workdash-site-capture/agg-1.5.0"
+
+
+def load_video_generate():
+    # Load under a unique name: tests/site/test_site.py caches site/generate.py
+    # as sys.modules["generate"], which would shadow this import in a shared worker.
+    spec = importlib.util.spec_from_file_location("video_generate", ROOT / "video/generate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_offline_fixture_pipeline(tmp_path):
@@ -187,8 +197,7 @@ def test_offline_fixture_pipeline(tmp_path):
 def test_fixture_preserves_uv_cache_for_isolated_capture(
     tmp_path, monkeypatch, xdg, uv_cache, expected
 ):
-    monkeypatch.syspath_prepend(str(ROOT / "video"))
-    import generate
+    generate = load_video_generate()
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for key, value in (("XDG_CACHE_HOME", xdg), ("UV_CACHE_DIR", uv_cache)):
@@ -215,8 +224,7 @@ def test_fixture_preserves_uv_cache_for_isolated_capture(
 
 @pytest.mark.parametrize("failed", range(6))
 def test_fixture_stops_after_failed_stage(tmp_path, monkeypatch, failed):
-    monkeypatch.syspath_prepend(str(ROOT / "video"))
-    import generate
+    generate = load_video_generate()
 
     stages = ["capture", "edit", "narrate", "render", "review", "quality"]
     calls = []
