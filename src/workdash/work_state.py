@@ -90,13 +90,8 @@ class PullRequestWorkState:
     @property
     def resume_stage(self) -> WorkAction:
         """The stage a scoped session resumes this open pull request in."""
-        if self.reasons:
-            return self.reasons[0]
-        if self.ci_status in {"pending", "unknown"}:
-            return WorkAction.AWAITING_CI
-        if self.review_decision == "APPROVED":
-            return WorkAction.AWAITING_MERGE
-        return WorkAction.REVIEW
+        stage = self.action
+        return WorkAction.REVIEW if stage == WorkAction.AWAITING_REVIEW else stage
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +129,7 @@ class ReadyWork:
 
     @property
     def action(self) -> WorkAction:
-        if self.pull_request is not None and not self.pull_request.reasons:
+        if self.pull_request is not None:
             return self.pull_request.resume_stage
         return self.reasons[0]
 
