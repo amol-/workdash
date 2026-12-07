@@ -214,7 +214,9 @@ class _AutodispatchSession:
                 for entry in tree:
                     if not entry.is_open or not owns(entry):
                         continue
-                    if entry.blocked or entry.has_open_descendants:
+                    # `_resume_issue` is the single eligibility rule: it accepts an
+                    # entry with open descendants when it owns this open PR.
+                    if entry.blocked:
                         return pr, None
                     resumed = self._resume_issue(entry, selected, check_limit, pending_pr=pr)
                     if resumed is not None:
