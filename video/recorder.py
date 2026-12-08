@@ -158,7 +158,9 @@ class Recorder:
 
     def __init__(self, env, size, journal, run_deadline=None, *, dashboard=False):
         self.env = {**env, "ZELLIJ_SOCKET_DIR": os.path.realpath(env["ZELLIJ_SOCKET_DIR"])}
-        config = Path(self.env["ZELLIJ_SOCKET_DIR"]) / "recorder.kdl"
+        socket_dir = Path(self.env["ZELLIJ_SOCKET_DIR"])
+        socket_dir.mkdir(mode=0o700, exist_ok=True)
+        config = socket_dir / "recorder.kdl"
         config.write_text(
             "mouse_mode true\nshow_setup_screen false\nshow_startup_tips false\nshow_release_notes false\nauto_layout false\n"
         )
@@ -169,7 +171,7 @@ class Recorder:
         self._decoder = codecs.getincrementaldecoder("utf-8")()
         args = ["zellij", "--session", self.name]
         if dashboard:
-            layout = Path(self.env["ZELLIJ_SOCKET_DIR"]) / "dashboard.kdl"
+            layout = socket_dir / "dashboard.kdl"
             layout.write_text('layout { pane command="workdash"; }')
             args += ["--new-session-with-layout", str(layout)]
         pid, fd = pty.fork()
