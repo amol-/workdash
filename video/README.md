@@ -6,10 +6,14 @@ video/generate.py capture RECIPE --run-dir /safe/runs/first --live --sandbox /pa
 records one persistent real Zellij session across all scenes: `raw/session-01.cast` (asciicast v2) plus timestamped
 `raw/timeline.jsonl` and `raw/evidence.jsonl` journals are streamed to disk incrementally, and a failed step exits nonzero
 while keeping a valid partial recording and a `partial` run manifest. Live capture requires the approved sandbox manifest, a
-fresh run directory inside its `output_dir` and a loopback `WORKDASH_HOST`; a rehearsal run can never be exported as live.
+fresh run directory inside its `output_dir` and a loopback `WORKDASH_HOST`. It starts the dashboard in its owned session and checks its session identity before each step; a rehearsal run can never be exported as live.
 Validation and preflight never execute capture steps.
 
 # Video preflight
+
+The owner approved a demo-only Workdash configuration as the privacy boundary for
+the first video; see the [director's guide](DIRECTOR.md#first-video-approved-dashboard-scope).
+Use an isolated GitHub account and configuration; dashboard scope does not restrict credential access.
 
 `python video/generate.py validate video/scenarios/first.json --sandbox /path/to/manifest.json` checks the versioned,
 non-executable recipe. `python video/generate.py preflight video/scenarios/first.json
@@ -18,11 +22,11 @@ repository allowlist, tools on PATH and local baseline. Validation requires a ma
 Run `uv sync --extra test` and use `uv run python` for preflight to make the
 repository's Workdash and PyYAML dependencies available to the invoking interpreter.
 
-Preflight requires `safety_attestations` in the manifest, with each of these keys set to JSON `true`: `isolated_environment_and_credentials` (disposable isolated environment and dedicated, repository-restricted credentials), `effective_endpoint_permissions` (effective grants sufficient for the required endpoints), `ci_safety_and_viability` (safe CI with pull-request and base-branch push triggers and an enabled pytest step), and `target_dashboard_scope` (the target dashboard identity and repository scope are approved). These are director declarations, not independently verified facts; review them before declaring them. Missing or false declarations fail preflight and no capture is started.
+Preflight requires `safety_attestations` in the manifest, with each of these keys set to JSON `true`: `isolated_environment_and_account` (disposable isolated environment and isolated GitHub account and configuration), `effective_endpoint_permissions` (effective grants sufficient for the required endpoints), `ci_safety_and_viability` (safe CI with pull-request and base-branch push triggers and an enabled pytest step), and `target_dashboard_scope` (the target dashboard identity and repository scope are approved). These are director declarations, not independently verified facts; review them before declaring them. Missing or false declarations fail preflight and no capture is started.
 
 The manifest is JSON with exactly these fields: `safety_attestations` (the director declarations above), `version` (1), `repo` (owner/name),
 `parent_issue` (owner/name#number), `expected_owner` (matching the repository owner),
-`expected_login` (GitHub login), `cost_ceiling` (positive amount in USD),
+`expected_login` (GitHub login),
 `approval_policy` (non-empty description), `agent` (Workdash agent name),
 `agent_executable` (its configured launch executable), `baseline_dir`
 (absolute checkout path), `baseline_sha` (full commit SHA), `base_branch`, and
@@ -35,11 +39,10 @@ checks executable version commands and at least 1 GiB free in the existing outpu
 and parses CI workflows with PyYAML (`pip install PyYAML`). It requires a workflow file and
 rejects detectable secret references, `pull_request_target`, and explicit write permissions.
 It does not interpret triggers or jobs, verify effective default permissions, or establish that
-workflows run, execute tests, or are safe. The director must manually verify that CI triggers on pull requests and base-branch pushes and has an enabled pytest step. Preflight checks the authenticated login and the approved repository’s reported pull/push permissions using read-only GitHub API calls. Use a dedicated fine-grained or GitHub App credential restricted to the approved repository. These reported permissions do not prove the credential's effective grants for specific endpoints, repository confinement, or access under organization and branch policies; the director must verify those separately. The cost ceiling and approval policy are not verified or enforced. Isolation, CI workflow test
+workflows run, execute tests, or are safe. The director must manually verify that CI triggers on pull requests and base-branch pushes and has an enabled pytest step. Preflight checks the authenticated login and the approved repository’s reported pull/push permissions using read-only GitHub API calls. Use an isolated GitHub account and configuration with access to the approved repository. The demo-only dashboard configuration does not restrict the credential's access to other repositories. These reported permissions do not prove the credential's effective grants for specific endpoints or access under organization and branch policies; the director must verify those separately. The approval policy is not verified or enforced. Isolation, CI workflow test
 execution and viability, CI safety, and agent safety remain unverified. The local Workdash
-configuration does not establish the identity or repository scope of the target dashboard,
-which may be an existing server selected by `WORKDASH_HOST`. The director must verify the
-target dashboard identity and scope before capture. Passing local checks is not authorization
+configuration does not establish the repository scope of the dashboard. The director must verify
+the configuration and scope before capture. Live capture rejects an existing server belonging to another session. Passing local checks is not authorization
 for capture. For the first video, passing tests do not establish that the Treeproof package,
 list command, or synthetic fixture provide the required before-state. The director must verify
 that baseline behavior before capture. No capture is started.
