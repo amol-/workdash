@@ -70,7 +70,9 @@ Recipe version 1 can describe `keys` (one printable character), `wait_screen`
 `dashboard` or `agent`). Timeouts are positive seconds within the recipe's step
 limit. `hold` specifies `seconds`; `operator_pause` specifies a `prompt` and requires
 operator input; `workdash_write` specifies the `agent` pane, `message`, and
-`attribution` (`human` or `scripted operator`). These actions are validated only; validation and preflight do not execute
+`attribution` (`human` or `scripted operator`). Agent focus and write steps may specify
+`pane_title` with the exact `code_` pane title to select among multiple live agent panes
+in the recorded session; without it, the agent pane must be unique. These actions are validated only; validation and preflight do not execute
 or authorize capture.
 
 `wait_ready` declares a bounded dashboard readiness wait. An `autodispatch` CLI

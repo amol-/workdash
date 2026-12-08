@@ -728,6 +728,8 @@ def test_preflight_accepts_mapping_ci_triggers(video_state, key):
             "timeout": 60,
         },
         {"type": "focus_pane", "pane": "${unknown}"},
+        {"type": "focus_pane", "pane": "dashboard", "pane_title": "code_demo"},
+        {"type": "focus_pane", "pane": "agent", "pane_title": "shell"},
         {"type": "wait_screen", "contains": "text", "timeout": 0},
     ],
 )
@@ -755,6 +757,36 @@ def test_recipe_rejects_invalid_capture_actions(video_state, step):
         "focus_pane": "invalid pane focus",
     }[step["type"]] in result.stdout
     assert "secret" not in result.stdout + result.stderr
+
+
+def test_recipe_accepts_targeted_agent_actions(video_state):
+    recipe = json.loads(video_state["recipe"].read_text())
+    recipe["scenes"][0]["steps"].extend(
+        [
+            {"type": "focus_pane", "pane": "agent", "pane_title": "code_demo"},
+            {
+                "type": "workdash_write",
+                "pane": "agent",
+                "pane_title": "code_demo",
+                "message": "hello",
+                "attribution": "human",
+            },
+        ]
+    )
+    video_state["recipe"].write_text(json.dumps(recipe))
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "video/generate.py"),
+            "validate",
+            str(video_state["recipe"]),
+            "--sandbox",
+            str(video_state["manifest"]),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("dirty", [False, True])

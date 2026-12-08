@@ -253,14 +253,17 @@ class Recorder:
                 return
         raise CaptureError("timed out waiting for the dashboard to become ready")
 
-    def agent_pane(self, deadline):
+    def agent_pane(self, deadline, pane_title=None):
         panes = json.loads(
             self._zellij("list-panes", "-aj", timeout=min(10, _remaining(deadline))).stdout
         )
         candidates = [
             p
             for p in panes
-            if not p["is_plugin"] and p.get("title", "").startswith("code_") and not p.get("exited")
+            if not p["is_plugin"]
+            and p.get("title", "").startswith("code_")
+            and not p.get("exited")
+            and (pane_title is None or p.get("title") == pane_title)
         ]
         if not candidates:
             raise CaptureError("no agent pane found")
@@ -268,9 +271,11 @@ class Recorder:
             raise CaptureError("ambiguous agent panes")
         return candidates[0]
 
-    def focus_pane(self, kind, deadline):
+    def focus_pane(self, kind, deadline, pane_title=None):
         if kind == "agent":
-            match = self.agent_pane(deadline)
+            match = (
+                self.agent_pane(deadline, pane_title) if pane_title else self.agent_pane(deadline)
+            )
         else:
             panes = json.loads(
                 self._zellij("list-panes", "-aj", timeout=min(10, _remaining(deadline))).stdout
@@ -431,7 +436,11 @@ def _run_step(
     elif kind == "wait_evidence":
         _wait_evidence(step, recorder, journal, env, variables, remaining)
     elif kind == "focus_pane":
-        recorder.focus_pane(step["pane"], deadline)
+        recorder.focus_pane(
+            step["pane"],
+            deadline,
+            **({"pane_title": step["pane_title"]} if "pane_title" in step else {}),
+        )
     elif kind == "hold":
         seconds = min(step["seconds"], remaining)
         recorder.drain(seconds)
@@ -605,7 +614,11 @@ def _workdash_write(step, recorder, journal, env, deadline):
         raise CaptureError("could not parse live pane state") from None
     if payload.get("session") != recorder.name:
         raise CaptureError("dashboard belongs to a different Zellij session")
-    selected = recorder.agent_pane(deadline)
+    selected = (
+        recorder.agent_pane(deadline, step["pane_title"])
+        if "pane_title" in step
+        else recorder.agent_pane(deadline)
+    )
     pane_id = f"terminal_{selected['id']}"
     if not any(
         p.get("kind") == "agent" and p.get("state") != "exited" and p.get("pane_id") == pane_id

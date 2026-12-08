@@ -396,7 +396,17 @@ def validate(recipe):
                 )
             elif step.get("type") == "focus_pane":
                 require(
-                    set(step) == {"type", "pane"} and step["pane"] in ("dashboard", "agent"),
+                    set(step) in ({"type", "pane"}, {"type", "pane", "pane_title"})
+                    and step["pane"] in ("dashboard", "agent")
+                    and (
+                        "pane_title" not in step
+                        or (
+                            step["pane"] == "agent"
+                            and isinstance(step["pane_title"], str)
+                            and step["pane_title"].startswith("code_")
+                            and "${" not in step["pane_title"]
+                        )
+                    ),
                     "invalid pane focus",
                 )
             elif step.get("type") == "hold":
@@ -416,7 +426,19 @@ def validate(recipe):
                 )
             elif step.get("type") == "workdash_write":
                 require(
-                    set(step) == {"type", "pane", "message", "attribution"}
+                    set(step)
+                    in (
+                        {"type", "pane", "message", "attribution"},
+                        {"type", "pane", "message", "attribution", "pane_title"},
+                    )
+                    and (
+                        "pane_title" not in step
+                        or (
+                            isinstance(step["pane_title"], str)
+                            and step["pane_title"].startswith("code_")
+                            and "${" not in step["pane_title"]
+                        )
+                    )
                     and step["pane"] == "agent"
                     and step["attribution"] in ("human", "scripted operator")
                     and isinstance(step["message"], str)

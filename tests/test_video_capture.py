@@ -743,6 +743,12 @@ def test_focus_pane_routes_recorded_client_keys(tmp_path):
         assert (
             client._zellij("new-pane", "--name", "code_other", "--", env["SHELL"]).returncode == 0
         )
+        client.focus_pane("agent", time.monotonic() + 10, pane_title="code_workdash_123")
+        client.send_keys("x")
+        client.drain(0.5)
+        assert "ECHO:x" in client._zellij("dump-screen", "--pane-id", str(target["id"])).stdout
+        with pytest.raises(recorder.CaptureError, match="no agent pane"):
+            client.focus_pane("agent", time.monotonic() + 10, pane_title="code_missing")
         with pytest.raises(recorder.CaptureError, match="ambiguous agent"):
             client.focus_pane("agent", time.monotonic() + 10)
         with pytest.raises(recorder.CaptureError, match="ambiguous agent"):
@@ -800,6 +806,27 @@ def test_attributed_write_selects_owned_agent(monkeypatch):
         time.monotonic() + 10,
     )
     assert calls[-1] == ["workdash", "write", "terminal_2", "hello"]
+    calls.clear()
+    recorder._workdash_write(
+        {"message": "targeted", "attribution": "human", "pane_title": "code_demo"},
+        client,
+        MagicMock(),
+        {},
+        time.monotonic() + 10,
+    )
+    client.agent_pane.assert_called_with(pytest.approx(time.monotonic() + 10, abs=1), "code_demo")
+    assert calls[-1] == ["workdash", "write", "terminal_2", "targeted"]
+    calls.clear()
+    client.agent_pane.return_value = {"id": 99}
+    with pytest.raises(recorder.CaptureError, match="no owned agent"):
+        recorder._workdash_write(
+            {"message": "hello", "attribution": "human", "pane_title": "code_other"},
+            client,
+            MagicMock(),
+            {},
+            time.monotonic() + 10,
+        )
+    assert [call[1] for call in calls] == ["info"]
     calls.clear()
     client.agent_pane.side_effect = recorder.CaptureError("ambiguous agent panes")
     with pytest.raises(recorder.CaptureError, match="ambiguous agent"):
