@@ -60,6 +60,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("Dependency installation cancelled.", file=sys.stderr, flush=True)
             return 130
         except (RuntimeError, OSError, EOFError) as error:
+            # Keep the log readable when stdout is block-buffered: the progress
+            # prints must precede the error, not trail it.
+            sys.stdout.flush()
             print(f"Error: {error}", file=sys.stderr, flush=True)
             return 1
         return 0

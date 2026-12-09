@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.request
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -85,6 +86,43 @@ def test_parse_github_item_url_accepts_pr_and_issue_variants(
 )
 def test_parse_github_item_url_rejects_invalid_inputs(url: str) -> None:
     assert parse_github_item_url(url) is None
+
+
+@pytest.mark.parametrize("variable", ["GH_TOKEN", "GITHUB_TOKEN"])
+def test_download_release_sends_token_authorization_header(monkeypatch, variable) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv(variable, "test-token")
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = b"payload"
+    open_request = MagicMock(return_value=response)
+    monkeypatch.setattr(urllib.request, "urlopen", open_request)
+
+    assert GitHubClient().download_release("https://api.github.com/example") == b"payload"
+
+    request = open_request.call_args.args[0]
+    assert isinstance(request, urllib.request.Request)
+    assert request.full_url == "https://api.github.com/example"
+    assert request.get_header("Authorization") == "Bearer test-token"
+    assert open_request.call_args.kwargs == {
+        "timeout": github_client_module._RELEASE_SOCKET_TIMEOUT_SECONDS
+    }
+
+
+def test_download_release_without_token_uses_plain_url(monkeypatch) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = b"payload"
+    open_request = MagicMock(return_value=response)
+    monkeypatch.setattr(urllib.request, "urlopen", open_request)
+
+    assert GitHubClient().download_release("https://example.test/file") == b"payload"
+
+    assert open_request.call_args.args[0] == "https://example.test/file"
+    assert open_request.call_args.kwargs == {
+        "timeout": github_client_module._RELEASE_SOCKET_TIMEOUT_SECONDS
+    }
 
 
 @pytest.mark.parametrize("method", ["squash", "merge", "rebase"])

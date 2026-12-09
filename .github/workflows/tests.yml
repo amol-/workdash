@@ -43,6 +43,8 @@ jobs:
           "$HOME/.cache/workdash-site-capture/agg-1.5.0" --version
 
       - name: Install and verify pinned Zellij
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tools_home=$(mktemp -d "$RUNNER_TEMP/workdash-tools.XXXXXX")
           HOME="$tools_home" PATH='' "$(command -v workdash)" --dependencies

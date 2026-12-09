@@ -1925,6 +1925,8 @@ def test_install_zellij_binary_uses_socket_timeout(tmp_path, monkeypatch):
         f"https://github.com/zellij-org/zellij/releases/download/v{ZELLIJ_VERSION}/"
         "zellij-x86_64-unknown-linux-musl.tar.gz"
     )
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     response = MagicMock()
     response.__enter__.return_value.read.side_effect = TimeoutError("timed out")
     open_request = MagicMock(return_value=response)
@@ -1954,6 +1956,8 @@ def test_install_gh_binary_downloads_latest_platform_archive(
     archive_bytes = BytesIO()
     with zipfile.ZipFile(archive_bytes, mode="w") as archive:
         archive.writestr("gh_2.90.0_macOS_arm64/bin/gh", b"fake-gh")
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     open_request = MagicMock(
         side_effect=[BytesIO(release_payload), BytesIO(archive_bytes.getvalue())]
     )
