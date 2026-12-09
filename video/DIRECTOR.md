@@ -103,15 +103,25 @@ and how to split the work.
 
 ## First video: private handoff
 
-The launch cut follows one parent issue through native sub-issues, concurrent
-coding panes, pull-request analysis and diff, review, and a live feature check.
-It is edited across takes. The scripted restart and review comment are labeled;
-the automated review did not post, and the demo pull requests remain unmerged.
+The revised launch cut follows one parent issue through native sub-issues,
+concurrent coding panes, pull-request analysis and diff, agent review, and a
+live feature check. It is edited across takes. The review finding is a real
+inline GitHub comment; a separate agent review is also shown. The demo pull
+requests remain unmerged.
 
 Keep the review MP4, captions, transcript, edit timeline, thumbnail, and release
 checklist together outside the repository. Keep the raw recordings private. The
 review cut is not cleared for publication until the production review above is
 complete.
+
+For a durable private regeneration bundle, preserve the original deliverables,
+editable timeline and renderer, every referenced raw recording, and the required
+fonts and pinned tools or verifiable dependency hashes. Use local relative source
+paths, record provenance and any simulated elements, and document an offline rebuild
+into a fresh output directory so neither originals nor stale clip caches are reused.
+Keep the bundle owner-only and outside the repository; exclude credentials, verify
+its checksums, and test the rebuild and captions before relying on it. Raw recordings
+and regenerated outputs still require privacy and audiovisual review before release.
 
 ## Troubleshooting and cleanup
 
