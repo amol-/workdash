@@ -301,6 +301,47 @@ def test_news_commands_reject_unpublished_image_reference(dated_news_site, monke
 
 
 @pytest.mark.browser
+def test_why_workdash_video_starts_after_activation(tmp_path):
+    browser = (
+        os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+    )
+    assert browser, "Chromium is required (set CHROME_BIN)"
+    post = escape((SITE / "news-2026-12-09-why-workdash.html").read_text(), quote=True)
+    preview = tmp_path / "preview.html"
+    preview.write_text(
+        f'<!doctype html><iframe width="390" height="800" srcdoc="{post}" '
+        'onload="check(this.contentDocument)"></iframe>'
+        """<script>
+        function check(doc) {
+            const button = doc.getElementById('play-workdash-video');
+            const before = !doc.querySelector('#workdash-video iframe');
+            button.click();
+            const video = doc.querySelector('#workdash-video iframe');
+            document.body.dataset.videoWorks = before && video &&
+                video.src === 'https://www.youtube-nocookie.com/embed/rKMsjjO_gmg?autoplay=1' &&
+                video.allow.includes('autoplay');
+            if (video) video.remove();
+        }
+        </script>"""
+    )
+    view = subprocess.run(
+        [
+            browser,
+            "--headless",
+            "--no-sandbox",
+            f"--user-data-dir={tmp_path / 'chrome'}",
+            "--dump-dom",
+            preview.as_uri(),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    ).stdout
+    assert 'data-video-works="true"' in view
+
+
+@pytest.mark.browser
 def test_news_post_image_fits_phone_width(dated_news_site, tmp_path):
     browser = (
         os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
@@ -584,6 +625,10 @@ def site_copy(tmp_path, monkeypatch):
         SITE,
         tmp_path / "site",
         ignore=shutil.ignore_patterns("__pycache__", "*.md", "news.html", "news-*.html"),
+    )
+    homepage = site / "index.html"
+    homepage.write_text(
+        homepage.read_text().replace("news-2026-12-09-why-workdash.html", "news.html")
     )
     assert _run_site_command(site, monkeypatch, "--news") == 0
     return site
