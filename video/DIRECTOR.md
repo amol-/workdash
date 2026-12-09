@@ -24,11 +24,62 @@ and the private `review/` package including `qc.json`. The video is visibly
 TEST/REHEARSAL and is not production material. Export rejects this capture even
 if privacy is attested. Do not publish it as a production video.
 
+## First video: approved dashboard scope
+
+For the first video, the owner approved an isolated GitHub account and CLI
+configuration with a temporary Workdash configuration that lists only the demo
+repository, rather than a repository-restricted credential. Use a clean recording
+environment and review the footage for unrelated projects and private information.
+The configuration limits dashboard visibility, not access to other repositories.
+
+Set `GH_CONFIG_DIR` to the isolated GitHub CLI configuration and verify `gh api
+user` and access to the demo repository before capture. Do not copy or print
+credentials. A separate configuration does not restrict token access.
+
+## First video: demo issue
+
+Title: **Make release artifacts inspectable and enforceable offline**
+
+```markdown
+We need to review and protect release artifacts across a build pipeline.
+Today, `treeproof list` shows the files in a directory, but its output cannot
+be saved as a reliable record or used to enforce release policies.
+
+The workflow should support these outcomes:
+
+- Record a directory as a portable, versioned manifest of relative paths,
+  sizes, and SHA-256 digests. Identical artifacts produce identical manifests.
+  Document the format so other tools can read it.
+- Verify a directory against a saved manifest. Report added, missing, and
+  changed files, with distinct exit codes for a match, differences, and
+  invalid input. Support both readable output and machine-readable JSON.
+- Compare two saved manifests without the original directories. Show changes
+  in both human-readable and machine-readable form.
+- Let a release owner define path-based rules, such as required files,
+  forbidden files, and maximum file sizes. Check those rules locally and
+  return useful diagnostics and scriptable exit codes.
+- Provide an offline command that summarizes a manifest: file count, total
+  size, and the largest files, with deterministic output.
+
+Each outcome should be useful on its own: a team may adopt recording before
+verification, or use policy checks without comparing releases. Preserve
+`treeproof list` and document the commands and their contracts as they become
+available. Consider tackling each independently useful capability separately,
+so it can be reviewed and delivered on its own.
+
+Use Python's standard library and synthetic fixtures. Support regular files
+only and retain the documented symlink policy. Do not follow paths outside the
+given root. No network service, signatures, or archive extraction.
+```
+
+Do not seed child issues or prescribe a breakdown; the agent decides whether
+and how to split the work.
+
 ## Production workflow
 
-1. Prepare a disposable, isolated environment and dedicated, restricted credentials.
+1. Prepare a disposable, isolated environment and isolated GitHub account and configuration.
    Verify the target dashboard identity and repository scope, endpoint permissions,
-   CI triggers and enabled pytest step, safe CI and agent configuration, cost ceiling,
+   CI triggers and enabled pytest step, safe CI and agent configuration,
    approval policy, and the baseline's actual before-state. The manifest attestations
    are declarations, not verification. Follow the manifest and preflight details in
    [README.md](README.md#video-preflight).
@@ -49,6 +100,18 @@ if privacy is attested. Do not publish it as a production video.
 5. Only after approval run `export ... --privacy-reviewed`, using the pinned agg and
    font described in the README. Verify the resulting video and captions before any
    separately authorized publication. Raw recordings and review files stay private.
+
+## First video: private handoff
+
+The launch cut follows one parent issue through native sub-issues, concurrent
+coding panes, pull-request analysis and diff, review, and a live feature check.
+It is edited across takes. The scripted restart and review comment are labeled;
+the automated review did not post, and the demo pull requests remain unmerged.
+
+Keep the review MP4, captions, transcript, edit timeline, thumbnail, and release
+checklist together outside the repository. Keep the raw recordings private. The
+review cut is not cleared for publication until the production review above is
+complete.
 
 ## Troubleshooting and cleanup
 

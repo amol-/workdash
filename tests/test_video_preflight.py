@@ -67,7 +67,6 @@ def video_state(tmp_path):
         "parent_issue": "demo/project#1",
         "expected_owner": "demo",
         "expected_login": "demo",
-        "cost_ceiling": 10,
         "approval_policy": "operator approval required",
         "agent": "demo-agent",
         "agent_executable": "git",
@@ -80,7 +79,7 @@ def video_state(tmp_path):
         "output_dir": str(tmp_path / "run"),
         "isolated_home": str(tmp_path / "home"),
         "safety_attestations": {
-            "isolated_environment_and_credentials": True,
+            "isolated_environment_and_account": True,
             "effective_endpoint_permissions": True,
             "ci_safety_and_viability": True,
             "target_dashboard_scope": True,
@@ -157,7 +156,7 @@ def run_preflight(video_state):
 @pytest.mark.parametrize(
     "attestation",
     [
-        "isolated_environment_and_credentials",
+        "isolated_environment_and_account",
         "effective_endpoint_permissions",
         "ci_safety_and_viability",
         "target_dashboard_scope",
@@ -217,6 +216,12 @@ def test_preflight_rejects_undeclared_or_unsafe_home(video_state, tmp_path, home
     assert result.returncode != 0
 
 
+def test_preflight_accepts_isolated_account_without_repository_restricted_credential(video_state):
+    result = run_preflight(video_state)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "credential access may extend beyond the approved repository" in result.stdout
+
+
 def test_preflight_reports_home_attestation_not_proof(video_state):
     result = run_preflight(video_state)
     assert "director declarations, not independently verified" in result.stdout
@@ -234,7 +239,6 @@ def test_preflight_reports_first_video_baseline_as_unverified(video_state):
         "isolation",
         "CI workflow test execution and viability",
         "manually verify CI triggers and enabled pytest execution",
-        "spending limits",
         "approval policy",
     ):
         assert requirement in result.stdout
@@ -449,7 +453,6 @@ def test_recipe_rejects_unsafe_configuration(video_state, change, message):
         ("repo", "demo/*", "repository not approved"),
         ("expected_owner", "other", "invalid expected owner"),
         ("expected_login", "", "invalid expected login"),
-        ("cost_ceiling", 0, "invalid cost ceiling"),
         ("approval_policy", "", "invalid approval policy"),
     ],
 )
@@ -725,6 +728,8 @@ def test_preflight_accepts_mapping_ci_triggers(video_state, key):
             "timeout": 60,
         },
         {"type": "focus_pane", "pane": "${unknown}"},
+        {"type": "focus_pane", "pane": "dashboard", "pane_title": "code_demo"},
+        {"type": "focus_pane", "pane": "agent", "pane_title": "shell"},
         {"type": "wait_screen", "contains": "text", "timeout": 0},
     ],
 )
@@ -752,6 +757,36 @@ def test_recipe_rejects_invalid_capture_actions(video_state, step):
         "focus_pane": "invalid pane focus",
     }[step["type"]] in result.stdout
     assert "secret" not in result.stdout + result.stderr
+
+
+def test_recipe_accepts_targeted_agent_actions(video_state):
+    recipe = json.loads(video_state["recipe"].read_text())
+    recipe["scenes"][0]["steps"].extend(
+        [
+            {"type": "focus_pane", "pane": "agent", "pane_title": "code_demo"},
+            {
+                "type": "workdash_write",
+                "pane": "agent",
+                "pane_title": "code_demo",
+                "message": "hello",
+                "attribution": "human",
+            },
+        ]
+    )
+    video_state["recipe"].write_text(json.dumps(recipe))
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "video/generate.py"),
+            "validate",
+            str(video_state["recipe"]),
+            "--sandbox",
+            str(video_state["manifest"]),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("dirty", [False, True])
@@ -924,9 +959,7 @@ def test_workflow_permission_mapping(video_state, permissions, valid, job_level)
     assert ("Local checks passed" if valid else "invalid CI workflow") in result.stdout
 
 
-@pytest.mark.parametrize(
-    "field", ["expected_owner", "expected_login", "cost_ceiling", "approval_policy"]
-)
+@pytest.mark.parametrize("field", ["expected_owner", "expected_login", "approval_policy"])
 def test_preflight_requires_sandbox_declarations(video_state, field):
     path = video_state["manifest"]
     manifest = json.loads(path.read_text())

@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import math
 import os
 import re
 import shlex
@@ -19,7 +18,6 @@ MANIFEST_FIELDS = {
     "parent_issue",
     "expected_owner",
     "expected_login",
-    "cost_ceiling",
     "approval_policy",
     "agent",
     "agent_executable",
@@ -216,10 +214,11 @@ def main():
             preflight(recipe, manifest, args.allow_repo)
             print(
                 "Local checks passed. Safety attestations are director declarations, not independently "
-                "verified. Unverified: token repository scope, effective GitHub endpoint "
+                "verified. The credential access may extend beyond the approved repository. "
+                "Unverified: token repository scope, effective GitHub endpoint "
                 "grants, isolation (the declared HOME is a director attestation, not proof), "
                 "CI workflow test execution and viability, CI safety, agent safety, "
-                "spending limits, approval policy, and target dashboard identity "
+                "approval policy, and target dashboard identity "
                 "and repository scope. The director must verify the target dashboard identity and "
                 "scope before capture. Baseline listing semantics and fixture contents are unverified; "
                 "the director must verify the baseline "
@@ -397,7 +396,17 @@ def validate(recipe):
                 )
             elif step.get("type") == "focus_pane":
                 require(
-                    set(step) == {"type", "pane"} and step["pane"] in ("dashboard", "agent"),
+                    set(step) in ({"type", "pane"}, {"type", "pane", "pane_title"})
+                    and step["pane"] in ("dashboard", "agent")
+                    and (
+                        "pane_title" not in step
+                        or (
+                            step["pane"] == "agent"
+                            and isinstance(step["pane_title"], str)
+                            and step["pane_title"].startswith("code_")
+                            and "${" not in step["pane_title"]
+                        )
+                    ),
                     "invalid pane focus",
                 )
             elif step.get("type") == "hold":
@@ -417,7 +426,19 @@ def validate(recipe):
                 )
             elif step.get("type") == "workdash_write":
                 require(
-                    set(step) == {"type", "pane", "message", "attribution"}
+                    set(step)
+                    in (
+                        {"type", "pane", "message", "attribution"},
+                        {"type", "pane", "message", "attribution", "pane_title"},
+                    )
+                    and (
+                        "pane_title" not in step
+                        or (
+                            isinstance(step["pane_title"], str)
+                            and step["pane_title"].startswith("code_")
+                            and "${" not in step["pane_title"]
+                        )
+                    )
                     and step["pane"] == "agent"
                     and step["attribution"] in ("human", "scripted operator")
                     and isinstance(step["message"], str)
@@ -558,8 +579,7 @@ def _capture(args, recipe):
             except recorder.CaptureError as exc:
                 print(f"Capture rejected before starting a session: {exc}.")
                 return 1
-            # A private socket dir keeps teardown scoped to the owned capture
-            # session; the dashboard is reached over WORKDASH_HOST, not Zellij.
+            # A private socket dir keeps teardown scoped to the owned capture session.
             with tempfile.TemporaryDirectory(prefix="wdv-") as work:
                 env = os.environ.copy()
                 # Ambient Zellij variables make the client attach to the
@@ -640,7 +660,7 @@ def _validate_manifest(recipe, manifest, allowed_repos):
         raise Invalid("invalid manifest fields")
     attestations = manifest.get("safety_attestations")
     required = {
-        "isolated_environment_and_credentials",
+        "isolated_environment_and_account",
         "effective_endpoint_permissions",
         "ci_safety_and_viability",
         "target_dashboard_scope",
@@ -668,11 +688,6 @@ def _validate_manifest(recipe, manifest, allowed_repos):
         r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", manifest["expected_login"]
     ):
         raise Invalid("invalid expected login")
-    if (
-        type(manifest["cost_ceiling"]) not in (int, float)
-        or not 0 < manifest["cost_ceiling"] < math.inf
-    ):
-        raise Invalid("invalid cost ceiling")
     if (
         not isinstance(manifest["approval_policy"], str)
         or not manifest["approval_policy"].strip()

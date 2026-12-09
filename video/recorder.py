@@ -11,13 +11,11 @@ import select
 import shlex
 import shutil
 import signal
-import socket
 import struct
 import subprocess
 import sys
 import termios
 import time
-import urllib.request
 import uuid
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -28,6 +26,8 @@ if str(_SITE) not in sys.path:
     sys.path.insert(0, str(_SITE))
 
 from capture.zellij_teardown import teardown_zellij  # noqa: E402
+
+from workdash.control import WorkdashControlClient, WorkdashControlError  # noqa: E402
 
 REHEARSAL_LABEL = "TEST/REHEARSAL - offline fixture, not a live recording"
 POLL_INTERVAL = 0.1
@@ -156,16 +156,28 @@ class Journal:
 class Recorder:
     """A single persistent Zellij client on a PTY, drained continuously."""
 
-    def __init__(self, env, size, journal, run_deadline=None):
+    def __init__(self, env, size, journal, run_deadline=None, *, dashboard=False):
         self.env = {**env, "ZELLIJ_SOCKET_DIR": os.path.realpath(env["ZELLIJ_SOCKET_DIR"])}
+        socket_dir = Path(self.env["ZELLIJ_SOCKET_DIR"])
+        socket_dir.mkdir(mode=0o700, exist_ok=True)
+        config = socket_dir / "recorder.kdl"
+        config.write_text(
+            "mouse_mode true\nshow_setup_screen false\nshow_startup_tips false\nshow_release_notes false\nauto_layout false\n"
+        )
+        self.env["ZELLIJ_CONFIG_FILE"] = str(config)
         self.name = "wdv-" + uuid.uuid4().hex[:8]
         self.journal = journal
         self.run_deadline = run_deadline
         self._decoder = codecs.getincrementaldecoder("utf-8")()
+        args = ["zellij", "--session", self.name]
+        if dashboard:
+            layout = socket_dir / "dashboard.kdl"
+            layout.write_text('layout { pane command="workdash"; }')
+            args += ["--new-session-with-layout", str(layout)]
         pid, fd = pty.fork()
         if pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
-            os.execvpe("zellij", ["zellij", "--session", self.name], self.env)
+            os.execvpe("zellij", args, self.env)
         self.pid, self.fd = pid, fd
 
     def _zellij(self, *args, timeout=10):
@@ -229,36 +241,92 @@ class Recorder:
             self.pump()
             if host:
                 try:
-                    with socket.create_connection(
-                        ("127.0.0.1", int(host.split(":")[-1])), timeout=0.2
-                    ):
-                        return
-                except OSError:
-                    pass
+                    session = WorkdashControlClient(host).dashboard_session(
+                        timeout=min(0.5, max(0.1, deadline - time.monotonic()))
+                    )
+                except WorkdashControlError:
+                    continue
+                if session != self.name:
+                    raise CaptureError("dashboard belongs to a different Zellij session")
+                return
             elif self.visible_screen().strip():
                 return
         raise CaptureError("timed out waiting for the dashboard to become ready")
 
-    def focus_pane(self, kind, deadline):
+    def agent_pane(self, deadline, pane_title=None):
         panes = json.loads(
             self._zellij("list-panes", "-aj", timeout=min(10, _remaining(deadline))).stdout
         )
+        candidates = [
+            p
+            for p in panes
+            if not p["is_plugin"]
+            and p.get("title", "").startswith("code_")
+            and not p.get("exited")
+            and (pane_title is None or p.get("title") == pane_title)
+        ]
+        if not candidates:
+            raise CaptureError("no agent pane found")
+        if len(candidates) != 1:
+            raise CaptureError("ambiguous agent panes")
+        return candidates[0]
+
+    def focus_pane(self, kind, deadline, pane_title=None):
+        if kind == "agent":
+            match = (
+                self.agent_pane(deadline, pane_title) if pane_title else self.agent_pane(deadline)
+            )
+        else:
+            panes = json.loads(
+                self._zellij("list-panes", "-aj", timeout=min(10, _remaining(deadline))).stdout
+            )
+            candidates = [
+                p
+                for p in panes
+                if not p["is_plugin"]
+                and not p.get("title", "").startswith("code_")
+                and "workdash" in p.get("title", "").lower()
+            ]
+            if len(candidates) != 1:
+                raise CaptureError("no unique dashboard pane found")
+            match = candidates[0]
         tabs = json.loads(
             self._zellij("list-tabs", "-sj", timeout=min(10, _remaining(deadline))).stdout
         )
-        active = next(tab for tab in tabs if tab["active"])
-        candidates = [p for p in panes if p["tab_id"] == active["tab_id"] and p.get("title")]
-        if kind == "dashboard":
-            match = next((p for p in candidates if "workdash" in p["title"].lower()), None)
-        else:
-            match = next((p for p in candidates if "workdash" not in p["title"].lower()), None)
-        if not match:
-            raise CaptureError(f"no {kind} pane found in the active tab")
-        result = self._zellij(
-            "focus-pane-id", str(match["id"]), timeout=min(10, _remaining(deadline))
-        )
-        if result.returncode:
-            raise CaptureError(f"could not focus the {kind} pane")
+        tab = next(t for t in tabs if t["tab_id"] == match["tab_id"])
+        position = tab["position"] + 1
+        if not 1 <= position <= 9:
+            raise CaptureError("cannot focus a pane beyond the ninth tab")
+        if not tab["active"]:
+            self.send_keys(f"\x14{position}")
+            while time.monotonic() < deadline:
+                self.pump(min(POLL_INTERVAL, _remaining(deadline)))
+                tabs = json.loads(
+                    self._zellij("list-tabs", "-sj", timeout=min(10, _remaining(deadline))).stdout
+                )
+                if any(t["tab_id"] == match["tab_id"] and t["active"] for t in tabs):
+                    break
+            else:
+                raise CaptureError(f"could not focus the {kind} tab")
+        x, y = match["pane_x"] + 1, match["pane_y"] + 1
+        self.send_keys(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+        while time.monotonic() < deadline:
+            self.pump(min(POLL_INTERVAL, _remaining(deadline)))
+            panes = json.loads(
+                self._zellij("list-panes", "-aj", timeout=min(10, _remaining(deadline))).stdout
+            )
+            tabs = json.loads(
+                self._zellij("list-tabs", "-sj", timeout=min(10, _remaining(deadline))).stdout
+            )
+            if any(
+                p["id"] == match["id"]
+                and not p["is_plugin"]
+                and p["is_focused"]
+                and any(t["tab_id"] == p["tab_id"] and t["active"] for t in tabs)
+                for p in panes
+            ):
+                return
+        raise CaptureError(f"could not focus the {kind} pane")
 
     def close(self):
         try:
@@ -287,7 +355,13 @@ def run_capture(
     sessions = {"agent_sessions": 0}
     try:
         try:
-            recorder = Recorder(env, size, journal, run_deadline=deadline)
+            recorder = Recorder(
+                env,
+                size,
+                journal,
+                run_deadline=deadline,
+                dashboard=mode == "live" and bool(env.get("WORKDASH_HOST")),
+            )
             journal.cast_header(size, title)
             if mode == "rehearsal":
                 journal.output(REHEARSAL_LABEL + "\n")
@@ -297,6 +371,8 @@ def run_capture(
         for scene in recipe["scenes"]:
             for index, step in enumerate(scene["steps"]):
                 journal.event("step_started", scene=scene["id"], step=index, type=step["type"])
+                if mode == "live" and env.get("WORKDASH_HOST"):
+                    recorder.wait_dashboard(min(limits["step_seconds"], _remaining(deadline)))
                 _run_step(
                     step,
                     recorder,
@@ -360,7 +436,11 @@ def _run_step(
     elif kind == "wait_evidence":
         _wait_evidence(step, recorder, journal, env, variables, remaining)
     elif kind == "focus_pane":
-        recorder.focus_pane(step["pane"], deadline)
+        recorder.focus_pane(
+            step["pane"],
+            deadline,
+            **({"pane_title": step["pane_title"]} if "pane_title" in step else {}),
+        )
     elif kind == "hold":
         seconds = min(step["seconds"], remaining)
         recorder.drain(seconds)
@@ -432,7 +512,7 @@ def _run_cli(step, recorder, journal, env, variables, remaining, limits, session
     if "bind" in step:
         try:
             payload = json.loads(result.stdout)
-            variables[f"{step['bind']}.id"] = str(payload["session"])
+            variables[f"${{{step['bind']}.id}}"] = payload["id"]
         except (ValueError, KeyError, TypeError):
             raise CaptureError("bound command did not return a session id") from None
 
@@ -498,17 +578,11 @@ def _probe(probe, subject, env, timeout):
         if not host:
             return None
         try:
-            request = urllib.request.Request(
-                f"http://{host}/v0/autodispatch_status",
-                data=json.dumps({"id": subject}).encode(),
-                headers={"Content-Type": "application/json"},
-                method="POST",
+            return WorkdashControlClient(host).request(
+                "autodispatch_status", {"id": subject}, timeout=min(5, timeout)
             )
-            with urllib.request.urlopen(request, timeout=min(5, timeout)) as response:
-                payload = json.loads(response.read())
-        except (OSError, ValueError):
+        except WorkdashControlError:
             return None
-        return {"session": payload.get("session")}
     raise CaptureError(f"unsupported probe: {probe}")
 
 
@@ -523,7 +597,7 @@ def _workdash_write(step, recorder, journal, env, deadline):
         pass
     try:
         info = subprocess.run(
-            ["workdash", "info", "--json", "--panes", "all"],
+            ["workdash", "info", "--json", "--all"],
             env=env,
             capture_output=True,
             text=True,
@@ -534,22 +608,27 @@ def _workdash_write(step, recorder, journal, env, deadline):
     if info.returncode:
         raise CaptureError("could not list live panes for the attributed write")
     try:
-        panes = json.loads(info.stdout)["panes"]
+        payload = json.loads(info.stdout)
+        panes = payload["panes"]
     except (ValueError, KeyError, TypeError):
         raise CaptureError("could not parse live pane state") from None
-    pane = next(
-        (
-            p
-            for p in panes
-            if isinstance(p, dict) and "workdash" not in str(p.get("title", "")).lower()
-        ),
-        None,
+    if payload.get("session") != recorder.name:
+        raise CaptureError("dashboard belongs to a different Zellij session")
+    selected = (
+        recorder.agent_pane(deadline, step["pane_title"])
+        if "pane_title" in step
+        else recorder.agent_pane(deadline)
     )
-    if not pane or not pane.get("id"):
+    pane_id = f"terminal_{selected['id']}"
+    if not any(
+        p.get("kind") == "agent" and p.get("state") != "exited" and p.get("pane_id") == pane_id
+        for p in panes
+        if isinstance(p, dict)
+    ):
         raise CaptureError("no owned agent pane is accepting input")
     try:
         result = subprocess.run(
-            ["workdash", "write", str(pane["id"]), step["message"]],
+            ["workdash", "write", pane_id, step["message"]],
             env=env,
             capture_output=True,
             text=True,
@@ -559,7 +638,7 @@ def _workdash_write(step, recorder, journal, env, deadline):
         raise CaptureError(f"the attributed write did not finish: {exc}") from None
     journal.evidence(
         "attributed_write",
-        pane=pane["id"],
+        pane=pane_id,
         attribution=step["attribution"],
         returncode=result.returncode,
     )
