@@ -78,7 +78,28 @@ document.getElementById('play-workdash-video').addEventListener('click', functio
 <details>
 <summary>Video transcript</summary>
 
-The video has instrumental music and on-screen text, with no spoken narration. It shows the dashboard's issue and pull request queue, then opens an issue while the dashboard remains visible. It contrasts interactive coding with a separate autodispatch action. An agent creates five sub-issues, shown in a diagram and in the parent issue's tree. Two autodispatch sessions run in one Zellij view. The video shows an unmerged pull request, earlier analysis, a diff, earlier review feedback, a real agent review and its GitHub comment. It then tries a change in its worktree and shows an assistant answering questions about the workspace. A follow-up request is typed but not submitted. The final card says the demo is edited across takes and its pull requests remain unmerged.
+<p>The video has instrumental music and no narration. This text describes the on-screen actions and results; private repository addresses are omitted. The video is edited across takes and compresses time.</p>
+
+<p><strong>00:00 — Triage.</strong> The dashboard combines issues (IS), your pull requests (PR), review requests (RV) and tracked pull requests (VR) in one queue. Active autodispatch sessions appear at the top; a green tick indicates passing checks. Magenta marks autodispatch work and cyan marks an issue with sub-issues. The user selects View to read an issue in the terminal while the dashboard remains visible.</p>
+
+<p><strong>00:24 — Split.</strong> The video contrasts Code, for collaborating with an agent, with autodispatch, a separate autonomous action. An agent splits the parent goal, making release artifacts inspectable and enforceable offline, into five native sub-issues: record a directory as a versioned SHA-256 manifest; verify a directory against a manifest; compare manifests; enforce path-based release policies; and summarize a manifest offline. The parent’s issue tree shows all five; recording already has a pull request with passing checks but no review decision, while the other four are shown as ready.</p>
+
+<p><strong>00:48 — Run.</strong> Two separate autodispatch sessions for issues #4 and #6 appear in one Zellij view. A later screen shows pull request #10 for the release-policy check. Its agent reports a <code>check MANIFEST RULES</code> command: exit 0 for a pass, 1 for policy violations and 2 for invalid input. The report says 52 local tests passed and the GitHub test check succeeded. The pull request is not merged.</p>
+
+<p><strong>01:04 — Understand and review.</strong> Earlier analysis for pull request #10 remains visible while a new run is underway. The user inspects the changed files and diff, then earlier review feedback while a new review runs. These earlier materials are context, not output attributed to the new runs.</p>
+
+<p><strong>01:25 — Review finding.</strong> An agent posts an inline finding on pull request #10: duplicate manifest paths can hide an oversized file because only the last size is retained. For two entries for the same path with sizes 100 then 0, a maximum-size rule of 0 passes; reversing the entries fails. The comment recommends rejecting duplicate paths or checking every entry, and adding a regression test. A formatted GitHub API readback shows the posted comment. A separate review later reports no new major findings, 52 passing tests and an approval; it does not duplicate the existing finding.</p>
+
+<p><strong>01:50 — Verify.</strong> The user tries the release-policy change in its worktree, a dedicated checkout before merge. The displayed command and results are:</p>
+<pre><code>$ treeproof check release.json rules.json
+Exit: 0  (policy passed)
+
+# Add a temporary build file, then record again.
+$ treeproof check release.json rules.json
+forbidden pattern '*.tmp' matched: 'build.tmp'
+Exit: 1  (policy violation)</code></pre>
+
+<p><strong>01:58 — Ask an assistant.</strong> An assistant using the workdash-control skill reports that issue #2 is ready for review and issues #3–#6 are unstarted implementation work; it says nothing was launched or changed. A follow-up request is typed but not submitted. The final card reiterates that this is a real demo edited across takes and the demo pull requests remain unmerged.</p>
 
 </details>
 
