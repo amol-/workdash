@@ -119,6 +119,18 @@ def test_published_pages_have_navigation_and_resolving_local_references():
                 )
 
 
+def test_homepage_why_workdash_link_explains_the_workflow():
+    homepage = (SITE / "index.html").read_text()
+    link = re.search(r'<a\b[^>]*href="([^"]+)"[^>]*>\s*Why Workdash\b', homepage)
+    assert link
+    article = (SITE / link[1]).read_text()
+    assert (
+        "Workdash starts with issues and pull requests rather than a list of AI conversations"
+        in article
+    )
+    assert "launch a coding session in a dedicated Git worktree" in article
+
+
 def test_homepage_quickstart():
     homepage = (SITE / "index.html").read_text()
     before_tour = homepage[: homepage.index('id="what"')]
