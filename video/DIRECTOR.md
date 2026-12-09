@@ -114,6 +114,15 @@ checklist together outside the repository. Keep the raw recordings private. The
 review cut is not cleared for publication until the production review above is
 complete.
 
+For a durable private regeneration bundle, preserve the original deliverables,
+editable timeline and renderer, every referenced raw recording, and the required
+fonts and pinned tools or verifiable dependency hashes. Use local relative source
+paths, record provenance and any simulated elements, and document an offline rebuild
+into a fresh output directory so neither originals nor stale clip caches are reused.
+Keep the bundle owner-only and outside the repository; exclude credentials, verify
+its checksums, and test the rebuild and captions before relying on it. Raw recordings
+and regenerated outputs still require privacy and audiovisual review before release.
+
 ## Troubleshooting and cleanup
 
 If setup fails offline, reconnect only to provision the uv cache and required tools,
