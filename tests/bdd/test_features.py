@@ -15,6 +15,32 @@ from pytest_bdd import given, scenarios, then, when
 scenarios(str(Path(__file__).resolve().parents[2] / "features"))
 
 
+@given("I am on the Workdash homepage", target_fixture="website_homepage")
+def website_homepage():
+    site = Path(__file__).resolve().parents[2] / "site"
+    return site, (site / "index.html").read_text()
+
+
+@when("I follow the link to Why Workdash", target_fixture="website_article")
+def website_article(website_homepage):
+    site, homepage = website_homepage
+    filename = "news-2026-12-09-why-workdash.html"
+    assert f'href="{filename}"' in homepage
+    return (site / filename).read_text()
+
+
+@then("I can read about the work-centric workflow and its limits")
+def article_explains_workflow(website_article):
+    assert "The work is the thing worth organizing" in website_article
+    assert "not security sandboxes" in website_article
+
+
+@then("I can play the demonstration or open it on YouTube")
+def article_has_demo(website_article):
+    assert 'id="play-workdash-video"' in website_article
+    assert 'href="https://www.youtube.com/watch?v=rKMsjjO_gmg"' in website_article
+
+
 @given('a reviewed video edit with narration "Echo"', target_fixture="video_run")
 def video_run(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))

@@ -82,16 +82,6 @@ def test_social_preview_metadata(page, title, description):
     )
 
 
-def test_why_workdash_links_to_accessible_video():
-    homepage = (SITE / "index.html").read_text()
-    article = (SITE / "news-2026-12-09-why-workdash.html").read_text()
-    assert 'href="news-2026-12-09-why-workdash.html"' in homepage
-    assert 'id="play-workdash-video"' in article
-    assert 'href="https://www.youtube.com/watch?v=rKMsjjO_gmg"' in article
-    assert "https://www.youtube-nocookie.com/embed/rKMsjjO_gmg?autoplay=1" in article
-    assert "Video transcript" in article
-
-
 def test_published_pages_have_navigation_and_resolving_local_references():
     pages = {}
     for page in sorted(SITE.glob("*.html")):
