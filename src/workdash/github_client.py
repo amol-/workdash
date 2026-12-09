@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import os
 import re
 import shlex
 import shutil
@@ -1212,8 +1213,16 @@ class GitHubClient:
         return None
 
     def download_release(self, url: str) -> bytes:
+        # api.github.com rate-limits unauthenticated calls per IP, which shared CI
+        # runners routinely exhaust; a token raises the limit far above CI usage.
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        request: str | urllib.request.Request = url
+        if token:
+            request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
         try:
-            with urllib.request.urlopen(url, timeout=_RELEASE_SOCKET_TIMEOUT_SECONDS) as response:
+            with urllib.request.urlopen(
+                request, timeout=_RELEASE_SOCKET_TIMEOUT_SECONDS
+            ) as response:
                 return response.read()
         except (OSError, http.client.HTTPException) as error:
             raise RuntimeError(f"Failed to download {url}: {error}") from error

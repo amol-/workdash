@@ -476,6 +476,8 @@ def _missing_dependency(setup_cli, monkeypatch, command, *, real_zellij=False):
     previous_urlopen = urllib.request.urlopen
 
     def release_response(url, *, timeout):
+        if isinstance(url, urllib.request.Request):
+            url = url.full_url
         if command == "gh" and url == metadata_url:
             suffix, _ = config._gh_release_asset_patterns()
             return io.BytesIO(

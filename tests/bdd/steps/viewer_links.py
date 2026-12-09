@@ -19,13 +19,18 @@ from workdash.workdash import main
 
 @given("the viewer is showing a link to a GitHub issue")
 def _issue_link(scenario_state):
-    scenario_state.update(link=ISSUE_URL, text="Crash on startup", routes=issue_routes())
+    scenario_state.update(
+        link=ISSUE_URL, text="Crash on startup", routes=issue_routes(), expect_back=True
+    )
 
 
 @given("the viewer is showing a link to a pull request")
 def _pull_request_link(scenario_state):
     scenario_state.update(
-        link="https://github.com/owner/repo/pull/12", text="MERGEABLE", routes=pull_request_routes()
+        link="https://github.com/owner/repo/pull/12",
+        text="MERGEABLE",
+        routes=pull_request_routes(),
+        expect_back=True,
     )
 
 
@@ -43,7 +48,7 @@ def _web_link(scenario_state, tmp_path, monkeypatch):
 @given(parsers.parse('the viewer is showing a relative link to "{filename}"'))
 def _relative_link(scenario_state, tmp_path, filename):
     (tmp_path / filename).write_text("# Replacement\n\nlinked body\n")
-    scenario_state.update(link=filename, text="linked body")
+    scenario_state.update(link=filename, text="linked body", expect_back=True)
 
 
 @given("the viewer is showing a link to a heading in the current document")
@@ -58,7 +63,7 @@ def _section_link(scenario_state, tmp_path):
     (tmp_path / "guide.md").write_text(
         "# Guide\n\n" + "Paragraph\n\n" * 40 + "# Part\n\nsection body\n"
     )
-    scenario_state.update(link="guide.md#part", text="section body")
+    scenario_state.update(link="guide.md#part", text="section body", expect_back=True)
 
 
 @given("the viewer is showing a link to a slow Markdown document")
@@ -104,8 +109,15 @@ def _click_link(scenario_state, tmp_path, monkeypatch, request):
                 scenario_state["returned"] = not app.is_running and not release.is_set()
                 return
             release.set()
+            text = scenario_state["text"]
+            expect_back = scenario_state.get("expect_back", False)
             async with asyncio.timeout(5):
-                while scenario_state["text"] not in _screen(app):
+                while True:
+                    # The footer's Back affordance can repaint a frame after the
+                    # linked document, so wait for the navigation to fully settle.
+                    screen = _screen(app)
+                    if text in screen and (not expect_back or "Back" in screen):
+                        break
                     await asyncio.sleep(0.03)
             assert app.is_running
             scenario_state.update(screen=_screen(app), document=app._document.content)
@@ -161,7 +173,18 @@ def _read_linked_document(scenario_state, text):
 @when("I press b to return")
 def _press_back(scenario_state):
     pilot = scenario_state["pilot"]
-    scenario_state["runner"].run(pilot.press("b"))
+    runner = scenario_state["runner"]
+    runner.run(pilot.press("b"))
+
+    async def returned():
+        async with asyncio.timeout(5):
+            while True:
+                screen = _screen(pilot.app)
+                if "Analysis" in screen and "Back" not in screen:
+                    break
+                await asyncio.sleep(0.03)
+
+    runner.run(returned())
     scenario_state["after_back"] = _screen(pilot.app)
 
 
