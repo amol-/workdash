@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import logging
 import os
 import re
 import shlex
@@ -23,6 +24,7 @@ from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
 from .git import is_todo_target
+from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemKind, WorkItemType
 from .work_state import (
     IssueWorkState,
@@ -32,6 +34,8 @@ from .work_state import (
     parse_github_datetime,
     select_ready_work,
 )
+
+logger = logging.getLogger(__name__)
 
 _RELEASE_SOCKET_TIMEOUT_SECONDS = 30
 _BRANCH_LOOKUP_TIMEOUT_SECONDS = 10
@@ -71,8 +75,8 @@ _CHECK_CONTEXTS = f"""
     nodes {{
         __typename
         ... on CheckRun {{
-            name status conclusion startedAt
-            checkSuite {{ app {{ slug }} workflowRun {{ workflow {{ databaseId }} }} }}
+            databaseId name status conclusion startedAt
+            checkSuite {{ app {{ slug }} workflowRun {{ databaseId runNumber runAttempt workflow {{ databaseId }} }} }}
         }}
         ... on StatusContext {{ context state }}
     }}
@@ -508,13 +512,13 @@ def _run_gh_command_with_retry(
     for attempt in range(_TRANSIENT_RETRIES + 1):
         timeout = None if deadline is None else deadline - time.monotonic()
         if timeout is not None and timeout <= 0:
-            raise RuntimeError(f"{failure_message_prefix}: timed out")
+            raise TransientFetchError(f"{failure_message_prefix}: timed out")
         try:
             return subprocess.run(
                 command, check=True, capture_output=True, text=True, timeout=timeout
             )
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError(f"{failure_message_prefix}: timed out") from error
+            raise TransientFetchError(f"{failure_message_prefix}: timed out") from error
         except FileNotFoundError as error:
             # Missing gh is treated as transient: the user can install it and
             # refresh. Raising a TransientFetchError (itself a RuntimeError)
@@ -1523,7 +1527,7 @@ class GitHubClient:
             refreshed = self._fetch_pull_requests([pull_requests[index] for index in recomputing])
             for index, node in zip(recomputing, refreshed, strict=True):
                 nodes[index] = node
-        required_checks: dict[tuple[str, str], frozenset[str] | None] = {}
+        required_checks: dict[tuple[str, str], frozenset[str] | str | None] = {}
         return [
             self._pull_request_state(
                 node, required_checks, github_username, todo_repository, subject=f"{repo}#{number}"
@@ -2794,7 +2798,7 @@ class GitHubClient:
     def _pull_request_state(
         self,
         node: dict,
-        required_checks: dict[tuple[str, str], frozenset[str] | None],
+        required_checks: dict[tuple[str, str], frozenset[str] | str | None],
         github_username: str,
         todo_repository: str,
         *,
@@ -2811,19 +2815,42 @@ class GitHubClient:
             head_sha = node["headRefOid"]
             head_repository = node["headRepository"]
             commit = node["commits"]["nodes"][0]["commit"]
+            observed_ci_status = None
+            observed_checks = ()
+            no_checks_observed = False
             if observed_checks_only:
                 rollup = commit["statusCheckRollup"]
                 if rollup and rollup["contexts"]["pageInfo"]["hasNextPage"]:
                     ci_status, failing_checks = "unknown", ()
                 else:
-                    ci_status, failing_checks = self._ci_status(repo, commit, head_sha, frozenset())
+                    ci_status, failing_checks, _, _ = self._ci_status(
+                        repo, commit, head_sha, frozenset()
+                    )
             else:
                 base_key = (repo, node["baseRefName"])
                 if base_key not in required_checks:
                     required_checks[base_key] = self._required_checks(*base_key)
-                ci_status, failing_checks = self._ci_status(
-                    repo, commit, head_sha, required_checks[base_key]
+                required = required_checks[base_key]
+                rollup = commit["statusCheckRollup"]
+                no_checks_observed = (
+                    isinstance(required, frozenset)
+                    and commit["oid"] == head_sha
+                    and (
+                        not rollup
+                        or (
+                            not rollup["contexts"]["nodes"]
+                            and not rollup["contexts"]["pageInfo"]["hasNextPage"]
+                        )
+                    )
                 )
+                ci_status, failing_checks, observed_ci_status, observed_checks = self._ci_status(
+                    repo,
+                    commit,
+                    head_sha,
+                    required if isinstance(required, frozenset) else None,
+                )
+                if required is None:
+                    observed_ci_status = None
             return PullRequestWorkState(
                 item=WorkItem(
                     kind=WorkItemKind.AUTHORED_PR
@@ -2864,6 +2891,9 @@ class GitHubClient:
                 review_decision=node["reviewDecision"],
                 ci_status=ci_status,
                 failing_checks=failing_checks,
+                observed_ci_status=observed_ci_status,
+                observed_checks=observed_checks,
+                no_checks_observed=no_checks_observed,
                 feedback=_actionable_feedback(node),
                 changes_requested=node["reviewDecision"] == "CHANGES_REQUESTED"
                 or any(
@@ -2883,8 +2913,12 @@ class GitHubClient:
             )
 
     def _ci_status(
-        self, repo: str, commit: dict, head_sha: str, required: frozenset[str] | None
-    ) -> tuple[str, tuple[str, ...]]:
+        self,
+        repo: str,
+        commit: dict,
+        head_sha: str,
+        required: frozenset[str] | None,
+    ) -> tuple[str, tuple[str, ...], str | None, tuple[str, ...]]:
         """Classify the latest run of each check of the current head.
 
         Incomplete metadata fails closed. Checks beyond the first page are read by
@@ -2894,7 +2928,7 @@ class GitHubClient:
         """
 
         if commit["oid"] != head_sha:
-            return "unknown", ()
+            return "unknown", (), None, ()
         rollup = commit["statusCheckRollup"]
         contexts = rollup["contexts"]["nodes"] if rollup else []
         if rollup and rollup["contexts"]["pageInfo"]["hasNextPage"]:
@@ -2916,13 +2950,36 @@ class GitHubClient:
                 ),
                 ("repository", "object", "statusCheckRollup", "contexts"),
             )
-        # Re-runs keep their earlier attempts on the head; a run not started yet is the latest.
-        # Workflows and apps may share a check name, so each keeps its own latest attempt.
-        results: dict[tuple[str | None, int | None, str], str] = {}
-        for context in sorted(
-            contexts,
-            key=lambda context: (context.get("startedAt") is None, context.get("startedAt")),
-        ):
+        # Duplicate names in an execution cannot be matched safely across runs.
+        groups: dict[tuple, list[dict]] = {}
+        for context in contexts:
+            if context["__typename"] != "CheckRun":
+                continue
+            suite = context["checkSuite"]
+            run = suite["workflowRun"]
+            if run and run.get("databaseId") and run.get("runAttempt"):
+                key = (
+                    suite["app"] and suite["app"]["slug"],
+                    run["databaseId"],
+                    context["name"],
+                )
+                groups.setdefault(key, []).append(context)
+        superseded = set()
+        for group in groups.values():
+            versions = [check["checkSuite"]["workflowRun"]["runAttempt"] for check in group]
+            if len(set(versions)) == len(versions):
+                latest = max(versions)
+                superseded.update(
+                    id(check)
+                    for check, version in zip(group, versions, strict=True)
+                    if version < latest
+                )
+
+        results: dict[tuple, str] = {}
+        attempts = {}
+        for index, context in enumerate(contexts):
+            if id(context) in superseded:
+                continue
             if context["__typename"] == "CheckRun":
                 suite = context["checkSuite"]
                 run = suite["workflowRun"]
@@ -2930,31 +2987,47 @@ class GitHubClient:
                     suite["app"] and suite["app"]["slug"],
                     run and run["workflow"]["databaseId"],
                     context["name"],
+                    ("id", context["databaseId"])
+                    if context.get("databaseId") is not None
+                    else ("index", index),
                 )
+                attempts[key] = context.get("databaseId") or context.get("startedAt")
                 results[key] = (
                     context["conclusion"] if context["status"] == "COMPLETED" else "PENDING"
                 )
             else:
-                results[(None, None, context["context"])] = context["state"]
-        failing = dict.fromkeys(
-            key[-1] for key, result in results.items() if result in _FAILED_RESULTS
+                key = (None, None, context["context"])
+                results[key] = context["state"]
+                attempts[key] = None
+        checks = tuple(sorted(repr((key, attempts[key])) for key in results))
+        failing = tuple(
+            dict.fromkeys(key[2] for key, result in results.items() if result in _FAILED_RESULTS)
         )
         if failing:
-            return "failing", tuple(failing)
-        if any(result in _PENDING_RESULTS for result in results.values()):
-            return "pending", ()
+            observed = "failing"
+        elif any(result in _PENDING_RESULTS for result in results.values()):
+            observed = "pending"
+        elif any(result not in _SUCCESSFUL_RESULTS for result in results.values()):
+            observed = "unknown"
+        elif not results:
+            observed = "no_checks"
+        else:
+            observed = "passing"
         if required is None:
-            return "unknown", ()
-        if not results and not required:
-            return "no_checks", ()
-        if required - {key[-1] for key in results} or any(
-            result not in _SUCCESSFUL_RESULTS for result in results.values()
-        ):
-            return "unknown", ()
-        return "passing", ()
+            return (
+                (observed if observed in {"failing", "pending"} else "unknown"),
+                failing,
+                observed,
+                checks,
+            )
+        if observed in {"failing", "pending", "unknown"}:
+            return observed, failing, None, checks
+        if required - {key[2] for key in results}:
+            return "unknown", (), None, checks
+        return observed, (), None, checks
 
-    def _required_checks(self, repo: str, branch: str) -> frozenset[str] | None:
-        """Return the checks rulesets and branch protection require, ``None`` when unreadable."""
+    def _required_checks(self, repo: str, branch: str) -> frozenset[str] | str | None:
+        """Return required checks, or distinguish inaccessible rules from invalid metadata."""
 
         def rest(path: str) -> object:
             completed = _run_gh_command_with_retry(
@@ -2983,8 +3056,18 @@ class GitHubClient:
                 required |= set(protection["contexts"])
                 required |= {check["context"] for check in protection["checks"]}
             return frozenset(required)
-        except (RuntimeError, ValueError, KeyError, TypeError):
-            # Checks that may be required are never mistaken for none being required.
+        except TransientFetchError as error:
+            logger.warning(
+                "Failed to read branch rules for %s:%s: %s", repo, branch, safe_error(error)
+            )
+            return None
+        except RuntimeError as error:
+            logger.warning(
+                "Branch rules unavailable for %s:%s: %s", repo, branch, safe_error(error)
+            )
+            return "unavailable"
+        except (ValueError, KeyError, TypeError) as error:
+            logger.warning("Invalid branch rules for %s:%s: %s", repo, branch, safe_error(error))
             return None
 
     def _all_nodes(

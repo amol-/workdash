@@ -4899,3 +4899,96 @@ def test_autodispatch_scope_pr_no_ready_task_still_scans_descendant_prs(monkeypa
     finally:
         session.stop_autodispatch(started["id"])
         entry.thread.join(3)
+
+
+def test_branch_lookup_failure_reaches_server_log(monkeypatch, tmp_path):
+    from gh_work_state_fake import install_fake_github
+    from workdash.control import WorkdashControlServer
+    from workdash.github_client import GitHubClient
+
+    github = install_fake_github(monkeypatch)
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    log = tmp_path / "workdash.log"
+    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", log)
+    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    server = WorkdashControlServer(MagicMock())
+    server.start()
+    try:
+        GitHubClient()._required_checks("owner/repo", "main")
+        logged = log.read_text()
+        assert "Branch rules unavailable for owner/repo:main" in logged
+        assert "HTTP 403" in logged
+    finally:
+        server.stop()
+
+
+def test_automerge_confirms_classified_checks_from_github(monkeypatch, merge_session):
+    from gh_work_state_fake import HEAD_SHA, check_run, install_fake_github
+    from workdash.autodispatch import _AutodispatchSession
+    from workdash.github_client import GitHubClient
+
+    fake = install_fake_github(monkeypatch)
+    pr = fake.add_pull_request("owner/repo#51")
+    fake.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    github = GitHubClient()
+    item = github.evaluate_pull_requests(
+        [("owner/repo", 51)], github_username="testuser", todo_repository="testuser/todos"
+    )[0].item
+    merge = MagicMock()
+    monkeypatch.setattr(github, "merge_pull_request", merge)
+    merge_session.backend.github_client = github
+    entry = _AutodispatchSession(merge_session, "owner/repo", None, None, automerge=True)
+    clock = [100.0]
+    monkeypatch.setattr("workdash.autodispatch.time.monotonic", lambda: clock[0])
+
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "waiting"
+    pr["checks"][HEAD_SHA].append(check_run("lint"))
+    clock[0] += 30
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "waiting"
+    merge.assert_not_called()
+    clock[0] += 30
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "done"
+    merge.assert_called_once_with("owner/repo", 51, HEAD_SHA)
+
+
+@pytest.mark.parametrize("interruption", ["pending", "failure"])
+def test_automerge_restarts_confirmation_after_checks_stop_passing(
+    monkeypatch, merge_session, interruption
+):
+    from gh_work_state_fake import HEAD_SHA, check_run, install_fake_github
+    from workdash.autodispatch import _AutodispatchSession
+    from workdash.github_client import GitHubClient
+
+    fake = install_fake_github(monkeypatch)
+    pr = fake.add_pull_request("owner/repo#51")
+    fake.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    github = GitHubClient()
+    item = github.evaluate_pull_requests(
+        [("owner/repo", 51)], github_username="testuser", todo_repository="testuser/todos"
+    )[0].item
+    merge = MagicMock()
+    monkeypatch.setattr(github, "merge_pull_request", merge)
+    merge_session.backend.github_client = github
+    entry = _AutodispatchSession(merge_session, "owner/repo", None, None, automerge=True)
+    clock = [100.0]
+    monkeypatch.setattr("workdash.autodispatch.time.monotonic", lambda: clock[0])
+
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "waiting"
+    clock[0] += 20
+    pr["checks"][HEAD_SHA] = [
+        check_run("tests", None, status="IN_PROGRESS")
+        if interruption == "pending"
+        else check_run("tests", "FAILURE")
+    ]
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == (
+        "waiting" if interruption == "pending" else "redispatch"
+    )
+    pr["checks"][HEAD_SHA] = [check_run("tests")]
+    clock[0] += 1
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "waiting"
+    clock[0] += 29
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "waiting"
+    merge.assert_not_called()
+    clock[0] += 1
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "done"
+    merge.assert_called_once_with("owner/repo", 51, HEAD_SHA)

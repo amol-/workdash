@@ -697,6 +697,8 @@ def test_finished_work_without_checks_closes_its_pane(monkeypatch, tmp_path):
     supervision.poll(4)
     assert not supervision.closed
     supervision.poll()
+    assert not supervision.closed
+    supervision.poll()
     assert supervision.closed == ["terminal_21"]
 
 
@@ -1343,3 +1345,146 @@ def test_closing_a_deferred_pane_is_postponed_while_its_screen_changes(monkeypat
     supervision.poll()
     assert not supervision.closed
     assert supervision.sent == []
+
+
+def test_idle_pane_repairs_failing_checks_with_unavailable_rules(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.launch(autoclose=True)
+    supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    supervision.poll(5)
+    assert not supervision.closed
+    assert "failing checks: tests" in supervision.sent[-1][1]
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {HEAD_SHA: [check_run("tests")]}
+    supervision.poll(5)
+    supervision.now += 29
+    supervision.session.autoclose.poll_once()
+    assert not supervision.closed
+    supervision.now += 1
+    supervision.session.autoclose.poll_once()
+    assert supervision.closed == ["terminal_21"]
+
+
+def test_idle_pane_confirms_unavailable_rules_and_new_checks(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    supervision.launch(autoclose=True)
+    finished_work(supervision)
+    supervision.poll(5)
+    assert not supervision.closed
+    supervision.now += 29
+    supervision.session.autoclose.poll_once()
+    assert not supervision.closed
+    supervision.github.pull_requests["owner/repo#51"]["checks"][HEAD_SHA].append(check_run("lint"))
+    supervision.now += 1
+    supervision.session.autoclose.poll_once()
+    assert not supervision.closed
+    supervision.now += 29
+    supervision.session.autoclose.poll_once()
+    assert not supervision.closed
+    supervision.now += 1
+    supervision.session.autoclose.poll_once()
+    assert supervision.closed == ["terminal_21"]
+
+
+@pytest.mark.parametrize("rules_unavailable", [False, True])
+def test_idle_pane_waits_for_initially_absent_checks(monkeypatch, tmp_path, rules_unavailable):
+    supervision = Supervision(monkeypatch, tmp_path)
+    if rules_unavailable:
+        supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    supervision.launch(autoclose=True)
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
+    supervision.poll(5)
+    assert not supervision.closed
+    supervision.now += 29
+    supervision.session.autoclose.poll_once()
+    assert not supervision.closed
+    supervision.now += 1
+    supervision.session.autoclose.poll_once()
+    assert supervision.closed == ["terminal_21"]
+
+
+def test_fallback_repairs_a_check_that_fails_during_confirmation(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    supervision.launch(autoclose=True)
+    finished_work(supervision)
+    supervision.poll(5)
+    assert not supervision.closed and not supervision.sent
+
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {
+        HEAD_SHA: [check_run("tests", "FAILURE")]
+    }
+    supervision.now += 30
+    supervision.session.autoclose.poll_once()
+    assert not supervision.closed
+    assert "failing checks: tests" in supervision.sent[-1][1]
+
+
+def test_fallback_waits_for_pending_then_repairs_failures(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.launch(autoclose=True)
+    supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    pr = supervision.github.pull_requests["owner/repo#51"]
+    pr["checks"] = {HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]}
+    supervision.poll(5)
+    assert not supervision.closed and not supervision.sent
+    pr["checks"][HEAD_SHA].append(check_run("lint", "FAILURE"))
+    supervision.poll(5)
+    assert not supervision.closed
+    assert "failing checks: lint" in supervision.sent[-1][1]
+
+
+def test_confirmation_restarts_when_checks_start(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.launch(autoclose=True)
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
+    supervision.poll(5)
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {
+        HEAD_SHA: [check_run("tests", None, status="QUEUED")]
+    }
+    supervision.poll(1)
+    assert not supervision.closed
+    finished_work(supervision)
+    supervision.poll(5)
+    assert not supervision.closed
+    supervision.poll(1)
+    assert supervision.closed == ["terminal_21"]
+
+
+def test_invalid_branch_rules_do_not_assume_checks_are_sufficient(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.launch(autoclose=True)
+    supervision.github.protection_checks[("owner/repo", "main")] = "unreadable"
+    finished_work(supervision)
+    supervision.poll(10)
+    assert not supervision.closed
+
+
+def test_fallback_reads_all_check_pages_and_logs_failures(monkeypatch, tmp_path, caplog):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.launch(autoclose=True)
+    supervision.github.page_size = 1
+    supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {
+        HEAD_SHA: [check_run("tests"), check_run("lint", "FAILURE")]
+    }
+    with caplog.at_level(logging.INFO):
+        supervision.poll(5)
+    assert not supervision.closed
+    assert "failing checks: lint" in supervision.sent[-1][1]
+    assert "branch rules unavailable" in caplog.text.lower()
+    assert "failed checks: lint" in caplog.text
+
+
+def test_required_check_appearing_after_no_jobs_needs_confirmation(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.github.ruleset_checks[("owner/repo", "main")] = ["tests"]
+    supervision.launch(autoclose=True)
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
+    supervision.poll(5)
+    assert not supervision.closed
+    finished_work(supervision)
+    supervision.poll(5)
+    assert not supervision.closed
+    supervision.poll(1)
+    assert supervision.closed == ["terminal_21"]

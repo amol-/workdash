@@ -24,6 +24,23 @@ class WorkAction(StrEnum):
     CLOSED = "closed"
 
 
+class CIConfirmation:
+    """Require the same observed checks on the same head across two polls."""
+
+    def __init__(self) -> None:
+        self._observation: tuple[tuple, float] | None = None
+
+    def reset(self) -> None:
+        self._observation = None
+
+    def deadline(self, state: PullRequestWorkState, now: float, interval: float) -> float | None:
+        fingerprint = (state.item.repo, state.item.number, state.head_sha, state.observed_checks)
+        if self._observation is None or self._observation[0] != fingerprint:
+            self._observation = (fingerprint, now)
+        deadline = self._observation[1] + interval
+        return deadline if now < deadline else None
+
+
 @dataclass(frozen=True, slots=True)
 class ReviewFeedback:
     """A review, review thread, or comment a pull request still has to address."""
@@ -54,6 +71,9 @@ class PullRequestWorkState:
     merged_at: datetime | None = None
     changes_requested: bool = False
     review_threads_complete: bool = True
+    observed_ci_status: str | None = None
+    observed_checks: tuple[str, ...] = ()
+    no_checks_observed: bool = False
 
     @property
     def reasons(self) -> tuple[WorkAction, ...]:
