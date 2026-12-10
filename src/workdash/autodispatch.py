@@ -17,6 +17,7 @@ from . import launcher
 from .github_client import MergeConflictError, MergeHeadChangedError
 from .log_diagnostics import safe_error
 from .models import WorkItemKind
+from .work_state import CIConfirmation
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -76,6 +77,8 @@ class _AutodispatchSession:
         self.iteration = 0
         self.error: str | None = None
         self.outcome: str | None = None
+        self.ci_confirmation = CIConfirmation()
+        self.ci_no_checks_head = None
         self.initial_check = threading.Event()
         self.dismissed = False
         self.stop_event = threading.Event()
@@ -514,7 +517,7 @@ class _AutodispatchSession:
             github_username=self.owner.config.github_username,
             todo_repository=self.owner.config.todo_repository,
         )
-        readiness = _merge_readiness(state, head, require_approval=require_approval)
+        readiness = self._merge_readiness(state, head, require_approval=require_approval)
         if readiness == "ready":
             with self.lock:
                 self.stage = "awaiting_merge" if require_approval else "reviewing"
@@ -542,7 +545,9 @@ class _AutodispatchSession:
                     return "redispatch"
                 if not claim:
                     if resumed:
-                        readiness = _merge_readiness(state, head, require_approval=require_approval)
+                        readiness = self._merge_readiness(
+                            state, head, require_approval=require_approval
+                        )
                     if readiness == "ready":
                         if self._automerge_enabled():
                             github.merge_pull_request(item.repo, item.number, head)
@@ -559,6 +564,28 @@ class _AutodispatchSession:
         if readiness == "repair":
             return "redispatch" if self._automerge_enabled() else "done"
         return "waiting"
+
+    def _merge_readiness(self, state, head, *, require_approval):
+        observed = getattr(state, "observed_ci_status", None)
+        status = observed if observed is not None else getattr(state, "ci_status", None)
+        if state and getattr(state, "no_checks_observed", False):
+            self.ci_no_checks_head = (state.item.repo, state.item.number, state.head_sha)
+        readiness = _merge_readiness(
+            state, head, require_approval=require_approval, ci_status=status
+        )
+        if readiness != "ready":
+            self.ci_confirmation.reset()
+            return readiness
+        if (
+            observed is not None
+            or status == "no_checks"
+            or (
+                self.ci_no_checks_head is not None
+                and self.ci_no_checks_head == (state.item.repo, state.item.number, state.head_sha)
+            )
+        ) and self.ci_confirmation.deadline(state, time.monotonic(), _AUTODISPATCH_POLL_SECONDS):
+            return "waiting"
+        return readiness
 
     def _automerge_enabled(self) -> bool:
         with self.lock:
@@ -727,7 +754,11 @@ class _ResumedPullRequest:
 
 
 def _merge_readiness(
-    state: PullRequestWorkState | None, head: str | None, *, require_approval: bool
+    state: PullRequestWorkState | None,
+    head: str | None,
+    *,
+    require_approval: bool,
+    ci_status: str | None = None,
 ) -> Literal["head_changed", "repair", "ready", "waiting"]:
     if not head or not state or state.state != "OPEN" or not state.head_sha:
         raise RuntimeError("Pull request head is unavailable after review.")
@@ -744,7 +775,7 @@ def _merge_readiness(
     if (
         not state.changes_requested
         and state.mergeability == "mergeable"
-        and state.ci_status in {"passing", "no_checks"}
+        and (ci_status if ci_status is not None else state.ci_status) in {"passing", "no_checks"}
     ):
         return "ready"
     return "waiting"

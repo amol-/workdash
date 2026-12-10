@@ -101,7 +101,7 @@ def _evaluate(*refs: str):
             [check_run("tests"), check_run("tests", "CANCELLED", started=PUSHED_AT)],
             [],
             "unprotected",
-            ("passing", ()),
+            ("failing", ("tests",)),
         ),
         (
             [
@@ -120,7 +120,7 @@ def _evaluate(*refs: str):
             ],
             [],
             "unprotected",
-            ("pending", ()),
+            ("failing", ("tests",)),
         ),
         (
             [check_run("build", "FAILURE", workflow=1), check_run("build", workflow=2)],
@@ -145,7 +145,7 @@ def _evaluate(*refs: str):
             ],
             ["build"],
             "unprotected",
-            ("passing", ()),
+            ("failing", ("build",)),
         ),
     ],
 )
@@ -1111,6 +1111,9 @@ def test_transient_branch_rules_error_does_not_use_observed_checks(monkeypatch):
 )
 def test_unreadable_rules_classify_latest_same_name_check(monkeypatch, older, latest, expected):
     github = install_fake_github(monkeypatch)
+    for check, check_id, attempt in ((older, 101, 1), (latest, 102, 2)):
+        check["databaseId"] = check_id
+        check["checkSuite"]["workflowRun"].update(databaseId=123, runNumber=10, runAttempt=attempt)
     github.add_pull_request(PR, checks={HEAD_SHA: [older, latest]})
     github.ruleset_checks[("owner/repo", "main")] = "unreadable"
 
@@ -1118,3 +1121,104 @@ def test_unreadable_rules_classify_latest_same_name_check(monkeypatch, older, la
     assert state.observed_ci_status == expected
     assert state.ci_status == (expected if expected != "passing" else "unknown")
     assert state.reasons == (("fix_ci",) if expected == "failing" else ())
+
+
+@pytest.mark.parametrize("result", ["FAILURE", None])
+def test_same_named_jobs_in_one_workflow_do_not_hide_failure(monkeypatch, result):
+    github = install_fake_github(monkeypatch)
+    failed = check_run(
+        "build", result, status="COMPLETED" if result else "IN_PROGRESS", started=PUSHED_AT
+    )
+    passed = check_run("build")
+    for number, check in enumerate((failed, passed), 1):
+        check["databaseId"] = number
+        check["checkSuite"]["workflowRun"].update(databaseId=123, runNumber=10, runAttempt=1)
+    github.add_pull_request(PR, checks={HEAD_SHA: [failed, passed]})
+    [state] = _evaluate()
+    assert state.ci_status == ("failing" if result else "pending")
+    assert state.failing_checks == (("build",) if result else ())
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_real_workflow_rerun_replaces_failed_attempt(monkeypatch, unreadable):
+    github = install_fake_github(monkeypatch)
+    failed = check_run("build", "FAILURE", started=PUSHED_AT)
+    passed = check_run("build")
+    for check, check_id, attempt in ((failed, 101, 1), (passed, 102, 2)):
+        check["databaseId"] = check_id
+        check["checkSuite"]["workflowRun"].update(databaseId=123, runNumber=10, runAttempt=attempt)
+    github.add_pull_request(PR, checks={HEAD_SHA: [failed, passed]})
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable" if unreadable else ["build"]
+
+    [state] = _evaluate()
+    assert state.ci_status == ("unknown" if unreadable else "passing")
+    assert state.observed_ci_status == ("passing" if unreadable else None)
+    assert state.failing_checks == ()
+
+
+def test_ambiguous_same_named_rerun_does_not_hide_failure(monkeypatch):
+    github = install_fake_github(monkeypatch)
+    checks = [check_run("build", "FAILURE"), check_run("build"), check_run("build")]
+    for check, check_id, attempt in zip(checks, (101, 102, 103), (1, 1, 2), strict=True):
+        check["databaseId"] = check_id
+        check["checkSuite"]["workflowRun"].update(databaseId=123, runNumber=10, runAttempt=attempt)
+    github.add_pull_request(PR, checks={HEAD_SHA: checks})
+    github.ruleset_checks[("owner/repo", "main")] = ["build"]
+
+    [state] = _evaluate()
+    assert state.ci_status == "failing"
+    assert state.failing_checks == ("build",)
+
+
+def test_successful_rerun_does_not_bypass_missing_required_check(monkeypatch):
+    github = install_fake_github(monkeypatch)
+    checks = [check_run("build", "FAILURE"), check_run("build")]
+    for check, check_id, attempt in zip(checks, (101, 102), (1, 2), strict=True):
+        check["databaseId"] = check_id
+        check["checkSuite"]["workflowRun"].update(databaseId=123, runNumber=10, runAttempt=attempt)
+    github.add_pull_request(PR, checks={HEAD_SHA: checks})
+    github.ruleset_checks[("owner/repo", "main")] = ["build", "lint"]
+
+    [state] = _evaluate()
+    assert state.ci_status == "unknown"
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+@pytest.mark.parametrize("result", ["FAILURE", None])
+def test_independent_workflow_execution_does_not_hide_checks(monkeypatch, unreadable, result):
+    github = install_fake_github(monkeypatch)
+    earlier = check_run(
+        "build", result, status="COMPLETED" if result else "IN_PROGRESS", started=PUSHED_AT
+    )
+    passed = check_run("build")
+    for check, check_id, run_id, run_number in ((earlier, 101, 123, 10), (passed, 102, 124, 11)):
+        check["databaseId"] = check_id
+        check["checkSuite"]["workflowRun"].update(
+            databaseId=run_id, runNumber=run_number, runAttempt=1
+        )
+    github.add_pull_request(PR, checks={HEAD_SHA: [earlier, passed]})
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable" if unreadable else ["build"]
+
+    [state] = _evaluate()
+    expected = "failing" if result else "pending"
+    assert state.ci_status == expected
+    assert state.observed_ci_status == (expected if unreadable else None)
+    assert state.failing_checks == (("build",) if result else ())
+
+
+def test_later_execution_does_not_hide_ambiguous_jobs(monkeypatch):
+    github = install_fake_github(monkeypatch)
+    checks = [check_run("build", "FAILURE"), check_run("build"), check_run("build")]
+    for check, check_id, run_id, run_number in zip(
+        checks, (101, 102, 103), (123, 123, 124), (10, 10, 11), strict=True
+    ):
+        check["databaseId"] = check_id
+        check["checkSuite"]["workflowRun"].update(
+            databaseId=run_id, runNumber=run_number, runAttempt=1
+        )
+    github.add_pull_request(PR, checks={HEAD_SHA: checks})
+    github.ruleset_checks[("owner/repo", "main")] = ["build"]
+
+    [state] = _evaluate()
+    assert state.ci_status == "failing"
+    assert state.failing_checks == ("build",)

@@ -1347,6 +1347,23 @@ def test_closing_a_deferred_pane_is_postponed_while_its_screen_changes(monkeypat
     assert supervision.sent == []
 
 
+def test_idle_pane_repairs_failing_checks_with_unavailable_rules(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.launch(autoclose=True)
+    supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    supervision.poll(5)
+    assert not supervision.closed
+    assert "failing checks: tests" in supervision.sent[-1][1]
+    supervision.github.pull_requests["owner/repo#51"]["checks"] = {HEAD_SHA: [check_run("tests")]}
+    supervision.poll(5)
+    supervision.now += 29
+    supervision.session.autoclose.poll_once()
+    assert not supervision.closed
+    supervision.now += 1
+    supervision.session.autoclose.poll_once()
+    assert supervision.closed == ["terminal_21"]
+
+
 def test_idle_pane_confirms_unavailable_rules_and_new_checks(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"

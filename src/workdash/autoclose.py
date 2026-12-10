@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from . import launcher
@@ -26,7 +26,7 @@ from .launcher import (
 from .log_diagnostics import safe_error
 from .models import REVIEW_KINDS, WorkItem, WorkItemType
 from .work_instruction import render_autonomous_work_instruction
-from .work_state import PullRequestWorkState, WorkAction
+from .work_state import CIConfirmation, PullRequestWorkState, WorkAction
 
 logger = logging.getLogger(__name__)
 
@@ -188,7 +188,7 @@ class AutocloseSupervisor:
                 entry.screen, entry.screen_known = screen, True
             elif screen != entry.screen:
                 entry.screen, entry.last_activity = screen, now
-                entry.ci_confirmation = None
+                entry.ci_confirmation.reset()
                 entry.ci_confirmation_required = False
                 entry.ci_no_checks_head = None
                 if entry.blocked:
@@ -238,7 +238,7 @@ class AutocloseSupervisor:
         if state is not None and state.no_checks_observed:
             entry.ci_no_checks_head = (state.item.repo, state.item.number, state.head_sha)
         if state is None or not _finished(state):
-            entry.ci_confirmation = None
+            entry.ci_confirmation.reset()
         if state is None:
             if (
                 entry.item.item_type != WorkItemType.PR
@@ -301,24 +301,9 @@ class AutocloseSupervisor:
                 entry.ci_confirmation_required = True
             if entry.ci_confirmation_required:
                 now = time.monotonic()
-                fingerprint = (
-                    state.item.repo,
-                    state.item.number,
-                    state.head_sha,
-                    state.observed_checks,
-                )
-                if entry.ci_confirmation is None or entry.ci_confirmation[0] != fingerprint:
-                    entry.ci_confirmation = (fingerprint, now)
-                    entry.decide_at = now + POLL_SECONDS
-                    logger.info(
-                        "Pane %s PR %s#%s: waiting to confirm CI checks",
-                        entry.pane_id,
-                        state.item.repo,
-                        state.item.number,
-                    )
-                    return
-                if now - entry.ci_confirmation[1] < POLL_SECONDS:
-                    entry.decide_at = entry.ci_confirmation[1] + POLL_SECONDS
+                deadline = entry.ci_confirmation.deadline(state, now, POLL_SECONDS)
+                if deadline is not None:
+                    entry.decide_at = deadline
                     return
             if self.git.has_unpublished_work(entry.repo_path, state.head_sha):
                 logger.info(
@@ -469,7 +454,7 @@ class _SupervisedPane:
     stalled: bool = False
     attempts: int = 0
     blocked: bool = False
-    ci_confirmation: tuple[tuple, float] | None = None
+    ci_confirmation: CIConfirmation = field(default_factory=CIConfirmation)
     ci_confirmation_required: bool = False
     ci_no_checks_head: tuple[str, int, str] | None = None
 

@@ -212,13 +212,3 @@ Feature: CLI orchestration commands
     When a reviewer requests changes on pull request `owner/repo#51`
     And the agent goes idle
     Then the agent receives a message to address the review feedback
-
-  @id:F-AUTODISPATCH-S100
-  Scenario: Wait for checks before closing an idle coding pane when branch rules are unavailable
-    Given an idle coding agent whose pull request's branch rules are unavailable
-    When its reported checks are failing
-    Then the pane stays open and the agent is asked to fix the failures
-    When all reported checks pass
-    Then the pane remains open until 30 seconds have passed to allow more checks to appear
-    When the checks are unchanged and passing after that interval
-    Then the coding pane can close

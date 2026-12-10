@@ -76,7 +76,7 @@ _CHECK_CONTEXTS = f"""
         __typename
         ... on CheckRun {{
             databaseId name status conclusion startedAt
-            checkSuite {{ app {{ slug }} workflowRun {{ workflow {{ databaseId }} }} }}
+            checkSuite {{ app {{ slug }} workflowRun {{ databaseId runNumber runAttempt workflow {{ databaseId }} }} }}
         }}
         ... on StatusContext {{ context state }}
     }}
@@ -2950,14 +2950,36 @@ class GitHubClient:
                 ),
                 ("repository", "object", "statusCheckRollup", "contexts"),
             )
-        # Re-runs keep their earlier attempts on the head; a run not started yet is the latest.
-        # Workflows and apps may share a check name, so each keeps its own latest attempt.
-        results: dict[tuple[str | None, int | None, str], str] = {}
+        # Duplicate names in an execution cannot be matched safely across runs.
+        groups: dict[tuple, list[dict]] = {}
+        for context in contexts:
+            if context["__typename"] != "CheckRun":
+                continue
+            suite = context["checkSuite"]
+            run = suite["workflowRun"]
+            if run and run.get("databaseId") and run.get("runAttempt"):
+                key = (
+                    suite["app"] and suite["app"]["slug"],
+                    run["databaseId"],
+                    context["name"],
+                )
+                groups.setdefault(key, []).append(context)
+        superseded = set()
+        for group in groups.values():
+            versions = [check["checkSuite"]["workflowRun"]["runAttempt"] for check in group]
+            if len(set(versions)) == len(versions):
+                latest = max(versions)
+                superseded.update(
+                    id(check)
+                    for check, version in zip(group, versions, strict=True)
+                    if version < latest
+                )
+
+        results: dict[tuple, str] = {}
         attempts = {}
-        for context in sorted(
-            contexts,
-            key=lambda context: (context.get("startedAt") is None, context.get("startedAt")),
-        ):
+        for index, context in enumerate(contexts):
+            if id(context) in superseded:
+                continue
             if context["__typename"] == "CheckRun":
                 suite = context["checkSuite"]
                 run = suite["workflowRun"]
@@ -2965,17 +2987,21 @@ class GitHubClient:
                     suite["app"] and suite["app"]["slug"],
                     run and run["workflow"]["databaseId"],
                     context["name"],
+                    ("id", context["databaseId"])
+                    if context.get("databaseId") is not None
+                    else ("index", index),
                 )
                 attempts[key] = context.get("databaseId") or context.get("startedAt")
-                result = context["conclusion"] if context["status"] == "COMPLETED" else "PENDING"
-                results[key] = result
+                results[key] = (
+                    context["conclusion"] if context["status"] == "COMPLETED" else "PENDING"
+                )
             else:
                 key = (None, None, context["context"])
                 results[key] = context["state"]
                 attempts[key] = None
         checks = tuple(sorted(repr((key, attempts[key])) for key in results))
         failing = tuple(
-            dict.fromkeys(key[-1] for key, result in results.items() if result in _FAILED_RESULTS)
+            dict.fromkeys(key[2] for key, result in results.items() if result in _FAILED_RESULTS)
         )
         if failing:
             observed = "failing"
@@ -2996,7 +3022,7 @@ class GitHubClient:
             )
         if observed in {"failing", "pending", "unknown"}:
             return observed, failing, None, checks
-        if required - {key[-1] for key in results}:
+        if required - {key[2] for key in results}:
             return "unknown", (), None, checks
         return observed, (), None, checks
 
