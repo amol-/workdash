@@ -30,6 +30,13 @@ from workdash.control import WorkdashSession
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
+# The fake clock steps a minute at a time.
+IDLE_MINUTES = int(autoclose_module.IDLE_SECONDS // 60)
+RESOLVE_MINUTES = int(autoclose_module.RESOLVE_SECONDS // 60)
+# Three reminders, the first after an idle wait and each next one a re-resolution later,
+# then the check that blocks the pane.
+BLOCKED_MINUTES = IDLE_MINUTES + 3 * RESOLVE_MINUTES
+
 
 class Supervision:
     """A real session with an autoclosed launch, its fake clock, and recorded pane actions."""
@@ -224,7 +231,7 @@ def test_code_does_not_supervise_without_a_new_autoclosed_pane(
         assert result["status"] == "launched"
         assert "autoclose_enabled" not in result
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     assert supervision.sent == []
     assert supervision.closed == []
@@ -236,7 +243,7 @@ def test_plugin_with_same_id_does_not_stop_supervision(monkeypatch, tmp_path):
     supervision.launch(autoclose=True)
     supervision.panes.insert(0, {"id": 21, "title": "status", "is_plugin": True})
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     assert supervision.sent[-1][0] == "terminal_21"
 
@@ -253,11 +260,11 @@ def test_awaiting_launch_carries_publishing_rules_and_a_failing_ci_nudges_it(
 
     supervision.launch(autoclose=True)
     assert supervision.prepare.call_args.kwargs["work_action"] == "awaiting_ci"
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.sent
 
     failing_head(supervision)
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     instruction = supervision.sent[-1][1]
     assert "has failing checks: tests" in instruction
     assert "Commit and push are explicitly requested and permitted" in instruction
@@ -299,7 +306,7 @@ def test_finding_the_pull_request_of_work_without_one_runs_every_five_minutes(
 
     supervision.poll()
     supervision.github.operations.clear()
-    supervision.poll(4)
+    supervision.poll(RESOLVE_MINUTES - 1)
     assert supervision.github.operations == []
 
     supervision.poll()
@@ -314,7 +321,7 @@ def test_discovery_remains_five_minutes_with_30_second_polls(monkeypatch, tmp_pa
     supervision.now = 30
     supervision.session.autoclose.poll_once()
     supervision.github.operations.clear()
-    for _ in range(9):
+    for _ in range(int(autoclose_module.RESOLVE_SECONDS // 30) - 1):
         supervision.now += 30
         supervision.session.autoclose.poll_once()
     assert supervision.github.operations == []
@@ -345,7 +352,7 @@ def test_replacing_session_git_changes_the_unpublished_work_check(monkeypatch, t
     supervision.session.git = replacement
     assert supervision.session.__dict__["_git"] is replacement
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     replacement.has_unpublished_work.assert_called_once_with(str(supervision.worktree), HEAD_SHA)
     assert supervision.closed == []
@@ -361,16 +368,16 @@ def test_an_idle_pane_resolves_its_work_state_every_five_minutes(
     finished_work(supervision)
 
     # Finished work held open by unpublished files is decided again every five minutes, so
-    # the four checks between them only ask the known pull request for its state.
-    supervision.poll(5)
+    # the checks between them only ask the known pull request for its state.
+    supervision.poll(IDLE_MINUTES)
     # The worktree and the head GitHub reported are what the unpublished work is judged against.
     assert supervision.unpublished_checks == [(str(supervision.worktree), HEAD_SHA)]
     assert supervision.sent == []
     assert supervision.closed == []
     assert "unpublished work" in caplog.text
     supervision.github.operations.clear()
-    supervision.poll(4)
-    assert supervision.github.operations == ["PullRequestStates"] * 4
+    supervision.poll(RESOLVE_MINUTES - 1)
+    assert supervision.github.operations == ["PullRequestStates"] * (RESOLVE_MINUTES - 1)
 
     supervision.poll()
     assert "ReadyPullRequests" in supervision.github.operations
@@ -382,11 +389,11 @@ def test_issue_with_someone_elses_new_pull_request_is_not_reminded_or_blocked(
     supervision = Supervision(monkeypatch, tmp_path)
     del supervision.github.pull_requests["owner/repo#51"]
     supervision.launch(autoclose=True)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert len(supervision.sent) == 1
 
     supervision.github.add_pull_request("owner/repo#52", closes=("owner/repo#42",), author="other")
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert len(supervision.sent) == 1
     assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
     assert not supervision.closed
@@ -398,7 +405,7 @@ def test_someone_elses_pull_request_is_only_closed_on_merge(monkeypatch, tmp_pat
         "owner/repo#52", author="other", checks={HEAD_SHA: [check_run("tests", "FAILURE")]}
     )
     supervision.launch("owner/repo#CHECK-52", autoclose=True)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.sent
     assert not supervision.closed
 
@@ -422,12 +429,12 @@ def test_a_pull_request_that_merged_before_the_launch_does_not_close_the_pane(
     supervision.github.pull_requests["owner/repo#51"]["updated"] = datetime.now(UTC).isoformat()
 
     for attempt in range(3):
-        supervision.poll(5)
+        supervision.poll(RESOLVE_MINUTES)
         assert len(supervision.sent) == attempt + 1
         assert "Continue the assigned issue" in supervision.sent[-1][1]
         assert supervision.enters == ["terminal_21"] * (attempt + 1)
         assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 3
     assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
     assert not supervision.closed
@@ -529,7 +536,7 @@ def test_work_that_merges_inside_the_discovery_gap_closes_its_pane(
         state="MERGED",
         merged=datetime.now(UTC).isoformat(),
     )
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
 
     assert supervision.closed == ["terminal_21"]
     assert supervision.sent == []
@@ -541,7 +548,7 @@ def test_a_message_resets_the_timer_and_unchanged_work_is_never_messaged_twice(
     supervision = Supervision(monkeypatch, tmp_path)
     failing_head(supervision)
     supervision.launch(autoclose=True)
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
     assert supervision.sent == []
 
     supervision.poll()
@@ -550,18 +557,18 @@ def test_a_message_resets_the_timer_and_unchanged_work_is_never_messaged_twice(
     assert supervision.enters == [pane_id]
 
     # A new head a minute later is new work, but the message restarted the wait: it is
-    # instructed only once five quiet minutes have passed since that message.
+    # instructed only once the work state is resolved again, five minutes after that message.
     failing_head(supervision, head=OLD_HEAD_SHA)
     supervision.poll()
     assert len(supervision.sent) == 1
-    supervision.poll(3)
+    supervision.poll(RESOLVE_MINUTES - 2)
     assert len(supervision.sent) == 1
     supervision.poll()
     assert len(supervision.sent) == 2
     assert OLD_HEAD_SHA in supervision.sent[1][1]
 
     # The same work is never messaged twice, however long the pane stays idle.
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 2
 
 
@@ -569,14 +576,14 @@ def test_a_new_failing_check_or_another_review_is_messaged_again(monkeypatch, tm
     supervision = Supervision(monkeypatch, tmp_path)
     failing_head(supervision)
     supervision.launch(autoclose=True)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert len(supervision.sent) == 1
 
     # A check that newly failed keeps the action at fix_ci but is a new state.
     supervision.github.pull_requests["owner/repo#51"]["checks"][HEAD_SHA].append(
         check_run("lint", "FAILURE")
     )
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 2
     assert "lint" in supervision.sent[1][1]
 
@@ -584,12 +591,12 @@ def test_a_new_failing_check_or_another_review_is_messaged_again(monkeypatch, tm
     supervision.github.pull_requests["owner/repo#51"]["reviews"].append(
         review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)
     )
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 3
     supervision.github.pull_requests["owner/repo#51"]["threads"].append(
         thread(comment("reviewer", created=AFTER_PUSH))
     )
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 4
 
 
@@ -597,7 +604,7 @@ def test_an_idle_pane_is_told_to_resolve_merge_conflicts(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.pull_requests["owner/repo#51"]["mergeable"] = "CONFLICTING"
     supervision.launch(autoclose=True)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     [(pane_id, instruction)] = supervision.sent
     assert pane_id == "terminal_21"
@@ -610,22 +617,22 @@ def test_base_and_mergeability_changes_prompt_another_instruction(monkeypatch, t
     failing_head(supervision)
     pull_request = supervision.github.pull_requests["owner/repo#51"]
     supervision.launch(autoclose=True)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     [(pane_id, instruction)] = supervision.sent
     assert pane_id == "terminal_21"
     assert "has failing checks: tests" in instruction
     assert "fix the underlying problems" in instruction
 
     pull_request["base_sha"] = "base2"
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert supervision.sent == [(pane_id, instruction)] * 2
 
     pull_request["mergeable"] = "UNKNOWN"
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert supervision.sent == [(pane_id, instruction)] * 3
 
     pull_request["mergeable"] = "CONFLICTING"
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 4
     assert supervision.sent[-1][0] == pane_id
     assert supervision.sent[-1][1] != instruction
@@ -638,12 +645,12 @@ def test_pane_content_change_restarts_the_idle_window(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
     failing_head(supervision)
     supervision.launch(autoclose=True)
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
 
     supervision.screen += " "
     supervision.poll()
     assert supervision.sent == []
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
     assert supervision.sent == []
 
     supervision.poll()
@@ -660,7 +667,7 @@ def test_a_screen_that_changes_after_the_idle_check_cancels_the_message(
     supervision = Supervision(monkeypatch, tmp_path)
     failing_head(supervision)
     supervision.launch(autoclose=True)
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
 
     # The recheck immediately before sending sees the agent writing again.
     supervision.sequence = ["idle\n", "a new line\n"]
@@ -668,7 +675,7 @@ def test_a_screen_that_changes_after_the_idle_check_cancels_the_message(
     assert supervision.sent == []
 
     supervision.screen = "a new line\n"  # the agent goes quiet on what it printed
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 1
 
 
@@ -684,7 +691,7 @@ def test_unfinished_pull_request_leaves_its_pane_open(monkeypatch, tmp_path, unf
     else:
         pull_request["mergeable"] = "UNKNOWN"
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     assert supervision.sent == []
     assert supervision.closed == []
@@ -694,7 +701,7 @@ def test_finished_work_without_checks_closes_its_pane(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.launch(autoclose=True)
     supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
     assert not supervision.closed
     supervision.poll()
     assert not supervision.closed
@@ -706,7 +713,7 @@ def test_finished_work_is_not_closed_while_its_screen_changes(monkeypatch, tmp_p
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.launch(autoclose=True)
     finished_work(supervision)
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
 
     # The recheck immediately before closing sees the agent writing again.
     supervision.sequence = ["idle\n", "still working\n"]
@@ -714,7 +721,7 @@ def test_finished_work_is_not_closed_while_its_screen_changes(monkeypatch, tmp_p
     assert supervision.closed == []
 
     supervision.screen = "still working\n"  # the agent goes quiet on what it printed
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert supervision.closed == ["terminal_21"]
 
 
@@ -725,12 +732,12 @@ def test_a_pane_is_dropped_even_if_its_original_identity_returns(monkeypatch, tm
     [pane] = supervision.panes
     original_title = pane["title"]
     pane["title"] = "another program"
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.sent
     assert not supervision.closed
 
     pane["title"] = original_title
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.sent
     assert not supervision.closed
 
@@ -742,7 +749,7 @@ def test_a_pull_request_closed_without_merging_leaves_its_pane_for_review(
     supervision.launch(autoclose=True)
     supervision.github.pull_requests["owner/repo#51"]["state"] = "CLOSED"
     with caplog.at_level(logging.INFO, logger=autoclose_module.logger.name):
-        supervision.poll(5)
+        supervision.poll(IDLE_MINUTES)
     assert not supervision.sent
     assert not supervision.closed
     assert (
@@ -758,7 +765,7 @@ def test_an_instruction_is_not_typed_into_a_pane_that_left_before_the_action(
     supervision.launch(autoclose=True)
     supervision.pane_leaves_at_decision = True
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     assert (supervision.sent, supervision.enters, supervision.closed) == ([], [], [])
 
@@ -771,7 +778,7 @@ def test_finished_work_is_not_closed_when_the_pane_left_before_the_action(
     finished_work(supervision)
     supervision.pane_leaves_at_decision = True
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     assert (supervision.sent, supervision.enters, supervision.closed) == ([], [], [])
 
@@ -782,7 +789,7 @@ def test_an_instruction_whose_enter_failed_is_not_typed_again(monkeypatch, tmp_p
     supervision.enter_fails = True
     supervision.launch(autoclose=True)
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert len(supervision.sent) == 1
 
     # The text reached the pane, so the next check only submits it.
@@ -796,7 +803,7 @@ def test_a_submit_is_not_repeated_into_a_prompt_that_since_appeared(monkeypatch,
     failing_head(supervision)
     supervision.enter_fails = True
     supervision.launch(autoclose=True)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     # The agent answered on its own, so its Enter would land on whatever it now asks.
     supervision.enter_fails = False
@@ -805,7 +812,7 @@ def test_a_submit_is_not_repeated_into_a_prompt_that_since_appeared(monkeypatch,
     assert supervision.enters == ["terminal_21"]
 
     # The abandoned instruction is not typed again either.
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert (len(supervision.sent), len(supervision.enters)) == (1, 1)
 
 
@@ -861,7 +868,7 @@ def test_a_stopped_supervisor_acts_on_no_pane(monkeypatch, tmp_path) -> None:
 
     # The control server stops the worker when it shuts down.
     supervision.session.autoclose.stop()
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     assert (supervision.sent, supervision.closed) == ([], [])
 
@@ -878,7 +885,7 @@ def test_github_is_read_outside_the_session_lock(monkeypatch, tmp_path) -> None:
         return run_github(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", spy)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
 
     assert lock_states and not any(lock_states)
 
@@ -888,13 +895,13 @@ def test_blocked_pane_content_change_resumes_supervision(monkeypatch, tmp_path, 
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
 
     supervision.screen += change
     supervision.poll()
     assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 4
 
 
@@ -902,12 +909,13 @@ def test_blocked_pane_recovers_during_github_backoff(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
 
     lookup = MagicMock(side_effect=RuntimeError("GitHub unavailable"))
     monkeypatch.setattr(supervision.session.backend.github_client, "work_pull_request", lookup)
-    supervision.poll()
+    # A blocked pane is still asked about, so its next discovery meets the failing lookup.
+    supervision.poll(RESOLVE_MINUTES)
     assert lookup.call_count == 1
     supervision.screen += "resumed"
     supervision.poll()
@@ -919,7 +927,7 @@ def test_blocked_pane_recovers_during_github_backoff(monkeypatch, tmp_path):
     monkeypatch.setattr(
         supervision.session.backend.github_client, "work_pull_request", supervision._work_state
     )
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
     assert len(supervision.sent) == 3
     supervision.poll()
     assert len(supervision.sent) == 4
@@ -934,7 +942,7 @@ def test_stop_during_blocked_pane_recovery_keeps_pane_open(monkeypatch, tmp_path
     activity = _AutodispatchSession(supervision.session, "owner/repo", None, "pi")
     activity.pane = ("workdash-main", "terminal_21")
     supervision.session._autodispatch[activity.id] = activity
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert supervision.session.autoclose.blocked(*activity.pane)
     supervision.screen += "resumed"
 
@@ -993,12 +1001,12 @@ def test_no_pull_request_blocks_after_three_full_windows_and_input_resumes(monke
     assert "achieve the goal of the work" in instruction
     reminder = ("terminal_21", instruction)
     for attempt in range(3):
-        supervision.poll(4)
+        supervision.poll((IDLE_MINUTES if attempt == 0 else RESOLVE_MINUTES) - 1)
         assert supervision.sent == [reminder] * attempt
         supervision.poll()
         assert supervision.sent == [reminder] * (attempt + 1)
         assert supervision.enters == ["terminal_21"] * (attempt + 1)
-    supervision.poll(4)
+    supervision.poll(RESOLVE_MINUTES - 1)
     assert supervision.session.autodispatch_sessions()[0]["status"] == "running"
     supervision.poll()
     assert supervision.session.autodispatch_sessions()[0]["status"] == "blocked"
@@ -1010,19 +1018,19 @@ def test_no_pull_request_blocks_after_three_full_windows_and_input_resumes(monke
     assert supervision.session.autodispatch_sessions()[0]["status"] == "running"
     sent_after_input = [reminder] * 3 + [("terminal_21", "continue")]
     assert supervision.sent == sent_after_input
-    supervision.poll(4)
+    supervision.poll(RESOLVE_MINUTES - 2)
     assert supervision.sent == sent_after_input
     supervision.poll()
     assert supervision.sent == sent_after_input + [reminder]
     assert supervision.enters == ["terminal_21"] * 4
-    supervision.poll(15)
+    supervision.poll(3 * RESOLVE_MINUTES)
     assert supervision.session.autodispatch_sessions()[0]["status"] == "blocked"
     supervision.screen = "new agent output"
     supervision.poll()
     assert supervision.session.autodispatch_sessions()[0]["status"] == "running"
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 8
-    supervision.poll(15)
+    supervision.poll(3 * RESOLVE_MINUTES)
     assert supervision.session.autodispatch_sessions()[0]["status"] == "blocked"
 
 
@@ -1037,7 +1045,7 @@ def test_blocked_input_with_unchanged_screen(monkeypatch, tmp_path, raw, fails):
     activity = _AutodispatchSession(supervision.session, "owner/repo", None, "pi")
     activity.pane = ("workdash-main", "terminal_21")
     supervision.session._autodispatch[activity.id] = activity
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert supervision.session.autodispatch_sessions()[0]["status"] == "blocked"
 
     send = MagicMock(side_effect=RuntimeError("send failed") if fails else None)
@@ -1049,11 +1057,11 @@ def test_blocked_input_with_unchanged_screen(monkeypatch, tmp_path, raw, fails):
     else:
         supervision.session.pane_send(pane_id="terminal_21", data="continue", raw=raw)
         assert supervision.session.autodispatch_sessions()[0]["status"] == "running"
-        supervision.poll(4)
+        supervision.poll(RESOLVE_MINUTES - 1)
         assert send.call_count == 1
         supervision.poll()
         assert send.call_count == 2
-        supervision.poll(15)
+        supervision.poll(3 * RESOLVE_MINUTES)
         assert supervision.session.autodispatch_sessions()[0]["status"] == "blocked"
 
 
@@ -1068,12 +1076,12 @@ def test_delayed_reminder_redraw_does_not_reset_retry_limit(monkeypatch, tmp_pat
     )
 
     for attempt in range(3):
-        supervision.poll(5)
+        supervision.poll(RESOLVE_MINUTES)
         assert len(supervision.sent) == attempt + 1
         supervision.screen += supervision.sent[-1][1]
         supervision.poll()
         assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 3
     assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
 
@@ -1082,15 +1090,18 @@ def test_output_between_reminders_postpones_blocking(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
-    supervision.poll(10)
+    supervision.poll(IDLE_MINUTES + RESOLVE_MINUTES)
     assert len(supervision.sent) == 2
 
+    # The agent resumes just before the next reminder is due, so it waits for a new idle period.
+    supervision.poll(RESOLVE_MINUTES - 1)
     supervision.screen = "agent resumed on its own"
     supervision.poll()
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
     assert len(supervision.sent) == 2
-    supervision.poll(6)
+    supervision.poll()
     assert len(supervision.sent) == 3
+    supervision.poll(RESOLVE_MINUTES)
     assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
 
 
@@ -1098,7 +1109,7 @@ def test_input_during_block_decision_restarts_reminders(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
-    supervision.poll(19)
+    supervision.poll(BLOCKED_MINUTES - 1)
     assert len(supervision.sent) == 3
 
     lookup = supervision.session.backend.github_client.work_pull_request
@@ -1118,7 +1129,7 @@ def test_input_during_block_decision_restarts_reminders(monkeypatch, tmp_path):
     assert calls == 1
     assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
     assert len(supervision.sent) == 4  # three reminders and human input
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert len(supervision.sent) == 4
     assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
 
@@ -1128,7 +1139,7 @@ def test_pane_changes_during_block_decision(monkeypatch, tmp_path, change):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
-    supervision.poll(19)
+    supervision.poll(BLOCKED_MINUTES - 1)
     assert len(supervision.sent) == 3
 
     lookup = supervision.session.backend.github_client.work_pull_request
@@ -1147,7 +1158,7 @@ def test_pane_changes_during_block_decision(monkeypatch, tmp_path, change):
     )
     supervision.poll()
     assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
-    supervision.poll(4)
+    supervision.poll(RESOLVE_MINUTES - 1)
     assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
     if change == "output":
         supervision.poll()
@@ -1166,7 +1177,7 @@ def test_stopping_blocked_autodispatch_closes_pane_without_touching_worktree(mon
     supervision.session._autodispatch[activity.id] = activity
     work = supervision.worktree / "unpublished.txt"
     work.write_text("keep this")
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert supervision.session.autodispatch_sessions()[0]["status"] == "blocked"
     assert supervision.session.stop_autodispatch(activity.id)["status"] == "stopped"
     assert supervision.closed == ["terminal_21"]
@@ -1177,7 +1188,7 @@ def test_blocked_pane_discovers_later_merge_without_reminders(monkeypatch, tmp_p
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
     supervision.github.add_pull_request(
         "owner/repo#51",
@@ -1185,7 +1196,7 @@ def test_blocked_pane_discovers_later_merge_without_reminders(monkeypatch, tmp_p
         state="MERGED",
         merged=datetime.now(UTC).isoformat(),
     )
-    supervision.poll(6)
+    supervision.poll(RESOLVE_MINUTES)
     assert supervision.closed == ["terminal_21"]
     assert len(supervision.sent) == 3
 
@@ -1201,7 +1212,7 @@ def test_replacing_blocked_autodispatch_closes_old_pane(monkeypatch, tmp_path):
     supervision.session._autodispatch[activity.id] = activity
     work = supervision.worktree / "unpublished.txt"
     work.write_text("keep this")
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert supervision.session.autodispatch_sessions()[0]["status"] == "blocked"
     supervision.session.start_autodispatch(scope="owner/repo")
     assert supervision.closed == ["terminal_21"]
@@ -1219,7 +1230,7 @@ def test_changed_blocked_pane_stays_open_when_session_stops(monkeypatch, tmp_pat
     activity = _AutodispatchSession(supervision.session, "owner/repo", None, "pi")
     activity.pane = ("workdash-main", "terminal_21")
     supervision.session._autodispatch[activity.id] = activity
-    supervision.poll(20)
+    supervision.poll(BLOCKED_MINUTES)
     assert supervision.session.autodispatch_sessions()[0]["status"] == "blocked"
 
     supervision.screen += change
@@ -1230,7 +1241,7 @@ def test_changed_blocked_pane_stays_open_when_session_stops(monkeypatch, tmp_pat
         assert activity.status == activity.Status.STOPPED
     assert not supervision.closed
     assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
-    supervision.poll(4)
+    supervision.poll(RESOLVE_MINUTES - 1)
     assert len(supervision.sent) == 3
     supervision.poll()
     assert len(supervision.sent) == 4
@@ -1276,7 +1287,7 @@ def test_blocked_autodispatch_advances_after_later_merge(monkeypatch, tmp_path):
         assert (
             supervision.session.autodispatch_sessions()[0]["current_item"] == "owner/repo#ISSUE-42"
         )
-        supervision.poll(20)
+        supervision.poll(BLOCKED_MINUTES)
         assert supervision.session.info()["autodispatch_sessions"][0]["status"] == "blocked"
         supervision.github.add_pull_request(
             "owner/repo#51",
@@ -1284,7 +1295,7 @@ def test_blocked_autodispatch_advances_after_later_merge(monkeypatch, tmp_path):
             state="MERGED",
             merged=datetime.now(UTC).isoformat(),
         )
-        supervision.poll(6)
+        supervision.poll(RESOLVE_MINUTES)
         assert supervision.closed == ["terminal_21"]
         assert selected_next.wait(2)
         assert calls == ["dispatch", "review", "dispatch"]
@@ -1316,7 +1327,7 @@ def test_idle_pane_on_an_issue_deferred_to_open_dependencies_is_closed_without_a
     supervision.launch(autoclose=True)
     defer(supervision.github)
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert supervision.closed == ["terminal_21"]
     assert supervision.sent == []
     assert supervision.enters == []
@@ -1327,7 +1338,7 @@ def test_idle_pane_on_an_issue_without_dependencies_is_still_nudged(monkeypatch,
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
 
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.closed
     assert len(supervision.sent) == 1
     assert supervision.enters == ["terminal_21"]
@@ -1338,7 +1349,7 @@ def test_closing_a_deferred_pane_is_postponed_while_its_screen_changes(monkeypat
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
     supervision.github.add_issue("owner/repo#43", parent="owner/repo#42")
-    supervision.poll(4)
+    supervision.poll(IDLE_MINUTES - 1)
 
     # The screen changes between the idle check and the close decision.
     supervision.sequence = ["idle\n", "agent typing\n"]
@@ -1351,11 +1362,11 @@ def test_idle_pane_repairs_failing_checks_with_unavailable_rules(monkeypatch, tm
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.launch(autoclose=True)
     supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.closed
     assert "failing checks: tests" in supervision.sent[-1][1]
     supervision.github.pull_requests["owner/repo#51"]["checks"] = {HEAD_SHA: [check_run("tests")]}
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     supervision.now += 29
     supervision.session.autoclose.poll_once()
     assert not supervision.closed
@@ -1369,7 +1380,7 @@ def test_idle_pane_confirms_unavailable_rules_and_new_checks(monkeypatch, tmp_pa
     supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
     supervision.launch(autoclose=True)
     finished_work(supervision)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.closed
     supervision.now += 29
     supervision.session.autoclose.poll_once()
@@ -1393,7 +1404,7 @@ def test_idle_pane_waits_for_initially_absent_checks(monkeypatch, tmp_path, rule
         supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
     supervision.launch(autoclose=True)
     supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.closed
     supervision.now += 29
     supervision.session.autoclose.poll_once()
@@ -1408,7 +1419,7 @@ def test_fallback_repairs_a_check_that_fails_during_confirmation(monkeypatch, tm
     supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
     supervision.launch(autoclose=True)
     finished_work(supervision)
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.closed and not supervision.sent
 
     supervision.github.pull_requests["owner/repo#51"]["checks"] = {
@@ -1426,10 +1437,10 @@ def test_fallback_waits_for_pending_then_repairs_failures(monkeypatch, tmp_path)
     supervision.github.ruleset_checks[("owner/repo", "main")] = "unreadable"
     pr = supervision.github.pull_requests["owner/repo#51"]
     pr["checks"] = {HEAD_SHA: [check_run("tests", None, status="IN_PROGRESS")]}
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.closed and not supervision.sent
     pr["checks"][HEAD_SHA].append(check_run("lint", "FAILURE"))
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert not supervision.closed
     assert "failing checks: lint" in supervision.sent[-1][1]
 
@@ -1438,14 +1449,14 @@ def test_confirmation_restarts_when_checks_start(monkeypatch, tmp_path):
     supervision = Supervision(monkeypatch, tmp_path)
     supervision.launch(autoclose=True)
     supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     supervision.github.pull_requests["owner/repo#51"]["checks"] = {
         HEAD_SHA: [check_run("tests", None, status="QUEUED")]
     }
     supervision.poll(1)
     assert not supervision.closed
     finished_work(supervision)
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert not supervision.closed
     supervision.poll(1)
     assert supervision.closed == ["terminal_21"]
@@ -1456,7 +1467,7 @@ def test_invalid_branch_rules_do_not_assume_checks_are_sufficient(monkeypatch, t
     supervision.launch(autoclose=True)
     supervision.github.protection_checks[("owner/repo", "main")] = "unreadable"
     finished_work(supervision)
-    supervision.poll(10)
+    supervision.poll(IDLE_MINUTES + RESOLVE_MINUTES)
     assert not supervision.closed
 
 
@@ -1469,7 +1480,7 @@ def test_fallback_reads_all_check_pages_and_logs_failures(monkeypatch, tmp_path,
         HEAD_SHA: [check_run("tests"), check_run("lint", "FAILURE")]
     }
     with caplog.at_level(logging.INFO):
-        supervision.poll(5)
+        supervision.poll(IDLE_MINUTES)
     assert not supervision.closed
     assert "failing checks: lint" in supervision.sent[-1][1]
     assert "branch rules unavailable" in caplog.text.lower()
@@ -1481,10 +1492,10 @@ def test_required_check_appearing_after_no_jobs_needs_confirmation(monkeypatch, 
     supervision.github.ruleset_checks[("owner/repo", "main")] = ["tests"]
     supervision.launch(autoclose=True)
     supervision.github.pull_requests["owner/repo#51"]["checks"] = {}
-    supervision.poll(5)
+    supervision.poll(IDLE_MINUTES)
     assert not supervision.closed
     finished_work(supervision)
-    supervision.poll(5)
+    supervision.poll(RESOLVE_MINUTES)
     assert not supervision.closed
     supervision.poll(1)
     assert supervision.closed == ["terminal_21"]

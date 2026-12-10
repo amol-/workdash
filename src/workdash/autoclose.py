@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 # Every supervised pane is checked this often.
 POLL_SECONDS = 30.0
 # Unchanged output and no Workdash message for this long makes a pane a candidate.
-IDLE_SECONDS = 5 * 60.0
+IDLE_SECONDS = 3 * 60.0
 # Waits after successive failed checks, so an outage slows supervision instead of acting.
 RETRY_SECONDS = (120.0, 300.0, 900.0)
 # A pane's whole work state costs several queries, so it is resolved every five minutes:
@@ -55,7 +55,7 @@ class AutocloseSupervisor:
 
     One worker checks every registered pane every 30 seconds. A merged pull request
     closes its pane on the next check; every other decision waits until the pane
-    has shown no new output and received no Workdash message for five minutes.
+    has shown no new output and received no Workdash message for three minutes.
     """
 
     def __init__(
