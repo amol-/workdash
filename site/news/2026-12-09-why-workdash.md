@@ -13,23 +13,11 @@ Workdash starts with issues and pull requests rather than a list of AI conversat
 The demonstration follows a small command-line project created for the recording. Its goal is to make release artifacts inspectable offline: record a directory in a manifest and detect changes to its contents.
 
 <div class="video-demo">
-  <div class="video-frame" id="workdash-video">
-    <button type="button" id="play-workdash-video">Play the Workdash demonstration</button>
+  <div class="video-frame">
+    <iframe src="https://www.youtube-nocookie.com/embed/rKMsjjO_gmg" title="Workdash: your GitHub work and AI agents together in your terminal" allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
   </div>
-  <p>The video is edited across takes, with compressed time and generated graphics and music. Playing it connects to YouTube. <a href="https://www.youtube.com/watch?v=rKMsjjO_gmg">Watch on YouTube</a>.</p>
+  <p>The video is edited across takes, with compressed time and generated graphics and music. Loading this page connects to YouTube. <a href="https://www.youtube.com/watch?v=rKMsjjO_gmg">Watch on YouTube</a>.</p>
 </div>
-<script>
-document.getElementById('play-workdash-video').addEventListener('click', function () {
-  const frame = document.createElement('iframe');
-  frame.src = 'https://www.youtube-nocookie.com/embed/rKMsjjO_gmg?autoplay=1';
-  frame.title = 'Workdash: your GitHub work and AI agents together in your terminal';
-  frame.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
-  frame.allowFullscreen = true;
-  frame.referrerPolicy = 'strict-origin-when-cross-origin';
-  this.replaceWith(frame);
-  frame.focus();
-});
-</script>
 
 The agent breaks the parent issue into five native GitHub sub-issues: recording, verification, comparison, policy checks and summaries. The recording shows two separate autodispatch sessions, a pull request, a posted agent review comment and a way to try changes before merging. The demo pull requests were unmerged at the time of the cut. The GitHub comment is genuine, although its API readback is presented as a formatted terminal display. The analysis and earlier review context shown alongside new runs were prepared earlier; they are not evidence that those runs produced them.
 
