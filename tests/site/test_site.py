@@ -124,11 +124,8 @@ def test_homepage_why_workdash_link_explains_the_workflow():
     link = re.search(r'<a\b[^>]*href="([^"]+)"[^>]*>\s*Why Workdash\b', homepage)
     assert link
     article = (SITE / link[1]).read_text()
-    assert (
-        "Workdash starts with issues and pull requests rather than a list of AI conversations"
-        in article
-    )
-    assert "launch a coding session in a dedicated Git worktree" in article
+    assert "GitHub as the source of truth for tracked work" in article
+    assert "open an agent in a dedicated checkout" in article
 
 
 def test_homepage_quickstart():
