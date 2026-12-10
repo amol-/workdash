@@ -313,7 +313,7 @@ def test_news_commands_reject_unpublished_image_reference(dated_news_site, monke
 
 
 @pytest.mark.browser
-def test_why_workdash_video_starts_after_activation(tmp_path):
+def test_why_workdash_video_is_embedded_directly(tmp_path):
     browser = (
         os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
     )
@@ -325,13 +325,10 @@ def test_why_workdash_video_starts_after_activation(tmp_path):
         'onload="check(this.contentDocument)"></iframe>'
         """<script>
         function check(doc) {
-            const button = doc.getElementById('play-workdash-video');
-            const before = !doc.querySelector('#workdash-video iframe');
-            button.click();
-            const video = doc.querySelector('#workdash-video iframe');
-            document.body.dataset.videoWorks = before && video &&
-                video.src === 'https://www.youtube-nocookie.com/embed/rKMsjjO_gmg?autoplay=1' &&
-                video.allow.includes('autoplay');
+            const video = doc.querySelector('.video-frame iframe');
+            document.body.dataset.videoWorks = video &&
+                video.src === 'https://www.youtube-nocookie.com/embed/rKMsjjO_gmg' &&
+                !doc.querySelector('.video-frame button');
             if (video) video.remove();
         }
         </script>"""
