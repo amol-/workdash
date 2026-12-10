@@ -5,4 +5,4 @@ Feature: Learn why Workdash exists
     Given I am on the Workdash homepage
     When I follow the link to Why Workdash
     Then I can read about the work-centric workflow and its limits
-    And I can play the demonstration or open it on YouTube
+    And I can play the embedded demonstration directly or open it on YouTube

@@ -35,9 +35,9 @@ def article_explains_workflow(website_article):
     assert "not security sandboxes" in website_article
 
 
-@then("I can play the demonstration or open it on YouTube")
+@then("I can play the embedded demonstration directly or open it on YouTube")
 def article_has_demo(website_article):
-    assert 'id="play-workdash-video"' in website_article
+    assert 'src="https://www.youtube-nocookie.com/embed/rKMsjjO_gmg"' in website_article
     assert 'href="https://www.youtube.com/watch?v=rKMsjjO_gmg"' in website_article
 
 
