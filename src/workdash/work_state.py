@@ -186,6 +186,7 @@ def select_ready_work(
     include_shared_pr_issues: bool,
     *,
     resume_pr_stages: bool = False,
+    automerge: bool | None = None,
 ) -> list[ReadyWork]:
     """Select and order actionable work from the resolved GitHub state.
 
@@ -203,7 +204,7 @@ def select_ready_work(
             continue
         linked = [states[(repo.lower(), number)] for repo, number in entry.open_pull_requests]
         if state := select_actionable_pull_request(
-            linked, github_username, all_stages=resume_pr_stages
+            linked, github_username, all_stages=resume_pr_stages if automerge is None else automerge
         ):
             ready.append(ReadyWork(item=entry.item, pull_request=state))
         elif not linked and not entry.has_open_descendants:

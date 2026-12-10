@@ -21,6 +21,7 @@ import pytest
 from pytest_bdd import given, parsers, then, when
 from textual.widgets import DataTable, Input, Static
 
+from conftest import stub_session_dispatch
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession
@@ -1165,7 +1166,9 @@ def _autodispatch_rows(work_items: list[WorkItem]) -> None:
 
 
 @when("autodispatch stops working on the leaf issue after its title changes")
-def _autodispatch_stops(work_items: list[WorkItem], scenario_state: dict[str, Any]) -> None:
+def _autodispatch_stops(
+    work_items: list[WorkItem], scenario_state: dict[str, Any], monkeypatch
+) -> None:
     from dataclasses import replace
 
     backend = MagicMock()
@@ -1188,6 +1191,8 @@ def _autodispatch_stops(work_items: list[WorkItem], scenario_state: dict[str, An
             "session": "test",
         }
     )
+
+    stub_session_dispatch(monkeypatch, session)
 
     async def interactions(app, pilot):
         entry = session.start_autodispatch(scope="owner/repo#ISSUE-1")

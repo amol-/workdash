@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from textual.widgets import Static
 
+from conftest import stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA
 from workdash.control import WorkdashControlClient
 from workdash.models import WorkItemKind, WorkItemType
@@ -35,12 +36,13 @@ def test_dashboard_reports_a_session_failure_after_start(scenario_state, monkeyp
         raise RuntimeError("GitHub unavailable")
 
     monkeypatch.setattr(session, "dispatch_once", fail_after_start)
+    stub_session_dispatch(monkeypatch, session)
 
     app = WorkdashApp(session=session)
 
     async def exercise():
         async with app.run_test() as pilot:
-            await pilot.press("d", "1")
+            await pilot.press("d", "1", "n")
             progress = app.query_one("#autodispatch-progress", Static)
             footer = app.query_one("#status-footer", Static)
 
@@ -76,8 +78,8 @@ def test_finished_before_start_returns_is_reported(scenario_state, monkeypatch, 
         scenario_state["zellij_unavailable"] = True
     start = session.start_autodispatch_for_item
 
-    def start_and_wait(item, *, agent):
-        result = start(item, agent=agent)
+    def start_and_wait(item, *, agent, automerge):
+        result = start(item, agent=agent, automerge=automerge)
         deadline = time.monotonic() + 2
         while session.autodispatch_sessions()[0]["status"] == "running":
             assert time.monotonic() < deadline
@@ -89,7 +91,7 @@ def test_finished_before_start_returns_is_reported(scenario_state, monkeypatch, 
 
     async def exercise():
         async with app.run_test(size=(60, 24)) as pilot:
-            await pilot.press("d", "1")
+            await pilot.press("d", "1", "n")
             footer = app.query_one("#status-footer", Static)
             for _ in range(100):
                 await pilot.pause(0.02)
@@ -121,7 +123,7 @@ def test_completed_work_is_not_reported_as_an_empty_start(scenario_state, monkey
 
     async def exercise():
         async with app.run_test() as pilot:
-            await pilot.press("d", "1")
+            await pilot.press("d", "1", "n")
             for _ in range(100):
                 await pilot.pause(0.02)
                 if scenario_state.get("agent_launches"):
@@ -167,7 +169,7 @@ def test_running_ready_descendant_is_not_reported_as_missing(scenario_state, mon
 
     async def exercise():
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("d", "1")
+            await pilot.press("d", "1", "n")
             footer = app.query_one("#status-footer", Static)
             for _ in range(100):
                 await pilot.pause(0.02)
@@ -204,6 +206,7 @@ def test_dashboard_selects_agent_or_cancels(scenario_state, monkeypatch, tmp_pat
     )
     exclude = tmp_path / "exclude"
     session.git.get_git_path.return_value = exclude
+    session.git.has_unpublished_work.return_value = False
     reviews = []
 
     def run_review(*, prompt, command_tokens, **kwargs):
@@ -236,7 +239,7 @@ def test_dashboard_selects_agent_or_cancels(scenario_state, monkeypatch, tmp_pat
             assert not session.autodispatch_sessions()
             await pilot.press("escape")
             assert not session.autodispatch_sessions()
-            await pilot.press("d", "2")
+            await pilot.press("d", "2", "y")
             for _ in range(100):
                 await pilot.pause(0.02)
                 if scenario_state.get("agent_launches"):
@@ -262,11 +265,11 @@ def test_dashboard_selects_agent_or_cancels(scenario_state, monkeypatch, tmp_pat
 @pytest.mark.parametrize(
     ("kind", "linked_issues", "keys", "message"),
     [
-        (WorkItemKind.AUTHORED_PR, "missing", ("d", "1"), "without a linked issue"),
+        (WorkItemKind.AUTHORED_PR, "missing", ("d", "1", "n"), "without a linked issue"),
         (
             WorkItemKind.AUTHORED_PR,
             "denied",
-            ("d", "1"),
+            ("d", "1", "n"),
             "Dispatch failed: GitHub lookup for 'owner/repo#PR-9' failed: Could not resolve",
         ),
         (WorkItemKind.REVIEW_REQUESTED_PR, None, ("d",), "Dispatch is only available"),
@@ -604,6 +607,7 @@ def test_cli_issue_readiness_failure_exits_nonzero(scenario_state, monkeypatch, 
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(side_effect=RuntimeError("readiness unavailable"))
     )
+    stub_session_dispatch(monkeypatch, session)
     app = _make_turbogears_app(session)
 
     def request(_client, endpoint, payload):
@@ -636,6 +640,7 @@ def test_cli_repository_scope_does_not_poll(scenario_state, monkeypatch, capsys)
     monkeypatch.setattr(
         session, "dispatch_once", lambda **kwargs: (ready.wait(2), {"status": "no_ready_task"})[1]
     )
+    stub_session_dispatch(monkeypatch, session)
     app = _make_turbogears_app(session)
     endpoints = []
 
@@ -675,6 +680,7 @@ def test_cli_stops_failed_session_successfully(scenario_state, monkeypatch, caps
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(side_effect=RuntimeError("readiness unavailable"))
     )
+    stub_session_dispatch(monkeypatch, session)
     started = session.start_autodispatch(scope="other/repo#3")
     deadline = time.monotonic() + 2
     while session.autodispatch_status(started["id"])["session"]["status"] != "failed":
@@ -1434,7 +1440,7 @@ def test_issue_start_keeps_first_pr_after_passing_review(scenario_state, monkeyp
     other = github.add_pull_request("owner/repo#10", closes=("owner/repo#1",))
     other["checks"][other["head"]] = [check_run("tests", "FAILURE")]
     session = scenario_state["dashboard_session"]
-    session.start_autodispatch(scope="owner/repo#ISSUE-1")
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
     pass_resumed_review(scenario_state)
     wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
     assert session.autodispatch_sessions()[0]["status"] == "finished"

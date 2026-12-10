@@ -1286,6 +1286,7 @@ class GitHubClient:
         github_username: str,
         todo_repository: str,
         include_shared_pr_issues: bool = False,
+        automerge: bool | None = None,
     ) -> ScopedReadyWork:
         """Return ready issues, actionable pull request work first, oldest first in each group.
 
@@ -1352,7 +1353,11 @@ class GitHubClient:
                         raise
             for state in evaluate(repository_prs):
                 states[(state.item.repo.lower(), state.item.number)] = state
-                if state.ready and state.author and state.author.lower() == github_username.lower():
+                if (
+                    (state.ready or (automerge and state.state == "OPEN" and state.head_writable))
+                    and state.author
+                    and state.author.lower() == github_username.lower()
+                ):
                     for linked in state.linked_issues:
                         if linked.repo.lower() not in names:
                             issues.append(
@@ -1402,6 +1407,7 @@ class GitHubClient:
                 github_username,
                 include_shared_pr_issues,
                 resume_pr_stages=resume_pr_stages,
+                automerge=automerge,
             ),
             scope_issue,
         )

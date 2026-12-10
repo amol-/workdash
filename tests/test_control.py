@@ -20,6 +20,7 @@ from webob import Request
 import workdash.control as control_module
 import workdash.launcher as launcher_module
 import workdash.repo_worktree as repo_worktree
+from conftest import stub_session_dispatch
 from gh_todo_fake import fake_gh_todo_run
 from gh_work_state_fake import (
     AFTER_PUSH,
@@ -3593,6 +3594,7 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
 
     monkeypatch.setattr(session, "start_autodispatch", delayed_start)
     monkeypatch.setattr(session, "dispatch_once", dispatch)
+    stub_session_dispatch(monkeypatch, session)
     server = control_module.WorkdashControlServer(session)
     server.start()
     results = []

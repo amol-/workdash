@@ -14,6 +14,7 @@ import pytest
 
 import workdash.autoclose as autoclose_module
 import workdash.control as control_module
+from conftest import stub_session_dispatch
 from gh_work_state_fake import (
     AFTER_PUSH,
     HEAD_SHA,
@@ -1276,6 +1277,7 @@ def test_blocked_autodispatch_advances_after_later_merge(monkeypatch, tmp_path):
         return {"status": "nothing_to_review"}
 
     monkeypatch.setattr(supervision.session, "dispatch_once", dispatch)
+    stub_session_dispatch(monkeypatch, supervision.session)
     monkeypatch.setattr(supervision.session, "review", review)
     started = supervision.session.start_autodispatch(scope="owner/repo")
     try:

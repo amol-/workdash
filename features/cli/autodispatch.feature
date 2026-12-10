@@ -173,12 +173,10 @@ Feature: Run and monitor autodispatch from the command line
     And `workdash info` reports why the session could not merge it
 
   @id:F-AUTODISPATCH-S046
-  Scenario: Continue fixing the resumed pull request without automerge
+  Scenario: Leave an issue's pull request awaiting review to a human
     Given issue `owner/repo#ISSUE-1` has a pull request awaiting review
     When the user runs `workdash autodispatch owner/repo#ISSUE-1`
-    And the user links an older pull request with failing checks to `owner/repo#1` while Workdash reviews the original
-    And the review finds changes to make
-    Then a coding agent is asked to fix the original pull request
+    Then the session finishes without launching an agent or merging the pull request
 
   @id:F-AUTODISPATCH-S047
   Scenario: Merge after repairing checks when GitHub still approves the pull request
@@ -224,3 +222,16 @@ Feature: Run and monitor autodispatch from the command line
     When the reviewer withdraws approval while the repair agent is still working
     And the failing checks pass on rerun and the repair agent exits
     Then `workdash info` shows the pull request being reviewed instead of merging
+
+  @id:F-AUTODISPATCH-S055
+  Scenario: Resume repository pull requests through merge
+    Given a repository contains an authored pull request awaiting review
+    When the user starts repository autodispatch with `--automerge`
+    Then the pull request is reviewed and merged when approved
+
+  @id:F-AUTODISPATCH-S056
+  Scenario: Leave repository pull requests awaiting review to a human
+    Given a repository contains an authored pull request awaiting review and another needing fixes
+    When the user runs `workdash autodispatch owner/repo` without automerge
+    Then the pull request needing fixes is worked on
+    And the pull request awaiting review is left open
