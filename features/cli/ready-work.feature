@@ -157,3 +157,18 @@ Feature: Find ready work
       | owner/repo#100 | owner/repo#99 | open  |
     When the user runs `workdash ready owner/repo#99`
     Then the system prints `No ready work found.`
+
+  @id:F-READY-S035
+  Scenario: Find descendant work ready for review after its checks stay green
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#100` is open and closed by authored open pull request `owner/repo#51`
+    And GitHub issue `owner/repo#99` is open with these sub-issues:
+      | sub-issue      | parent        | state |
+      | owner/repo#100 | owner/repo#99 | open  |
+    And pull request #51 has passing checks
+    And GitHub branch rules for the pull request are unavailable
+    When the user runs `workdash ready owner/repo#99`
+    Then ready shows `owner/repo#ISSUE-100` with action `awaiting_ci`
+    When some time passes and the checks are still passing
+    And the user runs `workdash ready owner/repo#99`
+    Then ready shows `owner/repo#ISSUE-100` with action `review`

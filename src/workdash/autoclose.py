@@ -26,7 +26,7 @@ from .launcher import (
 from .log_diagnostics import safe_error
 from .models import REVIEW_KINDS, WorkItem, WorkItemType
 from .work_instruction import render_autonomous_work_instruction
-from .work_state import CIConfirmation, PullRequestWorkState, WorkAction
+from .work_state import CIConfirmation, PullRequestWorkState, WorkAction, effective_ci_status
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +233,7 @@ class AutocloseSupervisor:
                 state.item.number,
                 state.observed_ci_status,
             )
-            state = replace(state, ci_status=state.observed_ci_status)
+            state = replace(state, ci_status=effective_ci_status(state))
         action = state.action if state is not None else WorkAction.IMPLEMENT
         if state is not None and state.no_checks_observed:
             entry.ci_no_checks_head = (state.item.repo, state.item.number, state.head_sha)

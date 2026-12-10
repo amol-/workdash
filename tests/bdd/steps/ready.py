@@ -434,3 +434,21 @@ def _ready_shows(scenario_state: dict[str, Any], expectation: str) -> None:
         assert ids == expected
     else:
         assert set(expected) <= set(ids)
+
+
+@given("pull request #51 has passing checks")
+def _passing_checks(scenario_state: dict[str, Any]) -> None:
+    _pull_request(scenario_state)["checks"][HEAD_SHA] = _CI_CHECKS["passing"]
+
+
+@given("GitHub branch rules for the pull request are unavailable")
+def _branch_rules_unavailable(scenario_state: dict[str, Any]) -> None:
+    _github(scenario_state).ruleset_checks[("owner/repo", "main")] = "unreadable"
+
+
+@when("some time passes and the checks are still passing")
+def _checks_remain_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    monotonic = time.monotonic
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: monotonic() + 31)
