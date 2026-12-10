@@ -2,15 +2,23 @@ Pick a GitHub issue. Work on it yourself, hand it to an agent you already use, o
 
 ## The work is the thing worth organizing
 
-A chat can explain what an agent tried. The issue and pull request tell the team why the work exists, what changed, and what still needs review. When you record decisions in issues and findings on pull requests, that history is shared with everyone who has repository access. A teammate can pick up the work tomorrow without your agent’s chat history or Workdash installed. An exchange that stays in a terminal is not part of that shared record.
+An agent session tells you what one worker is doing. Workdash starts with a different question: what needs your attention? A bug in one repository, a teammate’s review request in another, and a pull request you’re waiting on can all appear in the [same queue](work.html). You can read the discussion, ask for a briefing, or start working from the item itself.
+
+## Give the team a shared memory
+
+A chat can explain what an agent tried. The issue and pull request tell the team why the work exists, what changed, and what still needs review. If you record a decision on an issue and a review finding on its pull request, a teammate can pick up the change tomorrow without your chat history or Workdash installed. An exchange that stays in the terminal isn’t part of that shared record.
 
 Where [Beads](https://github.com/gastownhall/beads) gives agents a dedicated task database and persistent memory, Workdash uses GitHub as the source of truth for tracked work. If your team already plans and reviews there, there’s no second tracker to keep in sync. The tradeoff is that Workdash relies on GitHub rather than offering an offline issue tracker.
 
+## Run the work that’s ready
+
+GitHub already gives you sub-issues, blockers and agent assignment. Workdash uses those relationships to find work your local agents can pick up. Say an exporter and a test fixture can be built independently, but the importer needs the exporter’s format. Keep the goal in the parent issue and record the actual dependency in GitHub. Start the independent work in separate checkouts without putting the blocked importer in the queue of ready work.
+
 ## Follow the work past the first PR
 
-GitHub already gives you sub-issues, blockers and agent assignment. Workdash connects that record to the agents and checkouts on your machine. Say one issue adds a file format and another depends on it. Workdash can pick up the unblocked issue, open an agent in a dedicated checkout, and follow the resulting pull request. If checks fail or review calls for changes, [autodispatch](agentic.html), Workdash’s supervised coding mode, can send an agent back to the existing PR instead of starting from scratch. You decide whether to merge yourself or enable automerge.
+[Orca](https://orca.dev/docs/cli/orchestration) groups workers around runs with structured questions and completion reports. Workdash organizes follow-up around the GitHub issue and PR instead. If checks fail or review calls for changes, [autodispatch](agentic.html), Workdash’s supervised coding mode, can send an agent back to the existing PR instead of starting from scratch.
 
-[Orca](https://orca.dev/docs/cli/orchestration) groups workers around runs with structured questions and completion reports. Workdash organizes follow-up around the GitHub issue and PR instead. You can steer a worker in its terminal while using GitHub checks and review comments to see what the change still needs.
+You can delegate a clearly scoped issue, run separate sessions for independent work, or keep the agent interactive throughout. Each autodispatch session handles one item at a time. Manual merge lets you keep the final decision; automerge is optional.
 
 ## One issue, several changes
 
@@ -53,10 +61,24 @@ Exit: 1  (policy violation)</code></pre>
 
 </details>
 
-## Keep your tools. Stay in the loop.
+## Review the change, not the agent’s report
 
-Give one agent the issue to brief you and another the job of writing the code. Workdash passes instructions as text and lets you read what the agent prints, so compatible terminal agents don’t need a Workdash-specific plugin. You can open the agent’s Git worktree—a dedicated checkout—in your editor, run the tests yourself, or take over. Worktrees are not security sandboxes.
+An agent saying “tests passed” is a starting point, not the end of review. From the pull request, [read the diff and GitHub checks](review.html), ask another agent for a second look, or try the change in its checkout. In the demo, the policy check passes its tests, but review finds that duplicate paths can hide an oversized file. That finding goes on the PR, where the next reviewer can see it.
 
-The [same command line](control.html) is available to scripts and coordinating agents: they can find ready issues, start a session, read its output and send input. You don’t have to automate the whole project to use Workdash. Start with one issue and decide how much of the work you want to delegate.
+## Step into the checkout yourself
+
+Workdash can open an agent in a dedicated checkout without making that checkout an agent-only workspace. If you spot a problem, join the live terminal conversation, open the same files in your editor, or run the test yourself in a shell. You don’t need to start a new session or copy the changes somewhere else just to take over. Git worktrees separate checkouts; they are not security sandboxes.
+
+## Keep the agents and tools you already use
+
+Use Claude Code to brief you on an issue, Codex or pi to implement it, or skip the agent and edit it yourself. Workdash passes instructions as text and lets you read what the agent prints. A compatible terminal agent doesn’t need a Workdash-specific plugin, and changing agents doesn’t change where the issue, discussion or review lives.
+
+## Give a script or assistant the same controls
+
+The [Workdash command line](control.html) lets an assistant find ready issues, start a session, read its output and send input. For example, ask an assistant to find the next unblocked issue and start a worker, then open the dashboard to follow or steer that same session. The assistant doesn’t need its own copy of the task list or a separate set of terminals.
+
+## Start with one issue
+
+You can build pieces of this workflow yourself with GitHub’s CLI, Git and a terminal multiplexer. Workdash connects them around the issue so you don’t have to maintain the mapping from issue to checkout, running agent and pull request as work moves along. Start with one issue and a tool you already use; automate more only where it helps.
 
 [Install Workdash](index.html#install) · [Source code](https://github.com/amol-/workdash)
