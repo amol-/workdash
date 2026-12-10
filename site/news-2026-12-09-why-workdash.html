@@ -5,9 +5,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Why workdash — workdash news</title>
-    <meta name="description" content="Software work is organized around issues, branches, tests and pull requests. Coding agents often organize it around conversations. Workdash brings those workflows together: the work item, not the agent session, is the unit of the workspace." />
+    <meta name="description" content="Pick a GitHub issue. Work on it yourself, hand it to an agent you already use, or step into that agent’s checkout and take over. Workdash brings issues and pull requests from across your repositories into one terminal dashboard, so you can…" />
     <meta property="og:title" content="Why workdash — workdash news" />
-    <meta property="og:description" content="Software work is organized around issues, branches, tests and pull requests. Coding agents often organize it around conversations. Workdash brings those workflows together: the work item, not the agent session, is the unit of the workspace." />
+    <meta property="og:description" content="Pick a GitHub issue. Work on it yourself, hand it to an agent you already use, or step into that agent’s checkout and take over. Workdash brings issues and pull requests from across your repositories into one terminal dashboard, so you can…" />
     <meta property="og:image" content="https://alessandro.molina.fyi/workdash/img/og-card.png" />
     <meta property="og:image:width" content="967" />
     <meta property="og:image:height" content="520" />
@@ -16,7 +16,7 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Why workdash — workdash news" />
-    <meta name="twitter:description" content="Software work is organized around issues, branches, tests and pull requests. Coding agents often organize it around conversations. Workdash brings those workflows together: the work item, not the agent session, is the unit of the workspace." />
+    <meta name="twitter:description" content="Pick a GitHub issue. Work on it yourself, hand it to an agent you already use, or step into that agent’s checkout and take over. Workdash brings issues and pull requests from across your repositories into one terminal dashboard, so you can…" />
     <meta name="twitter:image" content="https://alessandro.molina.fyi/workdash/img/og-card.png" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E" />
     <link rel="stylesheet" href="style.css" />
@@ -46,11 +46,13 @@
         <article class="news-post">
           <h1>Why workdash</h1>
           <time datetime="2026-12-09">2026-12-09</time>
-<p>Software work is organized around issues, branches, tests and pull requests. Coding agents often organize it around conversations. Workdash brings those workflows together: the work item, not the agent session, is the unit of the workspace.</p>
+<p>Pick a GitHub issue. Work on it yourself, hand it to an agent you already use, or step into that agent’s checkout and take over. Workdash brings issues and pull requests from across your repositories into one terminal dashboard, so you can go from finding work to reviewing the change without losing track of the issue that started it.</p>
 <h2 id="the-work-is-the-thing-worth-organizing">The work is the thing worth organizing</h2>
-<p>When an agent opens a terminal, it is easy to see what it is doing right now. It is harder to answer a different set of questions: Why is it doing that? What other work depends on it? Which changes are ready to review? What happens if a developer decides to implement part of the task instead?</p>
-<p>Those questions existed before coding agents. An issue captures intent. A branch contains a change. A pull request brings the intent and change together, along with discussion, tests and review. There is no need to replace that model simply because an agent does some of the implementation.</p>
-<p>Workdash starts with issues and pull requests rather than a list of AI conversations. An issue can lead to reading the discussion, requesting an analysis, opening a shell, launching an agent or inspecting a diff. Those are different ways of working on the same thing.</p>
+<p>A chat can explain what an agent tried. The issue and pull request tell the team why the work exists, what changed, and what still needs review. When you record decisions in issues and findings on pull requests, that history is shared with everyone who has repository access. A teammate can pick up the work tomorrow without your agent’s chat history or Workdash installed. An exchange that stays in a terminal is not part of that shared record.</p>
+<p>Where <a href="https://github.com/gastownhall/beads">Beads</a> gives agents a dedicated task database and persistent memory, Workdash uses GitHub as the source of truth for tracked work. If your team already plans and reviews there, there’s no second tracker to keep in sync. The tradeoff is that Workdash relies on GitHub rather than offering an offline issue tracker.</p>
+<h2 id="follow-the-work-past-the-first-pr">Follow the work past the first PR</h2>
+<p>GitHub already gives you sub-issues, blockers and agent assignment. Workdash connects that record to the agents and checkouts on your machine. Say one issue adds a file format and another depends on it. Workdash can pick up the unblocked issue, open an agent in a dedicated checkout, and follow the resulting pull request. If checks fail or review calls for changes, <a href="agentic.html">autodispatch</a>, Workdash’s supervised coding mode, can send an agent back to the existing PR instead of starting from scratch. You decide whether to merge yourself or enable automerge.</p>
+<p><a href="https://orca.dev/docs/cli/orchestration">Orca</a> groups workers around runs with structured questions and completion reports. Workdash organizes follow-up around the GitHub issue and PR instead. You can steer a worker in its terminal while using GitHub checks and review comments to see what the change still needs.</p>
 <h2 id="one-issue-several-changes">One issue, several changes</h2>
 <p>The demonstration follows a small command-line project created for the recording. Its goal is to make release artifacts inspectable offline: record a directory in a manifest and detect changes to its contents.</p>
 <div class="video-demo">
@@ -61,8 +63,6 @@
 </div>
 
 <p>The agent breaks the parent issue into five native GitHub sub-issues: recording, verification, comparison, policy checks and summaries. The recording shows two separate autodispatch sessions, a pull request, a posted agent review comment and a way to try changes before merging. The demo pull requests were unmerged at the time of the cut. The GitHub comment is genuine, although its API readback is presented as a formatted terminal display. The analysis and earlier review context shown alongside new runs were prepared earlier; they are not evidence that those runs produced them.</p>
-<p>The point is not how many agents can run simultaneously. When a task is really several useful pieces of work, an agent can create native sub-issues instead of keeping the breakdown in a transient conversation or private task board. Real prerequisites can be recorded as dependencies, while independent work remains eligible to pick up.</p>
-<p>Workdash can discover the next eligible issue, launch a coding session in a dedicated Git worktree and follow the resulting pull request. The original issue continues to describe the broader goal. After the children close, the parent can be picked up again to verify that the pieces meet that goal.</p>
 <details>
 <summary>Video transcript</summary>
 
@@ -91,42 +91,10 @@ Exit: 1  (policy violation)</code></pre>
 
 </details>
 
-<h2 id="keep-the-tools-you-already-use">Keep the tools you already use</h2>
-<p>Workdash takes inspiration from composing tools with their own responsibilities. It uses GitHub to track work, Git worktrees to separate checkouts and Zellij to keep interactive terminal sessions available. Coding agents are configurable command-line programs rather than a chat interface implemented by Workdash itself.</p>
-<p>A developer can choose Claude Code for one task, Codex or Pi for another, or open a shell and write the code manually without changing how the task is tracked. The agent's terminal is available for guidance; the same checkout can be inspected or opened in an editor. Worktrees separate working files and branches, but they are not security sandboxes: agents retain the permissions of their environment.</p>
-<p>Not every coding CLI behaves identically, and Workdash cannot recover every failed session. GitHub stores durable issues, relationships and pull requests; local configuration, cached analyses and live session state also exist. A Zellij session can survive detachment, but live Workdash supervision is not a guarantee of recovery after restart.</p>
-<h2 id="the-same-interface-is-available-to-agents">The same interface is available to agents</h2>
-<p>Workdash is a terminal application, but it also exposes commands for development operations. A script or coordinating agent can discover ready work, start a session, read its terminal output or send input. These examples use hypothetical issue numbers and a pane ID:</p>
-<pre><code class="language-sh">workdash ready owner/repo#42
-workdash code owner/repo#42 --agent pi
-workdash info --json
-workdash read terminal_3 --full
-workdash write terminal_3 &quot;Please check the error handling before opening a PR.&quot;
-</code></pre>
-<p>Use the pane ID returned by the real command. When a larger task is delegated through autodispatch, the launched agent is also instructed to split independently useful deliverables when needed:</p>
-<pre><code class="language-sh">workdash autodispatch owner/repo#42 --agent pi
-workdash create owner/repo#42 --repo owner/repo \
-    --title &quot;Implement a manifest reader&quot; --body-file task.md
-workdash block owner/repo#44 --by owner/repo#43
-</code></pre>
-<p>These are illustrative commands, not a transcript. A parent relationship groups work; a blocker relationship determines execution order. Workdash uses those relationships to identify eligible tasks. Direct <code>code</code> launches do not themselves enforce readiness.</p>
-<p>The commands available to a human operating the workspace are also available to an agent helping operate it. The <a href="https://github.com/amol-/workdash/blob/main/skills/workdash-control/SKILL.md">workdash-control skill</a> describes that interface for coordinating agents.</p>
-<h2 id="choose-how-much-to-delegate">Choose how much to delegate</h2>
-<p>Some tasks are small enough to delegate. Others are poorly specified, depend on a design decision or need someone who understands the surrounding code. They need not require completely separate tools.</p>
-<p>For an unfamiliar task, a developer might request an analysis first. For another, they might launch an interactive coding session and work alongside the agent. With clear scope and acceptance criteria, autodispatch can carry work through implementation and review, then pick up more work as it becomes eligible. Multiple independent scopes can run concurrently; one autodispatch session processes work sequentially.</p>
-<p>Producing code quickly does not make review free. Workdash can show the diff, request another agent's review, and surface GitHub checks and feedback. A passing test run is evidence, not proof that the design is right. Autodispatch can address actionable review or CI problems; the developer chooses the review and merge policy. Autodispatch offers optional automerge. In manual merge mode a session can finish while work awaits merge, and the scope may need to be relaunched afterwards.</p>
-<p>This is closer to a software atelier than a software factory: tools can do substantial work independently, but understanding, intervention and deliberate decisions remain part of the environment.</p>
-<h2 id="why-not-just-use-a-terminal-multiplexer-and-a-few-scripts">Why not just use a terminal multiplexer and a few scripts?</h2>
-<p>You can. That is a reasonable approach, and Workdash deliberately builds on those tools rather than replacing them.</p>
-<p>The combination is finding actionable work, associating its checkout and session, avoiding another worker claiming the same checkout, reconnecting to the associated pull request, and bringing dependencies and review feedback into the workflow. Any one of those is possible to script; keeping them coherent as work evolves is the interesting part.</p>
-<p>Workdash is not a universal platform for agent workloads. Its coordination is GitHub-centric, its interaction model suits people who like terminals, and it does not provide remote execution isolation. A graphical workspace, another tracker or a DIY setup may fit better. If you already use GitHub issues, pull requests and compatible CLI agents, Workdash aims to make those pieces feel like one environment.</p>
-<h2 id="try-it">Try it</h2>
-<p>Workdash is GPL-3.0 open-source software written in Python. It runs on Linux and macOS, with Windows untested. It requires Python 3.12 or newer, an authenticated GitHub CLI, Zellij and a compatible coding agent. Install it with:</p>
-<pre><code class="language-sh">uv tool install workdash
-workdash
-</code></pre>
-<p>The setup wizard helps configure tools and repositories, and can install missing GitHub CLI and Zellij binaries. Start with ordinary issue triage and an interactive coding session; autonomous development is optional.</p>
-<p><a href="index.html">Workdash documentation</a> · <a href="https://github.com/amol-/workdash">Source code</a> · <a href="https://github.com/amol-/workdash/issues">Report a problem</a></p>
+<h2 id="keep-your-tools-stay-in-the-loop">Keep your tools. Stay in the loop.</h2>
+<p>Give one agent the issue to brief you and another the job of writing the code. Workdash passes instructions as text and lets you read what the agent prints, so compatible terminal agents don’t need a Workdash-specific plugin. You can open the agent’s Git worktree—a dedicated checkout—in your editor, run the tests yourself, or take over. Worktrees are not security sandboxes.</p>
+<p>The <a href="control.html">same command line</a> is available to scripts and coordinating agents: they can find ready issues, start a session, read its output and send input. You don’t have to automate the whole project to use Workdash. Start with one issue and decide how much of the work you want to delegate.</p>
+<p><a href="index.html#install">Install Workdash</a> · <a href="https://github.com/amol-/workdash">Source code</a></p>
         </article>
         </div>
       </section>
