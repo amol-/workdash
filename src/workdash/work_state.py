@@ -24,6 +24,15 @@ class WorkAction(StrEnum):
     CLOSED = "closed"
 
 
+CI_CONFIRMATION_INTERVAL = 30.0
+
+
+def effective_ci_status(state: PullRequestWorkState) -> str:
+    """Use observed checks only when branch rules are unavailable."""
+    observed = getattr(state, "observed_ci_status", None)
+    return observed if observed is not None else getattr(state, "ci_status", None)
+
+
 class CIConfirmation:
     """Require the same observed checks on the same head across two polls."""
 

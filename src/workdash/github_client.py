@@ -27,10 +27,13 @@ from .git import is_todo_target
 from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemKind, WorkItemType
 from .work_state import (
+    CI_CONFIRMATION_INTERVAL,
+    CIConfirmation,
     IssueWorkState,
     PullRequestWorkState,
     ScopedReadyWork,
     _actionable_feedback,
+    effective_ci_status,
     parse_github_datetime,
     select_ready_work,
 )
@@ -848,6 +851,7 @@ class GitHubClient:
 
     def __init__(self, *, work_state_deadline: float | None = None) -> None:
         self._work_state_deadline = work_state_deadline
+        self._ready_ci_confirmations: dict[tuple[str, int], CIConfirmation] = {}
 
     def close_todo(self, *, todo_repository: str, number: int) -> None:
         """Close an issue in the todo repository."""
@@ -1255,6 +1259,25 @@ class GitHubClient:
             f"GitHub CLI latest release did not contain an asset ending with {archive_suffix!r}."
         )
 
+    def confirm_ready_ci(self, state: PullRequestWorkState) -> PullRequestWorkState:
+        """Apply stable observed CI to readiness for this pull request."""
+        key = (state.item.repo.lower(), state.item.number)
+        if (
+            state.observed_ci_status in {"passing", "no_checks"}
+            and state.state == "OPEN"
+            and state.head_writable
+            and state.mergeability == "mergeable"
+            and not state.reasons
+        ):
+            confirmation = self._ready_ci_confirmations.setdefault(key, CIConfirmation())
+            if confirmation.deadline(state, time.monotonic(), CI_CONFIRMATION_INTERVAL) is None:
+                return replace(state, ci_status=effective_ci_status(state))
+        else:
+            self._ready_ci_confirmations.pop(key, None)
+            if state.observed_ci_status not in {None, "passing", "no_checks"}:
+                return replace(state, ci_status=effective_ci_status(state))
+        return state
+
     def find_ready_work(
         self,
         *,
@@ -1271,6 +1294,18 @@ class GitHubClient:
         """
 
         states: dict[tuple[str, int], PullRequestWorkState] = {}
+
+        def evaluate(refs):
+            try:
+                evaluated = self.evaluate_pull_requests(
+                    refs, github_username=github_username, todo_repository=todo_repository
+                )
+            except (RuntimeError, OSError):
+                for repo, number in refs:
+                    self._ready_ci_confirmations.pop((repo.lower(), number), None)
+                raise
+            return [self.confirm_ready_ci(state) for state in evaluated]
+
         if issue is not None:
             issues = self.resolve_issue_scope(*issue, todo_repository=todo_repository)
             scope_issue = issues[0]
@@ -1315,9 +1350,7 @@ class GitHubClient:
                         str(error)
                     ):
                         raise
-            for state in self.evaluate_pull_requests(
-                repository_prs, github_username=github_username, todo_repository=todo_repository
-            ):
+            for state in evaluate(repository_prs):
                 states[(state.item.repo.lower(), state.item.number)] = state
                 if state.ready and state.author and state.author.lower() == github_username.lower():
                     for linked in state.linked_issues:
@@ -1357,10 +1390,8 @@ class GitHubClient:
         states.update(
             {
                 (state.item.repo.lower(), state.item.number): state
-                for state in self.evaluate_pull_requests(
-                    [ref for key, ref in pull_requests.items() if key not in states],
-                    github_username=github_username,
-                    todo_repository=todo_repository,
+                for state in evaluate(
+                    [ref for key, ref in pull_requests.items() if key not in states]
                 )
             }
         )

@@ -1,5 +1,6 @@
 import json
 import subprocess
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -1222,3 +1223,183 @@ def test_later_execution_does_not_hide_ambiguous_jobs(monkeypatch):
     [state] = _evaluate()
     assert state.ci_status == "failing"
     assert state.failing_checks == ("build",)
+
+
+def test_ready_confirms_observed_checks_for_descendant_pr(monkeypatch):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2", parent="owner/repo#1")
+    pr = github.add_pull_request(PR, closes=("owner/repo#2",))
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    now = [100.0]
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: now[0])
+    client = GitHubClient()
+
+    def action():
+        return (
+            client.find_ready_work(
+                issue=("owner/repo", 1),
+                github_username="testuser",
+                todo_repository="testuser/todos",
+            )
+            .items[0]
+            .action
+        )
+
+    assert action() == "awaiting_ci"
+    now[0] += 30
+    assert action() == "review"
+    pr["checks"] = {HEAD_SHA: [check_run("tests", "FAILURE")]}
+    assert action() == "fix_ci"
+    pr["checks"] = {HEAD_SHA: [check_run("tests")]}
+    assert action() == "awaiting_ci"
+    now[0] += 30
+    assert action() == "review"
+
+
+@pytest.mark.parametrize("checks", [[], [check_run("tests")]], ids=["no-checks", "passing"])
+def test_ready_waits_for_confirmation_after_unknown_mergeability(monkeypatch, checks):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2", parent="owner/repo#1")
+    pr = github.add_pull_request(PR, closes=("owner/repo#2",), checks={HEAD_SHA: checks})
+    pr["mergeable"] = "UNKNOWN"
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    now = [100.0]
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: now[0])
+    client = GitHubClient()
+
+    def action():
+        return (
+            client.find_ready_work(
+                issue=("owner/repo", 1),
+                github_username="testuser",
+                todo_repository="testuser/todos",
+            )
+            .items[0]
+            .action
+        )
+
+    assert action() == "awaiting_ci"
+    now[0] += 30
+    assert action() == "awaiting_ci"
+    pr["mergeable"] = "MERGEABLE"
+    assert action() == "awaiting_ci"
+    now[0] += 30
+    assert action() == "review"
+    pr["mergeable"] = "UNKNOWN"
+    pr["checks"] = {HEAD_SHA: [check_run("tests", "FAILURE")]}
+    assert action() == "fix_ci"
+
+
+def test_ready_restarts_confirmation_after_interrupted_pr_lookup(monkeypatch):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2", parent="owner/repo#1")
+    github.add_pull_request(PR, closes=("owner/repo#2",))
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    now = [100.0]
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: now[0])
+    client = GitHubClient()
+
+    def action():
+        return (
+            client.find_ready_work(
+                issue=("owner/repo", 1),
+                github_username="testuser",
+                todo_repository="testuser/todos",
+            )
+            .items[0]
+            .action
+        )
+
+    assert action() == "awaiting_ci"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            client,
+            "evaluate_pull_requests",
+            MagicMock(side_effect=RuntimeError("GitHub unavailable")),
+        )
+        with pytest.raises(RuntimeError, match="GitHub unavailable"):
+            action()
+    now[0] += 30
+    assert action() == "awaiting_ci"
+    now[0] += 30
+    assert action() == "review"
+
+
+@pytest.mark.parametrize("change", ["head", "checks"])
+def test_ready_restarts_confirmation_when_observation_changes(monkeypatch, change):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2", parent="owner/repo#1")
+    pr = github.add_pull_request(PR, closes=("owner/repo#2",))
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    now = [100.0]
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: now[0])
+    client = GitHubClient()
+
+    def action():
+        return (
+            client.find_ready_work(
+                issue=("owner/repo", 1),
+                github_username="testuser",
+                todo_repository="testuser/todos",
+            )
+            .items[0]
+            .action
+        )
+
+    assert action() == "awaiting_ci"
+    now[0] += 20
+    if change == "head":
+        pr["head"] = OLD_HEAD_SHA
+        pr["checks"][OLD_HEAD_SHA] = [check_run("tests")]
+    else:
+        pr["checks"][HEAD_SHA].append(check_run("lint"))
+    assert action() == "awaiting_ci"
+    now[0] += 10
+    assert action() == "awaiting_ci"
+    now[0] += 20
+    assert action() == "review"
+
+
+def test_ready_confirms_each_pull_request_independently(monkeypatch):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2")
+    github.add_issue("owner/repo#3", parent="owner/repo#1")
+    github.add_issue("owner/repo#4", parent="owner/repo#2")
+    first = github.add_pull_request("owner/repo#51", closes=("owner/repo#3",))
+    github.add_pull_request("owner/repo#52", closes=("owner/repo#4",))
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    now = [100.0]
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: now[0])
+    client = GitHubClient()
+
+    def action(number):
+        return (
+            client.find_ready_work(
+                issue=("owner/repo", number),
+                github_username="testuser",
+                todo_repository="testuser/todos",
+            )
+            .items[0]
+            .action
+        )
+
+    assert action(1) == "awaiting_ci"
+    now[0] += 10
+    assert action(2) == "awaiting_ci"
+    now[0] += 20
+    assert action(1) == "review"
+    assert action(2) == "awaiting_ci"
+    first["checks"][HEAD_SHA] = [check_run("tests", "FAILURE")]
+    assert action(1) == "fix_ci"
+    now[0] += 10
+    assert action(2) == "review"
+    first["checks"][HEAD_SHA] = [check_run("tests")]
+    assert action(1) == "awaiting_ci"
+    assert action(2) == "review"
+    now[0] += 30
+    assert action(1) == "review"

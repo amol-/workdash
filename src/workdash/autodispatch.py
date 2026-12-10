@@ -17,7 +17,7 @@ from . import launcher
 from .github_client import MergeConflictError, MergeHeadChangedError
 from .log_diagnostics import safe_error
 from .models import WorkItemKind
-from .work_state import CIConfirmation
+from .work_state import CIConfirmation, effective_ci_status
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -236,6 +236,7 @@ class _AutodispatchSession:
                 return None, None
 
             while not self.stop_event.is_set():
+                self._awaiting_observed_ci = False
                 with self.lock:
                     self.iteration += 1
                     self.stage = "checking"
@@ -286,6 +287,17 @@ class _AutodispatchSession:
                     # Keep this PR pinned across deferral and skipped launches.
                     pending_pr = resumed.pr.item
                     result = resumed.result
+                if result["status"] == "no_ready_task" and self._awaiting_observed_ci:
+                    self.initial_check.set()
+                    if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
+                        return
+                    if scope_issue is not None:
+                        issue = github.resolve_issue_scope(
+                            scope_issue.repo,
+                            scope_issue.number,
+                            todo_repository=self.owner.config.todo_repository,
+                        )[0]
+                    continue
                 outcome = None
                 blocked_issue = result.get("blocked_issue")
                 if result["status"] == "no_ready_task" and blocked_issue:
@@ -375,6 +387,12 @@ class _AutodispatchSession:
             if pr.review_decision == "APPROVED":
                 approved = pr
             self.owner._verify_reconciled_checkout(path, pr)
+            if (
+                resumed.pr.observed_ci_status is not None
+                and resumed.pr.ci_status in {"pending", "unknown"}
+                and not resumed.pr.reasons
+            ):
+                return True
         elif (
             resumed and result["status"] == "finished" and resumed.pr.review_decision == "APPROVED"
         ):
@@ -567,7 +585,7 @@ class _AutodispatchSession:
 
     def _merge_readiness(self, state, head, *, require_approval):
         observed = getattr(state, "observed_ci_status", None)
-        status = observed if observed is not None else getattr(state, "ci_status", None)
+        status = effective_ci_status(state) if state is not None else None
         if state and getattr(state, "no_checks_observed", False):
             self.ci_no_checks_head = (state.item.repo, state.item.number, state.head_sha)
         readiness = _merge_readiness(
@@ -683,6 +701,18 @@ class _AutodispatchSession:
                 return None
         else:
             return None
+        if resume:
+            resume = github.confirm_ready_ci(resume)
+        awaiting_ci = bool(
+            resume
+            and resume.observed_ci_status is not None
+            and resume.ci_status in {"pending", "unknown"}
+            and resume.state == "OPEN"
+            and resume.head_writable
+            and not resume.reasons
+        )
+        if awaiting_ci:
+            self._awaiting_observed_ci = True
         if resume and resume.state == "OPEN" and resume.head_writable and resume.head_sha:
             issue_id = format_work_item_id(issue.item)
             group = self.group or _default_group(resume.item)
@@ -701,8 +731,10 @@ class _AutodispatchSession:
                 before_launch=check_launch,
                 take_over=pending_pr is None,
                 allow_behind=approved,
-                leave_if_clean=approved and not self.automerge,
+                leave_if_clean=awaiting_ci or (approved and not self.automerge),
             )
+            if awaiting_ci and result["status"] == "no_ready_task":
+                return None
             if result["status"] != "no_ready_task":
                 result["pr_id"] = format_work_item_id(resume.item)
             return _ResumedPullRequest(result, target, resume, reconciliation)
