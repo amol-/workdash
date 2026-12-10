@@ -1075,3 +1075,46 @@ def test_readiness_keeps_scope_issue_with_eligible_descendants(monkeypatch) -> N
     )
     assert repository.scope_issue is None
     assert [work.item.number for work in repository.items] == [2]
+
+
+def test_transient_branch_rules_error_does_not_use_observed_checks(monkeypatch):
+    github = install_fake_github(monkeypatch)
+    github.add_pull_request(PR, checks={HEAD_SHA: [check_run("tests")]})
+    github.add_pull_request("other/repo#52", checks={HEAD_SHA: [check_run("lint", "FAILURE")]})
+    original = github._rest
+
+    def unavailable(command, path):
+        if "repos/owner/repo/rules/" in path:
+            raise failure("gh: upstream unavailable (HTTP 503)")
+        return original(command, path)
+
+    monkeypatch.setattr(github, "_rest", unavailable)
+    monkeypatch.setattr("workdash.github_client.time.sleep", lambda _: None)
+    states = _evaluate(PR, "other/repo#52")
+    states = {(state.item.repo, state.item.number): state for state in states}
+    assert states[("owner/repo", 51)].ci_status == "unknown"
+    assert states[("owner/repo", 51)].observed_ci_status is None
+    assert states[("other/repo", 52)].ci_status == "failing"
+
+
+@pytest.mark.parametrize(
+    ("older", "latest", "expected"),
+    [
+        (check_run("build", started=PUSHED_AT), check_run("build", "FAILURE"), "failing"),
+        (
+            check_run("build", "FAILURE", started=PUSHED_AT),
+            check_run("build", None, status="IN_PROGRESS"),
+            "pending",
+        ),
+        (check_run("build", "FAILURE", started=PUSHED_AT), check_run("build"), "passing"),
+    ],
+)
+def test_unreadable_rules_classify_latest_same_name_check(monkeypatch, older, latest, expected):
+    github = install_fake_github(monkeypatch)
+    github.add_pull_request(PR, checks={HEAD_SHA: [older, latest]})
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+
+    [state] = _evaluate()
+    assert state.observed_ci_status == expected
+    assert state.ci_status == (expected if expected != "passing" else "unknown")
+    assert state.reasons == (("fix_ci",) if expected == "failing" else ())

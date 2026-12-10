@@ -83,7 +83,12 @@ SERVER_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
 # Every successful server start appends to this diagnostic log.
 SERVER_LOG_PATH = Path.home() / ".config" / "workdash" / "workdash.log"
 # These loggers explain background supervision, so the server records them at INFO.
-_LOGGED_LOGGERS = ("workdash.autodispatch", "workdash.control", "workdash.autoclose")
+_LOGGED_LOGGERS = (
+    "workdash.autodispatch",
+    "workdash.control",
+    "workdash.autoclose",
+    "workdash.github_client",
+)
 # `owner/repo#42`, a Workdash item ID such as `owner/repo#CHECK-42`, or a
 # targeted todo ID such as `owner/repo#ISSUE-WT42`.
 _ITEM_REFERENCE_RE = re.compile(

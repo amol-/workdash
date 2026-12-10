@@ -54,6 +54,9 @@ class PullRequestWorkState:
     merged_at: datetime | None = None
     changes_requested: bool = False
     review_threads_complete: bool = True
+    observed_ci_status: str | None = None
+    observed_checks: tuple[str, ...] = ()
+    no_checks_observed: bool = False
 
     @property
     def reasons(self) -> tuple[WorkAction, ...]:

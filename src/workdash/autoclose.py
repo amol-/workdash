@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from . import launcher
@@ -188,6 +188,9 @@ class AutocloseSupervisor:
                 entry.screen, entry.screen_known = screen, True
             elif screen != entry.screen:
                 entry.screen, entry.last_activity = screen, now
+                entry.ci_confirmation = None
+                entry.ci_confirmation_required = False
+                entry.ci_no_checks_head = None
                 if entry.blocked:
                     entry.blocked, entry.attempts = False, 0
         if local_only:
@@ -222,7 +225,20 @@ class AutocloseSupervisor:
 
         entry.decide_at = time.monotonic() + RESOLVE_SECONDS
         state = self._work_state(entry)
+        if state is not None and state.observed_ci_status is not None:
+            logger.info(
+                "Pane %s PR %s#%s: branch rules unavailable; observed checks are %s",
+                entry.pane_id,
+                state.item.repo,
+                state.item.number,
+                state.observed_ci_status,
+            )
+            state = replace(state, ci_status=state.observed_ci_status)
         action = state.action if state is not None else WorkAction.IMPLEMENT
+        if state is not None and state.no_checks_observed:
+            entry.ci_no_checks_head = (state.item.repo, state.item.number, state.head_sha)
+        if state is None or not _finished(state):
+            entry.ci_confirmation = None
         if state is None:
             if (
                 entry.item.item_type != WorkItemType.PR
@@ -264,11 +280,46 @@ class AutocloseSupervisor:
                         entry, instruction, _state_fingerprint(action, state), no_pull_request=True
                     )
         elif action in _WORK_ACTIONS:
+            if state.failing_checks:
+                logger.info(
+                    "Pane %s PR %s#%s: failed checks: %s",
+                    entry.pane_id,
+                    state.item.repo,
+                    state.item.number,
+                    ", ".join(state.failing_checks),
+                )
             fingerprint = _state_fingerprint(action, state)
             if fingerprint != entry.notified:
                 instruction = render_autonomous_work_instruction(action, state)
                 self._send(entry, instruction, fingerprint, no_pull_request=False)
         elif state is not None and _finished(state):
+            if (
+                state.observed_ci_status is not None
+                or state.ci_status == "no_checks"
+                or entry.ci_no_checks_head == (state.item.repo, state.item.number, state.head_sha)
+            ):
+                entry.ci_confirmation_required = True
+            if entry.ci_confirmation_required:
+                now = time.monotonic()
+                fingerprint = (
+                    state.item.repo,
+                    state.item.number,
+                    state.head_sha,
+                    state.observed_checks,
+                )
+                if entry.ci_confirmation is None or entry.ci_confirmation[0] != fingerprint:
+                    entry.ci_confirmation = (fingerprint, now)
+                    entry.decide_at = now + POLL_SECONDS
+                    logger.info(
+                        "Pane %s PR %s#%s: waiting to confirm CI checks",
+                        entry.pane_id,
+                        state.item.repo,
+                        state.item.number,
+                    )
+                    return
+                if now - entry.ci_confirmation[1] < POLL_SECONDS:
+                    entry.decide_at = entry.ci_confirmation[1] + POLL_SECONDS
+                    return
             if self.git.has_unpublished_work(entry.repo_path, state.head_sha):
                 logger.info(
                     "Keeping pane %s open: its worktree holds unpublished work", entry.pane_id
@@ -418,6 +469,9 @@ class _SupervisedPane:
     stalled: bool = False
     attempts: int = 0
     blocked: bool = False
+    ci_confirmation: tuple[tuple, float] | None = None
+    ci_confirmation_required: bool = False
+    ci_no_checks_head: tuple[str, int, str] | None = None
 
 
 def _finished(state: PullRequestWorkState) -> bool:

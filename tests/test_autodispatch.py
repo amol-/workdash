@@ -4899,3 +4899,24 @@ def test_autodispatch_scope_pr_no_ready_task_still_scans_descendant_prs(monkeypa
     finally:
         session.stop_autodispatch(started["id"])
         entry.thread.join(3)
+
+
+def test_branch_lookup_failure_reaches_server_log(monkeypatch, tmp_path):
+    from gh_work_state_fake import install_fake_github
+    from workdash.control import WorkdashControlServer
+    from workdash.github_client import GitHubClient
+
+    github = install_fake_github(monkeypatch)
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    log = tmp_path / "workdash.log"
+    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", log)
+    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    server = WorkdashControlServer(MagicMock())
+    server.start()
+    try:
+        GitHubClient()._required_checks("owner/repo", "main")
+        logged = log.read_text()
+        assert "Branch rules unavailable for owner/repo:main" in logged
+        assert "HTTP 403" in logged
+    finally:
+        server.stop()
