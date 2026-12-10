@@ -5151,3 +5151,52 @@ def test_observed_ci_wait_reconciles_real_checkout_before_review(monkeypatch, tm
     (checkout / "file").write_text("published")
     assert entry._review_and_merge(resumed.result, resumed, "codex")
     review.assert_not_called()
+
+
+def test_selected_pr_stays_selected_while_observed_ci_is_confirmed(monkeypatch, tmp_path):
+    from bdd.steps.common import ensure_api_session
+
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_pull_request("owner/repo#50", closes=("owner/repo#1",))
+    github.add_pull_request("owner/repo#51", closes=("owner/repo#1",))
+    github.ruleset_checks[("owner/repo", "main")] = "unreadable"
+    now = [100.0]
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.05)
+    session = ensure_api_session({}, [_issue_item(1)], tmp_path)
+    client = session.backend.github_client
+    selected = client.evaluate_pull_requests(
+        [("owner/repo", 51)], github_username="testuser", todo_repository="testuser/todos"
+    )[0].item
+    monkeypatch.setattr(session, "_live_panes", lambda: [])
+    monkeypatch.setattr(client, "fetch_worktree_head", lambda item: ("feature", "owner/repo"))
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    review = MagicMock(return_value={"status": "nothing_to_review"})
+    monkeypatch.setattr(session, "_review", review)
+    work_pr = MagicMock(wraps=client.work_pull_request)
+    polled = threading.Event()
+
+    def poll_pr(*args, **kwargs):
+        result = work_pr(*args, **kwargs)
+        if work_pr.call_count >= 3:
+            polled.set()
+        return result
+
+    monkeypatch.setattr(client, "work_pull_request", poll_pr)
+
+    started = session.start_autodispatch(scope="owner/repo#1", agent="codex", _selected_pr=selected)
+    entry = session._autodispatch[started["id"]]
+    try:
+        assert entry.initial_check.wait(5)
+        assert polled.wait(5)
+        review.assert_not_called()
+        now[0] += 30
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        review.assert_called_once()
+        assert review.call_args.kwargs["target"].pr.number == 51
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)

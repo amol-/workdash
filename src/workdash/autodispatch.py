@@ -231,7 +231,7 @@ class _AutodispatchSession:
                     resumed = self._resume_issue(entry, selected, check_limit, pending_pr=pr)
                     if resumed is not None:
                         return pr, resumed
-                if deferred:
+                if deferred or self._awaiting_observed_ci:
                     return pr, None
                 return None, None
 
