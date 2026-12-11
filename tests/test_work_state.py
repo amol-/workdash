@@ -1059,6 +1059,55 @@ def test_epic_scope_ignores_a_descendant_pr_that_needs_nothing_from_the_user(mon
     assert ready == []
 
 
+@pytest.mark.parametrize(
+    ("checks", "automerge", "expected"),
+    [
+        ({HEAD_SHA: [check_run("tests", "FAILURE")]}, False, [(330, "fix_ci"), (293, "implement")]),
+        ({}, False, [(293, "implement")]),
+        ({}, True, [(330, "review"), (293, "implement")]),
+    ],
+)
+def test_repository_scope_resumes_parent_pr_without_starting_parent_issue(
+    monkeypatch, checks, automerge, expected
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#285")
+    github.add_issue("owner/repo#330", parent="owner/repo#285")
+    github.add_issue("owner/repo#293", parent="owner/repo#330")
+    github.add_pull_request("owner/repo#339", closes=("owner/repo#330",), checks=checks)
+    client = GitHubClient()
+
+    for scope in ({"repositories": ["owner/repo"]}, {"issue": ("owner/repo", 285)}):
+        ready = client.find_ready_work(
+            **scope,
+            github_username="testuser",
+            todo_repository="testuser/todos",
+            automerge=automerge,
+        )
+        assert [(work.item.number, work.action) for work in ready.items] == expected
+
+
+def test_repository_ready_defers_parent_pr_until_open_descendant_closes(monkeypatch) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2", parent="owner/repo#1")
+    github.add_pull_request(
+        PR, closes=("owner/repo#1",), checks={HEAD_SHA: [check_run("t", "FAILURE")]}
+    )
+    client = GitHubClient()
+
+    def ready():
+        return client.find_ready_work(
+            repositories=["owner/repo"],
+            github_username="testuser",
+            todo_repository="testuser/todos",
+        ).items
+
+    assert [(work.item.number, work.action) for work in ready()] == [(2, "implement")]
+    github.issues["owner/repo#2"]["state"] = "CLOSED"
+    assert [(work.item.number, work.action) for work in ready()] == [(1, "fix_ci")]
+
+
 def test_readiness_keeps_scope_issue_with_eligible_descendants(monkeypatch) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
@@ -1403,3 +1452,41 @@ def test_ready_confirms_each_pull_request_independently(monkeypatch):
     assert action(2) == "review"
     now[0] += 30
     assert action(1) == "review"
+
+
+def test_autodispatch_ready_uses_first_linked_pr(monkeypatch):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_pull_request("owner/repo#50", closes=("owner/repo#1",))
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        checks={HEAD_SHA: [check_run("tests", "FAILURE")]},
+    )
+    ready = GitHubClient().find_ready_work(
+        issue=("owner/repo", 1),
+        github_username="testuser",
+        todo_repository="testuser/todos",
+        automerge=False,
+    )
+    assert ready.items == []
+
+
+@pytest.mark.parametrize("scope", ["issue", "repository"])
+@pytest.mark.parametrize("automerge", [False, True])
+def test_autodispatch_ready_ignores_later_pull_request_author(monkeypatch, scope, automerge):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_pull_request(
+        "owner/repo#50",
+        closes=("owner/repo#1",),
+        checks={HEAD_SHA: [check_run("tests", "FAILURE")]},
+    )
+    github.add_pull_request("owner/repo#51", closes=("owner/repo#1",), author="someone-else")
+    ready = GitHubClient().find_ready_work(
+        **({"issue": ("owner/repo", 1)} if scope == "issue" else {"repositories": ["owner/repo"]}),
+        github_username="testuser",
+        todo_repository="testuser/todos",
+        automerge=automerge,
+    )
+    assert [work.pull_request.item.number for work in ready.items] == [50]

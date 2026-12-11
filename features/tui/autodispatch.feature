@@ -109,3 +109,10 @@ Feature: Control autodispatch from the dashboard
     Given a ready issue selected in the dashboard
     When the user presses d, chooses an agent, and enables automerge
     Then the autodispatch session starts with automerge enabled
+
+  @id:F-AUTODISPATCH-S057
+  Scenario: Enable automerge while repository work is running
+    Given repository autodispatch is fixing a pull request while another awaits review
+    When the user enables automerge in session progress
+    And the repair finishes and its pull request is merged
+    Then the session picks the pull request awaiting review next

@@ -4510,6 +4510,28 @@ def test_busy_poll_after_dashboard_shutdown(busy_dialog: bool) -> None:
     asyncio.run(run())
 
 
+def test_autodispatch_poll_finishing_after_dashboard_shutdown(monkeypatch) -> None:
+    session = _dashboard_session()
+    app = WorkdashApp(session=session)
+    started = threading.Event()
+    release = threading.Event()
+
+    def sessions():
+        started.set()
+        release.wait(5)
+        return []
+
+    async def run() -> None:
+        async with app.run_test():
+            monkeypatch.setattr(session, "autodispatch_sessions", sessions)
+            poll = asyncio.create_task(app._poll_autodispatch_progress())
+            assert await asyncio.to_thread(started.wait, 5)
+        release.set()
+        await poll
+
+    asyncio.run(run())
+
+
 def test_dashboard_keeps_its_own_progress_dialog_while_the_session_is_idle() -> None:
     session = _dashboard_session()
     release = threading.Event()

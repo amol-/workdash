@@ -177,6 +177,7 @@ class _AutodispatchSession:
             scope_issue = issue.item if issue else None
             pending_pr = self.selected_pr if scope_issue is not None else None
             completed_pr = False
+            deferred_issue = None
             previous = None
             consecutive = 0
 
@@ -245,9 +246,11 @@ class _AutodispatchSession:
                     self.launch_reason = None
                 self._diagnostic_stage = "dispatch"
                 if pending_pr is None:
-                    resumed = self._resume_issue(issue, selected, check_limit)
-                    if resumed is None or resumed.result["status"] == "no_ready_task":
-                        resumed = self._resume_scoped_pull_request(issue, selected, check_limit)
+                    resumed = (
+                        self._resume_issue(issue, selected, check_limit)
+                        if issue is not None and not issue.has_open_descendants
+                        else None
+                    )
                 elif completed_pr:
                     resumed = None
                 else:
@@ -289,7 +292,7 @@ class _AutodispatchSession:
                             format_work_item_id(scope_issue)
                             if scope_issue is not None
                             and (pending_pr is not None or self.selected_pr)
-                            else None
+                            else deferred_issue
                         ),
                         resume_pull_request=resume_candidate,
                     )
@@ -366,8 +369,10 @@ class _AutodispatchSession:
                     and self._development_revealed_dependencies(result)
                 ):
                     continue
+                self._deferred_issue = None
                 if not self._review_and_merge(result, resumed, selected) and resumed is not None:
                     completed_pr = True
+                deferred_issue = self._deferred_issue if scope_issue is None else None
 
         except Exception as error:
             logger.error(
@@ -565,6 +570,9 @@ class _AutodispatchSession:
                 return "done"
             if resumed:
                 if self._merge_revealed_dependencies(resumed):
+                    from .control import format_work_item_id
+
+                    self._deferred_issue = format_work_item_id(resumed.target.issue)
                     return "redispatch"
                 if not self._automerge_enabled():
                     return "done"
@@ -724,16 +732,10 @@ class _AutodispatchSession:
         else:
             return None
         resume = select_actionable_pull_request(
-            states, self.owner.config.github_username, all_stages=self._automerge_enabled()
+            states[:1], self.owner.config.github_username, all_stages=self._automerge_enabled()
         )
         if not resume:
             return None
-        if pending_pr is None and isinstance(self.owner._scope_identity(self.scope), tuple):
-            resume = select_actionable_pull_request(
-                states[:1], self.owner.config.github_username, all_stages=self._automerge_enabled()
-            )
-            if not resume:
-                return None
         resume = github.confirm_ready_ci(resume)
         if not resume:
             return None
@@ -772,39 +774,6 @@ class _AutodispatchSession:
             if result["status"] != "no_ready_task":
                 result["pr_id"] = format_work_item_id(resume.item)
             return _ResumedPullRequest(result, target, resume, reconciliation)
-        return None
-
-    def _resume_scoped_pull_request(
-        self,
-        scope_issue: IssueWorkState | None,
-        selected: str,
-        before_launch: Callable[[str], None],
-    ) -> _ResumedPullRequest | None:
-        """Resume the first actionable pull request among the scope's descendants.
-
-        An epic scope dispatches its sub-issues, but an open pull request linked to
-        one of them is the chain's next step, so the session picks it up in the
-        stage its GitHub state calls for instead of reporting no ready work.
-        """
-
-        if scope_issue is None or not scope_issue.is_open or scope_issue.blocked:
-            return None
-        github = self.owner.backend.github_client
-        tree = github.resolve_issue_scope(
-            scope_issue.item.repo,
-            scope_issue.item.number,
-            todo_repository=self.owner.config.todo_repository,
-        )
-        for entry in tree:
-            if (
-                entry.item.repo.lower() == scope_issue.item.repo.lower()
-                and entry.item.number == scope_issue.item.number
-            ):
-                continue
-            resumed = self._resume_issue(entry, selected, before_launch)
-            if resumed is None or resumed.result["status"] == "no_ready_task":
-                continue
-            return resumed
         return None
 
 

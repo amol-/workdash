@@ -192,20 +192,22 @@ def select_ready_work(
 
     ``resume_pr_stages`` marks a parent scope with open descendants: its chain's
     open pull requests are actionable in any stage a session can continue,
-    including review and awaiting merge, and an issue with open descendants no
-    longer hides its own actionable pull request.
+    including review and awaiting merge.
     """
 
     ready = []
     for entry in issues:
         if not entry.is_open or entry.blocked:
             continue
-        if entry.has_open_descendants and not resume_pr_stages:
+        if automerge is None and entry.has_open_descendants and not resume_pr_stages:
             continue
         linked = [states[(repo.lower(), number)] for repo, number in entry.open_pull_requests]
-        if state := select_actionable_pull_request(
-            linked, github_username, all_stages=resume_pr_stages if automerge is None else automerge
-        ):
+        state = select_actionable_pull_request(
+            linked if automerge is None else linked[:1],
+            github_username,
+            all_stages=resume_pr_stages if automerge is None else automerge,
+        )
+        if state:
             ready.append(ReadyWork(item=entry.item, pull_request=state))
         elif not linked and not entry.has_open_descendants:
             ready.append(ReadyWork(item=entry.item))

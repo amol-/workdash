@@ -1387,9 +1387,7 @@ class GitHubClient:
         pull_requests = {
             (repo.lower(), number): (repo, number)
             for entry in issues
-            if entry.is_open
-            and not entry.blocked
-            and (resume_pr_stages or not entry.has_open_descendants)
+            if entry.is_open and not entry.blocked
             for repo, number in entry.open_pull_requests
         }
         states.update(

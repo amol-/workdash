@@ -1353,7 +1353,15 @@ def resumed_review(scenario_state, capsys):
 )
 def cleanup_briefing(scenario_state):
     pr = scenario_state["github"].pull_requests["owner/repo#9"]
-    wait_for(lambda: scenario_state.get("agent_launches") or pr["state"] == "MERGED")
+    wait_for(
+        lambda: (
+            (
+                scenario_state.get("agent_launches")
+                and {pane["id"] for pane in scenario_state["panes"]} == {23}
+            )
+            or pr["state"] == "MERGED"
+        )
+    )
     assert pr["state"] == "OPEN", "Merged the old head while the worktree was dirty"
     [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
     assert Path(cwd) == scenario_state["cleanup_worktree"]
@@ -1801,6 +1809,10 @@ def repository_prs(dashboard_dispatch, scenario_state, monkeypatch):
     github.add_issue("owner/repo#2")
     pr = github.add_pull_request("owner/repo#10", closes=("owner/repo#2",))
     pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
+    scenario_state["repository_reviews"] = MagicMock(return_value={"status": "nothing_to_review"})
+    monkeypatch.setattr(
+        scenario_state["dashboard_session"], "_review", scenario_state["repository_reviews"]
+    )
 
 
 @when("the user starts repository autodispatch with `--automerge`")
@@ -1814,21 +1826,43 @@ def start_repo_without_automerge():
 
 
 @then("the pull request is reviewed and merged when approved")
-def repository_review_and_merge(scenario_state):
+def repository_review_and_merge(scenario_state, capsys):
+    wait_for(lambda: scenario_state.get("review_started"))
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    assert "scope=owner/repo item=owner/repo#1 stage=reviewing" in capsys.readouterr().out
     pass_resumed_review(scenario_state)
     resumed_merge(scenario_state)
 
 
 @then("the pull request needing fixes is worked on")
-def repository_repair(scenario_state):
+def repository_repair(scenario_state, capsys):
     wait_for(lambda: scenario_state.get("agent_launches"))
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    assert "scope=owner/repo item=owner/repo#2 stage=developing" in capsys.readouterr().out
     assert "failing checks" in scenario_state["agent_launches"][0][1]
+    assert "https://github.com/owner/repo/pull/10" in scenario_state["agent_launches"][0][1]
 
 
 @then("the pull request awaiting review is left open")
 def repository_review_left_open(scenario_state):
-    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
-    assert not scenario_state.get("review_started")
+    github = scenario_state["github"]
+    session = scenario_state["dashboard_session"]
+    session.git.has_unpublished_work.return_value = False
+    pr = github.pull_requests["owner/repo#10"]
+    pr["checks"][pr["head"]] = [check_run("tests")]
+    scenario_state["panes"].clear()
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] != "running")
+    assert session.autodispatch_sessions()[0]["status"] == "finished"
+    assert github.pull_requests["owner/repo#9"]["state"] == "OPEN"
+    [(_, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "https://github.com/owner/repo/pull/10" in prompt
+    for call in scenario_state["repository_reviews"].call_args_list:
+        target = call.kwargs["target"]
+        if not isinstance(target, str):
+            target = f"{target.pr.repo}#PR-{target.pr.number}"
+        assert target not in {"owner/repo#PR-9", "owner/repo#ISSUE-1"}
 
 
 @when("the user presses d, chooses an agent, and enables automerge")
@@ -1837,7 +1871,12 @@ def dashboard_enable_automerge(scenario_state):
     session.work_items = [scenario_state["dashboard_item"]]
 
     async def interact(app, pilot):
-        await pilot.press("d", "1", "y")
+        await pilot.press("d", "1")
+        assert any(
+            "Enable automerge?" in widget.render().plain for widget in app.screen.query(Static)
+        )
+        assert not session.autodispatch_sessions()
+        await pilot.press("y")
         wait_for(lambda: bool(session.autodispatch_sessions()))
 
     run_app(work_items=session.work_items, session=session, interactions=interact)
@@ -1846,3 +1885,54 @@ def dashboard_enable_automerge(scenario_state):
 @then("the autodispatch session starts with automerge enabled")
 def dashboard_automerge_enabled(scenario_state):
     assert scenario_state["dashboard_session"].autodispatch_sessions()[0]["automerge"]
+
+
+@given("repository autodispatch is fixing a pull request while another awaits review")
+def running_repository_with_review(dashboard_dispatch, scenario_state, monkeypatch):
+    repository_prs(dashboard_dispatch, scenario_state, monkeypatch)
+    session = scenario_state["dashboard_session"]
+    session.git.has_unpublished_work.return_value = False
+    reviews = []
+
+    def review_pr(*, target, **kwargs):
+        reviews.append(
+            target if isinstance(target, str) else f"{target.pr.repo}#PR-{target.pr.number}"
+        )
+        return {"status": "nothing_to_review"}
+
+    monkeypatch.setattr(session, "_review", review_pr)
+    scenario_state["selected_reviews"] = reviews
+    session.start_autodispatch(scope="owner/repo")
+    wait_for(lambda: bool(scenario_state.get("agent_launches")))
+    assert session.autodispatch_sessions()[0]["current_item"] == "owner/repo#ISSUE-2"
+
+
+@when("the user enables automerge in session progress")
+def enable_running_repository_automerge(scenario_state):
+    session = scenario_state["dashboard_session"]
+
+    async def interact(app, pilot):
+        await pilot.press("shift+tab", "m")
+        assert session.autodispatch_sessions()[0]["automerge"]
+
+    run_app(work_items=[], session=session, interactions=interact)
+
+
+@when("the repair finishes and its pull request is merged")
+def finish_repository_repair(scenario_state):
+    github = scenario_state["github"]
+    github.pull_requests["owner/repo#10"]["state"] = "MERGED"
+    github.issues["owner/repo#2"]["state"] = "CLOSED"
+    scenario_state["panes"].clear()
+
+
+@then("the session picks the pull request awaiting review next")
+def picks_awaiting_review(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(
+        lambda: (
+            "owner/repo#PR-9" in scenario_state["selected_reviews"]
+            or session.autodispatch_sessions()[0]["status"] != "running"
+        )
+    )
+    assert "owner/repo#PR-9" in scenario_state["selected_reviews"], session.autodispatch_sessions()

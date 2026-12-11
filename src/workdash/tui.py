@@ -765,6 +765,8 @@ class WorkdashApp(App[None]):
     async def _poll_autodispatch_progress(self) -> None:
         if self._session is not None:
             sessions = await asyncio.to_thread(self._session.autodispatch_sessions)
+            if not self.is_running:
+                return
             self._autodispatch_sessions = sessions
             for entry in sessions:
                 # A session first seen already finished is reported by its outcome, not

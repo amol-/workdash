@@ -139,12 +139,14 @@ def test_dashboard_stops_only_selected_running_session(request, monkeypatch):
         assert entries[session_id]["status"] == "running"
         assert entries[session_id]["elapsed_seconds"] >= 0
 
+    selected_pane = entries[second]["pane_id"]
+
     async def run():
         focused = MagicMock()
         app = WorkdashApp(session=session, focus_callback=focused)
         async with app.run_test() as pilot:
             await pilot.press("shift+tab", "down", "f")
-            focused.assert_called_once_with("terminal_2")
+            focused.assert_called_once_with(selected_pane)
             await pilot.press("s")
             await app._poll_autodispatch_progress()
             progress = app.query_one("#autodispatch-progress", Static).render().plain
@@ -4390,6 +4392,34 @@ def test_stopping_session_releases_issue_cli_waiting_for_readiness(
         thread.join(3)
 
 
+def _stub_scope_readiness(monkeypatch, session, issues, states):
+    from workdash.work_state import select_ready_work
+
+    def ready(scope, *args, automerge=None, **kwargs):
+        candidates = select_ready_work(
+            issues,
+            {(state.item.repo.lower(), state.item.number): state for state in states},
+            "testuser",
+            True,
+            automerge=automerge,
+        )
+        if "#ISSUE-" in scope:
+            candidates = [
+                candidate
+                for candidate in candidates
+                if candidate.item.number == int(scope.split("-")[-1])
+            ]
+        return ScopedReadyWork(candidates)
+
+    monkeypatch.setattr(session, "_ready", ready)
+    session.backend.github_client.resolve_issue_scope.side_effect = lambda repo, number, **kwargs: [
+        next(issue for issue in issues if issue.item.number == number)
+    ]
+    session.backend.github_client.work_pull_request.side_effect = lambda pr, **kwargs: next(
+        state for state in states if state.item == pr
+    )
+
+
 def test_autodispatch_epic_scope_resumes_a_descendant_open_pr(monkeypatch, tmp_path):
     from workdash.work_state import PullRequestWorkState
 
@@ -4449,9 +4479,7 @@ def test_autodispatch_epic_scope_resumes_a_descendant_open_pr(monkeypatch, tmp_p
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
     monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
     monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
-    no_ready = MagicMock(return_value={"status": "no_ready_task"})
-    monkeypatch.setattr(session, "dispatch_once", no_ready)
-    stub_session_dispatch(monkeypatch, session)
+    _stub_scope_readiness(monkeypatch, session, [epic_state, child_state], [pr_state])
     started = session.start_autodispatch(scope="owner/repo#285", agent="pi", automerge=True)
     entry = session._autodispatch[started["id"]]
     try:
@@ -4547,9 +4575,9 @@ def test_autodispatch_epic_scope_merges_approved_descendant_pr_with_automerge(
         yield None, False
 
     monkeypatch.setattr(session, "_protect_resumed_checkout", unprotected)
-    no_ready = MagicMock(return_value={"status": "no_ready_task"})
-    monkeypatch.setattr(session, "dispatch_once", no_ready)
-    stub_session_dispatch(monkeypatch, session)
+    _stub_scope_readiness(
+        monkeypatch, session, [epic_state, child_state, grandchild_state], [pr_state]
+    )
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.001)
     started = session.start_autodispatch(scope="owner/repo#285", agent="pi", automerge=True)
     entry = session._autodispatch[started["id"]]
@@ -4617,10 +4645,6 @@ def test_autodispatch_redispatch_resumes_scoped_pr_whose_issue_has_open_descenda
     github.resolve_issue_scope.return_value = [epic_state, child_state]
     github.evaluate_pull_requests.return_value = [pr_state]
     github.work_pull_request.return_value = pr_state
-    # Iteration 1 resumes via `_resume_scoped_pull_request` and skips; iteration 2
-    # must reach `_resume_issue` through `resume_parent` despite the child's open
-    # descendants, so the pinned PR is resumed again instead of dropping to
-    # ordinary dispatch and finishing with no ready work.
     launch = MagicMock(
         side_effect=[
             ({"status": "nothing_to_do", "item_id": "owner/repo#ISSUE-330"}, None),
@@ -4629,9 +4653,7 @@ def test_autodispatch_redispatch_resumes_scoped_pr_whose_issue_has_open_descenda
     )
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
     monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
-    no_ready = MagicMock(return_value={"status": "no_ready_task"})
-    monkeypatch.setattr(session, "dispatch_once", no_ready)
-    stub_session_dispatch(monkeypatch, session)
+    _stub_scope_readiness(monkeypatch, session, [epic_state, child_state], [pr_state])
     started = session.start_autodispatch(scope="owner/repo#285", agent="pi", automerge=True)
     entry = session._autodispatch[started["id"]]
     try:
@@ -4749,9 +4771,7 @@ def test_autodispatch_epic_scope_skips_clean_approved_pr_and_resumes_next_descen
         )
 
     pr_a_item, pr_b_item = pr_item(339, 330), pr_item(340, 331)
-    # Child A's pull request is approved, clean and mergeable, so without
-    # --automerge its resume launch reports no_ready_task; child B's pull
-    # request has failing CI and still needs address_review.
+    # Without automerge, only child B's failing CI needs work.
     pr_a_state = PullRequestWorkState(
         item=pr_a_item,
         state="OPEN",
@@ -4809,18 +4829,21 @@ def test_autodispatch_epic_scope_skips_clean_approved_pr_and_resumes_next_descen
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
     monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
     monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
-    no_ready = MagicMock(return_value={"status": "no_ready_task"})
-    monkeypatch.setattr(session, "dispatch_once", no_ready)
-    stub_session_dispatch(monkeypatch, session)
+    _stub_scope_readiness(
+        monkeypatch, session, [epic_state, child_a_state, child_b_state], [pr_a_state, pr_b_state]
+    )
+    code = MagicMock(return_value={"status": "already_running"})
+    monkeypatch.setattr(session, "code", code)
+
     started = session.start_autodispatch(scope="owner/repo#285", agent="pi")
     entry = session._autodispatch[started["id"]]
     try:
         entry.thread.join(5)
         assert not entry.thread.is_alive()
         assert entry.status == "finished", entry.error
-        assert launch.call_count == 1
-        assert launch.call_args.kwargs["pr"] is pr_b_state
-        assert launch.call_args.kwargs["target"].issue == child_b
+        code.assert_called_once()
+        assert code.call_args.kwargs["target"] == "owner/repo#ISSUE-331"
+        launch.assert_not_called()
     finally:
         session.stop_autodispatch(started["id"])
         entry.thread.join(3)
@@ -4846,9 +4869,7 @@ def test_autodispatch_scope_pr_no_ready_task_still_scans_descendant_prs(monkeypa
         )
 
     pr_epic_item, pr_child_item = pr_item(339, 285), pr_item(340, 330)
-    # The scope issue's own pull request is approved, clean and mergeable, so
-    # without --automerge its resume reports no_ready_task; the descendant's
-    # pull request has failing CI and still needs work.
+    # Without automerge, the descendant's failing CI needs work first.
     pr_epic_state = PullRequestWorkState(
         item=pr_epic_item,
         state="OPEN",
@@ -4910,18 +4931,21 @@ def test_autodispatch_scope_pr_no_ready_task_still_scans_descendant_prs(monkeypa
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
     monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
     monkeypatch.setattr(session, "_review", MagicMock(return_value={"status": "nothing_to_review"}))
-    no_ready = MagicMock(return_value={"status": "no_ready_task"})
-    monkeypatch.setattr(session, "dispatch_once", no_ready)
-    stub_session_dispatch(monkeypatch, session)
+    _stub_scope_readiness(
+        monkeypatch, session, [epic_state, child_state], [pr_epic_state, pr_child_state]
+    )
+    code = MagicMock(return_value={"status": "already_running"})
+    monkeypatch.setattr(session, "code", code)
+
     started = session.start_autodispatch(scope="owner/repo#285", agent="pi")
     entry = session._autodispatch[started["id"]]
     try:
         entry.thread.join(5)
         assert not entry.thread.is_alive()
         assert entry.status == "finished", entry.error
-        assert launch.call_count == 1
-        assert launch.call_args.kwargs["pr"] is pr_child_state
-        assert launch.call_args.kwargs["target"].issue == child
+        code.assert_called_once()
+        assert code.call_args.kwargs["target"] == "owner/repo#ISSUE-330"
+        launch.assert_not_called()
     finally:
         session.stop_autodispatch(started["id"])
         entry.thread.join(3)
@@ -5316,38 +5340,69 @@ def test_selected_pr_obeys_automerge_eligibility(
 
 
 @pytest.mark.parametrize("automerge", [False, True])
-@pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("scope", ["owner/repo#1", "owner/repo#2", "owner/repo"])
 @pytest.mark.parametrize("stage", ["review", "approved", "fix"])
 def test_resume_pr_respects_automerge_for_all_scopes(
-    monkeypatch, tmp_path, automerge, pending, scope, stage
+    monkeypatch, tmp_path, automerge, scope, stage
 ):
     from bdd.steps.common import ensure_api_session
-    from workdash.autodispatch import _AutodispatchSession
 
     fake = install_fake_github(monkeypatch)
-    fake.add_issue("owner/repo#1")
+    fake.add_issue("owner/repo#2")
+    fake.add_issue("owner/repo#1", parent="owner/repo#2")
     pr = fake.add_pull_request("owner/repo#51", closes=("owner/repo#1",))
     if stage == "approved":
         pr["review_decision"] = "APPROVED"
     elif stage == "fix":
         pr["checks"][HEAD_SHA] = [check_run("tests", "FAILURE")]
-    session = ensure_api_session({}, [_issue_item(1)], tmp_path)
-    github = session.backend.github_client
-    issue = github.resolve_issue_scope("owner/repo", 1, todo_repository="testuser/todos")[0]
-    item = github.evaluate_pull_requests(
-        [("owner/repo", 51)], github_username="testuser", todo_repository="testuser/todos"
-    )[0].item
-    launch = MagicMock(return_value=({"status": "nothing_to_review"}, None))
+    session = ensure_api_session({}, [_issue_item(1), _issue_item(2)], tmp_path)
+    launch = MagicMock(return_value=({"status": "no_ready_task"}, None))
+    pane = MagicMock(return_value={"status": "already_running"})
+    checkout = MagicMock(return_value=str(tmp_path))
+    monkeypatch.setattr(session, "_live_panes", lambda: [])
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
-    entry = _AutodispatchSession(session, scope, None, None, automerge=automerge)
-    entry._resume_issue(issue, "codex", lambda _: None, pending_pr=item if pending else None)
-    assert launch.called == (automerge or stage == "fix")
+    monkeypatch.setattr(session, "_launch_coding_pane", pane)
+    monkeypatch.setattr("workdash.control.ensure_worktree", checkout)
+    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *a, **k: None)
+    monkeypatch.setattr("workdash.control.get_merge_base", lambda *a, **k: None)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_worktree_head", lambda item: ("issue-1", item.repo)
+    )
+    session.git = MagicMock()
+    session.git.branch_tracks_repository.return_value = True
+    started = session.start_autodispatch(scope=scope, agent="codex", automerge=automerge)
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        if stage == "fix" and scope != "owner/repo#1":
+            from workdash.models import worktree_item_number
+
+            launch.assert_not_called()
+            pane.assert_called_once()
+            item = checkout.call_args.args[1]
+            assert (item.number, worktree_item_number(item)) == (51, 1)
+            prompt = pane.call_args.args[3]
+            assert "https://github.com/owner/repo/pull/51" in prompt
+            assert "failing checks: tests" in prompt
+            assert "Do not create another pull request" in prompt
+        elif automerge or stage == "fix":
+            pane.assert_not_called()
+            launch.assert_called_once()
+            assert launch.call_args.kwargs["target"].pr.number == 51
+            assert launch.call_args.kwargs["target"].pr.repo == "owner/repo"
+        else:
+            pane.assert_not_called()
+            launch.assert_not_called()
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)
 
 
 @pytest.mark.parametrize("scope", ["owner/repo#1", "owner/repo"])
 @pytest.mark.parametrize("automerge", [False, True])
-def test_resume_skips_issue_with_other_authors_pull_request(
+def test_resume_uses_first_pull_request_despite_later_other_author(
     monkeypatch, tmp_path, scope, automerge
 ):
     from bdd.steps.common import ensure_api_session
@@ -5369,11 +5424,11 @@ def test_resume_skips_issue_with_other_authors_pull_request(
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
     entry = _AutodispatchSession(session, scope, None, None, automerge=automerge)
     entry._resume_issue(issue, "codex", lambda _: None)
-    launch.assert_not_called()
+    assert launch.call_args.kwargs["target"].pr.number == 50
 
 
-@pytest.mark.parametrize("scope,expected", [("owner/repo#1", None), ("owner/repo", 51)])
-def test_resume_issue_scope_keeps_first_linked_pull_request(monkeypatch, tmp_path, scope, expected):
+@pytest.mark.parametrize("scope", ["owner/repo#1", "owner/repo"])
+def test_resume_issue_scope_keeps_first_linked_pull_request(monkeypatch, tmp_path, scope):
     from bdd.steps.common import ensure_api_session
     from workdash.autodispatch import _AutodispatchSession
 
@@ -5393,7 +5448,180 @@ def test_resume_issue_scope_keeps_first_linked_pull_request(monkeypatch, tmp_pat
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
     entry = _AutodispatchSession(session, scope, None, None)
     entry._resume_issue(issue, "codex", lambda _: None)
-    if expected is None:
-        launch.assert_not_called()
-    else:
-        assert launch.call_args.kwargs["target"].pr.number == expected
+    launch.assert_not_called()
+
+
+def test_repository_automerge_dispatches_child_before_retrying_parent(monkeypatch):
+    from workdash.work_state import PullRequestWorkState
+
+    parent, child = _issue_item(10), _issue_item(11)
+    pr = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo=parent.repo,
+        number=12,
+        title="PR",
+        created_at=parent.created_at,
+        updated_at=parent.updated_at,
+        url="https://github.com/owner/repo/pull/12",
+    )
+    state = PullRequestWorkState(
+        item=pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(parent,),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision="APPROVED",
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    parent_state = _clean_issue_state(
+        parent, has_open_descendants=True, open_pull_requests=((parent.repo, 12),)
+    )
+    child_state = _clean_issue_state(child)
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser", agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}
+        ),
+        backend=MagicMock(),
+        work_items=[parent, child, pr],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
+    github = session.backend.github_client
+    github.resolve_issue_scope.side_effect = lambda repo, number, **kwargs: (
+        [parent_state, child_state] if number == 10 else [child_state]
+    )
+    github.work_pull_request.return_value = state
+    github.confirm_ready_ci.side_effect = lambda value: value
+    github.fetch_linked_issues_for_pull_request.return_value = [(parent.repo, parent.number)]
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda target: None)
+    monkeypatch.setattr(
+        session,
+        "_launch_resumed_work",
+        lambda **kwargs: (
+            {"status": "finished", "item_id": "owner/repo#ISSUE-10", "session": "workdash"},
+            None,
+        ),
+    )
+    calls = []
+
+    def dispatch(**kwargs):
+        calls.append(kwargs.get("exclude_item_id"))
+        if len(calls) > 2:
+            return {"status": "no_ready_task"}
+        if kwargs.get("exclude_item_id") == "owner/repo#ISSUE-10":
+            return {"status": "nothing_to_do", "item_id": "owner/repo#ISSUE-11"}
+        return kwargs["resume_pull_request"](ReadyWork(item=parent, pull_request=state))
+
+    monkeypatch.setattr(session, "_dispatch_once", dispatch)
+    started = session.start_autodispatch(scope="owner/repo", agent="pi", automerge=True)
+    entry = session._autodispatch[started["id"]]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert calls[:2] == [None, "owner/repo#ISSUE-10"]
+    finally:
+        session.stop_autodispatch(started["id"])
+        entry.thread.join(3)
+
+
+def test_autodispatch_issue_and_repository_scope_choose_oldest_descendant_pr(monkeypatch):
+    from datetime import timedelta
+
+    from workdash.work_state import PullRequestWorkState, select_ready_work
+
+    root, first, second = _issue_item(1), _issue_item(2), _issue_item(3)
+    now = datetime.now(UTC)
+    prs = [
+        WorkItem(
+            kind=WorkItemKind.AUTHORED_PR,
+            item_type=WorkItemType.PR,
+            repo=root.repo,
+            number=number,
+            title="PR",
+            created_at=now - timedelta(days=age),
+            updated_at=now,
+            url=f"https://github.com/owner/repo/pull/{number}",
+        )
+        for number, age in [(10, 1), (11, 2)]
+    ]
+    states = [
+        PullRequestWorkState(
+            item=pr,
+            state="OPEN",
+            author="testuser",
+            linked_issues=(issue,),
+            head_sha="head",
+            head_writable=True,
+            base_ref="main",
+            base_head_sha="base",
+            mergeability="mergeable",
+            review_decision="APPROVED",
+            ci_status="passing",
+            failing_checks=(),
+            feedback=(),
+        )
+        for pr, issue in zip(prs, (first, second))
+    ]
+    tree = [
+        _clean_issue_state(root, has_sub_issues=True, has_open_descendants=True),
+        _clean_issue_state(first, open_pull_requests=((root.repo, 10),)),
+        _clean_issue_state(second, open_pull_requests=((root.repo, 11),)),
+    ]
+    chosen = []
+    for scope in ("owner/repo#1", "owner/repo"):
+        session = WorkdashSession(
+            config=WorkdashConfig(
+                github_username="testuser", agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}
+            ),
+            backend=MagicMock(),
+            work_items=[root, first, second, *prs],
+            suggestion_markers={},
+            zellij_session="workdash",
+        )
+        github = session.backend.github_client
+        monkeypatch.setattr(
+            session, "prepare_autodispatch", lambda scope: tree[0] if "#" in scope else None
+        )
+        github.resolve_issue_scope.side_effect = lambda repo, number, **kwargs: (
+            tree if number == 1 else [tree[number - 1]]
+        )
+        github.evaluate_pull_requests.side_effect = lambda refs, **kwargs: [
+            states[number - 10] for _, number in refs
+        ]
+        github.work_pull_request.side_effect = lambda pr, **kwargs: states[pr.number - 10]
+        github.confirm_ready_ci.side_effect = lambda state: state
+        monkeypatch.setattr(
+            session,
+            "_launch_resumed_work",
+            lambda **kwargs: (
+                chosen.append(kwargs["pr"].item.number) or {"status": "no_ready_task"},
+                None,
+            ),
+        )
+
+        def dispatch(**kwargs):
+            candidates = select_ready_work(
+                tree,
+                {(s.item.repo.lower(), s.item.number): s for s in states},
+                "testuser",
+                True,
+                automerge=True,
+            )
+            kwargs["resume_pull_request"](candidates[0])
+            return {"status": "no_ready_task"}
+
+        monkeypatch.setattr(session, "_dispatch_once", dispatch)
+        started = session.start_autodispatch(scope=scope, agent="pi", automerge=True)
+        entry = session._autodispatch[started["id"]]
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+    assert chosen == [11, 11]
