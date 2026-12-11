@@ -19,6 +19,7 @@ from webob import Request
 import workdash.control as control_module
 import workdash.launcher as launcher_module
 import workdash.tui as tui_module
+from conftest import stub_session_dispatch
 from workdash.backend import IncludeResult
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession, format_work_item_id
@@ -3590,6 +3591,7 @@ def test_autodispatch_lifecycle_refreshes_completed_issue_and_highlights_next(mo
             },
         ]
     )
+    stub_session_dispatch(monkeypatch, session)
     session.review = MagicMock(return_value={"status": "nothing_to_review"})
     finished = threading.Event()
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
@@ -3833,7 +3835,7 @@ def test_autodispatch_refresh_removes_selected_nonmatching_search_result() -> No
     asyncio.run(run())
 
 
-def test_loaded_linked_pr_tracks_autodispatch_stop() -> None:
+def test_loaded_linked_pr_tracks_autodispatch_stop(monkeypatch) -> None:
     from dataclasses import replace
     from datetime import timedelta
 
@@ -3907,6 +3909,7 @@ def test_loaded_linked_pr_tracks_autodispatch_stop() -> None:
             "session": "workdash",
         }
     )
+    stub_session_dispatch(monkeypatch, session)
     app = WorkdashApp(session=session, now_utc=now)
 
     async def run():
@@ -4507,6 +4510,28 @@ def test_busy_poll_after_dashboard_shutdown(busy_dialog: bool) -> None:
     asyncio.run(run())
 
 
+def test_autodispatch_poll_finishing_after_dashboard_shutdown(monkeypatch) -> None:
+    session = _dashboard_session()
+    app = WorkdashApp(session=session)
+    started = threading.Event()
+    release = threading.Event()
+
+    def sessions():
+        started.set()
+        release.wait(5)
+        return []
+
+    async def run() -> None:
+        async with app.run_test():
+            monkeypatch.setattr(session, "autodispatch_sessions", sessions)
+            poll = asyncio.create_task(app._poll_autodispatch_progress())
+            assert await asyncio.to_thread(started.wait, 5)
+        release.set()
+        await poll
+
+    asyncio.run(run())
+
+
 def test_dashboard_keeps_its_own_progress_dialog_while_the_session_is_idle() -> None:
     session = _dashboard_session()
     release = threading.Event()
@@ -4862,7 +4887,7 @@ def test_a_dispatch_started_from_the_dashboard_shows_one_blocking_dialog(monkeyp
     session.work_items = _search_work_items()[:1]
     release = threading.Event()
 
-    def start(_item, *, agent) -> dict[str, object]:
+    def start(_item, *, agent, automerge) -> dict[str, object]:
         # The session reports the operation the dashboard's own dialog names.
         with session._blocking("Starting autodispatch..."):
             release.wait(5)
@@ -4874,7 +4899,8 @@ def test_a_dispatch_started_from_the_dashboard_shows_one_blocking_dialog(monkeyp
     async def run() -> None:
         async with app.run_test() as pilot:
             await pilot.press("d")
-            press = asyncio.create_task(pilot.press("1"))
+            await pilot.press("1")
+            press = asyncio.create_task(pilot.press("n"))
             await _wait_for_busy_message("Starting autodispatch...", pilot)
             # Let several busy-screen polls run while the session reports the operation.
             await asyncio.sleep(0.6)

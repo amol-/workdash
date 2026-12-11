@@ -1612,6 +1612,7 @@ class WorkdashSession:
         fail_unconfirmed: bool,
         *,
         include_shared_pr_issues: bool = False,
+        automerge: bool | None = None,
         panes: Sequence[dict[str, object]] | None = None,
     ) -> ScopedReadyWork:
         """Return the ready work of a scope; ``panes`` overrides the live panes that claim it."""
@@ -1646,6 +1647,7 @@ class WorkdashSession:
                 github_username=self.config.github_username,
                 todo_repository=self.config.todo_repository,
                 include_shared_pr_issues=include_shared_pr_issues,
+                **({"automerge": automerge} if automerge is not None else {}),
             )
         except RuntimeError as error:
             raise WorkdashControlError(
@@ -1724,7 +1726,7 @@ class WorkdashSession:
         return {**entry.snapshot(), "issue_scope": isinstance(identity, tuple)}
 
     def start_autodispatch_for_item(
-        self, item: WorkItem, *, agent: str | None = None
+        self, item: WorkItem, *, agent: str | None = None, automerge: bool = False
     ) -> dict[str, object] | None:
         """Start an autodispatch session scoped to the item's issue.
 
@@ -1760,7 +1762,9 @@ class WorkdashSession:
                 (name for name in self.config.configured_code_agents() if name in analyze_agents),
                 None,
             )
-        return self.start_autodispatch(scope=scope, agent=agent, _selected_pr=selected_pr)
+        return self.start_autodispatch(
+            scope=scope, agent=agent, automerge=automerge, _selected_pr=selected_pr
+        )
 
     def prepare_autodispatch(self, scope: str, *, take_over: bool = True) -> IssueWorkState | None:
         """Resolve an exact issue and take over ready implementation work.
@@ -1991,6 +1995,7 @@ class WorkdashSession:
         before_launch: Callable[[str], None] | None = None,
         on_ready: Callable[[], None] | None = None,
         decompose: bool = False,
+        automerge: bool | None = None,
     ) -> dict[str, object]:
         """Launch at most one currently ready issue, in ready order.
 
@@ -2004,6 +2009,7 @@ class WorkdashSession:
             before_launch=before_launch,
             on_ready=on_ready,
             decompose=decompose,
+            automerge=automerge,
         )
 
     def _dispatch_once(
@@ -2016,6 +2022,8 @@ class WorkdashSession:
         on_ready: Callable[[], None] | None = None,
         decompose: bool = False,
         exclude_item_id: str | None = None,
+        automerge: bool | None = None,
+        resume_pull_request: Callable[[ReadyWork], dict[str, object] | None] | None = None,
     ) -> dict[str, object]:
         if group is not None and (not isinstance(group, str) or not group.strip()):
             raise WorkdashControlError(
@@ -2025,6 +2033,7 @@ class WorkdashSession:
             scope,
             True,
             include_shared_pr_issues=True,
+            automerge=automerge,
         )
         candidates = readiness.items
         if exclude_item_id is not None:
@@ -2040,12 +2049,17 @@ class WorkdashSession:
         for candidate in candidates:
             candidate_id = format_work_item_id(candidate.item)
             had_pull_request = candidate.pull_request is not None
-            current = self._ready(candidate_id, True)
+            current = self._ready(candidate_id, True, automerge=automerge)
             candidate = next(
                 (work for work in current.items if format_work_item_id(work.item) == candidate_id),
                 None,
             )
             if candidate is None or (had_pull_request and candidate.pull_request is None):
+                continue
+            if resume_pull_request and candidate.pull_request and not candidate.pull_request.ready:
+                result = resume_pull_request(candidate)
+                if result is not None:
+                    return result
                 continue
             implementation = (
                 candidate.pull_request.item if candidate.pull_request else candidate.item

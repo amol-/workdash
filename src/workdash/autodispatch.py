@@ -16,8 +16,7 @@ from typing import TYPE_CHECKING
 from . import launcher
 from .github_client import MergeConflictError, MergeHeadChangedError
 from .log_diagnostics import safe_error
-from .models import WorkItemKind
-from .work_state import CIConfirmation, effective_ci_status
+from .work_state import CIConfirmation, effective_ci_status, select_actionable_pull_request
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -178,6 +177,7 @@ class _AutodispatchSession:
             scope_issue = issue.item if issue else None
             pending_pr = self.selected_pr if scope_issue is not None else None
             completed_pr = False
+            deferred_issue = None
             previous = None
             consecutive = 0
 
@@ -246,31 +246,55 @@ class _AutodispatchSession:
                     self.launch_reason = None
                 self._diagnostic_stage = "dispatch"
                 if pending_pr is None:
-                    resumed = self._resume_issue(issue, selected, check_limit)
-                    if resumed is None or resumed.result["status"] == "no_ready_task":
-                        # An approved, clean pull request without --automerge
-                        # resumes as no_ready_task; still scan the descendants
-                        # for a pull request that does need work.
-                        resumed = self._resume_scoped_pull_request(issue, selected, check_limit)
+                    resumed = (
+                        self._resume_issue(issue, selected, check_limit)
+                        if issue is not None and not issue.has_open_descendants
+                        else None
+                    )
                 elif completed_pr:
                     resumed = None
                 else:
                     pending_pr, resumed = resume_parent(pending_pr)
                 issue = None
                 if resumed is None:
-                    dispatch = self.owner.dispatch_once
-                    if scope_issue is not None and (pending_pr is not None or self.selected_pr):
-                        dispatch = partial(
-                            self.owner._dispatch_once,
-                            exclude_item_id=format_work_item_id(scope_issue),
+
+                    def resume_candidate(
+                        candidate, completed_pr=completed_pr, pending_pr=pending_pr
+                    ):
+                        nonlocal resumed
+                        if completed_pr and candidate.pull_request.item == pending_pr:
+                            return None
+                        candidate_issue = github.resolve_issue_scope(
+                            candidate.item.repo,
+                            candidate.item.number,
+                            todo_repository=self.owner.config.todo_repository,
+                        )[0]
+                        resumed = self._resume_issue(
+                            candidate_issue,
+                            selected,
+                            check_limit,
+                            pending_pr=candidate.pull_request.item,
                         )
-                    result = dispatch(
+                        if resumed and resumed.result["status"] != "no_ready_task":
+                            return resumed.result
+                        resumed = None
+                        return None
+
+                    result = self.owner._dispatch_once(
                         scope=self.scope,
                         group=self.group,
                         agent=selected,
                         before_launch=check_limit,
                         on_ready=self.initial_check.set,
                         decompose=True,
+                        automerge=self._automerge_enabled(),
+                        exclude_item_id=(
+                            format_work_item_id(scope_issue)
+                            if scope_issue is not None
+                            and (pending_pr is not None or self.selected_pr)
+                            else deferred_issue
+                        ),
+                        resume_pull_request=resume_candidate,
                     )
                     # The last child can close between the parent check and ordinary dispatch.
                     if (
@@ -285,7 +309,8 @@ class _AutodispatchSession:
                             continue
                 if resumed is not None:
                     # Keep this PR pinned across deferral and skipped launches.
-                    pending_pr = resumed.pr.item
+                    if scope_issue is not None:
+                        pending_pr = resumed.pr.item
                     result = resumed.result
                 if result["status"] == "no_ready_task" and self._awaiting_observed_ci:
                     self.initial_check.set()
@@ -344,8 +369,10 @@ class _AutodispatchSession:
                     and self._development_revealed_dependencies(result)
                 ):
                     continue
+                self._deferred_issue = None
                 if not self._review_and_merge(result, resumed, selected) and resumed is not None:
                     completed_pr = True
+                deferred_issue = self._deferred_issue if scope_issue is None else None
 
         except Exception as error:
             logger.error(
@@ -543,6 +570,9 @@ class _AutodispatchSession:
                 return "done"
             if resumed:
                 if self._merge_revealed_dependencies(resumed):
+                    from .control import format_work_item_id
+
+                    self._deferred_issue = format_work_item_id(resumed.target.issue)
                     return "redispatch"
                 if not self._automerge_enabled():
                     return "done"
@@ -686,23 +716,29 @@ class _AutodispatchSession:
 
         github = self.owner.backend.github_client
         if pending_pr is not None:
-            resume = github.work_pull_request(
-                pending_pr,
-                github_username=self.owner.config.github_username,
-                todo_repository=self.owner.config.todo_repository,
-            )
+            states = [
+                github.work_pull_request(
+                    pending_pr,
+                    github_username=self.owner.config.github_username,
+                    todo_repository=self.owner.config.todo_repository,
+                )
+            ]
         elif issue.open_pull_requests:
-            (resume,) = github.evaluate_pull_requests(
-                issue.open_pull_requests[:1],
+            states = github.evaluate_pull_requests(
+                issue.open_pull_requests,
                 github_username=self.owner.config.github_username,
                 todo_repository=self.owner.config.todo_repository,
             )
-            if resume.item.kind != WorkItemKind.AUTHORED_PR:
-                return None
         else:
             return None
-        if resume:
-            resume = github.confirm_ready_ci(resume)
+        resume = select_actionable_pull_request(
+            states[:1], self.owner.config.github_username, all_stages=self._automerge_enabled()
+        )
+        if not resume:
+            return None
+        resume = github.confirm_ready_ci(resume)
+        if not resume:
+            return None
         awaiting_ci = bool(
             resume
             and resume.observed_ci_status is not None
@@ -738,42 +774,6 @@ class _AutodispatchSession:
             if result["status"] != "no_ready_task":
                 result["pr_id"] = format_work_item_id(resume.item)
             return _ResumedPullRequest(result, target, resume, reconciliation)
-        return None
-
-    def _resume_scoped_pull_request(
-        self,
-        scope_issue: IssueWorkState | None,
-        selected: str,
-        before_launch: Callable[[str], None],
-    ) -> _ResumedPullRequest | None:
-        """Resume the first actionable pull request among the scope's descendants.
-
-        An epic scope dispatches its sub-issues, but an open pull request linked to
-        one of them is the chain's next step, so the session picks it up in the
-        stage its GitHub state calls for instead of reporting no ready work.
-        """
-
-        if scope_issue is None or not scope_issue.is_open or scope_issue.blocked:
-            return None
-        github = self.owner.backend.github_client
-        tree = github.resolve_issue_scope(
-            scope_issue.item.repo,
-            scope_issue.item.number,
-            todo_repository=self.owner.config.todo_repository,
-        )
-        for entry in tree:
-            if (
-                entry.item.repo.lower() == scope_issue.item.repo.lower()
-                and entry.item.number == scope_issue.item.number
-            ):
-                continue
-            resumed = self._resume_issue(entry, selected, before_launch)
-            if resumed is None or resumed.result["status"] == "no_ready_task":
-                # An approved, clean pull request without --automerge resumes as
-                # no_ready_task; keep scanning so a later descendant's pull
-                # request that does need work is still picked up.
-                continue
-            return resumed
         return None
 
 

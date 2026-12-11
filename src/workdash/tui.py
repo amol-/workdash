@@ -288,6 +288,26 @@ class ReviewDialog(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class AutomergeDialog(ModalScreen[bool | None]):
+    """Choose whether the new session may merge its pull requests."""
+
+    DEFAULT_CSS = ReviewDialog.DEFAULT_CSS
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="review-shell"):
+            yield Static("Enable automerge?", classes="review-line")
+            yield Static("(y) Yes  (n) No  (Esc) Cancel", classes="review-line")
+
+    def on_key(self, event) -> None:
+        if event.key in ("y", "n"):
+            event.stop()
+            self.dismiss(event.key == "y")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class CodeDialog(ModalScreen[str | None]):
     """Modal dialog for choosing a coding action for the selected item."""
 
@@ -745,6 +765,8 @@ class WorkdashApp(App[None]):
     async def _poll_autodispatch_progress(self) -> None:
         if self._session is not None:
             sessions = await asyncio.to_thread(self._session.autodispatch_sessions)
+            if not self.is_running:
+                return
             self._autodispatch_sessions = sessions
             for entry in sessions:
                 # A session first seen already finished is reported by its outcome, not
@@ -1456,15 +1478,28 @@ class WorkdashApp(App[None]):
 
         def on_choice(choice: str | None) -> None:
             if choice is not None:
-                self._run_after_dialog(lambda: self._start_dashboard_dispatch(item, choice))
+                self._run_after_dialog(lambda: self._choose_dispatch_automerge(item, choice))
 
         await self.push_screen(ReviewDialog(choices=choices, dispatch=True), callback=on_choice)
 
-    async def _start_dashboard_dispatch(self, item: WorkItem, agent: str) -> None:
+    async def _choose_dispatch_automerge(self, item: WorkItem, agent: str) -> None:
+        def on_choice(automerge: bool | None) -> None:
+            if automerge is not None:
+                self._run_after_dialog(
+                    lambda: self._start_dashboard_dispatch(item, agent, automerge)
+                )
+
+        await self.push_screen(AutomergeDialog(), callback=on_choice)
+
+    async def _start_dashboard_dispatch(
+        self, item: WorkItem, agent: str, automerge: bool = False
+    ) -> None:
         try:
             started = await self._run_with_busy_screen(
                 message="Starting autodispatch...",
-                callback=lambda: self._session.start_autodispatch_for_item(item, agent=agent),
+                callback=lambda: self._session.start_autodispatch_for_item(
+                    item, agent=agent, automerge=automerge
+                ),
             )
         except Exception as error:
             self._update_status(f"Dispatch failed: {error}")

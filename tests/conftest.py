@@ -290,3 +290,20 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
             return fullscreen, panes() == tiled
 
     return quit_while_loading
+
+
+def stub_session_dispatch(monkeypatch, session):
+    """Keep session lifecycle tests at the dispatch boundary."""
+    from workdash.control import WorkdashSession
+
+    original = session._dispatch_once
+
+    def dispatch(**kwargs):
+        method = session.dispatch_once
+        if getattr(method, "__func__", None) is WorkdashSession.dispatch_once:
+            return original(**kwargs)
+        for name in ("exclude_item_id", "resume_pull_request", "automerge"):
+            kwargs.pop(name, None)
+        return method(**kwargs)
+
+    monkeypatch.setattr(session, "_dispatch_once", dispatch)

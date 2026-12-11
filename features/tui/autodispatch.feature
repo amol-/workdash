@@ -79,7 +79,7 @@ Feature: Control autodispatch from the dashboard
   Scenario Outline: Review a selected pull request in its linked issue's checkout
     Given an authored pull request awaiting review is selected and another pull request also closes its issue
     And the linked issue's checkout is <checkout>
-    When the user presses d and chooses an autodispatch agent
+    When the user presses d, chooses an autodispatch agent, and enables automerge
     Then the session is scoped to the linked issue and reviews the selected pull request
     And the review runs in the linked issue's checkout
 
@@ -92,7 +92,7 @@ Feature: Control autodispatch from the dashboard
   Scenario: Review a selected pull request in its checkout created before linking the issue
     Given an authored pull request awaiting review is selected and another pull request also closes its issue
     And the selected pull request already has a checkout from before the issue was linked
-    When the user presses d and chooses an autodispatch agent
+    When the user presses d, chooses an autodispatch agent, and enables automerge
     Then the session is scoped to the linked issue and reviews the selected pull request
     And the review reuses the pull request's checkout
 
@@ -100,6 +100,19 @@ Feature: Control autodispatch from the dashboard
   Scenario: Resume the selected pull request when two close the same issue
     Given an authored pull request awaiting review is selected and another pull request also closes its issue
     And the only local checkout is the issue checkout on the other pull request's branch
-    When the user presses d and chooses an autodispatch agent
+    When the user presses d, chooses an autodispatch agent, and enables automerge
     Then the session is scoped to the linked issue and reviews the selected pull request
     And the other pull request's checkout stays untouched
+
+  @id:F-AUTODISPATCH-S033
+  Scenario: Choose automerge before starting a session
+    Given a ready issue selected in the dashboard
+    When the user presses d, chooses an agent, and enables automerge
+    Then the autodispatch session starts with automerge enabled
+
+  @id:F-AUTODISPATCH-S057
+  Scenario: Enable automerge while repository work is running
+    Given repository autodispatch is fixing a pull request while another awaits review
+    When the user enables automerge in session progress
+    And the repair finishes and its pull request is merged
+    Then the session picks the pull request awaiting review next
