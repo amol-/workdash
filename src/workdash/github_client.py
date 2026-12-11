@@ -1174,11 +1174,21 @@ class GitHubClient:
                 ),
             )
 
-    def branch_issue(self, repo: str, number: int) -> _IssueInfo:
+    def branch_issue(self, repo: str, number: int, *, deadline: float | None = None) -> _IssueInfo:
         """Return the title and url of one issue."""
         command = ["gh", "issue", "view", str(number), "--repo", repo, "--json", "title,url,state"]
         try:
-            completed = subprocess.run(command, check=True, capture_output=True, text=True)
+            completed = subprocess.run(
+                command,
+                check=True,
+                capture_output=True,
+                text=True,
+                **(
+                    {"timeout": max(0, deadline - time.monotonic())} if deadline is not None else {}
+                ),
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"Timed out looking up issue {repo}#{number}.") from error
         except FileNotFoundError as error:
             raise RuntimeError("gh CLI is not installed or not on PATH.") from error
         except subprocess.CalledProcessError as error:
@@ -2348,7 +2358,9 @@ class GitHubClient:
             report_progress(f"Warning: skipped linked issue lookup for {subject}: {reason}")
         return linked_issues
 
-    def fetch_linked_issues_for_pull_request(self, repo: str, number: int) -> list[tuple[str, int]]:
+    def fetch_linked_issues_for_pull_request(
+        self, repo: str, number: int, *, deadline: float | None = None
+    ) -> list[tuple[str, int]]:
         """List the issues one pull request closes.
 
         Coding sessions use this lookup to resolve PR targets to their issues,
@@ -2362,7 +2374,7 @@ class GitHubClient:
         :param int number: Pull request number.
         """
 
-        linked_issues, skips = self._lookup_closing_issues([(repo, number)])
+        linked_issues, skips = self._lookup_closing_issues([(repo, number)], deadline=deadline)
         if skips:
             raise RuntimeError(skips[f"{repo}#{number}"])
         return linked_issues.get((repo, number), [])
@@ -3584,7 +3596,7 @@ class GitHubClient:
         return items
 
     def _lookup_closing_issues(
-        self, pull_requests: list[tuple[str, int]]
+        self, pull_requests: list[tuple[str, int]], *, deadline: float | None = None
     ) -> tuple[dict[tuple[str, int], list[tuple[str, int]]], dict[str, str]]:
         """Read the issues each pull request closes in one GraphQL call.
 
@@ -3609,6 +3621,7 @@ class GitHubClient:
             # A query where some aliases are denied still answers for the
             # others, and gh reports that partial answer as a failure.
             tolerate_partial_response=True,
+            deadline=deadline,
         )
         try:
             payload = json.loads(completed.stdout)

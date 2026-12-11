@@ -1936,3 +1936,64 @@ def picks_awaiting_review(scenario_state):
         )
     )
     assert "owner/repo#PR-9" in scenario_state["selected_reviews"], session.autodispatch_sessions()
+
+
+@given(
+    "an approved pull request closes an issue blocking a dependent issue that becomes ready after closure"
+)
+def repository_merge_with_delayed_issue_closure(dashboard_dispatch, scenario_state, monkeypatch):
+    github = scenario_state["github"]
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2", blocked_by=("owner/repo#1",))
+    github.pull_requests.clear()
+    pr = github.add_pull_request("owner/repo#9", closes=("owner/repo#1",))
+    pr["review_decision"] = "APPROVED"
+    _enable_resume(scenario_state, monkeypatch, pr)
+    session = scenario_state["dashboard_session"]
+    session.git.has_unpublished_work.return_value = False
+    monkeypatch.setattr(
+        session.backend.github_client,
+        "merge_pull_request",
+        lambda repo, number, head: pr.update(state="MERGED"),
+    )
+    checked = threading.Event()
+    open_checks = 0
+    branch_issue = session.backend.github_client.branch_issue
+
+    def check_issue(*args, **kwargs):
+        nonlocal open_checks
+        result = branch_issue(*args, **kwargs)
+        if pr["state"] == "MERGED" and result.state == "OPEN":
+            open_checks += 1
+            if open_checks >= 2:
+                checked.set()
+        return result
+
+    monkeypatch.setattr(session.backend.github_client, "branch_issue", check_issue)
+    scenario_state["merged_issue_checked"] = checked
+
+
+@then(
+    "the pull request is merged but the dependent issue is not started while its blocker remains open before the wait times out"
+)
+def dependent_issue_waits(scenario_state, capsys):
+    assert scenario_state["merged_issue_checked"].wait(2)
+    assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "MERGED"
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    assert "item=owner/repo#2 stage=developing" not in capsys.readouterr().out
+
+
+@when("GitHub closes the merged pull request's issue")
+def close_merged_issue(scenario_state):
+    scenario_state["github"].issues["owner/repo#1"]["state"] = "CLOSED"
+
+
+@then("`workdash info` shows the dependent issue developing")
+def dependent_issue_develops(scenario_state, capsys):
+    def developing():
+        capsys.readouterr()
+        assert main(["info"]) == 0
+        return "item=owner/repo#2 stage=developing" in capsys.readouterr().out
+
+    wait_for(developing)

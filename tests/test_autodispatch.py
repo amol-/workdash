@@ -4561,6 +4561,7 @@ def test_autodispatch_epic_scope_merges_approved_descendant_pr_with_automerge(
     github.evaluate_pull_requests.return_value = [pr_state]
     github.work_pull_request.return_value = pr_state
     github.fetch_linked_issues_for_pull_request.return_value = [("owner/repo", 330)]
+    github.branch_issue.return_value = SimpleNamespace(state="CLOSED")
     launch = MagicMock(
         return_value=(
             {"status": "finished", "item_id": "owner/repo#ISSUE-330", "session": "workdash"},
@@ -5625,3 +5626,207 @@ def test_autodispatch_issue_and_repository_scope_choose_oldest_descendant_pr(mon
         assert not entry.thread.is_alive()
         assert entry.status == "finished", entry.error
     assert chosen == [11, 11]
+
+
+def test_repository_autodispatch_continues_after_issue_closure_timeout(
+    monkeypatch, autodispatch_state, caplog
+):
+    from bdd.steps.autodispatch import prepare_merge
+
+    prepare_merge(autodispatch_state, monkeypatch)
+    session = autodispatch_state["session"]
+    github = session.backend.github_client
+    github.fetch_linked_issues_for_pull_request.return_value = [("owner/repo", 1)]
+    clock = [0.0]
+    monkeypatch.setattr("workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def issue(*args, deadline):
+        clock[0] = deadline
+        return SimpleNamespace(state="OPEN")
+
+    github.branch_issue.side_effect = issue
+    started = session.start_autodispatch(scope="owner/repo", agent="pi", automerge=True)
+    entry = session._autodispatch[started["id"]]
+    wait_for(lambda: bool(autodispatch_state["panes"]))
+    autodispatch_state["panes"].clear()
+    entry.thread.join(5)
+    assert not entry.thread.is_alive()
+    assert entry.status == "finished", entry.error
+    assert "Timed out waiting for issues" in caplog.text
+    assert session.dispatch_once.call_count == 2
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "stopped", "no_links"])
+def test_automerge_waits_at_most_a_minute_for_linked_issues(
+    monkeypatch, merge_session, caplog, outcome
+):
+    from workdash.autodispatch import _AutodispatchSession
+
+    github = merge_session.backend.github_client
+    github.fetch_linked_issues_for_pull_request.return_value = (
+        [] if outcome == "no_links" else [("other/repo", 7)]
+    )
+    github.branch_issue.return_value = SimpleNamespace(state="OPEN")
+    entry = _AutodispatchSession(merge_session, "owner/repo", None, None, automerge=True)
+    monkeypatch.setattr(entry, "_merge_readiness", lambda *args, **kwargs: "ready")
+    clock = [0.0]
+    monkeypatch.setattr("workdash.autodispatch.time.monotonic", lambda: clock[0])
+
+    def wait(seconds):
+        clock[0] += seconds
+        if outcome == "stopped":
+            entry.stop_event.set()
+            return True
+        return False
+
+    monkeypatch.setattr(entry.stop_event, "wait", wait)
+    item = _issue_item(2)
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "done"
+    github.merge_pull_request.assert_called_once_with("owner/repo", 2, HEAD_SHA)
+    if outcome == "timeout":
+        assert clock[0] == 60
+        assert "other/repo" in caplog.text and "owner/repo#2" in caplog.text
+    elif outcome == "stopped":
+        assert clock[0] == 1
+    else:
+        github.branch_issue.assert_not_called()
+        assert clock[0] == 0
+
+
+def test_post_merge_lookup_runs_outside_checkout_guard_with_deadline(monkeypatch, merge_session):
+    import contextlib
+
+    from workdash.autodispatch import _AutodispatchSession
+
+    github = merge_session.backend.github_client
+    entry = _AutodispatchSession(merge_session, "owner/repo", None, None, automerge=True)
+    monkeypatch.setattr(entry, "_merge_readiness", lambda *args, **kwargs: "ready")
+    monkeypatch.setattr(entry, "_merge_revealed_dependencies", lambda resumed: False)
+    monkeypatch.setattr(entry, "_wait_for_claim", lambda claim: False)
+    monkeypatch.setattr(merge_session, "_resumed_work_claim", lambda target: None)
+    state = SimpleNamespace(state="OPEN", head_sha=HEAD_SHA)
+    github.work_pull_request.return_value = state
+    guarded = [False]
+
+    @contextlib.contextmanager
+    def guard(*args):
+        guarded[0] = True
+        yield None, False
+        guarded[0] = False
+
+    monkeypatch.setattr(merge_session, "_protect_resumed_checkout", guard)
+    monkeypatch.setattr("workdash.autodispatch.time.monotonic", lambda: 100.0)
+
+    def lookup(repo, number, *, deadline):
+        assert not guarded[0]
+        assert deadline == 160.0
+        return [("other/repo", 7)]
+
+    def issue(repo, number, *, deadline):
+        assert not guarded[0]
+        assert deadline == 160.0
+        return SimpleNamespace(state="CLOSED")
+
+    github.fetch_linked_issues_for_pull_request.side_effect = lookup
+    github.branch_issue.side_effect = issue
+    resumed = SimpleNamespace(target=object())
+    assert entry._attempt_merge(_issue_item(2), HEAD_SHA, resumed, require_approval=False) == "done"
+
+
+@pytest.mark.parametrize("failure", ["lookup", "poll"])
+def test_automerge_retries_transient_linked_issue_errors(monkeypatch, merge_session, failure):
+    from workdash.autodispatch import _AutodispatchSession
+
+    github = merge_session.backend.github_client
+    github.fetch_linked_issues_for_pull_request.return_value = [("other/repo", 7)]
+    github.branch_issue.return_value = SimpleNamespace(state="CLOSED")
+    if failure == "lookup":
+        github.fetch_linked_issues_for_pull_request.side_effect = [
+            RuntimeError("unavailable"),
+            [("other/repo", 7)],
+        ]
+    else:
+        github.branch_issue.side_effect = [
+            RuntimeError("unavailable"),
+            SimpleNamespace(state="CLOSED"),
+        ]
+    entry = _AutodispatchSession(merge_session, "owner/repo", None, None, automerge=True)
+    monkeypatch.setattr(entry, "_merge_readiness", lambda *args, **kwargs: "ready")
+    clock = [0.0]
+    monkeypatch.setattr("workdash.autodispatch.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        entry.stop_event, "wait", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
+
+    assert entry._attempt_merge(_issue_item(2), HEAD_SHA, None, require_approval=False) == "done"
+    assert github.branch_issue.call_count == (1 if failure == "lookup" else 2)
+    assert clock[0] == 1
+
+
+def test_repository_autodispatch_waits_for_all_linked_issues(monkeypatch, autodispatch_state):
+    from bdd.steps.autodispatch import prepare_merge
+
+    prepare_merge(autodispatch_state, monkeypatch)
+    session = autodispatch_state["session"]
+    github = session.backend.github_client
+    github.fetch_linked_issues_for_pull_request.return_value = [
+        ("owner/repo", 1),
+        ("owner/repo", 2),
+    ]
+    observed = threading.Event()
+    release = threading.Event()
+
+    def issue(repo, number, *, deadline):
+        if number == 1:
+            return SimpleNamespace(state="CLOSED")
+        if observed.is_set():
+            assert release.wait(5)
+            return SimpleNamespace(state="CLOSED")
+        observed.set()
+        return SimpleNamespace(state="OPEN")
+
+    github.branch_issue.side_effect = issue
+    try:
+        session.start_autodispatch(scope="owner/repo", agent="pi", automerge=True)
+        wait_for(lambda: bool(autodispatch_state["panes"]))
+        autodispatch_state["panes"].clear()
+        wait_for(lambda: bool(autodispatch_state["merged"]))
+        wait_for(lambda: github.branch_issue.call_count >= 3)
+        session.dispatch_once.assert_called_once()
+        release.set()
+        wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+        assert session.dispatch_once.call_count == 2
+    finally:
+        release.set()
+
+
+def test_repository_autodispatch_waits_for_linked_issue_to_close(monkeypatch, autodispatch_state):
+    from bdd.steps.autodispatch import prepare_merge
+
+    prepare_merge(autodispatch_state, monkeypatch)
+    session = autodispatch_state["session"]
+    github = session.backend.github_client
+    github.fetch_linked_issues_for_pull_request.return_value = [("owner/repo", 1)]
+    observed = threading.Event()
+    release = threading.Event()
+
+    def issue(*args, deadline=None):
+        if observed.is_set():
+            assert release.wait(5)
+            return SimpleNamespace(state="CLOSED")
+        observed.set()
+        return SimpleNamespace(state="OPEN")
+
+    github.branch_issue.side_effect = issue
+    try:
+        session.start_autodispatch(scope="owner/repo", agent="pi", automerge=True)
+        wait_for(lambda: bool(autodispatch_state["panes"]))
+        autodispatch_state["panes"].clear()
+        wait_for(lambda: bool(autodispatch_state["merged"]))
+        wait_for(lambda: github.branch_issue.call_count >= 2)
+        session.dispatch_once.assert_called_once()
+        release.set()
+        wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+        assert session.dispatch_once.call_count == 2
+    finally:
+        release.set()
