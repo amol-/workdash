@@ -235,3 +235,11 @@ Feature: Run and monitor autodispatch from the command line
     When the user runs `workdash autodispatch owner/repo` without automerge
     Then the pull request needing fixes is worked on
     And the pull request awaiting review is left open
+
+  @id:F-AUTODISPATCH-S057
+  Scenario: Continue to dependent work after a merged pull request closes its issue
+    Given an approved pull request closes an issue blocking a dependent issue that becomes ready after closure
+    When the user starts repository autodispatch with `--automerge`
+    Then the pull request is merged but the dependent issue is not started while its blocker remains open before the wait times out
+    When GitHub closes the merged pull request's issue
+    Then `workdash info` shows the dependent issue developing

@@ -2899,3 +2899,24 @@ def test_branch_lookup_reaps_gh_wrapper_without_waiting_for_its_child(
         assert process_group == os.getpgrp()
 
     asyncio.run(lookup())
+
+
+@pytest.mark.parametrize("method", ["linked", "issue"])
+def test_post_merge_github_requests_obey_deadline(monkeypatch, method):
+    import subprocess
+
+    from workdash.github_client import GitHubClient
+
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: 10.0)
+
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5.0
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr("workdash.github_client.subprocess.run", run)
+    client = GitHubClient()
+    with pytest.raises(RuntimeError, match="[Tt]imed out"):
+        if method == "linked":
+            client.fetch_linked_issues_for_pull_request("owner/repo", 1, deadline=15.0)
+        else:
+            client.branch_issue("owner/repo", 1, deadline=15.0)

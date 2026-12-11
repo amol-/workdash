@@ -588,6 +588,7 @@ class _AutodispatchSession:
                 if resumed and state and state.state == "OPEN" and state.head_sha == head
                 else contextlib.nullcontext((None, False))
             )
+            merged = False
             with guard as (claim, unpublished):
                 if unpublished:
                     return "redispatch"
@@ -599,7 +600,41 @@ class _AutodispatchSession:
                     if readiness == "ready":
                         if self._automerge_enabled():
                             github.merge_pull_request(item.repo, item.number, head)
-                        return "done"
+                            merged = True
+                        else:
+                            return "done"
+            if merged:
+                deadline = time.monotonic() + 60
+                linked = None
+                while not self.stop_event.is_set():
+                    try:
+                        if linked is None:
+                            linked = github.fetch_linked_issues_for_pull_request(
+                                item.repo, item.number, deadline=deadline
+                            )
+                        linked = [
+                            (repo, number)
+                            for repo, number in linked
+                            if github.branch_issue(repo, number, deadline=deadline).state
+                            != "CLOSED"
+                        ]
+                        if not linked:
+                            break
+                    except RuntimeError as error:
+                        logger.warning(
+                            f"Could not check linked issues after merging "
+                            f"{item.repo}#{item.number}: {error}"
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        logger.warning(
+                            f"Timed out waiting for issues {linked} to close "
+                            f"after merging {item.repo}#{item.number}"
+                        )
+                        break
+                    if self.stop_event.wait(min(1, remaining)):
+                        break
+                return "done"
             if self._wait_for_claim(claim):
                 return "redispatch"
 
