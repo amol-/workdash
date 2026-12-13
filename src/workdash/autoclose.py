@@ -264,9 +264,10 @@ class AutocloseSupervisor:
         if state is None or not _finished(state):
             entry.ci_confirmation.reset()
             if entry.blocked:
-                if state is None or self.git.has_unpublished_work(entry.repo_path, state.head_sha):
+                if state is None:
                     return
-                entry.blocked, entry.attempts = False, 0
+                if not self.git.has_unpublished_work(entry.repo_path, state.head_sha):
+                    entry.blocked, entry.attempts = False, 0
         if state is None:
             if (
                 entry.item.item_type != WorkItemType.PR

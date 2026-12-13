@@ -224,6 +224,18 @@ Feature: CLI orchestration commands
     And the agent goes idle
     Then the agent receives a message to address the review feedback
 
+  @id:F-CODING-AUTOCLOSE-S024
+  Scenario: New pull request work reaches an agent blocked by unpublished work
+    Given a server-backed Workdash session is ready to answer
+    And issue `owner/repo#42` has an open pull request `owner/repo#51` whose checks are still running
+    When the user runs `workdash code owner/repo#ISSUE-42 --agent pi --autoclose`
+    And pull request `owner/repo#51` becomes ready to merge with unpublished work in the checkout
+    And the agent remains idle despite reminders
+    Then the dashboard reports the pane is blocked by unpublished work
+    When pull request `owner/repo#51` develops a failing check `tests`
+    And the agent goes idle
+    Then the agent receives a message to fix the failing checks
+
   @id:F-CODING-AUTOCLOSE-S023
   Scenario: Resolve a blocked coding checkout from another terminal
     Given a server-backed Workdash session is ready to answer

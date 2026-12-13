@@ -1567,16 +1567,16 @@ def test_blocked_unpublished_work_recovers_without_pane_activity(monkeypatch, tm
     assert not supervision.closed
     failing_head(supervision)
     supervision.poll(RESOLVE_MINUTES)
+    assert len(supervision.sent) == 4
+    assert "failing checks" in supervision.sent[-1][1]
+    supervision.poll(RESOLVE_MINUTES)
+    assert len(supervision.sent) == 4
+    finished_work(supervision)
+    supervision.poll(RESOLVE_MINUTES)
     assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
-    assert len(supervision.sent) == 3
+    assert len(supervision.sent) == 4
 
     supervision.local_work = False
-    supervision.poll(RESOLVE_MINUTES)
-    assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
-    assert not supervision.closed
-    assert len(supervision.sent) == 4
-    assert "unpublished work" not in supervision.sent[-1][1].lower()
-    finished_work(supervision)
     supervision.poll(RESOLVE_MINUTES)
     assert supervision.closed == ["terminal_21"]
     assert len(supervision.sent) == 4
