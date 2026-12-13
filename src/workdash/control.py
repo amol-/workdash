@@ -236,6 +236,7 @@ class WorkdashSession:
             tuple[str, int], tuple[dict[str, object], Future[dict[str, object]]]
         ] = {}
         self._review_panes = {}
+        self._starting_reviews: dict[tuple[str, int], Future] = {}
         self._autodispatch_lock = threading.RLock()
         self._autodispatch: dict[str, _AutodispatchSession] = {}
         self._completed_autodispatch_items: set[str] = set()
@@ -658,6 +659,7 @@ class WorkdashSession:
         detached: bool = False,
         require_agent: bool = False,
         pane_callback=None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, object]:
         """Review an open pull request using a configured one-shot agent."""
         return self._review(
@@ -669,6 +671,7 @@ class WorkdashSession:
             detached=detached,
             require_agent=require_agent,
             pane_callback=pane_callback,
+            stop_event=stop_event,
         )
 
     def _review(
@@ -682,6 +685,7 @@ class WorkdashSession:
         detached: bool = False,
         require_agent: bool = False,
         pane_callback=None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, object]:
         _validate_group(group)
         item = self._require_item(target) if isinstance(target, str) else target.pr
@@ -693,6 +697,30 @@ class WorkdashSession:
         key = (item.repo.lower(), item.number)
         with self._review_lock:
             active = self._active_reviews.get(key)
+            starting = self._starting_reviews.get(key)
+            if active is None and starting is None:
+                starting = Future()
+                self._starting_reviews[key] = starting
+                owner = True
+            else:
+                owner = False
+
+        if not owner and active is None:
+            active = starting.result()
+            if isinstance(active, dict):
+                return active.copy()
+
+        if owner:
+            try:
+                context = self.backend.github_client.fetch_launch_context(item)
+            except BaseException as error:
+                with self._review_lock:
+                    del self._starting_reviews[key]
+                    starting.set_exception(error)
+                raise
+
+        self._review_lock.acquire()
+        try:
             if active is not None and require_fresh:
                 raise RuntimeError("Cannot automerge using an already running review.")
             if active is not None and require_agent and agent != active[0]["agent"]:
@@ -700,9 +728,11 @@ class WorkdashSession:
                     f"Pull request is already being reviewed by {active[0]['agent']}."
                 )
             if active is None:
-                context = self.backend.github_client.fetch_launch_context(item)
                 if context.get("state", "").upper() != "OPEN":
-                    return {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
+                    result = {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
+                    del self._starting_reviews[key]
+                    starting.set_result(result)
+                    return result
                 agents = self.config.configured_analyze_agents()
                 if agent is not None and agent not in agents:
                     raise self._unusable_agent_error(agent, "review", "analyze")
@@ -752,11 +782,22 @@ class WorkdashSession:
                 future: Future[dict[str, object]] = Future()
                 self._active_reviews[key] = (started, future)
                 self._review_panes[key] = [None, []]
-            if pane_callback is not None:
+                del self._starting_reviews[key]
+                starting.set_result((started, future))
+            if pane_callback is not None and (
+                active is None or self._active_reviews.get(key) is active
+            ):
                 pane, callbacks = self._review_panes[key]
                 callbacks.append(pane_callback)
                 if pane is not None:
                     pane_callback(pane)
+        except BaseException as error:
+            if owner and key in self._starting_reviews:
+                del self._starting_reviews[key]
+                starting.set_exception(error)
+            raise
+        finally:
+            self._review_lock.release()
 
         if active is not None:
             started, future = active
@@ -927,6 +968,7 @@ class WorkdashSession:
                         zellij_session=self.zellij_session,
                         group=selected_group,
                         pane_callback=report_pane,
+                        stop_event=stop_event,
                     )
                     result["agent"] = selected
                     if require_fresh:
@@ -1112,6 +1154,7 @@ class WorkdashSession:
                     status=HTTPStatus.BAD_GATEWAY,
                 ) from error
 
+        github_context = self.backend.github_client.fetch_launch_context(item)
         with self._lock:
             panes = self._live_panes()
             # Reuse a live agent before updating its checkout.
@@ -1160,6 +1203,7 @@ class WorkdashSession:
                 ),
                 merge_base=get_merge_base(repo_path, git=git),
                 github_client=self.backend.github_client,
+                github_context=github_context,
                 linked_pr_context=linked_pr_context,
                 work_action=launch_reason if autostart else None,
                 work=work,

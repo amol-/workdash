@@ -779,6 +779,7 @@ def prepare_launch_agent_prompt(
     github_client=None,
     *,
     linked_pr_context: dict[str, Any] | None = None,
+    github_context: dict[str, Any] | None = None,
     work_action: str | None = None,
     work: WorkItem | PullRequestWorkState | None = None,
     todo: bool = False,
@@ -790,7 +791,9 @@ def prepare_launch_agent_prompt(
     return build_launch_agent_prompt(
         item=item,
         github_context=(
-            github_client.fetch_launch_context(item)
+            github_context
+            if github_context is not None
+            else github_client.fetch_launch_context(item)
             if github_client is not None
             else collect_launch_github_context(item)
         ),

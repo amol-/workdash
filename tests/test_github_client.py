@@ -655,7 +655,7 @@ def test_list_open_authored_prs_surfaces_transient_ci_lookup_failures(
 
     with pytest.raises(TransientFetchError, match="504 Gateway Timeout"):
         GitHubClient().list_open_authored_prs("testuser")
-    assert ci_attempts == 3
+    assert ci_attempts == 6
 
 
 def test_list_open_authored_prs_raises_clear_error_for_bad_json(
@@ -2675,6 +2675,21 @@ def test_create_issue_translates_an_oserror_from_gh_into_a_runtime_error(monkeyp
         GitHubClient().create_issue(repo="owner/repo", title="T", body="details")
 
 
+def test_create_issue_does_not_repeat_write_after_transient_failure(monkeypatch):
+    attempts = []
+
+    def run(command, **_kwargs):
+        attempts.append(command)
+        raise subprocess.CalledProcessError(1, command, stderr="HTTP 503: unavailable")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        GitHubClient().create_issue(repo="owner/repo", title="T", body="details")
+
+    assert len(attempts) == 1
+    assert attempts[0][:3] == ["gh", "issue", "create"]
+
+
 def test_create_issue_with_parent_links_a_native_sub_issue(monkeypatch):
     recorded: list[list[str]] = []
     fake = _fake_gh_create_run(
@@ -2920,3 +2935,54 @@ def test_post_merge_github_requests_obey_deadline(monkeypatch, method):
             client.fetch_linked_issues_for_pull_request("owner/repo", 1, deadline=15.0)
         else:
             client.branch_issue("owner/repo", 1, deadline=15.0)
+
+
+def test_server_errors_retry_with_backoff(monkeypatch):
+    from workdash.github_client import _run_gh_command_with_retry
+
+    attempts = []
+    delays = []
+
+    def run(command, **kwargs):
+        attempts.append(command)
+        if len(attempts) <= 5:
+            raise subprocess.CalledProcessError(1, command, stderr="HTTP 503: unavailable")
+        return subprocess.CompletedProcess(command, 0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr("workdash.github_client.time.sleep", delays.append)
+    result = _run_gh_command_with_retry(
+        ["gh", "api", "repos/o/r"], not_found_message="missing", failure_message_prefix="failed"
+    )
+    assert result.stdout == "ok"
+    assert len(attempts) == 6
+    assert len(delays) == 5
+    assert all(delay >= 2 * 2**index for index, delay in enumerate(delays))
+    assert all(first < second for first, second in zip(delays, delays[1:]))
+
+
+def test_launch_context_server_errors_use_exponential_backoff(monkeypatch):
+    now = datetime.now(UTC)
+    item = WorkItem(
+        WorkItemKind.TRACKED_ISSUE,
+        WorkItemType.ISSUE,
+        "o/r",
+        1,
+        "issue",
+        now,
+        now,
+        "https://github.com/o/r/issues/1",
+    )
+    delays = []
+    attempts = []
+
+    def run(command, **kwargs):
+        attempts.append(command)
+        if len(attempts) <= 5:
+            raise subprocess.CalledProcessError(1, command, stderr="HTTP 503: unavailable")
+        return subprocess.CompletedProcess(command, 0, stdout='{"title": "issue"}')
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr("workdash.github_client.time.sleep", delays.append)
+    assert GitHubClient().fetch_launch_context(item)["title"] == "issue"
+    assert delays == [github_client_module._TRANSIENT_RETRY_DELAY_SECONDS * 2**i for i in range(5)]

@@ -461,7 +461,11 @@ class _AutodispatchSession:
                         if not self.stop_event.is_set():
                             self.pane = (session, pane_id) if pane_id else None
 
-                review_options = {"require_agent": True, "pane_callback": pane_callback}
+                review_options = {
+                    "require_agent": True,
+                    "pane_callback": pane_callback,
+                    "stop_event": self.stop_event,
+                }
                 if retry_head:
                     review_options["detached"] = True
                 review_target = resumed.target if resumed else target
