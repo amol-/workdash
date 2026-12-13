@@ -1886,6 +1886,8 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN", head_sha=head
     )
+    session.backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
+    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
     entered, release = threading.Event(), threading.Event()
     reviewed = []
 
@@ -2001,6 +2003,8 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
         mergeability="mergeable",
         ci_status="passing",
     )
+    session.backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
+    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
 
     def run_review(**kwargs):
         if outcome == "failed":
@@ -2161,6 +2165,12 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
 
         def branch_tracks_repository(self, path, branch, repo):
             return True
+
+        def fetch_origin_branch(self, path, branch):
+            pass
+
+        def has_unpublished_work(self, *args, **kwargs):
+            return False
 
         def merge_base_with_origin_default(self, path):
             return None

@@ -735,6 +735,7 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
         def __init__(self, config=None, **kwargs) -> None:
             self.github_client = SimpleNamespace(
                 fetch_launch_context=lambda _item: {"state": "OPEN"},
+                fetch_worktree_head=lambda _item: ("main", "owner/repo"),
                 work_pull_request=lambda *args, **kwargs: SimpleNamespace(
                     state="OPEN", head_sha=head
                 ),
@@ -772,7 +773,9 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda cmd, **kwargs: SimpleNamespace(stdout=head if cmd[1] == "rev-parse" else ""),
+        lambda cmd, **kwargs: SimpleNamespace(
+            stdout=head if "rev-parse" in cmd else "", returncode=0
+        ),
     )
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-selected")
@@ -795,7 +798,12 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     thread.join(10)
     assert review_finished.is_set()
     assert results == [
-        {"status": "reviewed", "document_path": str(tmp_path / "review.md"), "agent": "codex"}
+        {
+            "status": "reviewed",
+            "document_path": str(tmp_path / "review.md"),
+            "agent": "codex",
+            "head_sha": head,
+        }
     ]
 
 

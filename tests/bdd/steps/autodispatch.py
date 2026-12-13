@@ -1,6 +1,7 @@
 """Autodispatch behavior at the dispatch and pane boundaries."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1071,6 +1072,8 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
             pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
             return
     if "pull request with failing checks" in condition:
+        if condition == "pull request with failing checks":
+            _real_pr_checkout(scenario_state, monkeypatch, pr)
         pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
     if condition.startswith("approved"):
         from workdash.git import GitHelper
@@ -1131,10 +1134,13 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
     if condition.endswith("pull request awaiting review"):
         _real_pr_checkout(scenario_state, monkeypatch, pr)
     if condition == "pull request with changes requested":
+        _real_pr_checkout(scenario_state, monkeypatch, pr)
         pr.update(
             review_decision="CHANGES_REQUESTED",
             reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
         )
+    if condition == "approved pull request with failing checks":
+        _real_pr_checkout(scenario_state, monkeypatch, pr)
     release = threading.Event()
     request.addfinalizer(release.set)
 
@@ -1142,6 +1148,10 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
         assert "https://github.com/owner/repo/pull/9" in prompt
         document = Path(re.search(r"completion document at (\S+)", prompt).group(1))
         scenario_state["review_worktree"] = Path(kwargs["cwd"])
+        if "git" in scenario_state:
+            scenario_state["review_head"] = scenario_state["git"](
+                "rev-parse", "HEAD", cwd=kwargs["cwd"]
+            )
         scenario_state["review_started"] = True
         assert release.wait(5)
         if condition == "pull request awaiting review":
@@ -1722,10 +1732,25 @@ def linked_issue_checkout(scenario_state, checkout):
         shutil.rmtree(base / "owner_repo_1")
 
 
-@then("the review runs in the linked issue's checkout")
-def review_uses_issue_checkout(scenario_state):
+@then("the review runs in a temporary worktree at the selected pull request's head")
+def review_runs_in_temporary_worktree(scenario_state):
+    session = scenario_state["dashboard_session"]
+    workdir = str(session.config.workdir)
+    review_cwd = scenario_state["review_worktree"]
+    assert not str(review_cwd).startswith(workdir + os.sep)
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    assert scenario_state["review_head"] == pr["head"]
+
+
+@then("the linked issue's checkout is left untouched")
+def linked_issue_checkout_untouched(scenario_state):
     base = scenario_state["dashboard_session"].config.workdir
-    assert scenario_state["review_worktree"] == base / "owner_repo_1"
+    checkout = base / "owner_repo_1"
+    git = scenario_state["git"]
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    assert git("branch", "--show-current", cwd=checkout) == "branch"
+    assert git("rev-parse", "HEAD", cwd=checkout) == pr["head"]
+    assert not git("status", "--porcelain", cwd=checkout)
     assert not (base / "owner_repo_9").exists()
 
 
@@ -1738,10 +1763,15 @@ def existing_pr_checkout(scenario_state):
     git("worktree", "add", "-qb", "branch", str(base / "owner_repo_9"), "origin/branch", cwd=main)
 
 
-@then("the review reuses the pull request's checkout")
-def review_uses_pr_checkout(scenario_state):
+@then("the pull request's checkout is left untouched")
+def pr_checkout_untouched(scenario_state):
     base = scenario_state["dashboard_session"].config.workdir
-    assert scenario_state["review_worktree"] == base / "owner_repo_9"
+    checkout = base / "owner_repo_9"
+    git = scenario_state["git"]
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    assert git("branch", "--show-current", cwd=checkout) == "branch"
+    assert git("rev-parse", "HEAD", cwd=checkout) == pr["head"]
+    assert not git("status", "--porcelain", cwd=checkout)
     assert not (base / "owner_repo_1").exists()
 
 

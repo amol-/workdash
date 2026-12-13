@@ -26,7 +26,9 @@ def review_pull_request(
     stop_event: threading.Event | None = None,
 ) -> dict:
     """Run a review and return the fresh completion document."""
-    exclude = git.get_git_path("info/exclude", Path(cwd))
+    # The document lives in the item's own worktree, so that repository — not
+    # the temporary review checkout — excludes review documents from staging.
+    exclude = git.get_git_path("info/exclude", document.parents[2])
     pattern = "/.workdash/reviews/review-*.md"
     existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
     if pattern not in existing.splitlines():

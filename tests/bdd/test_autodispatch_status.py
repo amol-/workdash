@@ -223,6 +223,8 @@ def test_dashboard_selects_agent_or_cancels(scenario_state, monkeypatch, tmp_pat
             return SimpleNamespace(stdout=HEAD_SHA)
         if command[:2] == ["git", "status"]:
             return SimpleNamespace(stdout="")
+        if command[:2] == ["git", "worktree"]:
+            return SimpleNamespace(stdout="")
         return original_run(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)

@@ -439,7 +439,6 @@ class _AutodispatchSession:
             self.pane = None
             self.launch_reason = None
 
-        retry_head = False
         for _ in range(4):
             if self.stop_event.is_set():
                 return False
@@ -467,8 +466,6 @@ class _AutodispatchSession:
                     "pane_callback": pane_callback,
                     "stop_event": self.stop_event,
                 }
-                if retry_head:
-                    review_options["detached"] = True
                 review_target = resumed.target if resumed else target
                 run_review = self.owner._review if resumed else self.owner.review
                 review = run_review(
@@ -523,7 +520,6 @@ class _AutodispatchSession:
                     if outcome == "redispatch":
                         return True
                     if outcome == "head_changed":
-                        retry_head = True
                         break
                     with self.lock:
                         self.stage = "waiting"
@@ -534,7 +530,6 @@ class _AutodispatchSession:
             except MergeHeadChangedError:
                 if approved:
                     raise
-                retry_head = True
                 continue
             except MergeConflictError:
                 if self.stop_event.is_set():

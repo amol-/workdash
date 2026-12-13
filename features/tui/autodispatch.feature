@@ -76,12 +76,13 @@ Feature: Control autodispatch from the dashboard
     Then the pull request is left open
 
   @id:F-AUTODISPATCH-S053
-  Scenario Outline: Review a selected pull request in its linked issue's checkout
+  Scenario Outline: Review a selected pull request in a temporary worktree
     Given an authored pull request awaiting review is selected and another pull request also closes its issue
     And the linked issue's checkout is <checkout>
     When the user presses d, chooses an autodispatch agent, and enables automerge
     Then the session is scoped to the linked issue and reviews the selected pull request
-    And the review runs in the linked issue's checkout
+    And the review runs in a temporary worktree at the selected pull request's head
+    And the linked issue's checkout is left untouched
 
     Examples:
       | checkout                               |
@@ -89,12 +90,13 @@ Feature: Control autodispatch from the dashboard
       | already on the selected request branch |
 
   @id:F-AUTODISPATCH-S055
-  Scenario: Review a selected pull request in its checkout created before linking the issue
+  Scenario: Review a selected pull request without disturbing its earlier checkout
     Given an authored pull request awaiting review is selected and another pull request also closes its issue
     And the selected pull request already has a checkout from before the issue was linked
     When the user presses d, chooses an autodispatch agent, and enables automerge
     Then the session is scoped to the linked issue and reviews the selected pull request
-    And the review reuses the pull request's checkout
+    And the review runs in a temporary worktree at the selected pull request's head
+    And the pull request's checkout is left untouched
 
   @id:F-AUTODISPATCH-S049
   Scenario: Resume the selected pull request when two close the same issue
