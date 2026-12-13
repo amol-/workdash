@@ -1512,3 +1512,33 @@ def test_nonzero_agent_exit_checks_completion_and_retries(setup_review, monkeypa
     else:
         assert session.review(target="owner/repo#PR-2")["status"] == "reviewed"
         assert len(launches) == (2 if outcome == "retry" else 1)
+
+
+def test_stopped_review_does_not_retry_after_running_pane_finishes(setup_review, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    session, _ = setup_review
+    stop = threading.Event()
+    started, release = threading.Event(), threading.Event()
+    panes = []
+
+    def run_in_pane(*, pane_callback, **kwargs):
+        panes.append("terminal_1")
+        pane_callback("terminal_1")
+        started.set()
+        assert release.wait(5)
+        pane_callback(None)
+        return "no completion document"
+
+    monkeypatch.setattr(agent_execution.executor, "run_in_pane", run_in_pane)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        review = pool.submit(session.review, target="owner/repo#PR-2", stop_event=stop)
+        try:
+            assert started.wait(5)
+            stop.set()
+            assert not review.done()
+        finally:
+            release.set()
+        assert review.result(5)["status"] == "stopped"
+    assert panes == ["terminal_1"]

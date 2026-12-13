@@ -1,6 +1,7 @@
 """One-shot autonomous pull request reviews."""
 
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -22,6 +23,7 @@ def review_pull_request(
     zellij_session: str,
     group: str | None,
     pane_callback=None,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """Run a review and return the fresh completion document."""
     exclude = git.get_git_path("info/exclude", Path(cwd))
@@ -41,6 +43,8 @@ def review_pull_request(
         output = ""
         last_error = None
         for attempt in range(10):
+            if stop_event is not None and stop_event.is_set():
+                return {"status": "stopped", "item_id": f"{item.repo}#PR-{item.number}"}
             last_error = None
             if attempt:
                 output_file.write_text(output, encoding="utf-8")

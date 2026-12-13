@@ -658,6 +658,7 @@ class WorkdashSession:
         detached: bool = False,
         require_agent: bool = False,
         pane_callback=None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, object]:
         """Review an open pull request using a configured one-shot agent."""
         return self._review(
@@ -669,6 +670,7 @@ class WorkdashSession:
             detached=detached,
             require_agent=require_agent,
             pane_callback=pane_callback,
+            stop_event=stop_event,
         )
 
     def _review(
@@ -682,6 +684,7 @@ class WorkdashSession:
         detached: bool = False,
         require_agent: bool = False,
         pane_callback=None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, object]:
         _validate_group(group)
         item = self._require_item(target) if isinstance(target, str) else target.pr
@@ -927,6 +930,7 @@ class WorkdashSession:
                         zellij_session=self.zellij_session,
                         group=selected_group,
                         pane_callback=report_pane,
+                        stop_event=stop_event,
                     )
                     result["agent"] = selected
                     if require_fresh:
