@@ -598,6 +598,37 @@ def test_unconfirmed_review_fails(setup_review, monkeypatch, content):
     assert len(attempts) == 10
 
 
+@pytest.mark.parametrize("final_error", [False, True])
+def test_exhausted_review_reports_only_final_attempt(setup_review, monkeypatch, final_error):
+    session, _ = setup_review
+    attempts = 0
+
+    def run(*, item, prompt, command_tokens, cwd):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 10:
+            raise RuntimeError("earlier agent error")
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+            "Review outcome: failure\nfinal document"
+        )
+        if final_error:
+            raise RuntimeError("final agent error")
+        return "final agent output"
+
+    install_agent(monkeypatch, run)
+    with pytest.raises(RuntimeError) as error:
+        session.review(target="owner/repo#PR-2")
+    assert attempts == 10
+    assert "final document" in str(error.value)
+    assert "earlier agent error" not in str(error.value)
+    if final_error:
+        assert "final agent error" in str(error.value)
+        assert str(error.value.__cause__) == "final agent error"
+    else:
+        assert "final agent output" in str(error.value)
+        assert error.value.__cause__ is None
+
+
 @pytest.mark.parametrize("eventually_succeeds", [False, True])
 def test_empty_document_retries(setup_review, monkeypatch, eventually_succeeds):
     session, _ = setup_review

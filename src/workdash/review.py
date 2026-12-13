@@ -41,6 +41,7 @@ def review_pull_request(
         output = ""
         last_error = None
         for attempt in range(10):
+            last_error = None
             if attempt:
                 output_file.write_text(output, encoding="utf-8")
             document.unlink(missing_ok=True)
@@ -79,12 +80,14 @@ def review_pull_request(
                 if content
                 else "completion document missing or empty"
             )
-            output = f"{output}\n\nCompletion document: {content}" if content else output
             if attempt < 9:
+                output = f"{output}\n\nCompletion document: {content}" if content else output
                 time.sleep(min(2**attempt, 30))
 
     if last_error is not None:
         failure += f"; last agent error: {last_error}"
+    elif output:
+        failure += f"; last agent output: {output}"
     raise RuntimeError(
         f"Review failed for {item.repo}#{item.number} after 10 attempts: {failure}"
     ) from last_error
