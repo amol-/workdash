@@ -30,6 +30,10 @@ LOCAL REPOSITORY:
 %end
 %if default_branch
 For a new pull request, use ${default_branch}, GitHub's reported default branch, as the base.
+%else
+%if item_type == "issue" and not linked_pr
+For a new pull request, use GitHub's default branch as the base.
+%end
 %end
 %if linked_pr
 Preserve the existing pull request's actual base branch.

@@ -516,3 +516,20 @@ def _agent_is_told_default_branch(scenario_state):
 def _agent_preserves_pr_base(scenario_state):
     [(_, prompt, _, _)] = scenario_state["agent_launches"]
     assert "Preserve the existing pull request's actual base branch" in prompt
+
+
+@given("an issue in a repository whose default branch metadata is unavailable")
+def _issue_with_unavailable_default(scenario_state, worktree_remote, monkeypatch):
+    from workdash.github_client import GitHubClient
+
+    def unavailable(*args):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(GitHubClient, "default_branch", unavailable)
+    scenario_state["dashboard_item"] = make_work_item(number=42, title="Keyboard shortcuts")
+
+
+@then("the agent is told to use GitHub's default branch as the base for a new pull request")
+def _agent_is_told_github_default(scenario_state):
+    [(_, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "use GitHub's default branch as the base" in prompt

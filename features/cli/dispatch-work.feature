@@ -63,3 +63,9 @@ Feature: Dispatch one ready issue
     When the user runs `workdash code owner/repo#42 --agent pi`
     Then the command reports that pi launched in a pane for `owner/repo#ISSUE-42`
     And the launched agent's briefing contains no decompose instructions
+
+  @id:F-DISPATCH-S011
+  Scenario: Inspect a blocked supervised coding pane
+    Given a coding agent launched with autoclose is idle without a linked pull request
+    When the user inspects the supervised pane with `workdash info`
+    Then the pane explains the link was missing when blocked, advises against changing an existing pull request's base, and tells the user how to resume

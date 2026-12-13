@@ -1519,3 +1519,16 @@ def test_unlinked_issue_blocked_reason_is_actionable(monkeypatch, tmp_path):
     assert "no linked pull request" in error.lower()
     assert "default branch" in error
     assert "existing" in error.lower() and "base" in error.lower()
+
+
+def test_standalone_blocked_pane_reason_visible_in_info(monkeypatch, tmp_path, capsys):
+    from workdash.workdash import _print_pane_info
+
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.github.pull_requests["owner/repo#51"].update(state="MERGED")
+    supervision.launch(autoclose=True)
+    supervision.poll(BLOCKED_MINUTES + RESOLVE_MINUTES)
+    info = supervision.session.info()
+    _print_pane_info(info)
+    assert "no linked pull request" in capsys.readouterr().out.lower()
+    assert "default branch" in info["panes"][0]["blocked_reason"]

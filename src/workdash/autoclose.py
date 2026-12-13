@@ -48,8 +48,9 @@ _WORK_ACTIONS = {
     WorkAction.ADDRESS_REVIEW,
 }
 _UNLINKED_ISSUE_REASON = (
-    "GitHub reports no linked pull request. GitHub only recognizes closing links on the "
-    "default branch; ask the user to resolve this without changing an existing pull request's base."
+    "When blocked, GitHub reported no linked pull request. GitHub only recognizes closing "
+    "links on the default branch; ask the user to resolve this without changing an existing "
+    "pull request's base. After resolving, interact with the agent pane to resume supervision."
 )
 _COMPLETED_ACTIONS = {WorkAction.AWAITING_REVIEW, WorkAction.AWAITING_MERGE}
 

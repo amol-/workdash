@@ -1587,6 +1587,8 @@ def _print_pane_info(info: dict[str, object]) -> None:
             f"tab={pane.get('tab_name') or pane.get('tab_id') or '-'} "
             f"state={pane.get('state') or '-'} item={pane['item']}"
         )
+        if pane.get("blocked_reason"):
+            print(f"  Blocked: {pane['blocked_reason']}")
 
 
 def _print_show_config(result: dict[str, object]) -> None:

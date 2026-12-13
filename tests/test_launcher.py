@@ -2498,3 +2498,14 @@ def test_existing_pr_prompt_preserves_its_base():
     )
     assert "preserve" in prompt.lower()
     assert "release" in prompt
+
+
+def test_new_issue_prompt_requests_github_default_when_lookup_fails():
+    github = MagicMock()
+    github.fetch_launch_context.return_value = {}
+    github.default_branch.side_effect = RuntimeError("unavailable")
+    prompt = prepare_launch_agent_prompt(
+        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github
+    )
+    assert "GitHub's default branch" in prompt
+    assert "base" in prompt

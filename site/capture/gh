@@ -61,6 +61,7 @@ def respond():
         print(
             json.dumps(
                 {
+                    "default_branch": "main",
                     "allow_squash_merge": True,
                     "allow_merge_commit": False,
                     "allow_rebase_merge": False,

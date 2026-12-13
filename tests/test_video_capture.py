@@ -1071,7 +1071,7 @@ def test_autodispatch_capture_focuses_and_writes_to_grouped_agent(tmp_path):
         git("-C", checkout, "add", "README.md")
         git("-C", checkout, "commit", "-m", "Initial")
         git("-C", checkout, "push", "-u", "origin", "main")
-        git("-C", checkout, "branch", "issue-42")
+        git("-C", checkout, "push", "origin", "main:issue-42")
         git("-C", checkout, "remote", "set-url", "origin", "https://github.com/demo/project.git")
         git("config", "--global", f"url.{repo}.insteadOf", "https://github.com/demo/project.git")
         agent = work / "agent"

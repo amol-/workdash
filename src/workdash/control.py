@@ -300,6 +300,10 @@ class WorkdashSession:
                 include_all_panes=panes == "all",
                 include_shared_items=include_shared_items,
             )
+        for pane in result["panes"]:
+            reason = self.autoclose.blocked_reason(self.zellij_session, pane["pane_id"])
+            if reason:
+                pane["blocked_reason"] = reason
         result["autodispatch_sessions"] = self.autodispatch_sessions()
         return result
 

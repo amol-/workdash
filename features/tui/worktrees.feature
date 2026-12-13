@@ -72,3 +72,9 @@ Feature: Start and resume work on the dashboard
     When I press "c" and choose "1" from the code menu
     Then the agent opens in my existing issue checkout
     And the agent is asked to plan how to build on the pull request and address its review feedback
+
+  @id:F-CODING-LAUNCH-S048
+  Scenario: Start issue work when default branch metadata is unavailable
+    Given an issue in a repository whose default branch metadata is unavailable
+    When I start a coding agent for the issue
+    Then the agent is told to use GitHub's default branch as the base for a new pull request

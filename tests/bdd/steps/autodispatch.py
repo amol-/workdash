@@ -2009,3 +2009,30 @@ def dependent_issue_develops(scenario_state, capsys):
         return "item=owner/repo#2 stage=developing" in capsys.readouterr().out
 
     wait_for(developing)
+
+
+@given("a coding agent launched with autoclose is idle without a linked pull request")
+def standalone_blocked_session(scenario_state, work_items, tmp_path, monkeypatch):
+    blocked_session(scenario_state, work_items, tmp_path, monkeypatch)
+    scenario_state["api_session"]._autodispatch.clear()
+
+
+@when(
+    "the user inspects the supervised pane with `workdash info`",
+    target_fixture="standalone_info_output",
+)
+def standalone_info(capsys):
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    return capsys.readouterr().out
+
+
+@then(
+    "the pane explains the link was missing when blocked, advises against changing an existing pull request's base, and tells the user how to resume"
+)
+def standalone_blocked_explanation(standalone_info_output):
+    assert "when blocked, github reported no linked pull request" in standalone_info_output.lower()
+    assert "default branch" in standalone_info_output
+    assert "without changing an existing pull request's base" in standalone_info_output
+    assert "after resolving" in standalone_info_output.lower()
+    assert "interact with the agent pane" in standalone_info_output.lower()

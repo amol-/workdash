@@ -793,8 +793,6 @@ def prepare_launch_agent_prompt(
     if item.item_type == WorkItemType.ISSUE and linked_pr_context is None:
         with suppress(RuntimeError):
             default_branch = (github_client or GitHubClient()).default_branch(display_repo(item))
-        if not isinstance(default_branch, str):
-            default_branch = None
 
     return build_launch_agent_prompt(
         default_branch=default_branch,
