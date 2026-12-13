@@ -103,21 +103,41 @@ class AutocloseSupervisor:
         :param str repo_path: The worktree the agent works in, checked for unpublished work.
         """
 
-        self._panes[(session, pane_id)] = _SupervisedPane(
-            session=session,
-            pane_id=pane_id,
-            pane_title=pane_title,
-            item=item,
-            repo_path=repo_path,
-            launched_at=launched_at,
-            last_activity=time.monotonic(),
-            review_only=item.kind in REVIEW_KINDS,
-        )
+        with self._lock:
+            self._panes[(session, pane_id)] = _SupervisedPane(
+                session=session,
+                pane_id=pane_id,
+                pane_title=pane_title,
+                item=item,
+                repo_path=repo_path,
+                launched_at=launched_at,
+                last_activity=time.monotonic(),
+                review_only=item.kind in REVIEW_KINDS,
+            )
 
     def blocked(self, session: str, pane_id: str) -> bool:
         with self._lock:
             entry = self._panes.get((session, pane_id))
             return bool(entry and entry.blocked)
+
+    def blocked_reason(self, session: str, pane_id: str) -> str | None:
+        with self._lock:
+            entry = self._panes.get((session, pane_id))
+            if entry and entry.blocked and entry.reminder_kind == "unpublished":
+                return "The worktree still contains unpublished work."
+            return None
+
+    def blocked_panes(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [
+                {
+                    "pane_id": entry.pane_id,
+                    "item": f"{entry.item.repo}#{entry.item.number}",
+                    "error": self.blocked_reason(entry.session, entry.pane_id),
+                }
+                for entry in self._panes.values()
+                if entry.blocked and entry.reminder_kind == "unpublished"
+            ]
 
     def pane_input(self, session: str, pane_id: str) -> None:
         with self._lock:
@@ -135,7 +155,9 @@ class AutocloseSupervisor:
     def poll_once(self) -> None:
         """Check every supervised pane once: close merged work, act on idle panes."""
 
-        for entry in list(self._panes.values()):
+        with self._lock:
+            panes = list(self._panes.values())
+        for entry in panes:
             if self._stopped.is_set():
                 return
             if time.monotonic() < entry.retry_at:
@@ -199,7 +221,8 @@ class AutocloseSupervisor:
         if state == "MERGED":
             if merged_at <= entry.launched_at:
                 if entry.item.item_type == WorkItemType.PR:
-                    self._panes.pop((entry.session, entry.pane_id), None)
+                    with self._lock:
+                        self._panes.pop((entry.session, entry.pane_id), None)
                 else:
                     entry.pull_request = None
                 return
@@ -207,14 +230,15 @@ class AutocloseSupervisor:
             self._close(entry, after_idle=False)
         elif state == "CLOSED":
             # Closed without merging is neither completion nor work to redo on its own.
-            self._panes.pop((entry.session, entry.pane_id), None)
+            with self._lock:
+                self._panes.pop((entry.session, entry.pane_id), None)
             logger.info(
                 "Pane %s needs review: its pull request was closed without merging",
                 entry.pane_id,
             )
         elif (
             not entry.review_only
-            and not entry.blocked
+            and (not entry.blocked or entry.reminder_kind == "unpublished")
             and now >= entry.decide_at
             and now - entry.last_activity >= IDLE_SECONDS
         ):
@@ -239,6 +263,11 @@ class AutocloseSupervisor:
             entry.ci_no_checks_head = (state.item.repo, state.item.number, state.head_sha)
         if state is None or not _finished(state):
             entry.ci_confirmation.reset()
+            if entry.blocked:
+                if state is None:
+                    return
+                if not self.git.has_unpublished_work(entry.repo_path, state.head_sha):
+                    entry.blocked, entry.attempts = False, 0
         if state is None:
             if (
                 entry.item.item_type != WorkItemType.PR
@@ -261,24 +290,12 @@ class AutocloseSupervisor:
                 if deferred:
                     self._close(entry, after_idle=True)
                     return
-                if entry.attempts >= 3:
-                    if self._drop_unidentified(entry):
-                        return
-                    screen = launcher.zellij.dump_zellij_pane(entry.session, entry.pane_id)
-                    if screen != entry.screen:
-                        entry.screen, entry.last_activity = screen, time.monotonic()
-                        return
-                    entry.blocked = True
-                    logger.info(
-                        "Blocked pane %s after %d reminders without a pull request",
-                        entry.pane_id,
-                        entry.attempts,
-                    )
-                else:
-                    instruction = render_autonomous_work_instruction(action, entry.item)
-                    self._send(
-                        entry, instruction, _state_fingerprint(action, state), no_pull_request=True
-                    )
+                self._remind(
+                    entry,
+                    "no_pull_request",
+                    None,
+                    _state_fingerprint(action, state),
+                )
         elif action in _WORK_ACTIONS:
             if state.failing_checks:
                 logger.info(
@@ -291,7 +308,7 @@ class AutocloseSupervisor:
             fingerprint = _state_fingerprint(action, state)
             if fingerprint != entry.notified:
                 instruction = render_autonomous_work_instruction(action, state)
-                self._send(entry, instruction, fingerprint, no_pull_request=False)
+                self._send(entry, instruction, fingerprint, bounded=False)
         elif state is not None and _finished(state):
             if (
                 state.observed_ci_status is not None
@@ -306,11 +323,61 @@ class AutocloseSupervisor:
                     entry.decide_at = deadline
                     return
             if self.git.has_unpublished_work(entry.repo_path, state.head_sha):
-                logger.info(
-                    "Keeping pane %s open: its worktree holds unpublished work", entry.pane_id
+                if entry.blocked:
+                    return
+                self._remind(
+                    entry,
+                    "unpublished",
+                    "Inspect the unpublished work in this checkout. Validate, commit and push "
+                    "changes that belong to the pull request. Handle generated or temporary "
+                    "artifacts according to the repository's conventions; keep, commit, ignore "
+                    "or remove them as appropriate. Discard only work you know is safe to remove. "
+                    "Preserve unrelated user work and anything whose intent is unclear, including "
+                    "unpublished commits. If you cannot resolve the work without losing it, "
+                    "report a blocker and leave it intact. Do not merge or create another pull request.",
+                    "unpublished",
                 )
             else:
                 self._close(entry, after_idle=True)
+
+    def _remind(
+        self, entry: _SupervisedPane, kind: str, instruction: str | None, fingerprint: str
+    ) -> None:
+        """Send bounded reminders, or block an unchanged pane after three attempts."""
+
+        with self._lock:
+            if time.monotonic() - entry.last_activity < IDLE_SECONDS:
+                return
+            if entry.reminder_kind != kind:
+                entry.reminder_kind, entry.attempts = kind, 0
+            if entry.attempts >= 3:
+                if self._drop_unidentified(entry):
+                    return
+                screen = launcher.zellij.dump_zellij_pane(entry.session, entry.pane_id)
+                if screen != entry.screen:
+                    entry.screen, entry.last_activity = screen, time.monotonic()
+                    return
+                entry.blocked = True
+                if kind == "unpublished":
+                    logger.info(
+                        "Blocked pane %s: its worktree holds unpublished work", entry.pane_id
+                    )
+                else:
+                    logger.info(
+                        "Blocked pane %s after %d reminders without a pull request",
+                        entry.pane_id,
+                        entry.attempts,
+                    )
+            else:
+                if kind == "unpublished":
+                    logger.info(
+                        "Keeping pane %s open: its worktree holds unpublished work", entry.pane_id
+                    )
+                if instruction is None:
+                    instruction = render_autonomous_work_instruction(
+                        WorkAction.IMPLEMENT, entry.item
+                    )
+                self._send(entry, instruction, fingerprint, bounded=True)
 
     def _work_state(self, entry: _SupervisedPane) -> PullRequestWorkState | None:
         """The pull request carrying the pane's work, by the same resolution as the briefing."""
@@ -342,7 +409,7 @@ class AutocloseSupervisor:
         return self._github_client.pull_request_states([pull_request])[pull_request]
 
     def _send(
-        self, entry: _SupervisedPane, instruction: str, fingerprint: str, *, no_pull_request: bool
+        self, entry: _SupervisedPane, instruction: str, fingerprint: str, *, bounded: bool
     ) -> None:
         """Send an instruction to an idle pane, revalidating the pane and its last screen."""
 
@@ -361,7 +428,7 @@ class AutocloseSupervisor:
             # The text carries the instruction, so it counts as delivered before its Enter,
             # and the pane now shows it, which is what a retried Enter is compared against.
             entry.notified, entry.awaiting_enter = fingerprint, True
-            if no_pull_request:
+            if bounded:
                 entry.attempts += 1
             entry.screen = launcher.zellij.dump_zellij_pane(entry.session, entry.pane_id)
             entry.last_activity = time.monotonic()
@@ -453,6 +520,7 @@ class _SupervisedPane:
     retry_at: float = 0.0
     stalled: bool = False
     attempts: int = 0
+    reminder_kind: str | None = None
     blocked: bool = False
     ci_confirmation: CIConfirmation = field(default_factory=CIConfirmation)
     ci_confirmation_required: bool = False
