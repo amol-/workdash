@@ -491,7 +491,6 @@ def _run_gh_command_with_retry(
     report_progress: Callable[[str], None] = _noop_progress_callback,
     retry_label: str | None = None,
     tolerate_partial_response: bool = False,
-    retry_delay_seconds: float | None = None,
     deadline: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a ``gh`` subprocess with bounded retry on transient failures.
@@ -506,13 +505,10 @@ def _run_gh_command_with_retry(
         command instead of raising when it still printed something. GraphQL
         answers a partially denied query with both data and errors, and gh
         reports that as a failure.
-    :param float | None retry_delay_seconds: Replace the delay chosen for the
-        failure shape. Waiting out a rate limit is too slow for a read that
-        holds the session lock.
     :param float | None deadline: Monotonic time limit for an optional read; do not retry.
     """
 
-    for attempt in range(_TRANSIENT_RETRIES + 1):
+    for attempt in range(6):
         timeout = None if deadline is None else deadline - time.monotonic()
         if timeout is not None and timeout <= 0:
             raise TransientFetchError(f"{failure_message_prefix}: timed out")
@@ -561,9 +557,14 @@ def _run_gh_command_with_retry(
                             return subprocess.CompletedProcess(
                                 command, error.returncode, stdout=error.stdout, stderr=stderr
                             )
-            if deadline is None and attempt < _TRANSIENT_RETRIES and transient:
-                if retry_delay_seconds is not None:
-                    delay = retry_delay_seconds
+            retries = (
+                5
+                if _TRANSIENT_HTTP_STATUS_RE.search(stderr) and not _is_rate_limit_error(stderr)
+                else _TRANSIENT_RETRIES
+            )
+            if deadline is None and attempt < retries and transient:
+                if retries == 5:
+                    delay = _TRANSIENT_RETRY_DELAY_SECONDS * 2**attempt
                 elif _is_rate_limit_error(stderr):
                     delay = _RATE_LIMIT_RETRY_DELAY_SECONDS
                 else:
@@ -571,7 +572,7 @@ def _run_gh_command_with_retry(
                 if retry_label is not None:
                     report_progress(
                         f"{retry_label} got transient error, "
-                        f"retrying in {delay:.0f}s ({attempt + 1}/{_TRANSIENT_RETRIES})..."
+                        f"retrying in {delay:.0f}s ({attempt + 1}/{retries})..."
                     )
                 time.sleep(delay)
                 continue
@@ -3253,8 +3254,6 @@ class GitHubClient:
                 f"Failed to gather {context_label} for {item.item_type.value} "
                 f"{item.repo}#{item.number}"
             ),
-            # Callers read this context while holding the session lock.
-            retry_delay_seconds=_TRANSIENT_RETRY_DELAY_SECONDS,
         )
         try:
             payload = json.loads(completed.stdout)

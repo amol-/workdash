@@ -90,8 +90,10 @@ def _run_workdash(
             cmd[:2] == ["gh", "api"] or cmd[:3] == ["gh", "issue", "edit"]
         ):
             return github_run(*args, **kwargs)
-        if cmd[:3] == ["gh", "issue", "view"] and scenario_state.get("real_launch_context"):
-            return github_run(*args, **kwargs)
+        if cmd[:3] == ["gh", "issue", "view"]:
+            if scenario_state.get("real_launch_context"):
+                return github_run(*args, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
         if cmd[:3] == ["gh", "pr", "view"] and scenario_state.get("github_lookup_installed"):
             return github_run(*args, **kwargs)
         if cmd == ["git", "rev-parse", "--show-toplevel"]:

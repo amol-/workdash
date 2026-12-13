@@ -1692,8 +1692,10 @@ def test_stopping_during_review_queues_refresh_after_review_ends(monkeypatch, fa
         }
     )
     entered, release = threading.Event(), threading.Event()
+    review_stop_events = []
 
     def review(**kwargs):
+        review_stop_events.append(kwargs["stop_event"])
         entered.set()
         assert release.wait(3)
         if fails:
@@ -1717,6 +1719,7 @@ def test_stopping_during_review_queues_refresh_after_review_ends(monkeypatch, fa
     assert not entry.thread.is_alive()
     assert session.take_completed_autodispatch_items() == {"owner/repo#ISSUE-1"}
     assert entry.status == "stopped"
+    assert review_stop_events == [entry.stop_event]
     assert dispatch.call_count == 1
 
 
@@ -2016,6 +2019,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
             )
         return ""
 
+    monkeypatch.setattr("workdash.review.time.sleep", lambda _: None)
     reviewer = MagicMock(side_effect=run_review)
     monkeypatch.setattr("workdash.agent_execution.executor", MagicMock(run_in_pane=reviewer))
     toggle_on = outcome == "toggle_on"

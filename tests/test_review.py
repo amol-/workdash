@@ -29,6 +29,7 @@ def install_agent(monkeypatch, run):
 
 @pytest.fixture
 def setup_review(monkeypatch, tmp_path):
+    monkeypatch.setattr("workdash.review.time.sleep", lambda _: None)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(
         [
@@ -553,7 +554,7 @@ def test_issue_resolves_pr_not_on_dashboard(setup_review, monkeypatch):
     assert session.work_items == [issue]
 
 
-def test_missing_document_fails_after_one_retry(setup_review, monkeypatch):
+def test_missing_document_fails_after_retries(setup_review, monkeypatch):
     session, tmp_path = setup_review
     (tmp_path / ".workdash/reviews").mkdir(parents=True)
     (tmp_path / ".workdash/reviews/old.md").write_text("user notes")
@@ -563,9 +564,9 @@ def test_missing_document_fails_after_one_retry(setup_review, monkeypatch):
     (tmp_path / ".workdash/reviews/review-notes.md").write_text("user review notes")
     run = MagicMock(return_value="")
     install_agent(monkeypatch, run)
-    with pytest.raises(RuntimeError, match="missing or empty after retry"):
+    with pytest.raises(RuntimeError, match="missing or empty"):
         session.review(target="owner/repo#PR-2")
-    assert run.call_count == 2
+    assert run.call_count == 10
     assert not (tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md").exists()
     assert (tmp_path / ".workdash/reviews/review-notes.md").read_text() == "user review notes"
     assert (tmp_path / ".workdash/reviews/old.md").read_text() == "user notes"
@@ -590,9 +591,42 @@ def test_unconfirmed_review_fails(setup_review, monkeypatch, content):
         return ""
 
     install_agent(monkeypatch, run)
-    with pytest.raises(RuntimeError, match="review outcome"):
+    with pytest.raises(RuntimeError, match="review outcome") as error:
         session.review(target="owner/repo#PR-2")
-    assert len(attempts) == 1
+    assert "owner/repo#2" in str(error.value)
+    assert content in str(error.value)
+    assert len(attempts) == 10
+
+
+@pytest.mark.parametrize("final_error", [False, True])
+def test_exhausted_review_reports_only_final_attempt(setup_review, monkeypatch, final_error):
+    session, _ = setup_review
+    attempts = 0
+
+    def run(*, item, prompt, command_tokens, cwd):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 10:
+            raise RuntimeError("earlier agent error")
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+            "Review outcome: failure\nfinal document"
+        )
+        if final_error:
+            raise RuntimeError("final agent error")
+        return "final agent output"
+
+    install_agent(monkeypatch, run)
+    with pytest.raises(RuntimeError) as error:
+        session.review(target="owner/repo#PR-2")
+    assert attempts == 10
+    assert "final document" in str(error.value)
+    assert "earlier agent error" not in str(error.value)
+    if final_error:
+        assert "final agent error" in str(error.value)
+        assert str(error.value.__cause__) == "final agent error"
+    else:
+        assert "final agent output" in str(error.value)
+        assert error.value.__cause__ is None
 
 
 @pytest.mark.parametrize("eventually_succeeds", [False, True])
@@ -619,11 +653,11 @@ def test_empty_document_retries(setup_review, monkeypatch, eventually_succeeds):
     else:
         with pytest.raises(RuntimeError, match="missing or empty"):
             session.review(target="owner/repo#PR-2")
-    assert len(attempts) == 2
+    assert len(attempts) == (2 if eventually_succeeds else 10)
     assert "Check existing review threads" in attempts[1]
 
 
-def test_agent_failure_is_not_retried(setup_review, monkeypatch):
+def test_agent_failure_retries_and_cleans_context(setup_review, monkeypatch):
     session, _ = setup_review
     context_files = []
 
@@ -635,7 +669,7 @@ def test_agent_failure_is_not_retried(setup_review, monkeypatch):
     install_agent(monkeypatch, run)
     with pytest.raises(RuntimeError, match="agent failed"):
         session.review(target="owner/repo#PR-2")
-    assert len(context_files) == 1 and not context_files[0].exists()
+    assert len(context_files) == 10 and not context_files[0].exists()
 
     def succeed(*, item, prompt, command_tokens, cwd):
         Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
@@ -965,9 +999,7 @@ def test_selected_agent_runs_in_prepared_pr_worktree(setup_review, monkeypatch, 
     )
 
 
-def test_real_agent_failure_after_writing_document_is_not_retried(
-    setup_review, tmp_path, monkeypatch
-):
+def test_real_agent_failure_after_writing_document_is_retried(setup_review, tmp_path, monkeypatch):
     session, _ = setup_review
     install_pane_launch(monkeypatch)
     script = tmp_path / "agent.py"
@@ -981,7 +1013,7 @@ def test_real_agent_failure_after_writing_document_is_not_retried(
     session.backend.resolve_analyze_command_tokens.return_value = [sys.executable, str(script)]
     with pytest.raises(RuntimeError, match="Failed to generate analysis"):
         session.review(target="owner/repo#PR-2")
-    assert (tmp_path / "attempts").read_text().splitlines() == ["attempt"]
+    assert (tmp_path / "attempts").read_text().splitlines() == ["attempt"] * 10
     assert [path.read_text() for path in (tmp_path / ".workdash/reviews").glob("review-*.md")] == [
         "Outcome: failed"
     ]
@@ -1425,3 +1457,160 @@ def test_shared_review_reports_each_retry_pane(setup_review, monkeypatch):
             release.set()
         assert first.result(5)["status"] == shared.result(5)["status"] == "reviewed"
     assert first_panes == shared_panes == ["terminal_1", None, "terminal_2", None]
+
+
+def test_failed_review_retries_without_reusing_stale_document(setup_review, monkeypatch):
+    session, _ = setup_review
+    attempts = []
+    delays = []
+    monkeypatch.setattr("workdash.review.time.sleep", delays.append)
+
+    def run(*, item, prompt, command_tokens, cwd):
+        attempts.append(prompt)
+        document = Path(re.search(r"completion document at (\S+)", prompt).group(1))
+        assert not document.exists()
+        if len(attempts) == 1:
+            document.write_text("Review outcome: failure\nGitHub unavailable")
+        elif len(attempts) == 3:
+            document.write_text("Review outcome: success\nreviewed")
+        return "previous agent output"
+
+    install_agent(monkeypatch, run)
+    assert session.review(target="owner/repo#PR-2")["content"].endswith("reviewed")
+    assert len(attempts) == 3
+    assert delays == [1, 2]
+    assert all(
+        "pending review" in prompt and "existing review threads" in prompt for prompt in attempts
+    )
+
+
+@pytest.mark.parametrize("outcome", ["retry", "success_with_error", "exhausted"])
+def test_nonzero_agent_exit_checks_completion_and_retries(setup_review, monkeypatch, outcome):
+    session, path = setup_review
+    launches = install_pane_launch(monkeypatch)
+    delays = []
+    monkeypatch.setattr("workdash.review.time.sleep", delays.append)
+    script = path / "agent.py"
+    script.write_text(
+        "import pathlib, re, sys\n"
+        "count = pathlib.Path('attempts')\n"
+        "attempt = int(count.read_text()) + 1 if count.exists() else 1\n"
+        "count.write_text(str(attempt))\n"
+        "document = pathlib.Path(re.search(r'completion document at (\\S+)', sys.argv[-1]).group(1))\n"
+        f"outcome = {outcome!r}\n"
+        "if outcome == 'success_with_error' or (outcome == 'retry' and attempt == 2):\n"
+        "    document.write_text('Review outcome: success\\nreviewed')\n"
+        "if outcome != 'retry' or attempt == 1:\n"
+        "    sys.exit('agent failed: GitHub unavailable')\n"
+    )
+    session.backend.resolve_analyze_command_tokens.return_value = [sys.executable, str(script)]
+    if outcome == "exhausted":
+        with pytest.raises(RuntimeError, match="(?s)after 10 attempts.*GitHub unavailable"):
+            session.review(target="owner/repo#PR-2")
+        assert len(launches) == 10
+        assert delays == [1, 2, 4, 8, 16, 30, 30, 30, 30]
+    else:
+        assert session.review(target="owner/repo#PR-2")["status"] == "reviewed"
+        assert len(launches) == (2 if outcome == "retry" else 1)
+
+
+def test_stopped_review_does_not_retry_after_running_pane_finishes(setup_review, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    session, _ = setup_review
+    stop = threading.Event()
+    started, release = threading.Event(), threading.Event()
+    panes = []
+
+    def run_in_pane(*, pane_callback, **kwargs):
+        panes.append("terminal_1")
+        pane_callback("terminal_1")
+        started.set()
+        assert release.wait(5)
+        pane_callback(None)
+        return "no completion document"
+
+    monkeypatch.setattr(agent_execution.executor, "run_in_pane", run_in_pane)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        review = pool.submit(session.review, target="owner/repo#PR-2", stop_event=stop)
+        try:
+            assert started.wait(5)
+            stop.set()
+            assert not review.done()
+        finally:
+            release.set()
+        assert review.result(5)["status"] == "stopped"
+    assert panes == ["terminal_1"]
+
+
+def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(
+    setup_review, monkeypatch
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    session, _ = setup_review
+    session.work_items.append(replace(session.work_items[1], number=3))
+    fetching, release_fetch = threading.Event(), threading.Event()
+    calls = []
+    reserved, continue_second, completed = threading.Event(), threading.Event(), threading.Event()
+    second_thread = None
+    lock = session._review_lock
+
+    class ReviewLock:
+        def acquire(self):
+            return lock.acquire()
+
+        def release(self):
+            lock.release()
+            if threading.current_thread() is second_thread and not reserved.is_set():
+                reserved.set()
+                assert continue_second.wait(10)
+            elif threading.current_thread().name == "workdash-review" and 2 in calls:
+                completed.set()
+
+        def __enter__(self):
+            self.acquire()
+
+        def __exit__(self, *args):
+            self.release()
+
+    session._review_lock = ReviewLock()
+
+    def second_review():
+        nonlocal second_thread
+        second_thread = threading.current_thread()
+        return session.review(target="owner/repo#PR-2")
+
+    def fetch(item):
+        if item.number == 2 and not fetching.is_set():
+            fetching.set()
+            assert release_fetch.wait(5)
+        return {"state": "OPEN"}
+
+    def review(item, **kwargs):
+        calls.append(item.number)
+        return {"status": "reviewed", "document_path": str(kwargs["document"])}
+
+    session.backend.github_client.fetch_launch_context.side_effect = fetch
+    monkeypatch.setattr(control, "review_pull_request", review)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(session.review, target="owner/repo#PR-2", background=True)
+        try:
+            assert fetching.wait(5)
+            assert (
+                pool.submit(session.review, target="owner/repo#PR-3").result(2)["status"]
+                == "reviewed"
+            )
+            second = pool.submit(second_review)
+            assert reserved.wait(5)
+            release_fetch.set()
+            assert first.result(5)["status"] == "started"
+            assert completed.wait(5)
+        finally:
+            release_fetch.set()
+            continue_second.set()
+        assert second.result(5)["status"] == "reviewed"
+    assert sorted(calls) == [2, 3]

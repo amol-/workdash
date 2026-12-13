@@ -98,7 +98,13 @@ def todo_body(target: str | None) -> str:
 
 
 def thread(*comments: dict, resolved: bool = False, outdated: bool = False) -> dict:
-    return {"isResolved": resolved, "isOutdated": outdated, "comments": {"nodes": list(comments)}}
+    return {
+        "isResolved": resolved,
+        "isOutdated": outdated,
+        "path": "file.py",
+        "line": 1,
+        "comments": {"nodes": list(comments)},
+    }
 
 
 def failure(stderr: str, stdout: str = "") -> subprocess.CalledProcessError:
