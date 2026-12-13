@@ -4334,7 +4334,13 @@ def test_progress_selects_and_stops_a_blocked_session():
         "elapsed_seconds": 0,
         "error": None,
     }
-    blocked = {**entry, "id": "blocked", "scope": "owner/repo#2", "status": "blocked"}
+    blocked = {
+        **entry,
+        "id": "blocked",
+        "scope": "owner/repo#2",
+        "status": "blocked",
+        "error": "The worktree still contains unpublished work.",
+    }
     session.autodispatch_sessions = MagicMock(return_value=[entry, blocked])
     session.stop_autodispatch = MagicMock()
     app = WorkdashApp(session=session, todo_callback=MagicMock())
@@ -4361,7 +4367,9 @@ def test_progress_selects_and_stops_a_blocked_session():
             app._selected_item = MagicMock()
             await pilot.press("d")
             app._selected_item.assert_not_called()
-            assert "blocked (s)top" in str(app.query_one("#autodispatch-progress").render())
+            progress_text = app.query_one("#autodispatch-progress", Static).render().plain
+            assert "blocked (s)top" in progress_text
+            assert "The worktree still contains unpublished work." in progress_text
             await pilot.press("s")
             session.stop_autodispatch.assert_called_once_with("blocked", dismiss=True)
 

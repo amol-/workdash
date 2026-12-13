@@ -912,6 +912,8 @@ class WorkdashApp(App[None]):
                 )
                 status = "blocked (s)top" if entry["status"] == "blocked" else entry["stage"]
                 line = f"{entry['selected_group'] or 'automatic'}  {target}  {status}{reason}  {entry['iteration']}/{entry['elapsed_seconds']}s"
+                if entry["status"] == "blocked" and entry.get("error"):
+                    line = f"{status}: {entry['error']}  {target}  {entry['iteration']}/{entry['elapsed_seconds']}s"
             if entry.get("automerge"):
                 line = (
                     f"{line}  [automerge]"

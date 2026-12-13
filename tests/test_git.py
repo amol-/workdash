@@ -221,3 +221,14 @@ def test_git_path_resolves_common_exclude_from_linked_worktree(tmp_path: Path) -
     subprocess.run(
         ["git", "check-ignore", "-q", ".workdash/PR_REVIEW.md"], cwd=worktree, check=True
     )
+
+
+def test_unpublished_generated_file_respects_repository_ignore_rules(tmp_path: Path) -> None:
+    (tmp_path / ".gitignore").write_text("ignored-output/\n")
+    head_sha = commit_everything(tmp_path)
+    (tmp_path / "ignored-output").mkdir()
+    (tmp_path / "ignored-output" / "cache.bin").write_text("cache")
+    assert not GitHelper().has_unpublished_work(tmp_path, head_sha)
+    (tmp_path / "generated-output").mkdir()
+    (tmp_path / "generated-output" / "cache.bin").write_text("unknown")
+    assert GitHelper().has_unpublished_work(tmp_path, head_sha)

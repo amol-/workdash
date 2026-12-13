@@ -109,7 +109,7 @@ class _AutodispatchSession:
                 "status": "blocked"
                 if self.status == self.Status.RUNNING and blocked
                 else str(self.status),
-                "error": self.error,
+                "error": self.owner.autoclose.blocked_reason(*self.pane) if blocked else self.error,
                 "outcome": self.outcome,
                 "dismissed": self.dismissed,
                 "initial_check_complete": self.initial_check.is_set(),

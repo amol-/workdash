@@ -373,7 +373,7 @@ def test_an_idle_pane_resolves_its_work_state_every_five_minutes(
     supervision.poll(IDLE_MINUTES)
     # The worktree and the head GitHub reported are what the unpublished work is judged against.
     assert supervision.unpublished_checks == [(str(supervision.worktree), HEAD_SHA)]
-    assert supervision.sent == []
+    assert len(supervision.sent) == 1
     assert supervision.closed == []
     assert "unpublished work" in caplog.text
     supervision.github.operations.clear()
@@ -1500,4 +1500,56 @@ def test_required_check_appearing_after_no_jobs_needs_confirmation(monkeypatch, 
     supervision.poll(RESOLVE_MINUTES)
     assert not supervision.closed
     supervision.poll(1)
+    assert supervision.closed == ["terminal_21"]
+
+
+def test_unpublished_work_reminders_block_and_recover(monkeypatch, tmp_path, caplog):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.local_work = True
+    supervision.launch(autoclose=True)
+    finished_work(supervision)
+    from workdash.autodispatch import _AutodispatchSession
+
+    activity = _AutodispatchSession(supervision.session, "owner/repo", None, "pi")
+    activity.pane = ("workdash-main", "terminal_21")
+    supervision.session._autodispatch[activity.id] = activity
+    with caplog.at_level(logging.INFO, logger=autoclose_module.logger.name):
+        supervision.poll(BLOCKED_MINUTES)
+    status = supervision.session.autodispatch_sessions()[0]
+    assert status["status"] == "blocked"
+    assert "unpublished work" in status["error"]
+    assert len(supervision.sent) == 3
+    assert len(supervision.enters) == 3
+    for _, text in supervision.sent:
+        instruction = text.lower()
+        assert "validate, commit and push" in instruction
+        assert "belong to the pull request" in instruction
+        assert "generated or temporary artifacts" in instruction
+        assert "repository's conventions" in instruction
+        assert "preserve unrelated user work" in instruction
+        assert "intent is unclear" in instruction
+        assert "report a blocker" in instruction
+        assert "leave it intact" in instruction
+    assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
+    assert "unpublished work" in caplog.text
+    assert not supervision.closed
+
+    supervision.screen = "new agent output"
+    supervision.poll()
+    assert supervision.session.autodispatch_sessions()[0]["status"] == "running"
+    assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
+    supervision.poll(RESOLVE_MINUTES - 2)
+    assert len(supervision.sent) == 3
+    supervision.poll()
+    assert len(supervision.sent) == 4
+    supervision.poll(3 * RESOLVE_MINUTES)
+    status = supervision.session.autodispatch_sessions()[0]
+    assert status["status"] == "blocked"
+    assert "unpublished work" in status["error"]
+    assert len(supervision.sent) == 6
+    assert not supervision.closed
+
+    supervision.local_work = False
+    supervision.screen = "resolved"
+    supervision.poll(RESOLVE_MINUTES + IDLE_MINUTES)
     assert supervision.closed == ["terminal_21"]

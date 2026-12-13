@@ -50,7 +50,7 @@ def _install_supervision(
         lambda: SimpleNamespace(
             branch_tracks_repository=lambda *_: True,
             find_worktree_for_branch=lambda *_: None,
-            has_unpublished_work=lambda *_: False,
+            has_unpublished_work=lambda *_: scenario_state.get("unpublished", False),
         ),
     )
     if "api_session" in scenario_state:
@@ -221,3 +221,31 @@ def _supervised_pane_closed(scenario_state: dict[str, Any]) -> None:
 @then("the agent receives no message")
 def _agent_receives_no_message(scenario_state: dict[str, Any]) -> None:
     assert not scenario_state.get("sent")
+
+
+@when(
+    parsers.parse(
+        "pull request `{ref}` becomes ready to merge with unpublished work in the checkout"
+    )
+)
+def _ready_with_unpublished(ref: str, scenario_state: dict[str, Any]) -> None:
+    _pull_request_becomes_ready_to_merge(ref, scenario_state)
+    scenario_state["unpublished"] = True
+
+
+@then("the agent is asked to resolve the unpublished work safely")
+def _asked_to_resolve(scenario_state: dict[str, Any]) -> None:
+    pane, instruction = scenario_state["sent"][-1]
+    assert pane == scenario_state["supervised_pane_id"]
+    assert "unpublished" in instruction.lower()
+    assert "preserve" in instruction.lower()
+    assert scenario_state["submitted"][-1] == pane
+    assert not scenario_state.get("closed")
+
+
+@when("the agent publishes or safely resolves the work and goes idle")
+def _work_resolved(scenario_state: dict[str, Any]) -> None:
+    scenario_state["unpublished"] = False
+    scenario_state["screen"] = "work resolved"
+    _agent_goes_idle(scenario_state)
+    _agent_goes_idle(scenario_state)

@@ -183,6 +183,17 @@ Feature: CLI orchestration commands
     And the agent goes idle
     Then the supervised pane is closed
 
+  @id:F-CODING-AUTOCLOSE-S022
+  Scenario: Resolve unpublished work before closing a finished coding pane
+    Given a server-backed Workdash session is ready to answer
+    And issue `owner/repo#42` has an open pull request `owner/repo#51` whose checks are still running
+    When the user runs `workdash code owner/repo#ISSUE-42 --agent pi --autoclose`
+    And pull request `owner/repo#51` becomes ready to merge with unpublished work in the checkout
+    And the agent goes idle
+    Then the agent is asked to resolve the unpublished work safely
+    When the agent publishes or safely resolves the work and goes idle
+    Then the supervised pane is closed
+
   @id:F-CODING-AUTOCLOSE-S005
   Scenario: Close an active coding pane when its pull request merges
     Given a server-backed Workdash session is ready to answer

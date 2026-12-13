@@ -59,6 +59,10 @@ After each push, also confirm GitHub reports the pull request mergeable against 
 CURRENT base branch. A changed base SHA invalidates any earlier mergeability
 decision, so look at the base again before reporting.
 
+Before reporting completion, inspect the worktree and ensure intended changes are
+published. Handle generated or temporary files according to their purpose and the
+repository's conventions, preserving unrelated or uncertain user work.
+
 Never merge the pull request or close the issue: reviewers own the merge. When CI
 is satisfied and the pull request is conflict-free, report the pull request URL,
 its head SHA, your local validation and the actual CI status, then finish this
