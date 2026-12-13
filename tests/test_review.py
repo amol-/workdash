@@ -1554,8 +1554,35 @@ def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(
     session, _ = setup_review
     session.work_items.append(replace(session.work_items[1], number=3))
     fetching, release_fetch = threading.Event(), threading.Event()
-    running, release_review = threading.Event(), threading.Event()
     calls = []
+    reserved, continue_second, completed = threading.Event(), threading.Event(), threading.Event()
+    second_thread = None
+    lock = session._review_lock
+
+    class ReviewLock:
+        def acquire(self):
+            return lock.acquire()
+
+        def release(self):
+            lock.release()
+            if threading.current_thread() is second_thread and not reserved.is_set():
+                reserved.set()
+                assert continue_second.wait(10)
+            elif threading.current_thread().name == "workdash-review" and 2 in calls:
+                completed.set()
+
+        def __enter__(self):
+            self.acquire()
+
+        def __exit__(self, *args):
+            self.release()
+
+    session._review_lock = ReviewLock()
+
+    def second_review():
+        nonlocal second_thread
+        second_thread = threading.current_thread()
+        return session.review(target="owner/repo#PR-2")
 
     def fetch(item):
         if item.number == 2 and not fetching.is_set():
@@ -1565,9 +1592,6 @@ def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(
 
     def review(item, **kwargs):
         calls.append(item.number)
-        if item.number == 2:
-            running.set()
-            assert release_review.wait(5)
         return {"status": "reviewed", "document_path": str(kwargs["document"])}
 
     session.backend.github_client.fetch_launch_context.side_effect = fetch
@@ -1580,12 +1604,13 @@ def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(
                 pool.submit(session.review, target="owner/repo#PR-3").result(2)["status"]
                 == "reviewed"
             )
-            second = pool.submit(session.review, target="owner/repo#PR-2")
-            assert running.wait(2)
+            second = pool.submit(second_review)
+            assert reserved.wait(5)
             release_fetch.set()
             assert first.result(5)["status"] == "started"
+            assert completed.wait(5)
         finally:
             release_fetch.set()
-            release_review.set()
+            continue_second.set()
         assert second.result(5)["status"] == "reviewed"
     assert sorted(calls) == [2, 3]
