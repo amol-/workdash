@@ -2961,7 +2961,7 @@ def test_server_errors_retry_with_backoff(monkeypatch):
     assert all(first < second for first, second in zip(delays, delays[1:]))
 
 
-def test_launch_context_server_errors_keep_lock_sensitive_delay(monkeypatch):
+def test_launch_context_server_errors_use_exponential_backoff(monkeypatch):
     now = datetime.now(UTC)
     item = WorkItem(
         WorkItemKind.TRACKED_ISSUE,
@@ -2985,4 +2985,4 @@ def test_launch_context_server_errors_keep_lock_sensitive_delay(monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr("workdash.github_client.time.sleep", delays.append)
     assert GitHubClient().fetch_launch_context(item)["title"] == "issue"
-    assert delays == [github_client_module._TRANSIENT_RETRY_DELAY_SECONDS] * 5
+    assert delays == [github_client_module._TRANSIENT_RETRY_DELAY_SECONDS * 2**i for i in range(5)]

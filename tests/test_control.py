@@ -1594,6 +1594,32 @@ def _coding_session(
     return session, worktree, ensure_worktree, launch_agent
 
 
+def test_code_fetches_launch_context_without_session_lock(monkeypatch, tmp_path) -> None:
+    import threading
+
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _worktree, _ensure, _launch_agent = _coding_session(monkeypatch, tmp_path, [])
+    original = session.backend.github_client.fetch_launch_context
+
+    def fetch(item):
+        acquired = threading.Event()
+
+        def check_lock():
+            with session._lock:
+                acquired.set()
+
+        thread = threading.Thread(target=check_lock, daemon=True)
+        thread.start()
+        try:
+            assert acquired.wait(1), "session lock held while fetching launch context"
+        finally:
+            thread.join(timeout=1)
+        return original(item)
+
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", fetch)
+    assert session.code(target="owner/repo#ISSUE-1", agent="pi")["status"] == "launched"
+
+
 def test_concurrent_code_requests_launch_one_agent(monkeypatch, tmp_path) -> None:
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
     session, _worktree, _ensure, launch_agent = _coding_session(monkeypatch, tmp_path, [])

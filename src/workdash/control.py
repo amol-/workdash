@@ -1116,6 +1116,7 @@ class WorkdashSession:
                     status=HTTPStatus.BAD_GATEWAY,
                 ) from error
 
+        github_context = self.backend.github_client.fetch_launch_context(item)
         with self._lock:
             panes = self._live_panes()
             # Reuse a live agent before updating its checkout.
@@ -1164,6 +1165,7 @@ class WorkdashSession:
                 ),
                 merge_base=get_merge_base(repo_path, git=git),
                 github_client=self.backend.github_client,
+                github_context=github_context,
                 linked_pr_context=linked_pr_context,
                 work_action=launch_reason if autostart else None,
                 work=work,

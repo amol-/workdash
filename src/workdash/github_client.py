@@ -491,7 +491,6 @@ def _run_gh_command_with_retry(
     report_progress: Callable[[str], None] = _noop_progress_callback,
     retry_label: str | None = None,
     tolerate_partial_response: bool = False,
-    retry_delay_seconds: float | None = None,
     deadline: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a ``gh`` subprocess with bounded retry on transient failures.
@@ -506,9 +505,6 @@ def _run_gh_command_with_retry(
         command instead of raising when it still printed something. GraphQL
         answers a partially denied query with both data and errors, and gh
         reports that as a failure.
-    :param float | None retry_delay_seconds: Replace the delay chosen for the
-        failure shape. Waiting out a rate limit is too slow for a read that
-        holds the session lock.
     :param float | None deadline: Monotonic time limit for an optional read; do not retry.
     """
 
@@ -567,9 +563,7 @@ def _run_gh_command_with_retry(
                 else _TRANSIENT_RETRIES
             )
             if deadline is None and attempt < retries and transient:
-                if retry_delay_seconds is not None:
-                    delay = retry_delay_seconds
-                elif retries == 5:
+                if retries == 5:
                     delay = _TRANSIENT_RETRY_DELAY_SECONDS * 2**attempt
                 elif _is_rate_limit_error(stderr):
                     delay = _RATE_LIMIT_RETRY_DELAY_SECONDS
@@ -3250,8 +3244,6 @@ class GitHubClient:
                 f"Failed to gather {context_label} for {item.item_type.value} "
                 f"{item.repo}#{item.number}"
             ),
-            # Callers read this context while holding the session lock.
-            retry_delay_seconds=_TRANSIENT_RETRY_DELAY_SECONDS,
         )
         try:
             payload = json.loads(completed.stdout)
