@@ -694,8 +694,15 @@ class WorkdashSession:
                 return {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
             item = self._require_item(f"{linked[0]}#PR-{linked[1]}")
         key = (item.repo.lower(), item.number)
-        with self._review_lock:
+        context = None
+        while True:
+            self._review_lock.acquire()
             active = self._active_reviews.get(key)
+            if active is not None or context is not None:
+                break
+            self._review_lock.release()
+            context = self.backend.github_client.fetch_launch_context(item)
+        try:
             if active is not None and require_fresh:
                 raise RuntimeError("Cannot automerge using an already running review.")
             if active is not None and require_agent and agent != active[0]["agent"]:
@@ -703,7 +710,6 @@ class WorkdashSession:
                     f"Pull request is already being reviewed by {active[0]['agent']}."
                 )
             if active is None:
-                context = self.backend.github_client.fetch_launch_context(item)
                 if context.get("state", "").upper() != "OPEN":
                     return {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
                 agents = self.config.configured_analyze_agents()
@@ -760,6 +766,8 @@ class WorkdashSession:
                 callbacks.append(pane_callback)
                 if pane is not None:
                     pane_callback(pane)
+        finally:
+            self._review_lock.release()
 
         if active is not None:
             started, future = active
