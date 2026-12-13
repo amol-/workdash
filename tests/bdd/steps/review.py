@@ -58,6 +58,7 @@ def review_state(monkeypatch, tmp_path):
     backend = MagicMock()
     backend.github_client.work_pull_request.return_value.state = "OPEN"
     backend.github_client.work_pull_request.return_value.head_sha = head
+    backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
     backend.github_client.fetch_launch_context.return_value = {
         "state": "OPEN",
         "author": {"login": "someone"},
@@ -76,13 +77,23 @@ def review_state(monkeypatch, tmp_path):
         suggestion_markers={},
         zellij_session="workdash-main",
     )
-    state = {"session": session, "pane_ready": threading.Event()}
+    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
+    state = {
+        "session": session,
+        "pane_ready": threading.Event(),
+        "worktree": tmp_path,
+        "head": head,
+    }
     monkeypatch.setattr(control, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
 
-    def run_in_pane(*, prompt, **kwargs):
+    def run_in_pane(*, prompt, cwd=None, **kwargs):
         path = re.search(r"completion document at (\S+)", prompt).group(1)
         Path(path).write_text("Review outcome: success\nOutcome: approved\nInline comments: none")
         state["document"] = path
+        state["review_cwd"] = cwd
+        state["review_head"] = subprocess.check_output(
+            ["git", "-C", str(cwd), "rev-parse", "HEAD"], text=True
+        ).strip()
         state["pane_ready"].set()
         return ""
 
@@ -173,3 +184,21 @@ def review_shows_progress(review_state):
 @then("the dashboard reports the reviewed pull request with the agent that reviewed it")
 def review_reports_completion(review_state):
     assert review_state["review_status"] == "Reviewed pr owner/repo#2 with agent."
+
+
+@given("the pull request's worktree has uncommitted local changes")
+def worktree_has_local_changes(review_state):
+    (Path(review_state["worktree"]) / "local.txt").write_text("local work")
+
+
+@then("the review runs in a temporary worktree at the pull request head")
+def review_runs_in_temporary_worktree(review_state):
+    cwd = Path(review_state["review_cwd"])
+    assert cwd != Path(review_state["worktree"])
+    assert cwd.parent.name.startswith("workdash-review-")
+    assert review_state["review_head"] == review_state["head"]
+
+
+@then("the pull request's worktree keeps its local changes")
+def worktree_keeps_local_changes(review_state):
+    assert (Path(review_state["worktree"]) / "local.txt").read_text() == "local work"

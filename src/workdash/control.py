@@ -660,7 +660,6 @@ class WorkdashSession:
         background: bool = False,
         group: str | None = None,
         require_fresh: bool = False,
-        detached: bool = False,
         require_agent: bool = False,
         pane_callback=None,
         stop_event: threading.Event | None = None,
@@ -672,7 +671,6 @@ class WorkdashSession:
             background=background,
             group=group,
             require_fresh=require_fresh,
-            detached=detached,
             require_agent=require_agent,
             pane_callback=pane_callback,
             stop_event=stop_event,
@@ -686,7 +684,6 @@ class WorkdashSession:
         background: bool = False,
         group: str | None = None,
         require_fresh: bool = False,
-        detached: bool = False,
         require_agent: bool = False,
         pane_callback=None,
         stop_event: threading.Event | None = None,
@@ -838,130 +835,68 @@ class WorkdashSession:
                     text=True,
                 )
 
-            review_cwd = cwd
             try:
                 with ExitStack() as stack:
-                    if not require_fresh:
-                        state = self.backend.github_client.work_pull_request(
-                            item,
-                            github_username=self.config.github_username,
-                            todo_repository=self.config.todo_repository,
-                        )
-                        head = subprocess.run(
-                            ["git", "rev-parse", "HEAD"],
+                    # Every review runs in its own temporary worktree at the pull
+                    # request's current head, so a reviewer's checkout can never
+                    # detach the development worktree autodispatch resumes later.
+                    state = self.backend.github_client.work_pull_request(
+                        item,
+                        github_username=self.config.github_username,
+                        todo_repository=self.config.todo_repository,
+                    )
+                    if not state or state.state != "OPEN" or not state.head_sha:
+                        raise RuntimeError("Cannot determine the pull request head before review.")
+                    fetch_head()
+                    directory = tempfile.mkdtemp(prefix="workdash-review-")
+                    review_cwd = str(Path(directory) / "checkout")
+                    try:
+                        subprocess.run(
+                            [
+                                "git",
+                                "worktree",
+                                "add",
+                                "--detach",
+                                review_cwd,
+                                state.head_sha,
+                            ],
                             cwd=cwd,
                             check=True,
                             capture_output=True,
                             text=True,
-                        ).stdout.strip()
-                        if (
-                            not state
-                            or state.state != "OPEN"
-                            or not state.head_sha
-                            or head != state.head_sha
-                        ):
-                            raise RuntimeError(
-                                "Review worktree does not match the current pull request head; reconcile local work before retrying."
-                            )
-                        status = subprocess.run(
-                            ["git", "status", "--porcelain", "--untracked-files=no"],
-                            cwd=cwd,
-                            check=True,
-                            capture_output=True,
-                            text=True,
                         )
-                        if status.stdout:
-                            raise RuntimeError(
-                                "Review worktree has local changes to tracked files."
+                    except BaseException:
+                        os.rmdir(directory)
+                        raise
+
+                    def cleanup_review_checkout():
+                        try:
+                            if self.git.has_unpublished_work(review_cwd, state.head_sha):
+                                raise RuntimeError("Checkout contains unpublished work.")
+                            status = subprocess.run(
+                                ["git", "status", "--porcelain", "--ignored"],
+                                cwd=review_cwd,
+                                check=True,
+                                capture_output=True,
+                                text=True,
                             )
-                    if require_fresh:
-                        state = self.backend.github_client.work_pull_request(
-                            item,
-                            github_username=self.config.github_username,
-                            todo_repository=self.config.todo_repository,
-                        )
-                        if not state or state.state != "OPEN" or not state.head_sha:
-                            raise RuntimeError(
-                                "Cannot determine the pull request head before review."
-                            )
-                        use_detached = detached
-                        if not detached and self.git.has_unpublished_work(cwd, state.head_sha):
-                            local_head = subprocess.run(
-                                ["git", "rev-parse", "HEAD"],
+                            if status.stdout:
+                                logger.info("Review checkout preserved at %s", review_cwd)
+                                return
+                            subprocess.run(
+                                ["git", "worktree", "remove", review_cwd],
                                 cwd=cwd,
                                 check=True,
                                 capture_output=True,
                                 text=True,
-                            ).stdout.strip()
-                            if self.git.has_unpublished_work(cwd, local_head):
-                                raise RuntimeError("Review worktree has unpublished work.")
-                            fetch_head()
-                            ancestor = subprocess.run(
-                                ["git", "merge-base", "--is-ancestor", local_head, state.head_sha],
-                                cwd=cwd,
-                                capture_output=True,
                             )
-                            if ancestor.returncode != 0:
-                                raise RuntimeError(
-                                    "Review worktree has unpublished work or does not match the pull request head."
-                                )
-                            use_detached = True
-                        if use_detached:
-                            if detached:
-                                fetch_head()
-                            directory = tempfile.mkdtemp(prefix="workdash-review-")
-                            review_cwd = str(Path(directory) / "checkout")
-                            try:
-                                subprocess.run(
-                                    [
-                                        "git",
-                                        "worktree",
-                                        "add",
-                                        "--detach",
-                                        review_cwd,
-                                        state.head_sha,
-                                    ],
-                                    cwd=cwd,
-                                    check=True,
-                                    capture_output=True,
-                                    text=True,
-                                )
-                            except BaseException:
-                                os.rmdir(directory)
-                                raise
-
-                            def cleanup_review_checkout():
-                                try:
-                                    if self.git.has_unpublished_work(review_cwd, state.head_sha):
-                                        raise RuntimeError("Checkout contains unpublished work.")
-                                    status = subprocess.run(
-                                        ["git", "status", "--porcelain", "--ignored"],
-                                        cwd=review_cwd,
-                                        check=True,
-                                        capture_output=True,
-                                        text=True,
-                                    )
-                                    if status.stdout:
-                                        logger.info("Review checkout preserved at %s", review_cwd)
-                                        return
-                                    subprocess.run(
-                                        ["git", "worktree", "remove", review_cwd],
-                                        cwd=cwd,
-                                        check=True,
-                                        capture_output=True,
-                                        text=True,
-                                    )
-                                except Exception as error:
-                                    raise RuntimeError(
-                                        f"Review checkout preserved for recovery at {review_cwd}: {error}"
-                                    ) from error
-                                os.rmdir(directory)
-
-                            stack.callback(cleanup_review_checkout)
-                        if self.git.has_unpublished_work(review_cwd, state.head_sha):
+                        except Exception as error:
                             raise RuntimeError(
-                                "Review worktree has unpublished work or does not match the pull request head."
-                            )
+                                f"Review checkout preserved for recovery at {review_cwd}: {error}"
+                            ) from error
+                        os.rmdir(directory)
+
+                    stack.callback(cleanup_review_checkout)
                     result = review_pull_request(
                         item,
                         context=context,
@@ -975,12 +910,11 @@ class WorkdashSession:
                         stop_event=stop_event,
                     )
                     result["agent"] = selected
-                    if require_fresh:
-                        if self.git.has_unpublished_work(review_cwd, state.head_sha):
-                            raise RuntimeError(
-                                "Review worktree has unpublished work or does not match the pull request head."
-                            )
-                        result["head_sha"] = state.head_sha
+                    if self.git.has_unpublished_work(review_cwd, state.head_sha):
+                        raise RuntimeError(
+                            "Review worktree has unpublished work or does not match the pull request head."
+                        )
+                    result["head_sha"] = state.head_sha
             except BaseException as error:
                 with self._review_lock:
                     del self._active_reviews[key]
