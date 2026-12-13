@@ -705,6 +705,7 @@ class WorkdashApp(App[None]):
         # Latest autodispatch snapshot. The 1s poll fills it from a thread, so redraws
         # never take the session lock, which `code` and `analyze` hold for seconds.
         self._autodispatch_sessions: list[dict[str, object]] = []
+        self._blocked_panes: list[dict[str, str]] = []
         self._busy_screen: BusyScreen | None = None
 
     def get_default_screen(self) -> Screen:
@@ -765,9 +766,11 @@ class WorkdashApp(App[None]):
     async def _poll_autodispatch_progress(self) -> None:
         if self._session is not None:
             sessions = await asyncio.to_thread(self._session.autodispatch_sessions)
+            blocked_panes = await asyncio.to_thread(self._session.autoclose.blocked_panes)
             if not self.is_running:
                 return
             self._autodispatch_sessions = sessions
+            self._blocked_panes = blocked_panes
             for entry in sessions:
                 # A session first seen already finished is reported by its outcome, not
                 # as started, which would hide that outcome from the status bar.
@@ -874,7 +877,13 @@ class WorkdashApp(App[None]):
         running = [entry for entry in running if not entry.get("dismissed")]
         failed = [entry for entry in failed if not entry.get("dismissed")]
         empty = [entry for entry in empty if not entry.get("dismissed")]
-        entries = running + failed[-3:] + empty[-3:]
+        session_panes = {entry.get("pane_id") for entry in running}
+        standalone = [
+            {**entry, "standalone": True}
+            for entry in self._blocked_panes
+            if entry["pane_id"] not in session_panes
+        ]
+        entries = running + failed[-3:] + empty[-3:] + standalone
         self._progress_entries = entries
         widget = self.query_one("#autodispatch-progress", Static)
         self.query_one("#autodispatch-scroll", VerticalScroll).display = bool(entries)
@@ -882,7 +891,9 @@ class WorkdashApp(App[None]):
         self._progress_index = min(self._progress_index, max(0, len(entries) - 1))
         rows = []
         for index, entry in enumerate(entries):
-            if entry["status"] == "failed":
+            if entry.get("standalone"):
+                line = f"blocked {entry['pane_id']}: {entry['error']}  {format_short_item_label(entry['item'])}"
+            elif entry["status"] == "failed":
                 line = failure(entry, "Failed: ", self.size.width - 6)
                 suffix = f"  ({entry['id']})"
                 if cell_len(line + suffix) <= self.size.width - 6:
@@ -964,7 +975,7 @@ class WorkdashApp(App[None]):
             return
         entries = self._progress_entries
         index = self._progress_index
-        if index < len(entries):
+        if index < len(entries) and not entries[index].get("standalone"):
             session_id = str(entries[index]["id"])
             try:
                 self._session.stop_autodispatch(session_id, dismiss=True)
@@ -1091,7 +1102,11 @@ class WorkdashApp(App[None]):
         if self.query_one("#autodispatch-scroll", VerticalScroll).has_focus:
             entries = self._progress_entries[self._progress_index : self._progress_index + 1]
             action = "(m)erge off" if entries and entries[0].get("automerge") else "(m)erge"
-            hint_text = f"(f)ocus {action} (s)top"
+            hint_text = (
+                "(f)ocus"
+                if entries and entries[0].get("standalone")
+                else f"(f)ocus {action} (s)top"
+            )
         else:
             entries = self._selected_autodispatch()
             action = (
@@ -1436,7 +1451,7 @@ class WorkdashApp(App[None]):
             entries = self._progress_entries[self._progress_index : self._progress_index + 1]
         else:
             entries = self._selected_autodispatch()
-        if not entries:
+        if not entries or entries[0].get("standalone"):
             self._update_status("No autodispatch session for selected work.")
             return
         if len(entries) > 1:

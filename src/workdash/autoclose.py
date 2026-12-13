@@ -103,16 +103,17 @@ class AutocloseSupervisor:
         :param str repo_path: The worktree the agent works in, checked for unpublished work.
         """
 
-        self._panes[(session, pane_id)] = _SupervisedPane(
-            session=session,
-            pane_id=pane_id,
-            pane_title=pane_title,
-            item=item,
-            repo_path=repo_path,
-            launched_at=launched_at,
-            last_activity=time.monotonic(),
-            review_only=item.kind in REVIEW_KINDS,
-        )
+        with self._lock:
+            self._panes[(session, pane_id)] = _SupervisedPane(
+                session=session,
+                pane_id=pane_id,
+                pane_title=pane_title,
+                item=item,
+                repo_path=repo_path,
+                launched_at=launched_at,
+                last_activity=time.monotonic(),
+                review_only=item.kind in REVIEW_KINDS,
+            )
 
     def blocked(self, session: str, pane_id: str) -> bool:
         with self._lock:
@@ -125,6 +126,18 @@ class AutocloseSupervisor:
             if entry and entry.blocked and entry.reminder_kind == "unpublished":
                 return "The worktree still contains unpublished work."
             return None
+
+    def blocked_panes(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [
+                {
+                    "pane_id": entry.pane_id,
+                    "item": f"{entry.item.repo}#{entry.item.number}",
+                    "error": self.blocked_reason(entry.session, entry.pane_id),
+                }
+                for entry in self._panes.values()
+                if entry.blocked and entry.reminder_kind == "unpublished"
+            ]
 
     def pane_input(self, session: str, pane_id: str) -> None:
         with self._lock:
@@ -142,7 +155,9 @@ class AutocloseSupervisor:
     def poll_once(self) -> None:
         """Check every supervised pane once: close merged work, act on idle panes."""
 
-        for entry in list(self._panes.values()):
+        with self._lock:
+            panes = list(self._panes.values())
+        for entry in panes:
             if self._stopped.is_set():
                 return
             if time.monotonic() < entry.retry_at:
@@ -206,7 +221,8 @@ class AutocloseSupervisor:
         if state == "MERGED":
             if merged_at <= entry.launched_at:
                 if entry.item.item_type == WorkItemType.PR:
-                    self._panes.pop((entry.session, entry.pane_id), None)
+                    with self._lock:
+                        self._panes.pop((entry.session, entry.pane_id), None)
                 else:
                     entry.pull_request = None
                 return
@@ -214,14 +230,15 @@ class AutocloseSupervisor:
             self._close(entry, after_idle=False)
         elif state == "CLOSED":
             # Closed without merging is neither completion nor work to redo on its own.
-            self._panes.pop((entry.session, entry.pane_id), None)
+            with self._lock:
+                self._panes.pop((entry.session, entry.pane_id), None)
             logger.info(
                 "Pane %s needs review: its pull request was closed without merging",
                 entry.pane_id,
             )
         elif (
             not entry.review_only
-            and not entry.blocked
+            and (not entry.blocked or entry.reminder_kind == "unpublished")
             and now >= entry.decide_at
             and now - entry.last_activity >= IDLE_SECONDS
         ):
@@ -246,6 +263,10 @@ class AutocloseSupervisor:
             entry.ci_no_checks_head = (state.item.repo, state.item.number, state.head_sha)
         if state is None or not _finished(state):
             entry.ci_confirmation.reset()
+            if entry.blocked:
+                if state is None or self.git.has_unpublished_work(entry.repo_path, state.head_sha):
+                    return
+                entry.blocked, entry.attempts = False, 0
         if state is None:
             if (
                 entry.item.item_type != WorkItemType.PR
@@ -301,6 +322,8 @@ class AutocloseSupervisor:
                     entry.decide_at = deadline
                     return
             if self.git.has_unpublished_work(entry.repo_path, state.head_sha):
+                if entry.blocked:
+                    return
                 self._remind(
                     entry,
                     "unpublished",

@@ -7,6 +7,7 @@ real command against that session without opening a network connection.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,12 +15,14 @@ from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
+from textual.widgets import Static
 
 import workdash.autoclose as autoclose_module
 import workdash.control as control_module
 import workdash.workdash as workdash_module
 from gh_work_state_fake import AFTER_PUSH, HEAD_SHA, check_run, review
 from workdash.models import WorkItem
+from workdash.tui import WorkdashApp
 
 from .api import _call_api
 from .common import install_zellij_agent_fakes
@@ -249,3 +252,50 @@ def _work_resolved(scenario_state: dict[str, Any]) -> None:
     scenario_state["screen"] = "work resolved"
     _agent_goes_idle(scenario_state)
     _agent_goes_idle(scenario_state)
+
+
+@when("the agent remains idle despite reminders")
+def _agent_remains_idle(scenario_state: dict[str, Any]) -> None:
+    for _ in range(4):
+        _agent_goes_idle(scenario_state)
+
+
+@then("the dashboard reports the pane is blocked by unpublished work")
+def _dashboard_reports_unpublished(scenario_state: dict[str, Any]) -> None:
+    app = WorkdashApp(session=scenario_state["api_session"])
+
+    async def check_dashboard() -> None:
+        async with app.run_test():
+            await app._poll_autodispatch_progress()
+            progress = app.query_one("#autodispatch-progress", Static).render().plain
+            assert scenario_state["supervised_pane_id"] in progress
+            assert "blocked" in progress
+            assert "unpublished work" in progress
+
+    asyncio.run(check_dashboard())
+
+
+@when("the user resolves the unpublished work in another terminal")
+def _user_resolves_unpublished(scenario_state: dict[str, Any]) -> None:
+    scenario_state["unpublished"] = False
+    scenario_state["sent_before_cleanup"] = list(scenario_state.get("sent", []))
+    _agent_goes_idle(scenario_state)
+
+
+@then("the dashboard no longer reports the blocked pane")
+def _dashboard_clears_unpublished(scenario_state: dict[str, Any]) -> None:
+    app = WorkdashApp(session=scenario_state["api_session"])
+
+    async def check_dashboard() -> None:
+        async with app.run_test():
+            await app._poll_autodispatch_progress()
+            progress = app.query_one("#autodispatch-progress", Static).render().plain
+            assert scenario_state["supervised_pane_id"] not in progress
+            assert "unpublished work" not in progress
+
+    asyncio.run(check_dashboard())
+
+
+@then("the agent receives no further reminders")
+def _no_further_reminders(scenario_state: dict[str, Any]) -> None:
+    assert scenario_state.get("sent", []) == scenario_state["sent_before_cleanup"]

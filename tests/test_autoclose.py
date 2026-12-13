@@ -1553,3 +1553,30 @@ def test_unpublished_work_reminders_block_and_recover(monkeypatch, tmp_path, cap
     supervision.screen = "resolved"
     supervision.poll(RESOLVE_MINUTES + IDLE_MINUTES)
     assert supervision.closed == ["terminal_21"]
+
+
+def test_blocked_unpublished_work_recovers_without_pane_activity(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.local_work = True
+    supervision.launch(autoclose=True)
+    finished_work(supervision)
+    supervision.poll(BLOCKED_MINUTES)
+    assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
+    supervision.poll(RESOLVE_MINUTES)
+    assert len(supervision.sent) == 3
+    assert not supervision.closed
+    failing_head(supervision)
+    supervision.poll(RESOLVE_MINUTES)
+    assert supervision.session.autoclose.blocked("workdash-main", "terminal_21")
+    assert len(supervision.sent) == 3
+
+    supervision.local_work = False
+    supervision.poll(RESOLVE_MINUTES)
+    assert not supervision.session.autoclose.blocked("workdash-main", "terminal_21")
+    assert not supervision.closed
+    assert len(supervision.sent) == 4
+    assert "unpublished work" not in supervision.sent[-1][1].lower()
+    finished_work(supervision)
+    supervision.poll(RESOLVE_MINUTES)
+    assert supervision.closed == ["terminal_21"]
+    assert len(supervision.sent) == 4
