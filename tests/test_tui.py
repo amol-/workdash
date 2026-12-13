@@ -4334,7 +4334,13 @@ def test_progress_selects_and_stops_a_blocked_session():
         "elapsed_seconds": 0,
         "error": None,
     }
-    blocked = {**entry, "id": "blocked", "scope": "owner/repo#2", "status": "blocked"}
+    blocked = {
+        **entry,
+        "id": "blocked",
+        "scope": "owner/repo#2",
+        "status": "blocked",
+        "error": "The worktree still contains unpublished work.",
+    }
     session.autodispatch_sessions = MagicMock(return_value=[entry, blocked])
     session.stop_autodispatch = MagicMock()
     app = WorkdashApp(session=session, todo_callback=MagicMock())
@@ -4361,7 +4367,9 @@ def test_progress_selects_and_stops_a_blocked_session():
             app._selected_item = MagicMock()
             await pilot.press("d")
             app._selected_item.assert_not_called()
-            assert "blocked (s)top; see workdash info" in progress.render().plain
+            progress_text = app.query_one("#autodispatch-progress", Static).render().plain
+            assert "blocked (s)top" in progress_text
+            assert "The worktree still contains unpublished work." in progress_text
             await pilot.press("s")
             session.stop_autodispatch.assert_called_once_with("blocked", dismiss=True)
 
@@ -5056,5 +5064,114 @@ def test_including_work_scrolls_selected_item_into_view(duplicate, target_at_top
                     break
                 await asyncio.sleep(0.01)
             assert table.header_height <= row_y < table.size.height
+
+    asyncio.run(run())
+
+
+def test_standalone_unpublished_blocker_in_progress():
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    session.autoclose.blocked_panes = MagicMock(
+        return_value=[
+            {
+                "pane_id": "terminal_21",
+                "item": "owner/repo#42",
+                "error": "The worktree still contains unpublished work.",
+            }
+        ]
+    )
+    session.stop_autodispatch = MagicMock()
+    focus = MagicMock()
+    app = WorkdashApp(session=session, focus_callback=focus)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await app._poll_autodispatch_progress()
+            progress = app.query_one("#autodispatch-progress", Static).render().plain
+            assert "unpublished work" in progress
+            assert "terminal_21" in progress
+            await pilot.press("shift+tab")
+            footer = app.query_one("#command-footer", Static).render().plain
+            assert "(f)ocus" in footer
+            assert "(s)top" not in footer
+            assert "(m)erge" not in footer
+            await pilot.press("f")
+            focus.assert_called_once_with("terminal_21")
+            await pilot.press("s")
+            session.stop_autodispatch.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_existing_dashboard_clears_standalone_blocker_after_cleanup():
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    blocked = [{"pane_id": "terminal_21", "item": "owner/repo#42", "error": "unpublished work"}]
+    session.autoclose.blocked_panes = MagicMock(return_value=blocked)
+    app = WorkdashApp(session=session)
+
+    async def run():
+        async with app.run_test():
+            await app._poll_autodispatch_progress()
+            progress = app.query_one("#autodispatch-progress", Static)
+            assert "terminal_21" in progress.render().plain
+            blocked.clear()
+            await app._poll_autodispatch_progress()
+            assert "terminal_21" not in progress.render().plain
+            assert not app.query_one("#autodispatch-scroll").display
+
+    asyncio.run(run())
+
+
+def test_progress_does_not_duplicate_managed_blocker_with_standalone_blocker():
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    session.autodispatch_sessions = MagicMock(
+        return_value=[
+            {
+                "id": "managed",
+                "status": "blocked",
+                "scope": "owner/repo#42",
+                "current_item": "owner/repo#42",
+                "selected_group": None,
+                "stage": "developing",
+                "launch_reason": None,
+                "iteration": 1,
+                "elapsed_seconds": 0,
+                "error": "unpublished work",
+                "pane_id": "terminal_21",
+            }
+        ]
+    )
+    session.autoclose.blocked_panes = MagicMock(
+        return_value=[
+            {"pane_id": "terminal_21", "item": "owner/repo#42", "error": "unpublished work"},
+            {"pane_id": "terminal_22", "item": "owner/repo#43", "error": "unpublished work"},
+        ]
+    )
+    app = WorkdashApp(session=session)
+
+    async def run():
+        async with app.run_test():
+            await app._poll_autodispatch_progress()
+            progress = app.query_one("#autodispatch-progress", Static).render().plain
+            assert len(progress.splitlines()) == 2
+            assert progress.count("repo#42") == 1
+            assert "terminal_22" in progress
 
     asyncio.run(run())
