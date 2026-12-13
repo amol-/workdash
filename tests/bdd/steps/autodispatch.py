@@ -875,6 +875,7 @@ def dashboard_automerge_visible(autodispatch_state):
     assert not autodispatch_state["session"].autodispatch_sessions()[0]["automerge"]
 
 
+@given("an autodispatch agent remains idle without a linked pull request")
 @given("a blocked autodispatch session visible in dashboard progress")
 def blocked_session(scenario_state, work_items, tmp_path, monkeypatch):
     import workdash.autoclose as autoclose_module
@@ -897,6 +898,17 @@ def blocked_session(scenario_state, work_items, tmp_path, monkeypatch):
         scenario_state["clock"]["now"] += 30
         session.autoclose.poll_once()
     assert len(scenario_state["sent"]) == 3
+    _install_cli(monkeypatch, session)
+
+
+@then(
+    "the blocked session explains the missing link and advises against changing an existing pull request's base"
+)
+def blocked_session_explanation(autodispatch_info_output):
+    assert "blocked" in autodispatch_info_output
+    assert "no linked pull request" in autodispatch_info_output.lower()
+    assert "default branch" in autodispatch_info_output
+    assert "without changing an existing pull request's base" in autodispatch_info_output
 
 
 @when("the user presses Shift+Tab and f, then types guidance directly into the focused agent pane")

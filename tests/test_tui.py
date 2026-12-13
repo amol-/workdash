@@ -4361,7 +4361,7 @@ def test_progress_selects_and_stops_a_blocked_session():
             app._selected_item = MagicMock()
             await pilot.press("d")
             app._selected_item.assert_not_called()
-            assert "blocked (s)top" in str(app.query_one("#autodispatch-progress").render())
+            assert "blocked (s)top; see workdash info" in progress.render().plain
             await pilot.press("s")
             session.stop_autodispatch.assert_called_once_with("blocked", dismiss=True)
 

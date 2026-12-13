@@ -363,6 +363,7 @@ def test_ensure_worktree_fetches_existing_main_for_issue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Main repo exists, worktree missing, issue: skip clone, fetch then worktree add."""
+    monkeypatch.setattr("workdash.repo_worktree._refresh_origin_head", lambda *args, **kwargs: None)
     monkeypatch.setattr(GitHelper, "fetch_origin_branch", lambda *args, **kwargs: True)
     (tmp_path / "owner_repo").mkdir()
     calls: list[list[str]] = []
@@ -446,6 +447,7 @@ def test_existing_worktree_path_finds_the_targeted_todo_worktree_of_the_target_c
 def test_ensure_worktree_creates_a_target_clone_branch_for_a_targeted_todo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, clone_command: list[str]
 ) -> None:
+    monkeypatch.setattr("workdash.repo_worktree._refresh_origin_head", lambda *args, **kwargs: None)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -1249,6 +1251,7 @@ def test_ensure_worktree_creates_workdir_if_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The workdir base directory is created automatically if it doesn't exist."""
+    monkeypatch.setattr("workdash.repo_worktree._refresh_origin_head", lambda *args, **kwargs: None)
     monkeypatch.setattr(GitHelper, "fetch_origin_branch", lambda *args, **kwargs: True)
     nested_workdir = str(tmp_path / "deep" / "wrk")
 
@@ -1465,6 +1468,7 @@ def test_targeted_todo_discovery_requires_host_and_full_path(
 def test_github_issue_reuses_repository_with_differently_cased_origin(
     tmp_path, monkeypatch, existing
 ):
+    monkeypatch.setattr("workdash.repo_worktree._refresh_origin_head", lambda *args, **kwargs: None)
     path = tmp_path / ("Owner_Repo" if existing == "main" else "Owner_Repo_42")
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(
@@ -2047,6 +2051,11 @@ def test_issue_branch_selection_with_real_git(tmp_path, monkeypatch, case):
         git(seed, "push", "origin", "issue-42")
         expected = git(seed, "rev-parse", "HEAD")
 
+    if case == "fallback_no_refresh":
+        with pytest.raises(RuntimeError, match="Cannot determine the remote default branch"):
+            ensure_worktree(str(workdir), make_issue(), github_client=github)
+        return
+
     worktree = Path(ensure_worktree(str(workdir), make_issue(), github_client=github))
     assert git(worktree, "branch", "--show-current") == "issue-42"
     assert git(worktree, "rev-parse", "HEAD") == expected
@@ -2318,7 +2327,8 @@ def test_local_issue_branch_updates_from_its_upstream(tmp_path, monkeypatch, cas
 
 
 @pytest.mark.parametrize("target", [None, "owner/repo"])
-def test_todo_worktrees_never_create_github_issue_branches(tmp_path, target):
+def test_todo_worktrees_never_create_github_issue_branches(tmp_path, target, monkeypatch):
+    monkeypatch.setattr("workdash.repo_worktree._refresh_origin_head", lambda *args, **kwargs: None)
     item = make_targeted_todo()
     item.todo_target = target
     git = MagicMock(spec=GitHelper)
@@ -2339,3 +2349,50 @@ def test_todo_worktrees_never_create_github_issue_branches(tmp_path, target):
     assert result == str(expected)
     github.create_issue_branch.assert_not_called()
     git.create_worktree.assert_called_once_with(main, expected, branch, "origin/HEAD")
+
+
+@pytest.mark.parametrize("default,head", [("development", "stale"), ("trunk", "missing")])
+def test_new_issue_uses_remote_default_with_stale_or_missing_head(tmp_path, default, head):
+    def git(cwd, *args):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    origin, seed, workdir = tmp_path / "origin.git", tmp_path / "seed", tmp_path / "work"
+    git(tmp_path, "init", "--bare", str(origin))
+    git(tmp_path, "init", "-b", "master", str(seed))
+    git(seed, "config", "user.name", "Test")
+    git(seed, "config", "user.email", "test@example.com")
+    git(seed, "commit", "--allow-empty", "-m", "old")
+    git(seed, "remote", "add", "origin", str(origin))
+    git(seed, "push", "origin", "master")
+    git(origin, "symbolic-ref", "HEAD", "refs/heads/master")
+    workdir.mkdir()
+    git(workdir, "clone", str(origin), "owner_repo")
+    main = workdir / "owner_repo"
+    git(seed, "switch", "-c", default)
+    git(seed, "commit", "--allow-empty", "-m", "new default")
+    git(seed, "push", "origin", default)
+    git(origin, "symbolic-ref", "HEAD", f"refs/heads/{default}")
+    if head == "missing":
+        git(main, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    github = MagicMock()
+
+    def create_issue_branch(*args):
+        assert (
+            git(main, "symbolic-ref", "refs/remotes/origin/HEAD")
+            == f"refs/remotes/origin/{default}"
+        )
+        raise RuntimeError("unavailable")
+
+    github.create_issue_branch.side_effect = create_issue_branch
+    # The origin URL must still identify the GitHub repository to Workdash.
+    git(main, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GIT_CONFIG_COUNT", "1")
+        patch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
+        patch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
+        worktree = ensure_worktree(str(workdir), make_issue(), github_client=github)
+    assert git(worktree, "merge-base", "HEAD", f"origin/{default}") == git(
+        seed, "rev-parse", default
+    )

@@ -47,6 +47,10 @@ _WORK_ACTIONS = {
     WorkAction.FIX_MERGE_CONFLICTS,
     WorkAction.ADDRESS_REVIEW,
 }
+_UNLINKED_ISSUE_REASON = (
+    "GitHub reports no linked pull request. GitHub only recognizes closing links on the "
+    "default branch; ask the user to resolve this without changing an existing pull request's base."
+)
 _COMPLETED_ACTIONS = {WorkAction.AWAITING_REVIEW, WorkAction.AWAITING_MERGE}
 
 
@@ -118,6 +122,13 @@ class AutocloseSupervisor:
         with self._lock:
             entry = self._panes.get((session, pane_id))
             return bool(entry and entry.blocked)
+
+    def blocked_reason(self, session: str, pane_id: str) -> str | None:
+        with self._lock:
+            entry = self._panes.get((session, pane_id))
+            if entry and entry.blocked and entry.item.item_type == WorkItemType.ISSUE:
+                return _UNLINKED_ISSUE_REASON
+            return None
 
     def pane_input(self, session: str, pane_id: str) -> None:
         with self._lock:

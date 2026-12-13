@@ -167,6 +167,14 @@ def ensure_worktree(
         with contextlib.suppress(subprocess.CalledProcessError, OSError):
             git.pull_ff_only(wt)
         return str(wt)
+    if item.item_type != WorkItemType.PR:
+        try:
+            _refresh_origin_head(main)
+        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"Cannot determine the remote default branch for {repo} in {main}; "
+                "check origin and retry."
+            ) from exc
     git.fetch_remote(main, "origin")
     git.fast_forward_default_branch(main)
     if item.item_type == WorkItemType.PR:
@@ -185,8 +193,6 @@ def ensure_worktree(
                 with contextlib.suppress(OSError, RuntimeError):
                     found = git.fetch_origin_branch(main, branch, missing_ok=True)
                 if not found:
-                    with contextlib.suppress(subprocess.CalledProcessError, OSError, RuntimeError):
-                        _refresh_origin_head(main)
                     git.create_worktree(main, wt, branch, "origin/HEAD")
                     return str(wt)
             else:

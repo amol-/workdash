@@ -12,11 +12,19 @@ Feature: Start and resume work on the dashboard
     And the TUI reports that the session was launched for that issue
     And the agent is asked to propose a plan rather than start implementation
 
+  @id:F-CODING-LAUNCH-S047
+  Scenario: Start new issue work on a repository with a nonstandard default branch
+    Given an issue in a repository whose default branch is development
+    When I start a coding agent for the issue
+    Then the agent opens with the current default-branch code
+    And the agent is told to use development as the base for a new pull request
+
   @id:F-CODING-LAUNCH-S006
   Scenario: Continue an authored pull request with a coding agent
     Given my own pull request is selected on the dashboard
     When I press "c" and choose "1" from the code menu
     Then the coding agent opens on my pull request's branch to plan how to build on my changes
+    And the agent is told to preserve the pull request's base
 
   @id:F-CODING-LAUNCH-S007
   Scenario: Open an interactive review of another author's pull request

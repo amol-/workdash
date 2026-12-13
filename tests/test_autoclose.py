@@ -1501,3 +1501,21 @@ def test_required_check_appearing_after_no_jobs_needs_confirmation(monkeypatch, 
     assert not supervision.closed
     supervision.poll(1)
     assert supervision.closed == ["terminal_21"]
+
+
+def test_unlinked_issue_blocked_reason_is_actionable(monkeypatch, tmp_path):
+    from workdash.autodispatch import _AutodispatchSession
+
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.github.pull_requests["owner/repo#51"].update(state="MERGED")
+    supervision.launch(autoclose=True)
+    activity = _AutodispatchSession(supervision.session, "owner/repo", None, "pi")
+    activity.pane = ("workdash-main", "terminal_21")
+    for _ in range(3):
+        supervision.poll(RESOLVE_MINUTES)
+    assert "no linked pull request" not in supervision.sent[-1][1].lower()
+    supervision.poll(RESOLVE_MINUTES)
+    error = activity.snapshot()["error"]
+    assert "no linked pull request" in error.lower()
+    assert "default branch" in error
+    assert "existing" in error.lower() and "base" in error.lower()

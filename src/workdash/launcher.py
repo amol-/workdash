@@ -703,6 +703,7 @@ def build_launch_agent_prompt(
     todo: bool = False,
     decompose: bool = False,
     item_id: str = "",
+    default_branch: str | None = None,
 ) -> str:
     """Build the launch prompt for a coding agent.
 
@@ -765,6 +766,7 @@ def build_launch_agent_prompt(
         "decompose": decompose,
         "item_id": item_id,
         "github_context": context,
+        "default_branch": default_branch,
     }
     # The action paragraph's url is the url of the work, which is the item's own.
     values.update(work_prompt_fields(work) if work is not None else {})
@@ -787,7 +789,15 @@ def prepare_launch_agent_prompt(
 ) -> str:
     """Collect GitHub context and return the launch prompt text for a coding agent."""
 
+    default_branch = None
+    if item.item_type == WorkItemType.ISSUE and linked_pr_context is None:
+        with suppress(RuntimeError):
+            default_branch = (github_client or GitHubClient()).default_branch(display_repo(item))
+        if not isinstance(default_branch, str):
+            default_branch = None
+
     return build_launch_agent_prompt(
+        default_branch=default_branch,
         item=item,
         github_context=(
             github_client.fetch_launch_context(item)

@@ -4925,6 +4925,7 @@ def test_coding_shared_worktree_does_not_report_the_requested_agent(monkeypatch,
         control_module, "existing_worktree_path", repo_worktree.existing_worktree_path
     )
     monkeypatch.setattr(control_module, "ensure_worktree", repo_worktree.ensure_worktree)
+    monkeypatch.setattr(repo_worktree, "_refresh_origin_head", lambda *args: None)
     session.git.find_worktree_for_branch.return_value = None
     session.git.local_branch_exists.return_value = False
     session.git.worktree_proves_item.return_value = True
