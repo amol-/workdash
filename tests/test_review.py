@@ -1542,3 +1542,50 @@ def test_stopped_review_does_not_retry_after_running_pane_finishes(setup_review,
             release.set()
         assert review.result(5)["status"] == "stopped"
     assert panes == ["terminal_1"]
+
+
+def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(
+    setup_review, monkeypatch
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    session, _ = setup_review
+    session.work_items.append(replace(session.work_items[1], number=3))
+    fetching, release_fetch = threading.Event(), threading.Event()
+    running, release_review = threading.Event(), threading.Event()
+    calls = []
+
+    def fetch(item):
+        if item.number == 2 and not fetching.is_set():
+            fetching.set()
+            assert release_fetch.wait(5)
+        return {"state": "OPEN"}
+
+    def review(item, **kwargs):
+        calls.append(item.number)
+        if item.number == 2:
+            running.set()
+            assert release_review.wait(5)
+        return {"status": "reviewed", "document_path": str(kwargs["document"])}
+
+    session.backend.github_client.fetch_launch_context.side_effect = fetch
+    monkeypatch.setattr(control, "review_pull_request", review)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(session.review, target="owner/repo#PR-2", background=True)
+        try:
+            assert fetching.wait(5)
+            assert (
+                pool.submit(session.review, target="owner/repo#PR-3").result(2)["status"]
+                == "reviewed"
+            )
+            second = pool.submit(session.review, target="owner/repo#PR-2")
+            assert running.wait(2)
+            release_fetch.set()
+            assert first.result(5)["status"] == "started"
+        finally:
+            release_fetch.set()
+            release_review.set()
+        assert second.result(5)["status"] == "reviewed"
+    assert sorted(calls) == [2, 3]
