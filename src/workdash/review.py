@@ -1,6 +1,7 @@
 """One-shot autonomous pull request reviews."""
 
 import tempfile
+import time
 from pathlib import Path
 
 from .agent_context import render_github_context
@@ -38,43 +39,55 @@ def review_pull_request(
         output_file = Path(temp_dir) / "previous-output.txt"
         analyzer = Analyzer()
         output = ""
-        for attempt in range(2):
+        last_error = None
+        for attempt in range(10):
             if attempt:
                 output_file.write_text(output, encoding="utf-8")
+            document.unlink(missing_ok=True)
             prompt = build_review_prompt(
                 item,
                 document,
                 context_file=context_file,
                 previous_output=output_file if attempt else None,
             )
-            output = analyzer._run_analysis_command(
-                item=item,
-                prompt=prompt,
-                command_tokens=tokens,
-                cwd=cwd,
-                work_action="review",
-                zellij_session=zellij_session,
-                group=group,
-                **({"pane_callback": pane_callback} if pane_callback else {}),
+            try:
+                output = analyzer._run_analysis_command(
+                    item=item,
+                    prompt=prompt,
+                    command_tokens=tokens,
+                    cwd=cwd,
+                    work_action="review",
+                    zellij_session=zellij_session,
+                    group=group,
+                    **({"pane_callback": pane_callback} if pane_callback else {}),
+                )
+            except RuntimeError as error:
+                last_error = error
+                output = str(error)
+            content = (
+                document.read_text(encoding="utf-8", errors="replace") if document.is_file() else ""
             )
-            if document.is_file():
-                content = document.read_text(encoding="utf-8", errors="replace")
-                if content:
-                    if content.splitlines()[0] != "Review outcome: success":
-                        raise RuntimeError(
-                            f"Review failed for {item.repo}#{item.number}: "
-                            f"review outcome not confirmed; see {document}."
-                        )
-                    return {
-                        "status": "reviewed",
-                        "item_id": f"{item.repo}#PR-{item.number}",
-                        "document_path": str(document),
-                        "content": content,
-                    }
+            if content and content.splitlines()[0] == "Review outcome: success":
+                return {
+                    "status": "reviewed",
+                    "item_id": f"{item.repo}#PR-{item.number}",
+                    "document_path": str(document),
+                    "content": content,
+                }
+            failure = (
+                f"review outcome not confirmed: {content}"
+                if content
+                else "completion document missing or empty"
+            )
+            output = f"{output}\n\nCompletion document: {content}" if content else output
+            if attempt < 9:
+                time.sleep(min(2**attempt, 30))
 
+    if last_error is not None:
+        failure += f"; last agent error: {last_error}"
     raise RuntimeError(
-        f"Review failed for {item.repo}#{item.number}: completion document missing or empty after retry."
-    )
+        f"Review failed for {item.repo}#{item.number} after 10 attempts: {failure}"
+    ) from last_error
 
 
 def build_review_prompt(

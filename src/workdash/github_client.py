@@ -512,7 +512,7 @@ def _run_gh_command_with_retry(
     :param float | None deadline: Monotonic time limit for an optional read; do not retry.
     """
 
-    for attempt in range(_TRANSIENT_RETRIES + 1):
+    for attempt in range(6):
         timeout = None if deadline is None else deadline - time.monotonic()
         if timeout is not None and timeout <= 0:
             raise TransientFetchError(f"{failure_message_prefix}: timed out")
@@ -561,9 +561,16 @@ def _run_gh_command_with_retry(
                             return subprocess.CompletedProcess(
                                 command, error.returncode, stdout=error.stdout, stderr=stderr
                             )
-            if deadline is None and attempt < _TRANSIENT_RETRIES and transient:
+            retries = (
+                5
+                if _TRANSIENT_HTTP_STATUS_RE.search(stderr) and not _is_rate_limit_error(stderr)
+                else _TRANSIENT_RETRIES
+            )
+            if deadline is None and attempt < retries and transient:
                 if retry_delay_seconds is not None:
                     delay = retry_delay_seconds
+                elif retries == 5:
+                    delay = _TRANSIENT_RETRY_DELAY_SECONDS * 2**attempt
                 elif _is_rate_limit_error(stderr):
                     delay = _RATE_LIMIT_RETRY_DELAY_SECONDS
                 else:
@@ -571,7 +578,7 @@ def _run_gh_command_with_retry(
                 if retry_label is not None:
                     report_progress(
                         f"{retry_label} got transient error, "
-                        f"retrying in {delay:.0f}s ({attempt + 1}/{_TRANSIENT_RETRIES})..."
+                        f"retrying in {delay:.0f}s ({attempt + 1}/{retries})..."
                     )
                 time.sleep(delay)
                 continue

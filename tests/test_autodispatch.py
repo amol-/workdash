@@ -2016,6 +2016,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
             )
         return ""
 
+    monkeypatch.setattr("workdash.review.time.sleep", lambda _: None)
     reviewer = MagicMock(side_effect=run_review)
     monkeypatch.setattr("workdash.agent_execution.executor", MagicMock(run_in_pane=reviewer))
     toggle_on = outcome == "toggle_on"
