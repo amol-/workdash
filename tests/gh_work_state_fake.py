@@ -416,7 +416,9 @@ class FakeGitHub:
         self.operations.append(path)
         rules = re.fullmatch(r"repos/([^/]+/[^/]+)/rules/branches/([^?]+)\?per_page=100", path)
         branch = re.fullmatch(r"repos/([^/]+/[^/]+)/branches/([^/]+)", path)
-        if rules:
+        if re.fullmatch(r"repos/[^/]+/[^/]+", path):
+            answer = {"default_branch": "main"}
+        elif rules:
             checks = self.ruleset_checks.get(_branch_key(rules), [])
             if checks == "unreadable":
                 raise failure(FORBIDDEN_STDERR)

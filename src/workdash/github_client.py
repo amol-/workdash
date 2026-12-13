@@ -1787,6 +1787,16 @@ class GitHubClient:
                     states[pull_request] = (node["state"], merged_at)
         return states
 
+    def default_branch(self, repo: str) -> str:
+        """Return the repository's GitHub default branch."""
+        return json.loads(
+            _run_gh(
+                ["gh", "api", f"repos/{repo}"],
+                operation=f"get {repo} default branch",
+                todo_repository="",
+            )
+        )["default_branch"]
+
     def fetch_launch_context(self, item: WorkItem) -> dict[str, Any]:
         context = self._fetch_item_context(
             item,

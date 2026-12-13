@@ -47,6 +47,11 @@ _WORK_ACTIONS = {
     WorkAction.FIX_MERGE_CONFLICTS,
     WorkAction.ADDRESS_REVIEW,
 }
+_UNLINKED_ISSUE_REASON = (
+    "When blocked, GitHub reported no linked pull request. GitHub only recognizes closing "
+    "links on the default branch; ask the user to resolve this without changing an existing "
+    "pull request's base. After resolving, interact with the agent pane to resume supervision."
+)
 _COMPLETED_ACTIONS = {WorkAction.AWAITING_REVIEW, WorkAction.AWAITING_MERGE}
 
 
@@ -123,8 +128,11 @@ class AutocloseSupervisor:
     def blocked_reason(self, session: str, pane_id: str) -> str | None:
         with self._lock:
             entry = self._panes.get((session, pane_id))
-            if entry and entry.blocked and entry.reminder_kind == "unpublished":
-                return "The worktree still contains unpublished work."
+            if entry and entry.blocked:
+                if entry.reminder_kind == "unpublished":
+                    return "The worktree still contains unpublished work."
+                if entry.item.item_type == WorkItemType.ISSUE:
+                    return _UNLINKED_ISSUE_REASON
             return None
 
     def blocked_panes(self) -> list[dict[str, str]]:
@@ -133,10 +141,10 @@ class AutocloseSupervisor:
                 {
                     "pane_id": entry.pane_id,
                     "item": f"{entry.item.repo}#{entry.item.number}",
-                    "error": self.blocked_reason(entry.session, entry.pane_id),
+                    "error": reason,
                 }
                 for entry in self._panes.values()
-                if entry.blocked and entry.reminder_kind == "unpublished"
+                if (reason := self.blocked_reason(entry.session, entry.pane_id))
             ]
 
     def pane_input(self, session: str, pane_id: str) -> None:

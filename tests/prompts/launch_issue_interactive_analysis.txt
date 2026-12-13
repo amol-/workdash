@@ -22,6 +22,7 @@ LOCAL REPOSITORY:
 - git merge-base: 4b8f0d1
 - use this as the diff target to see only this branch's changes: git diff 4b8f0d1..HEAD
 
+For a new pull request, use GitHub's default branch as the base.
 PREVIOUS ANALYSIS:
 A previous analysis of this work item is available at: http://127.0.0.1:8765/analysis/workdash-workdash-57.md
 Read it before proceeding — it contains summary, context, and recommendations

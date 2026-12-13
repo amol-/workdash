@@ -172,13 +172,15 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
 
     def external_command(command, **kwargs):
         match command[:3]:
+            case ["gh", "api", "repos/owner/repo"]:
+                payload = json.dumps({"default_branch": _git(remote, "branch", "--show-current")})
             case ["gh", "repo", "clone"]:
                 assert command[3] == "owner/repo"
                 return run(["git", "clone", url, command[4]], **kwargs)
             case ["gh", "issue", "develop"]:
                 _, _, _, _, _, repo, _, branch = command
                 assert repo == "owner/repo"
-                _git(remote, "branch", branch, "main")
+                _git(remote, "branch", branch, _git(remote, "branch", "--show-current"))
                 payload = ""
             case ["gh", "issue", "view"]:
                 item = scenario_state["dashboard_item"]
@@ -480,3 +482,54 @@ def _git(cwd, *args):
     return subprocess.run(
         ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
     ).stdout.strip()
+
+
+@given("an issue in a repository whose default branch is development")
+def _issue_with_development_default(scenario_state, worktree_remote):
+    _git(worktree_remote, "branch", "-m", "development")
+    scenario_state["dashboard_item"] = make_work_item(number=42, title="Keyboard shortcuts")
+
+
+@when("I start a coding agent for the issue")
+def _start_issue_agent(scenario_state, tmp_path, monkeypatch):
+    _open_from_code_menu("1", scenario_state, tmp_path, monkeypatch)
+
+
+@then("the agent opens with the current default-branch code")
+def _agent_starts_on_development(scenario_state, worktree_remote):
+    [(cwd, _, _, _)] = scenario_state["agent_launches"]
+    assert _git(Path(cwd), "rev-parse", "HEAD") == _git(worktree_remote, "rev-parse", "development")
+    assert _git(Path(cwd), "branch", "--show-current") == "issue-42"
+    assert _git(worktree_remote, "rev-parse", "issue-42") == _git(
+        worktree_remote, "rev-parse", "development"
+    )
+
+
+@then("the agent is told to use development as the base for a new pull request")
+def _agent_is_told_default_branch(scenario_state):
+    [(_, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "use development" in prompt
+    assert "as the base" in prompt
+
+
+@then("the agent is told to preserve the pull request's base")
+def _agent_preserves_pr_base(scenario_state):
+    [(_, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "Preserve the existing pull request's actual base branch" in prompt
+
+
+@given("an issue in a repository whose default branch metadata is unavailable")
+def _issue_with_unavailable_default(scenario_state, worktree_remote, monkeypatch):
+    from workdash.github_client import GitHubClient
+
+    def unavailable(*args):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(GitHubClient, "default_branch", unavailable)
+    scenario_state["dashboard_item"] = make_work_item(number=42, title="Keyboard shortcuts")
+
+
+@then("the agent is told to use GitHub's default branch as the base for a new pull request")
+def _agent_is_told_github_default(scenario_state):
+    [(_, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "use GitHub's default branch as the base" in prompt

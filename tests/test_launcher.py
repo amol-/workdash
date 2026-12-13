@@ -1765,6 +1765,10 @@ def test_prepare_launch_agent_prompt_collects_issue_gh_context(
     def fake_run(*args, **kwargs):
         command = args[0]
         calls.append(command)
+        if command[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout='{"default_branch":"main"}', stderr=""
+            )
         return subprocess.CompletedProcess(
             args=command,
             returncode=0,
@@ -1782,6 +1786,7 @@ def test_prepare_launch_agent_prompt_collects_issue_gh_context(
     prompt = prepare_launch_agent_prompt(make_work_item(WorkItemType.ISSUE), "/tmp/repo")
 
     assert calls == [
+        ["gh", "api", "repos/owner/repo"],
         [
             "gh",
             "issue",
@@ -1791,7 +1796,7 @@ def test_prepare_launch_agent_prompt_collects_issue_gh_context(
             "owner/repo",
             "--json",
             "number,title,body,author,assignees,labels,url,state,createdAt,updatedAt,comments",
-        ]
+        ],
     ]
     assert "- type: issue" in prompt
     assert "Repro steps" in prompt
@@ -2471,3 +2476,36 @@ def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):
     assert any("focus-pane-id" in command for command in commands)
     assert not any("focus-next-pane" in command for command in commands)
     client.wait.assert_called_once()
+
+
+def test_new_issue_prompt_names_github_default_branch():
+    github = MagicMock()
+    github.fetch_launch_context.return_value = {}
+    github.default_branch.return_value = "development"
+    prompt = prepare_launch_agent_prompt(
+        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github
+    )
+    assert "development" in prompt
+    assert "base" in prompt
+
+
+def test_existing_pr_prompt_preserves_its_base():
+    prompt = build_launch_agent_prompt(
+        item=make_work_item(WorkItemType.ISSUE),
+        github_context={},
+        repo_path="/tmp/repo",
+        linked_pr_context={"baseRefName": "release"},
+    )
+    assert "preserve" in prompt.lower()
+    assert "release" in prompt
+
+
+def test_new_issue_prompt_requests_github_default_when_lookup_fails():
+    github = MagicMock()
+    github.fetch_launch_context.return_value = {}
+    github.default_branch.side_effect = RuntimeError("unavailable")
+    prompt = prepare_launch_agent_prompt(
+        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github
+    )
+    assert "GitHub's default branch" in prompt
+    assert "base" in prompt

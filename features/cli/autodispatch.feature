@@ -29,6 +29,12 @@ Feature: Run and monitor autodispatch from the command line
     When the user resolves the failure and runs `workdash autodispatch` for the same scope
     Then `workdash info` shows the replacement instead of the failure
 
+  @id:F-AUTODISPATCH-S058
+  Scenario: Inspect why an idle coding session is blocked
+    Given an autodispatch agent remains idle without a linked pull request
+    When the user runs `workdash info` to inspect autodispatch sessions
+    Then the blocked session explains the missing link and advises against changing an existing pull request's base
+
   @id:F-AUTODISPATCH-S015
   Scenario: Starting an exact issue takes over from its running coding agent
     Given a coding agent is already working on ready issue `owner/repo#ISSUE-1`

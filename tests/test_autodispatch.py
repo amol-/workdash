@@ -2140,6 +2140,9 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         def fetch_item(self, repo, number, **kwargs):
             return {1: issue, 51: pr}.get(number)
 
+        def default_branch(self, repo):
+            return "main"
+
         def fetch_launch_context(self, item):
             return {"state": "OPEN"}
 

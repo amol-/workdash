@@ -67,6 +67,7 @@ def test_implement_is_a_self_contained_kickoff_without_the_autostart_policy() ->
     text = _instruction("implement", _item(WorkItemType.ISSUE, 7))
 
     assert "Continue the assigned issue https://github.com/owner/repo/issues/7." in text
+    assert "use the repository's GitHub default branch as its base" in text
     assert "Fixes #NUMBER" in text
     assert "without a repository prefix" in text
     assert "Validate the pull request's latest head before reporting." in text

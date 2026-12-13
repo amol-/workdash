@@ -22,6 +22,7 @@ LOCAL REPOSITORY:
 - git merge-base: 4b8f0d1
 - use this as the diff target to see only this branch's changes: git diff 4b8f0d1..HEAD
 
+Preserve the existing pull request's actual base branch.
 WORK ALREADY IN PROGRESS:
 This work already has an open pull request of yours (https://github.com/workdash/workdash/pull/57), and the
 checkout holds its partial implementation. Review those existing changes
