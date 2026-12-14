@@ -1967,21 +1967,20 @@ def test_zellij_pane_read_retries_an_unusable_answer(monkeypatch, unusable_answe
     ],
 )
 def test_zellij_pane_read_gives_up_after_retrying(monkeypatch, answer):
-    attempts = launcher_module._ZELLIJ_PANE_READ_ATTEMPTS
+    attempts = 6
     run = _fake_zellij_pane_read(monkeypatch, *[answer] * attempts)
     with pytest.raises(RuntimeError, match="Zellij"):
         launcher_module.zellij.load_zellij_panes("workdash")
     assert run.call_count == attempts
 
 
-def test_zellij_pane_read_retries_two_unusable_answers_two_seconds_apart(monkeypatch):
+def test_zellij_pane_read_retries_five_unusable_answers_ten_seconds_apart(monkeypatch):
     sleep = MagicMock()
     monkeypatch.setattr("workdash.launcher.time", SimpleNamespace(sleep=sleep))
     unusable = subprocess.CompletedProcess([], 0, stdout="Session 'workdash' not found.\n")
     run = MagicMock(
         side_effect=[
-            unusable,
-            unusable,
+            *[unusable] * 5,
             subprocess.CompletedProcess([], 0, stdout='[{"id": 1}]'),
         ]
     )
@@ -1989,8 +1988,8 @@ def test_zellij_pane_read_retries_two_unusable_answers_two_seconds_apart(monkeyp
     monkeypatch.setattr("workdash.launcher.subprocess.run", run)
 
     assert launcher_module.zellij.load_zellij_panes("workdash") == [{"id": 1}]
-    assert run.call_count == 3
-    assert [call.args[0] for call in sleep.call_args_list] == [2.0, 2.0]
+    assert run.call_count == 6
+    assert [call.args[0] for call in sleep.call_args_list] == [10.0] * 5
 
 
 def test_zellij_pane_read_gives_up_after_a_bounded_wait(monkeypatch):

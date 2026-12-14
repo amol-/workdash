@@ -35,10 +35,10 @@ _ITEM_DOCUMENT_COMMAND = ("workdash", "view")
 _BROWSER_OPEN_TIMEOUT_SECONDS = 4
 _WORKDASH_LOCAL_BIN = LOCAL_BIN_PATH
 # A busy Zellij server can take several seconds to answer a listing, so repeatable
-# commands get a generous timeout. A pane listing is still attempted up to three
-# times, two seconds apart, before it counts as unavailable.
-_ZELLIJ_PANE_READ_ATTEMPTS = 3
-_ZELLIJ_PANE_READ_RETRY_SECONDS = 2.0
+# commands get a generous timeout. A pane listing is still attempted up to six
+# times, ten seconds apart, before it counts as unavailable.
+_ZELLIJ_PANE_READ_ATTEMPTS = 6
+_ZELLIJ_PANE_READ_RETRY_SECONDS = 10.0
 _ZELLIJ_COMMAND_TIMEOUT_SECONDS = 10.0
 # A pane launch proves itself only once the pane writes its own ID, so a launch is
 # retried up to three times, waiting up to five seconds per attempt for that proof.
