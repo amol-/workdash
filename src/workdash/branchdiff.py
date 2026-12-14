@@ -14,6 +14,7 @@ Uses textual-diff-view for the actual side-by-side diff rendering.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import os
 import sys
 from contextlib import suppress
@@ -43,6 +44,21 @@ _SCROLL_DIFF_BINDING_GROUP = Binding.Group("Scroll diff", compact=True)
 
 class WorkdashDiffView(DiffView):
     """DiffView with stronger added/removed line highlighting."""
+
+    @property
+    def grouped_opcodes(self) -> list[list[tuple[str, int, int, int, int]]]:
+        if self._grouped_opcodes is None:
+            text_lines_a = self.code_original.splitlines()
+            text_lines_b = self.code_modified.splitlines()
+            sequence_matcher = difflib.SequenceMatcher(
+                lambda character: character in {" ", "\t"},
+                text_lines_a,
+                text_lines_b,
+                autojunk=True,
+            )
+            self._grouped_opcodes = list(sequence_matcher.get_grouped_opcodes(12))
+
+        return self._grouped_opcodes
 
     def _update_styles(self) -> None:
         super()._update_styles()
