@@ -61,7 +61,7 @@ _REMOVED_VIEWER_COMMANDS = frozenset({("workdash", "mdview"), ("workdash", "mark
 _DETECTABLE_AGENTS = {
     "claude": ("claude -p", "claude"),
     "codex": ("codex exec", "codex"),
-    "pi": ("pi -p", "pi"),
+    "pi": ("pi -p", "pi --approve"),
     "vibe": ("vibe -p", "vibe --trust"),
 }
 # Names that mean something else inside Workdash (the analyze dialog's cached analysis and

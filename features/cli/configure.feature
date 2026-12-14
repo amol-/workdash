@@ -38,6 +38,16 @@ Feature: Configure Workdash from the command line
       | Agents for code    | Enter  |
     Then the wizard reports detecting Mistral Vibe and saves its prompt and session commands
 
+  @id:F-SETUP-CONFIGURE-S038
+  Scenario: Use an installed pi agent without entering its commands
+    Given the user has no Workdash configuration
+    And pi is installed
+    When the user runs `workdash --configure` and answers the wizard:
+      | prompt             | answer |
+      | Agents for analyze | Enter  |
+      | Agents for code    | Enter  |
+    Then the wizard reports detecting pi and saves its prompt and trust-granting session commands
+
   @id:F-SETUP-CONFIGURE-S015
   Scenario: Continue setup after skipping agent selection
     Given the user has no Workdash configuration

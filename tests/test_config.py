@@ -690,7 +690,7 @@ def test_configure_fresh_adds_detected_agents_in_order_and_asks_username(tmp_pat
     assert list(config.agents.items()) == [
         ("claude", AgentConfig(analyze="claude -p", launch="claude")),
         ("codex", AgentConfig(analyze="codex exec", launch="codex")),
-        ("pi", AgentConfig(analyze="pi -p", launch="pi")),
+        ("pi", AgentConfig(analyze="pi -p", launch="pi --approve")),
         ("vibe", AgentConfig(analyze="vibe -p", launch="vibe --trust")),
     ]
     assert config.workdir == "~/projects"
@@ -704,7 +704,7 @@ def test_configure_fresh_adds_detected_agents_in_order_and_asks_username(tmp_pat
     output = capsys.readouterr().out
     assert "Detected 'claude' on PATH" in output
     assert "Detected 'codex' on PATH" in output
-    assert "Detected 'pi' on PATH, using analyze: pi -p" in output
+    assert "Detected 'pi' on PATH, using analyze: pi -p, launch: pi --approve" in output
     assert "Detected 'vibe' on PATH, using analyze: vibe -p, launch: vibe --trust" in output
     assert "Repositories set to: octocat/*" in output
     assert "Detected 'zellij' on PATH: /usr/bin/zellij" in output

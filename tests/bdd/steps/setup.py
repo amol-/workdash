@@ -122,6 +122,13 @@ def vibe_is_installed(setup_cli):
     script.chmod(0o755)
 
 
+@given("pi is installed")
+def pi_is_installed(setup_cli):
+    script = setup_cli["bin"] / "pi"
+    script.write_text("#!/bin/sh\nexit 1\n")
+    script.chmod(0o755)
+
+
 @given("VSCode and vim are installed")
 def editors_are_installed(setup_cli):
     for command in ("code", "vim"):
@@ -285,6 +292,15 @@ def saves_detected_vibe(setup_cli):
     )
     agent = config.load_config(setup_cli["path"]).agents["vibe"]
     assert (agent.analyze, agent.launch) == ("vibe -p", "vibe --trust")
+
+
+@then("the wizard reports detecting pi and saves its prompt and trust-granting session commands")
+def saves_detected_pi(setup_cli):
+    assert (
+        "Detected 'pi' on PATH, using analyze: pi -p, launch: pi --approve" in setup_cli["output"]
+    )
+    agent = config.load_config(setup_cli["path"]).agents["pi"]
+    assert (agent.analyze, agent.launch) == ("pi -p", "pi --approve")
 
 
 @then("the wizard explains that an agent is required")
