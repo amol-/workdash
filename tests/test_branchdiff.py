@@ -163,6 +163,35 @@ def test_branchdiff_footer_advertises_copy_selected_text() -> None:
     assert copy_binding.show is True
 
 
+def test_branchdiff_shows_twelve_context_lines_around_each_change() -> None:
+    old_lines = [f"line {index}\n" for index in range(40)]
+    new_lines = list(old_lines)
+    new_lines[20] = "changed\n"
+
+    view = branchdiff.WorkdashDiffView("a.py", "a.py", "".join(old_lines), "".join(new_lines))
+    groups = view.grouped_opcodes
+
+    assert len(groups) == 1
+    equal_before, (tag, a1, a2, b1, b2), equal_after = groups[0]
+    assert equal_before[:3] == ("equal", 8, 20)  # 12 context lines before the change
+    assert tag == "replace" and (a1, a2, b1, b2) == (20, 21, 20, 21)
+    assert equal_after[:3] == ("equal", 21, 33)  # 12 context lines after the change
+
+
+def test_branchdiff_merges_hunks_up_to_24_lines_apart_but_not_further() -> None:
+    def diff_with_changes_at(first: int, second: int) -> branchdiff.WorkdashDiffView:
+        old_lines = [f"line {index}\n" for index in range(60)]
+        new_lines = list(old_lines)
+        new_lines[first] = "first change\n"
+        new_lines[second] = "second change\n"
+        return branchdiff.WorkdashDiffView("a.py", "a.py", "".join(old_lines), "".join(new_lines))
+
+    # 24 unchanged lines between the changes (indices 11..34) merge into one hunk.
+    assert len(diff_with_changes_at(10, 35).grouped_opcodes) == 1
+    # 25 unchanged lines between the changes (indices 11..35) stay two hunks.
+    assert len(diff_with_changes_at(10, 36).grouped_opcodes) == 2
+
+
 def test_branchdiff_app_preserves_existing_colorterm(
     monkeypatch,
     tmp_path: Path,
