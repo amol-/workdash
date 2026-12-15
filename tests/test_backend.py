@@ -1773,7 +1773,80 @@ def test_apply_pins_marks_listed_items_and_prunes_gone_pins(tmp_path: Path) -> N
     )
     save_pins([pin_key(present), pin_key(gone)], tmp_path / "config.json")
 
-    backend._apply_pins([present])
+    backend._apply_pins([present], {pin_key(present)})
 
     assert present.pinned is True
     assert load_pins(tmp_path / "config.json") == [pin_key(present)]
+
+
+def test_load_items_keeps_a_pin_on_an_item_the_max_items_cap_would_drop(
+    tmp_path: Path,
+) -> None:
+    # A pin is dropped only when GitHub stops returning the item, so the cap
+    # must keep the pinned item and its stored pin even when newer work fills
+    # the dashboard.
+    from workdash.config import load_pins, save_pins
+
+    cap = 3
+    stale_timestamp = "2020-01-01T00:00:00Z"
+    tracked_payload = [
+        {
+            "id": "ISSUE-1",
+            "repo": "owner/repo",
+            "number": 1,
+            "title": "Ancient pinned issue",
+            "url": "https://example.com/1",
+            "created_at": stale_timestamp,
+            "updated_at": stale_timestamp,
+            "is_pull_request": False,
+            "state": "OPEN",
+        }
+    ] + [
+        {
+            "id": f"ISSUE-{number}",
+            "repo": "owner/repo",
+            "number": number,
+            "title": f"Tracked {number}",
+            "url": f"https://example.com/{number}",
+            "created_at": "2026-02-01T00:00:00Z",
+            "updated_at": (datetime(2026, 2, 1, tzinfo=UTC) + timedelta(minutes=number)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "is_pull_request": False,
+            "state": "OPEN",
+        }
+        for number in range(2, 2 + cap + 2)
+    ]
+
+    class FakeGitHubClient:
+        def list_open_authored_prs(self, login, progress_callback=None):
+            return []
+
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            return [], set()
+
+        def list_open_assigned_issues(self, login, progress_callback=None):
+            return []
+
+        def list_open_todo_issues(self, repository, progress_callback=None):
+            return []
+
+        def list_recent_tracked_items(self, search_scope, progress_callback=None):
+            return tracked_payload
+
+    config_path = tmp_path / "config.json"
+    save_pins(["issue:owner/repo#1"], config_path)
+    backend = WorkdashBackend(
+        github_client=FakeGitHubClient(),
+        analysis_cache=MagicMock(),
+        config=WorkdashConfig(repositories=("owner/repo",), max_items=cap),
+        included_items_store=IncludedItemsStore(tmp_path / "included.json"),
+        config_path=config_path,
+    )
+
+    work_items, _markers = backend.load_items(progress_callback=lambda _: None)
+
+    assert len(work_items) == cap
+    assert work_items[0].number == 1
+    assert work_items[0].pinned is True
+    assert load_pins(config_path) == ["issue:owner/repo#1"]
