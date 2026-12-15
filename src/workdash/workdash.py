@@ -722,6 +722,7 @@ class WorkdashCommands:
             terminal_callback=lambda item: session.terminal(target=format_work_item_id(item)),
             include_callback=lambda url, _identities: session.include_item_by_url(url),
             todo_callback=lambda text, target: session.todo(text=text, target=target),
+            pin_callback=backend.toggle_pin,
             focus_callback=session.focus_pane,
             session=session,
         )

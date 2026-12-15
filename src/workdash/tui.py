@@ -441,6 +441,48 @@ class ViewDialog(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class TrackDialog(ModalScreen[str | None]):
+    """Modal dialog grouping the list-management actions for the selected item."""
+
+    DEFAULT_CSS = """
+        #track-shell {
+            align: center middle;
+            width: 40;
+            height: auto;
+            max-height: 11;
+            border: solid $accent;
+            background: $surface;
+            padding: 1 2;
+        }
+        .track-line {
+            width: 100%;
+        }
+        """
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, *, pinned: bool) -> None:
+        super().__init__()
+        self._pinned = pinned
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="track-shell"):
+            yield Static("Track menu:", classes="track-line")
+            yield Static("")
+            yield Static("(i) include", classes="track-line")
+            yield Static("(w) todo", classes="track-line")
+            yield Static("(p) unpin" if self._pinned else "(p) pin", classes="track-line")
+            yield Static("")
+            yield Static("(Esc) Cancel", classes="track-line")
+
+    def on_key(self, event) -> None:
+        if event.key in {"i", "w", "p"}:
+            event.stop()
+            self.dismiss(event.key)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class IncludeDialog(ModalScreen[str | None]):
     """Modal dialog that accepts a GitHub issue or pull request URL."""
 
@@ -610,8 +652,7 @@ class WorkdashApp(App[None]):
         """
     SEARCH_HINT_TEXT = "(/)search"
     COMMAND_HINT_TEXT = (
-        f"{SEARCH_HINT_TEXT} (v)iew (r)efresh (a)nalyze (c)ode (e)dit "
-        "(d)ispatch (i)nclude (w)todo (q)uit"
+        f"{SEARCH_HINT_TEXT} (v)iew (r)efresh (a)nalyze (c)ode (e)dit (d)ispatch (t)rack (q)uit"
     )
     BINDINGS = [
         ("/", "search_items", "Search"),
@@ -624,8 +665,7 @@ class WorkdashApp(App[None]):
         ("m", "toggle_automerge", "Merge"),
         ("s", "stop_blocked", "Stop blocked"),
         ("f", "focus_autodispatch", "Focus session"),
-        ("i", "include_item", "Include"),
-        ("w", "capture_todo", "Todo"),
+        ("t", "track_item", "Track"),
         ("q", "quit_app", "Quit"),
     ]
 
@@ -660,6 +700,7 @@ class WorkdashApp(App[None]):
             Callable[[str, set[tuple[WorkItemType, str, int]]], IncludeResult] | None
         ) = None,
         todo_callback: Callable[[str, str | None], dict[str, object]] | None = None,
+        pin_callback: Callable[[WorkItem], bool] | None = None,
         session: WorkdashSession | None = None,
         now_utc: datetime | None = None,
         focus_callback: Callable[[str], None] | None = None,
@@ -667,7 +708,9 @@ class WorkdashApp(App[None]):
         super().__init__()
         self._session = session
         self._todo_repository = session.config.todo_repository if session is not None else ""
-        self._work_items = sorted(work_items or (), key=lambda item: item.updated_at, reverse=True)
+        self._work_items = sorted(
+            work_items or (), key=lambda item: (item.pinned, item.updated_at), reverse=True
+        )
         self._sorted_work_items: list[WorkItem] = []
         self._listed_item_count = 0
         self._search_filter = ""
@@ -690,6 +733,7 @@ class WorkdashApp(App[None]):
         self._terminal_callback = terminal_callback
         self._include_callback = include_callback
         self._todo_callback = todo_callback
+        self._pin_callback = pin_callback
         self._now_utc = now_utc or datetime.now(UTC)
         self._focus_callback = focus_callback
         self._dispatch_session_ids: set[str] = set()
@@ -1015,7 +1059,7 @@ class WorkdashApp(App[None]):
     ) -> Text:
         marker = (
             "* " if self._suggestion_markers.get((item.item_type, item.repo, item.number)) else ""
-        )
+        ) + ("• " if item.pinned else "")
         title = item.title
         if item.state != "OPEN":
             title = f"{title} ({item.state.lower()})"
@@ -1073,30 +1117,15 @@ class WorkdashApp(App[None]):
         self._set_items(self._session.work_items, self._session.suggestion_markers)
 
     def _set_items(self, items, markers) -> None:
-        self._work_items = sorted(items, key=lambda item: item.updated_at, reverse=True)
+        self._work_items = sorted(
+            items, key=lambda item: (item.pinned, item.updated_at), reverse=True
+        )
         self._suggestion_markers = dict(markers)
         self._sync_table()
 
     def _update_status(self, message: str) -> None:
         self._status_message = message
         self.query_one("#status-footer", Static).update(message)
-
-    def _selected_autodispatch(self) -> list[dict[str, object]]:
-        item = self._selected_item()
-        if item is None or self._session is None:
-            return []
-        identities = {self._item_identity(item)}
-        identities.update((repo.lower(), number) for repo, number in item.linked_issues)
-        identities.update((item.repo.lower(), number) for number in item.closing_issue_numbers)
-        return [
-            entry
-            for entry in self._autodispatch_sessions
-            if entry["status"] == "running"
-            and any(
-                value and self._session._scope_identity(str(value)) in identities
-                for value in (entry["current_item"], entry["scope"])
-            )
-        ]
 
     def _command_hint(self) -> Text:
         if self.query_one("#autodispatch-scroll", VerticalScroll).has_focus:
@@ -1108,15 +1137,7 @@ class WorkdashApp(App[None]):
                 else f"(f)ocus {action} (s)top"
             )
         else:
-            entries = self._selected_autodispatch()
-            action = (
-                "(m)erge off" if len(entries) == 1 and entries[0].get("automerge") else "(m)erge"
-            )
-            hint_text = (
-                self.COMMAND_HINT_TEXT.replace("(d)ispatch", action)
-                if entries
-                else self.COMMAND_HINT_TEXT
-            )
+            hint_text = self.COMMAND_HINT_TEXT
         hint = Text(hint_text)
         for match in re.finditer(r"\((.)\)", hint.plain):
             hint.stylize("bold", match.start() + 1, match.end() - 1)
@@ -1447,17 +1468,14 @@ class WorkdashApp(App[None]):
             self.query_one("#command-footer", Static).update(self._command_hint())
 
     def action_toggle_automerge(self) -> None:
-        if self.query_one("#autodispatch-scroll", VerticalScroll).has_focus:
-            entries = self._progress_entries[self._progress_index : self._progress_index + 1]
-        else:
-            entries = self._selected_autodispatch()
+        if not self.query_one("#autodispatch-scroll", VerticalScroll).has_focus:
+            self._update_status(
+                "Automerge toggles only for a session selected in the progress section."
+            )
+            return
+        entries = self._progress_entries[self._progress_index : self._progress_index + 1]
         if not entries or entries[0].get("standalone"):
             self._update_status("No autodispatch session for selected work.")
-            return
-        if len(entries) > 1:
-            self._update_status(
-                "Multiple sessions match; use workdash info and autodispatch-stop to select one."
-            )
             return
         entry = entries[0]
         try:
@@ -1742,6 +1760,44 @@ class WorkdashApp(App[None]):
             f"Opened terminal for {selected_item.item_type.value} {selected_item.repo}#{selected_item.number}."
         )
 
+    async def action_track_item(self) -> None:
+        selected_item = self._selected_item()
+        if selected_item is None:
+            self._update_status("Track skipped.")
+            return
+
+        def _on_dialog_result(choice: str | None) -> None:
+            if choice == "i":
+                self._run_after_dialog(self.action_include_item)
+            elif choice == "w":
+                self._run_after_dialog(self.action_capture_todo)
+            elif choice == "p":
+                self._run_after_dialog(lambda: self._perform_toggle_pin(selected_item))
+
+        await self.push_screen(TrackDialog(pinned=selected_item.pinned), callback=_on_dialog_result)
+
+    async def _perform_toggle_pin(self, item: WorkItem) -> None:
+        """Toggle the stored pin for ``item`` and move it to its place in the list."""
+
+        if self._pin_callback is None:
+            self._update_status("Pin skipped.")
+            return
+        try:
+            pinned = await self._run_with_busy_screen(
+                message="Toggling pin...",
+                callback=lambda: self._pin_callback(item),
+            )
+        except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
+            self._update_status(f"Pin failed: {error}")
+            self.notify(f"Pin failed: {error}", severity="error", timeout=10, markup=False)
+            return
+        self._work_items = sorted(
+            self._work_items, key=lambda entry: (entry.pinned, entry.updated_at), reverse=True
+        )
+        self._sync_table(focus_item=item)
+        item_label = f"{item.item_type.value} {item.repo}#{item.number}"
+        self._update_status(f"{'Pinned' if pinned else 'Unpinned'} {item_label}.")
+
     async def action_include_item(self) -> None:
         if self._include_callback is None:
             self._update_status("Include skipped.")
@@ -1832,7 +1888,7 @@ class WorkdashApp(App[None]):
             return
         if existing is None:
             self._work_items.append(fetched_item)
-            self._work_items.sort(key=lambda item: item.updated_at, reverse=True)
+            self._work_items.sort(key=lambda item: (item.pinned, item.updated_at), reverse=True)
             # Suggestion markers depend on the full item set; recompute so any
             # newer/better candidate is highlighted correctly on the next render.
             self._suggestion_markers = compute_suggestion_markers(self._work_items)

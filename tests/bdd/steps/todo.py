@@ -194,11 +194,11 @@ def _todo_captured_in_earlier_session(
     monkeypatch.setattr(github_client_module.subprocess, "run", fake_run)
 
 
-@when(parsers.parse('the user presses "w" and submits "{title}" with the target blank'))
-@when(parsers.parse('the user captures "{title}" with "w" for target "{target}"'))
+@when(parsers.parse('the user presses "t" then "w" and submits "{title}" with the target blank'))
+@when(parsers.parse('the user captures "{title}" with "t" then "w" for target "{target}"'))
 @when(
     parsers.parse(
-        'the user submits "{title}" with "w" and follows the guidance to create "{repository}" on GitHub and retry'
+        'the user submits "{title}" with "t" then "w" and follows the guidance to create "{repository}" on GitHub and retry'
     )
 )
 def _capture_in_dashboard(title, scenario_state, monkeypatch, target="", repository=None):
@@ -207,7 +207,7 @@ def _capture_in_dashboard(title, scenario_state, monkeypatch, target="", reposit
     async def submit(app, pilot):
         footer = app.query_one("#status-footer", Static)
         previous_status = _static_text(footer)
-        await pilot.press("w")
+        await pilot.press("t", "w")
         dialog = app.screen
         assert isinstance(dialog, TodoDialog)
         scenario_state["todo_dialog"] = (

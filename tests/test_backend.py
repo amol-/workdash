@@ -1721,3 +1721,59 @@ def test_included_pull_request_loads_linked_issue_metadata(tmp_path: Path) -> No
 
     assert item.linked_issues == (("owner/repo", 1), ("other/repo", 3))
     assert item.closing_issue_numbers == (1,)
+
+
+def _pin_backend(tmp_path: Path) -> WorkdashBackend:
+    return WorkdashBackend(
+        github_client=MagicMock(),
+        analysis_cache=MagicMock(),
+        analyzer=MagicMock(),
+        config=WorkdashConfig(repositories=("owner/repo",)),
+        config_path=tmp_path / "config.json",
+    )
+
+
+def test_toggle_pin_persists_and_flips_item_state(tmp_path: Path) -> None:
+    from workdash.config import load_pins
+    from workdash.models import pin_key
+
+    backend = _pin_backend(tmp_path)
+    item = make_work_item(
+        item_type=WorkItemType.ISSUE,
+        kind=WorkItemKind.ASSIGNED_ISSUE,
+        number=7,
+        created_at=datetime(2026, 2, 1, tzinfo=UTC),
+    )
+
+    assert backend.toggle_pin(item) is True
+    assert item.pinned is True
+    assert load_pins(tmp_path / "config.json") == [pin_key(item)]
+
+    assert backend.toggle_pin(item) is False
+    assert item.pinned is False
+    assert load_pins(tmp_path / "config.json") == []
+
+
+def test_apply_pins_marks_listed_items_and_prunes_gone_pins(tmp_path: Path) -> None:
+    from workdash.config import load_pins, save_pins
+    from workdash.models import pin_key
+
+    backend = _pin_backend(tmp_path)
+    present = make_work_item(
+        item_type=WorkItemType.ISSUE,
+        kind=WorkItemKind.ASSIGNED_ISSUE,
+        number=7,
+        created_at=datetime(2026, 2, 1, tzinfo=UTC),
+    )
+    gone = make_work_item(
+        item_type=WorkItemType.PR,
+        kind=WorkItemKind.AUTHORED_PR,
+        number=9,
+        created_at=datetime(2026, 2, 2, tzinfo=UTC),
+    )
+    save_pins([pin_key(present), pin_key(gone)], tmp_path / "config.json")
+
+    backend._apply_pins([present])
+
+    assert present.pinned is True
+    assert load_pins(tmp_path / "config.json") == [pin_key(present)]

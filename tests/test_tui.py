@@ -288,7 +288,7 @@ def test_dashboard_initial_layout_and_shortcuts() -> None:
             assert table.scroll_x == 0
             assert table.cursor_row == 1
             hint = command.render()
-            for key in "/vracediwq":
+            for key in "/vracedtq":
                 index = hint.plain.index(f"({key})") + 1
                 assert any(
                     span.start <= index < span.end and str(span.style) == "bold"
@@ -303,8 +303,7 @@ def test_dashboard_initial_layout_and_shortcuts() -> None:
             )
             assert all("bold" in str(span.style) for span in hint.spans)
             assert hint.plain == (
-                "(/)search (v)iew (r)efresh (a)nalyze (c)ode (e)dit "
-                "(d)ispatch (i)nclude (w)todo (q)uit"
+                "(/)search (v)iew (r)efresh (a)nalyze (c)ode (e)dit (d)ispatch (t)rack (q)uit"
             )
 
     asyncio.run(exercise())
@@ -1106,8 +1105,7 @@ def test_workdash_app_shows_command_hint_bar() -> None:
         async with app.run_test() as pilot:
             command_bar = app.query_one("#command-footer", Static)
             assert command_bar.render().plain == (
-                "(/)search (v)iew (r)efresh (a)nalyze (c)ode (e)dit "
-                "(d)ispatch (i)nclude (w)todo (q)uit"
+                "(/)search (v)iew (r)efresh (a)nalyze (c)ode (e)dit (d)ispatch (t)rack (q)uit"
             )
             await pilot.press("q")
 
@@ -2614,7 +2612,7 @@ def test_reincluding_a_hidden_issue_saves_its_url_without_selecting_it(tmp_path)
 
     async def run() -> None:
         async with app.run_test() as pilot:
-            await pilot.press("i")
+            await pilot.press("t", "i")
             assert isinstance(app.screen, IncludeDialog)
             app.screen.query_one("#include-url", Input).value = hidden.url
             await pilot.press("enter")
@@ -2665,7 +2663,7 @@ def test_workdash_app_failed_include_keeps_the_search_filter_active(tmp_path, ur
             footer = app.query_one("#status-footer", Static)
             await _submit_search(app, pilot, "parser")
 
-            await pilot.press("i")
+            await pilot.press("t", "i")
             app.screen.query_one("#include-url", Input).value = url
             await pilot.press("enter")
             await _wait_for_footer(footer, error, pilot)
@@ -4318,7 +4316,18 @@ def test_progress_selects_and_stops_a_blocked_session():
     session = WorkdashSession(
         config=_DEFAULT_TUI_CONFIG,
         backend=MagicMock(),
-        work_items=[],
+        work_items=[
+            WorkItem(
+                kind=WorkItemKind.TRACKED_ISSUE,
+                item_type=WorkItemType.ISSUE,
+                repo="owner/repo",
+                number=1,
+                title="Selected item",
+                created_at=datetime(2026, 2, 20, 0, 0, 0, tzinfo=UTC),
+                updated_at=datetime(2026, 2, 20, 0, 0, 0, tzinfo=UTC),
+                url="https://example.com/issues/1",
+            )
+        ],
         suggestion_markers={},
         zellij_session=None,
     )
@@ -4353,7 +4362,7 @@ def test_progress_selects_and_stops_a_blocked_session():
             assert progress.render().plain.splitlines()[0].startswith("> ")
             await pilot.press("down")
             assert progress.render().plain.splitlines()[1].startswith("> ")
-            await pilot.press("w")
+            await pilot.press("t")
             assert all(not row.startswith(">") for row in progress.render().plain.splitlines())
             await pilot.press("escape")
             assert progress.render().plain.splitlines()[1].startswith("> ")
@@ -4634,17 +4643,19 @@ def test_busy_dialog_and_row_highlight_render_from_the_polled_snapshot() -> None
             reader_threads.clear()
             await app._poll_autodispatch_progress()
             footer = app.query_one("#command-footer", Static)
-            # Row 1 is the dispatched pull request.
+            # Row 1 is the dispatched pull request; the work table never offers (m)erge.
             await pilot.press("down")
-            assert "(m)erge" in footer.render().plain
+            assert "(d)ispatch" in footer.render().plain
+            assert "(m)erge" not in footer.render().plain
             await app.push_screen(BusyScreen(message="Checking ready work..."))
             await pilot.pause(0.4)
             await app.pop_screen()
-            assert "(m)erge" in footer.render().plain
+            assert "(d)ispatch" in footer.render().plain
+            assert "(m)erge" not in footer.render().plain
             await pilot.press("up")
             assert "(d)ispatch" in footer.render().plain
             await pilot.press("down")
-            assert "(m)erge" in footer.render().plain
+            assert "(m)erge" not in footer.render().plain
 
     asyncio.run(run())
     # Only the thread the poll runs in may read the session; the event loop never does.

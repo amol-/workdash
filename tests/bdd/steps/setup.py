@@ -384,6 +384,7 @@ def keeps_settings_after_viewer_repair(setup_cli, settings_before_viewer_repair)
     del saved["analysis_viewer"]
     del saved["editors"]
     assert saved.pop("max_items") == 100
+    assert saved.pop("pins") == []
     assert saved == settings_before_viewer_repair
 
 

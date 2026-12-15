@@ -61,16 +61,22 @@ Feature: Control autodispatch from the dashboard
     Then the failed session disappears from progress
 
   @id:F-AUTODISPATCH-S034
-  Scenario: Change automerge for sessions in progress and in the work table
+  Scenario: Change automerge for the session selected in progress
     Given the dashboard has different sessions selected in the work table and progress
-    When the user presses Shift+Tab, Down and m for the session in progress, then Tab and m for the work item
+    When the user presses Shift+Tab, Down and m for the session in progress
     Then only the selected progress session changes and the dashboard identifies it
-    And the dashboard identifies the work item's session after returning to the table
+
+  @id:F-AUTODISPATCH-S058
+  Scenario: The work table offers no merge toggle
+    Given an autodispatch session for the selected dashboard work
+    When the user presses m in the work table
+    Then the dashboard reports that automerge is only available in the progress section
+    And the session's automerge stays unchanged
 
   @id:F-AUTODISPATCH-S022
   Scenario: Leave a pull request open by turning automerge back off
     Given an autodispatch session for the selected dashboard work
-    When the user presses m to turn automerge on and then m to turn it back off
+    When the user presses Shift+Tab and m to turn automerge on, then m to turn it back off
     Then the dashboard reports and displays both changes
     When its completed pull request has been reviewed successfully
     Then the pull request is left open

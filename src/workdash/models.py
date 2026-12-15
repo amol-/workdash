@@ -43,6 +43,7 @@ class WorkItem:
     analysis: str | None = None
     analyzed_at: datetime | None = None
     included: bool = False
+    pinned: bool = False
     todo_target: str | None = None
     ci_state: str | None = None
     review_decision: str | None = None
@@ -71,6 +72,12 @@ def format_type_label(item: WorkItem) -> str:
 
     base = _TYPE_LABELS[item.kind]
     return f"{base}+" if item.included else base
+
+
+def pin_key(item: WorkItem) -> str:
+    """Return the stored-pin identifier for ``item``."""
+
+    return f"{item.item_type.value}:{item.repo}#{item.number}"
 
 
 def worktree_item_number(item: WorkItem) -> int:

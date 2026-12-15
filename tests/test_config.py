@@ -27,7 +27,9 @@ from workdash.config import (
     install_gh_binary,
     install_zellij_binary,
     load_config,
+    load_pins,
     save_config,
+    save_pins,
     validate_config,
 )
 
@@ -205,6 +207,7 @@ def test_save_config_creates_parent_dirs_and_writes_json(tmp_path):
         "todo_repository": "octocat/todos",
         "listens": [],
         "max_items": 100,
+        "pins": [],
     }
 
 
@@ -1187,6 +1190,7 @@ def test_configure_restores_the_analysis_viewer_without_changing_other_settings(
         "analysis_viewer": {"command": "workdash view", "format": "markdown", "needs_pane": True},
         "editors": {},
         "max_items": 100,
+        "pins": [],
     }
 
 
@@ -2324,3 +2328,35 @@ def test_configure_preserves_existing_editors_on_rerun(tmp_path, capsys):
     assert config.editors == {"emacs": EditorConfig(command="emacs {worktree}", needs_pane=True)}
     assert not any("Zellij pane" in prompt for prompt in prompts)
     assert "Detected 'code'" not in capsys.readouterr().out
+
+
+def test_save_and_load_pins_preserve_the_other_settings(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps({"github_username": "octocat", "pins": ["issue:owner/repo#1"]}),
+        encoding="utf-8",
+    )
+
+    assert load_pins(config_path) == ["issue:owner/repo#1"]
+
+    save_pins(["pr:owner/repo#2"], config_path)
+
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    assert raw["pins"] == ["pr:owner/repo#2"]
+    assert raw["github_username"] == "octocat"
+    assert load_config(config_path).pins == ("pr:owner/repo#2",)
+
+
+def test_load_pins_defaults_to_empty(tmp_path):
+    assert load_pins(tmp_path / "missing.json") == []
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    assert load_pins(config_path) == []
+
+
+def test_save_config_round_trips_pins(tmp_path):
+    config_path = tmp_path / "config.json"
+    save_config(WorkdashConfig(pins=("issue:owner/repo#1",)), config_path)
+
+    assert json.loads(config_path.read_text(encoding="utf-8"))["pins"] == ["issue:owner/repo#1"]
+    assert load_config(config_path).pins == ("issue:owner/repo#1",)

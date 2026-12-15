@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .analysis_cache import AnalysisCache
 from .analyzer import Analyzer
-from .config import DEFAULT_MAX_ITEMS, WorkdashConfig
+from .config import CONFIG_PATH, DEFAULT_MAX_ITEMS, WorkdashConfig, load_pins, save_pins
 from .github_client import (
     GitHubClient,
     TransientFetchError,
@@ -22,7 +22,7 @@ from .github_client import (
     parse_github_item_url,
 )
 from .included_items import IncludedItemsStore
-from .models import WorkItem, WorkItemType
+from .models import WorkItem, WorkItemType, pin_key
 from .repo_resolver import build_tracked_search_scope, validate_repository_selectors
 
 SuggestionMarkers = dict[tuple[WorkItemType, str, int], str]
@@ -84,6 +84,7 @@ class WorkdashBackend:
         analyzer: Analyzer | None = None,
         config: WorkdashConfig | None = None,
         included_items_store: IncludedItemsStore | None = None,
+        config_path: Path | None = None,
     ) -> None:
         self.github_client = github_client if github_client is not None else GitHubClient()
         self.analysis_cache = (
@@ -96,6 +97,7 @@ class WorkdashBackend:
             if included_items_store is not None
             else IncludedItemsStore(_DEFAULT_INCLUDED_STORE_PATH)
         )
+        self.config_path = config_path if config_path is not None else CONFIG_PATH
 
     def load_items(
         self, progress_callback: Callable[[str], None] | None = None
@@ -230,8 +232,37 @@ class WorkdashBackend:
         for item in merged_items:
             item.analysis = self.analysis_cache.load_analysis(item)
             item.analyzed_at = self.analysis_cache.load_analysis_date(item)
+        self._apply_pins(merged_items)
         report_progress("Done loading work items.")
         return merged_items, compute_suggestion_markers(merged_items)
+
+    def _apply_pins(self, items: list[WorkItem]) -> None:
+        """Mark pinned items and drop stored pins the fetched list no longer contains."""
+
+        pins = load_pins(self.config_path)
+        if not pins:
+            return
+        identities = {pin_key(item) for item in items}
+        survivors = [pin for pin in pins if pin in identities]
+        if survivors != pins:
+            save_pins(survivors, self.config_path)
+        for item in items:
+            item.pinned = pin_key(item) in survivors
+
+    def toggle_pin(self, item: WorkItem) -> bool:
+        """Toggle the stored pin for ``item``, returning the new pinned state."""
+
+        pins = load_pins(self.config_path)
+        key = pin_key(item)
+        if key in pins:
+            pins.remove(key)
+            pinned = False
+        else:
+            pins.append(key)
+            pinned = True
+        save_pins(pins, self.config_path)
+        item.pinned = pinned
+        return pinned
 
     def _load_included_items(self, report_progress: Callable[[str], None]) -> list[WorkItem]:
         """Fetch each persisted included URL, pruning gone or invalid entries.

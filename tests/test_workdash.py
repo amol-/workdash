@@ -147,6 +147,9 @@ def test_main_bare_interactive_uses_own_zellij_session_from_environment(
     captured: dict[str, object] = {}
 
     class FakeBackend:
+        def toggle_pin(self, item):
+            return False
+
         def __init__(self, config=None, **kwargs) -> None:
             pass
 
@@ -195,6 +198,9 @@ def test_main_server_refresh_before_tui_run_updates_session_and_repaints_when_ru
     load_results = [initial_item, early_refresh_item, running_refresh_item]
 
     class FakeBackend:
+        def toggle_pin(self, item):
+            return False
+
         def __init__(self, config=None, **kwargs) -> None:
             pass
 
@@ -288,6 +294,9 @@ def test_main_server_refresh_callback_reraises_unrelated_runtime_errors(
     captured: dict[str, object] = {}
 
     class FakeBackend:
+        def toggle_pin(self, item):
+            return False
+
         def __init__(self, config=None, **kwargs) -> None:
             pass
 
@@ -363,6 +372,9 @@ def test_main_passes_configured_agent_choices_and_separate_viewers_to_tui(
     )
 
     class FakeBackend:
+        def toggle_pin(self, item):
+            return False
+
         def __init__(self, config=None, **kwargs) -> None:
             pass
 
@@ -642,6 +654,9 @@ def test_main_tui_analyze_callback_uses_worktree_and_backend(
     captured_callback: dict[str, object] = {}
 
     class FakeBackend:
+        def toggle_pin(self, item):
+            return False
+
         def __init__(self, config=None, **kwargs) -> None:
             self.github_client = object()
 
@@ -732,6 +747,9 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     ).strip()
 
     class FakeBackend:
+        def toggle_pin(self, item):
+            return False
+
         def __init__(self, config=None, **kwargs) -> None:
             self.github_client = SimpleNamespace(
                 fetch_launch_context=lambda _item: {"state": "OPEN"},
@@ -2838,6 +2856,9 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
     )
 
     class FakeBackend:
+        def toggle_pin(self, item):
+            return False
+
         def __init__(self, config=None, **kwargs) -> None:
             from workdash.github_client import GitHubClient
 
@@ -2936,6 +2957,9 @@ def test_main_launch_callback_raises_on_unknown_tool(
     )
 
     class FakeBackend:
+        def toggle_pin(self, item):
+            return False
+
         def __init__(self, config=None, **kwargs) -> None:
             from workdash.github_client import GitHubClient
 
@@ -3214,7 +3238,9 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
         lambda *args, **kwargs: pytest.fail("inside Zellij, do not wrap or attach"),
     )
     loads = iter(zip(items, markers))
-    backend = SimpleNamespace(load_items=lambda **kwargs: next(loads))
+    backend = SimpleNamespace(
+        load_items=lambda **kwargs: next(loads), toggle_pin=lambda item: False
+    )
     monkeypatch.setattr(workdash_module, "WorkdashBackend", lambda **kwargs: backend)
     monkeypatch.setattr(
         workdash_module, "WorkdashControlServer", control_module.WorkdashControlServer
@@ -3235,7 +3261,7 @@ def test_startup_reports_an_occupied_server_address_before_running_tui(monkeypat
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:18765")
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
-    backend = SimpleNamespace(load_items=lambda **kwargs: ([], {}))
+    backend = SimpleNamespace(load_items=lambda **kwargs: ([], {}), toggle_pin=lambda item: False)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", lambda **kwargs: backend)
     app = MagicMock()
     monkeypatch.setattr(workdash_module, "WorkdashApp", app)
