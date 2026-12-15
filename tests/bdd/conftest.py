@@ -65,6 +65,9 @@ from .steps import (
     todo as _todo,
 )
 from .steps import (
+    track_menu as _track_menu,
+)
+from .steps import (
     triage as _triage,
 )
 from .steps import (
@@ -94,6 +97,7 @@ for _step_module in (
     _terminal,
     _show_config,
     _todo,
+    _track_menu,
     _branchinfo,
     _ready,
     _review,
@@ -115,6 +119,7 @@ for _step_module in (
             "setup_cli",
             "worktree_remote",
             "include_backend",
+            "pin_backend",
         }:
             globals()[_name] = getattr(_step_module, _name)
 

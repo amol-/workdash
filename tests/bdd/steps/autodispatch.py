@@ -759,11 +759,12 @@ def dashboard_automerge(autodispatch_state, monkeypatch):
     wait_for(lambda: bool(autodispatch_state["panes"]))
 
 
-@when("the user presses m to turn automerge on and then m to turn it back off")
+@when("the user presses Shift+Tab and m to turn automerge on, then m to turn it back off")
 def dashboard_toggle_automerge(autodispatch_state):
     session = autodispatch_state["session"]
 
     async def interact(app, pilot):
+        await pilot.press("shift+tab")
         autodispatch_state["command_off"] = app.query_one("#command-footer", Static).render().plain
         await pilot.press("m")
         autodispatch_state["command_on"] = app.query_one("#command-footer", Static).render().plain
@@ -796,9 +797,7 @@ def dashboard_different_sessions(autodispatch_state):
     autodispatch_state["ids"] = (first, second)
 
 
-@when(
-    "the user presses Shift+Tab, Down and m for the session in progress, then Tab and m for the work item"
-)
+@when("the user presses Shift+Tab, Down and m for the session in progress")
 def toggle_progress_automerge(autodispatch_state):
     async def interact(app, pilot):
         await pilot.press("shift+tab")
@@ -813,10 +812,6 @@ def toggle_progress_automerge(autodispatch_state):
             entry["id"]: entry["automerge"]
             for entry in autodispatch_state["session"].autodispatch_sessions()
         }
-        await pilot.press("tab")
-        autodispatch_state["table_hint"] = app.query_one("#command-footer", Static).render().plain
-        await pilot.press("m")
-        autodispatch_state["table_footer"] = app.query_one("#status-footer", Static).render().plain
 
     run_app(
         work_items=[autodispatch_state["item"]],
@@ -835,7 +830,7 @@ def progress_automerge_visible(autodispatch_state):
     }
     assert not autodispatch_state["after_progress"][first]
     assert autodispatch_state["after_progress"][second]
-    assert entries[first]["automerge"]
+    assert not entries[first]["automerge"]
     assert entries[second]["automerge"]
     assert second in autodispatch_state["footer"]
     assert "enabled" in autodispatch_state["footer"]
@@ -846,15 +841,29 @@ def progress_automerge_visible(autodispatch_state):
     assert "(d)ispatch" not in autodispatch_state["hint_after"]
 
 
-@then("the dashboard identifies the work item's session after returning to the table")
-def work_item_automerge_visible(autodispatch_state):
-    first, _ = autodispatch_state["ids"]
-    assert first in autodispatch_state["table_footer"]
-    assert "enabled" in autodispatch_state["table_footer"]
-    assert "(f)ocus" not in autodispatch_state["table_hint"]
-    assert "(v)iew" in autodispatch_state["table_hint"]
-    assert "(m)erge" in autodispatch_state["table_hint"]
-    assert "(m)erge off" not in autodispatch_state["table_hint"]
+@when("the user presses m in the work table")
+def press_merge_in_work_table(autodispatch_state):
+    session = autodispatch_state["session"]
+
+    async def interact(app, pilot):
+        autodispatch_state["table_hint"] = app.query_one("#command-footer", Static).render().plain
+        await pilot.press("m")
+        autodispatch_state["table_footer"] = app.query_one("#status-footer", Static).render().plain
+        autodispatch_state["automerge_after"] = session.autodispatch_sessions()[0]["automerge"]
+
+    run_app(work_items=[autodispatch_state["item"]], session=session, interactions=interact)
+
+
+@then("the dashboard reports that automerge is only available in the progress section")
+def work_table_merge_reports_progress_only(autodispatch_state):
+    assert "progress section" in autodispatch_state["table_footer"]
+    assert "(m)erge" not in autodispatch_state["table_hint"]
+    assert "(d)ispatch" in autodispatch_state["table_hint"]
+
+
+@then("the session's automerge stays unchanged")
+def work_table_merge_leaves_automerge_unchanged(autodispatch_state):
+    assert not autodispatch_state["automerge_after"]
 
 
 @then("the pull request is left open")

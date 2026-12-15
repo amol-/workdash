@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .analysis_cache import AnalysisCache
 from .analyzer import Analyzer
-from .config import DEFAULT_MAX_ITEMS, WorkdashConfig
+from .config import CONFIG_PATH, DEFAULT_MAX_ITEMS, WorkdashConfig, load_pins, save_pins
 from .github_client import (
     GitHubClient,
     TransientFetchError,
@@ -22,7 +22,7 @@ from .github_client import (
     parse_github_item_url,
 )
 from .included_items import IncludedItemsStore
-from .models import WorkItem, WorkItemType
+from .models import WorkItem, WorkItemType, pin_key
 from .repo_resolver import build_tracked_search_scope, validate_repository_selectors
 
 SuggestionMarkers = dict[tuple[WorkItemType, str, int], str]
@@ -84,6 +84,7 @@ class WorkdashBackend:
         analyzer: Analyzer | None = None,
         config: WorkdashConfig | None = None,
         included_items_store: IncludedItemsStore | None = None,
+        config_path: Path | None = None,
     ) -> None:
         self.github_client = github_client if github_client is not None else GitHubClient()
         self.analysis_cache = (
@@ -96,6 +97,7 @@ class WorkdashBackend:
             if included_items_store is not None
             else IncludedItemsStore(_DEFAULT_INCLUDED_STORE_PATH)
         )
+        self.config_path = config_path if config_path is not None else CONFIG_PATH
 
     def load_items(
         self, progress_callback: Callable[[str], None] | None = None
@@ -172,17 +174,28 @@ class WorkdashBackend:
         )
         merged_items = merge_discovered_items(review_items, suppressed_reviews)
         # Tracked repositories can hold years of open work, so only the most
-        # recently updated discovered items are kept. Todo and included items
-        # are merged after the cap because the user asked for those by hand and
-        # must not lose them to a busy week elsewhere.
+        # recently updated discovered items are kept. Pinned items survive the
+        # cap so they stay at the top, and todo and included items are merged
+        # after the cap because the user asked for those by hand and must not
+        # lose them to a busy week elsewhere.
+        # A pin is pruned only when GitHub stops returning the item, so count the
+        # full fetched set, including review-suppressed PRs the merge drops.
+        fetched_identities = {pin_key(item) for item in merge_discovered_items(review_items, set())}
         if len(merged_items) > self.config.max_items:
+            pinned_keys = set(load_pins(self.config_path))
+            kept_pinned = [item for item in merged_items if pin_key(item) in pinned_keys]
+            unpinned = [item for item in merged_items if pin_key(item) not in pinned_keys]
             report_progress(
                 f"Keeping the {self.config.max_items} most recently updated "
-                f"of {len(merged_items)} discovered work item(s)."
+                f"of {len(merged_items)} discovered work item(s)"
+                + (f", plus {len(kept_pinned)} pinned" if kept_pinned else "")
+                + "."
             )
-            merged_items = sorted(merged_items, key=lambda item: item.updated_at, reverse=True)[
-                : self.config.max_items
-            ]
+            keep = max(self.config.max_items - len(kept_pinned), 0)
+            merged_items = (
+                kept_pinned
+                + sorted(unpinned, key=lambda item: item.updated_at, reverse=True)[:keep]
+            )
         # Todo records go first so the target they carry survives dedupe against
         # the same issue found through the assigned-issue source.
         merged_items = merge_normalized_work_items(
@@ -192,6 +205,7 @@ class WorkdashBackend:
         included_work_items = self._load_included_items(report_progress)
         if included_work_items:
             merged_items = merge_normalized_work_items(merged_items, included_work_items)
+        fetched_identities.update(pin_key(item) for item in merged_items)
         pull_request_items = [item for item in merged_items if item.item_type == WorkItemType.PR]
         if pull_request_items:
             report_progress(
@@ -230,8 +244,41 @@ class WorkdashBackend:
         for item in merged_items:
             item.analysis = self.analysis_cache.load_analysis(item)
             item.analyzed_at = self.analysis_cache.load_analysis_date(item)
+        self._apply_pins(merged_items, fetched_identities)
         report_progress("Done loading work items.")
         return merged_items, compute_suggestion_markers(merged_items)
+
+    def _apply_pins(self, items: list[WorkItem], fetched_identities: set[str]) -> None:
+        """Mark pinned items and drop stored pins GitHub no longer returns.
+
+        Pruning runs against *fetched_identities* — every item the refresh
+        fetched, before the max_items cap — so a cap-evicted item keeps its
+        pin until GitHub stops returning it.
+        """
+
+        pins = load_pins(self.config_path)
+        if not pins:
+            return
+        survivors = [pin for pin in pins if pin in fetched_identities]
+        if survivors != pins:
+            save_pins(survivors, self.config_path)
+        for item in items:
+            item.pinned = pin_key(item) in survivors
+
+    def toggle_pin(self, item: WorkItem) -> bool:
+        """Toggle the stored pin for ``item``, returning the new pinned state."""
+
+        pins = load_pins(self.config_path)
+        key = pin_key(item)
+        if key in pins:
+            pins.remove(key)
+            pinned = False
+        else:
+            pins.append(key)
+            pinned = True
+        save_pins(pins, self.config_path)
+        item.pinned = pinned
+        return pinned
 
     def _load_included_items(self, report_progress: Callable[[str], None]) -> list[WorkItem]:
         """Fetch each persisted included URL, pruning gone or invalid entries.

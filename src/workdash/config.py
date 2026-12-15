@@ -136,6 +136,7 @@ class WorkdashConfig:
     listens: tuple[str, ...] = ()
     excluded_repositories: object = field(default_factory=list)
     max_items: int = DEFAULT_MAX_ITEMS
+    pins: tuple[str, ...] = ()
 
     def listener_addresses(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
         """Parse configured listeners and their accepted source networks."""
@@ -274,6 +275,7 @@ def _config_to_json(config: WorkdashConfig) -> str:
                 "todo_repository": config.todo_repository,
                 "listens": list(config.listens),
                 "max_items": config.max_items,
+                "pins": list(config.pins),
             },
             indent=2,
             ensure_ascii=True,
@@ -386,7 +388,39 @@ def _config_from_json(raw: dict) -> WorkdashConfig:
         else raw.get("listens", ()),
         excluded_repositories=raw.get("excluded_repositories", []),
         max_items=raw.get("max_items", DEFAULT_MAX_ITEMS),
+        pins=tuple(raw["pins"]) if isinstance(raw.get("pins"), list) else (),
     )
+
+
+def _read_pins_json(path: Path) -> dict:
+    """Read the config file for a pin update, treating any problem as no settings."""
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def load_pins(path: Path = CONFIG_PATH) -> list[str]:
+    """Return the stored pin identifiers from the config file at *path*.
+
+    A missing or unreadable pins list loads as empty, like the included-items store.
+    """
+
+    pins = _read_pins_json(path).get("pins")
+    if not isinstance(pins, list):
+        return []
+    return [pin for pin in pins if isinstance(pin, str) and pin]
+
+
+def save_pins(pins: list[str], path: Path = CONFIG_PATH) -> None:
+    """Write *pins* into the config file at *path*, preserving the other settings."""
+
+    raw = _read_pins_json(path)
+    raw["pins"] = list(pins)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(raw, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 
 
 def validate_config(config: WorkdashConfig) -> list[str]:
@@ -876,6 +910,7 @@ def configure(
         listens=config.listens,
         excluded_repositories=config.excluded_repositories,
         max_items=config.max_items,
+        pins=config.pins,
     )
     save_config(new_config, path, create_only=create_only)
     print(

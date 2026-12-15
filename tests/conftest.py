@@ -30,6 +30,15 @@ def _fast_http_server_shutdown(monkeypatch):
     monkeypatch.setattr(WSGIServer, "serve_forever", serve_with_short_poll)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_pin_store(monkeypatch, tmp_path):
+    """Keep tests from reading or writing the real user config's stored pins."""
+
+    import workdash.backend
+
+    monkeypatch.setattr(workdash.backend, "CONFIG_PATH", tmp_path / "config.json")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def shared_zellij_server():
     """One Zellij socket dir for the whole pytest session, with a single server.

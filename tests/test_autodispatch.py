@@ -2042,7 +2042,9 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
 
         async def enable_automerge():
             async with WorkdashApp(session=session).run_test() as pilot:
-                await pilot.press("m")
+                pilot.app.query_one("#autodispatch-scroll").focus()
+                await pilot.pause()
+                pilot.app.action_toggle_automerge()
                 assert session.autodispatch_sessions()[0]["automerge"]
 
         try:
@@ -3220,8 +3222,8 @@ def test_tui_dispatch_replaces_selected_running_session():
 
     async def exercise():
         async with app.run_test() as pilot:
-            assert "(m)erge" in app._command_hint().plain
-            assert "(d)ispatch" not in app._command_hint().plain
+            assert "(d)ispatch" in app._command_hint().plain
+            assert "(m)erge" not in app._command_hint().plain
             await pilot.press("d", "escape")
             session.start_autodispatch_for_item.assert_not_called()
             assert session.autodispatch_sessions()[0]["id"] == "old"
@@ -3253,7 +3255,11 @@ def test_tui_toggles_automerge_for_the_session_it_just_dispatched():
             await pilot.press("d", "1", "n")
             # The dashboard learns the new session from the polled snapshot.
             await app._poll_autodispatch_progress()
+            # The work table offers no merge toggle; the progress section does.
             await pilot.press("m")
+            session.toggle_automerge.assert_not_called()
+            assert "progress section" in app.query_one("#status-footer", Static).render().plain
+            await pilot.press("shift+tab", "m")
             session.toggle_automerge.assert_called_once_with("new")
 
     asyncio.run(exercise())
@@ -3274,7 +3280,7 @@ def test_command_footer_for_row_without_session():
     asyncio.run(exercise())
 
 
-def test_tui_refuses_ambiguous_automerge_toggle():
+def test_tui_work_table_merge_never_toggles_even_when_sessions_match():
     item = _issue_item(1)
     session = _tui_session(item)
     session._scope_identity.side_effect = lambda value: (
@@ -3300,7 +3306,8 @@ def test_tui_refuses_ambiguous_automerge_toggle():
         async with app.run_test() as pilot:
             await pilot.press("m")
             session.toggle_automerge.assert_not_called()
-            assert "multiple" in app.query_one("#status-footer", Static).render().plain.lower()
+            footer = app.query_one("#status-footer", Static).render().plain
+            assert "progress section" in footer
 
     asyncio.run(exercise())
 

@@ -928,8 +928,8 @@ def _seed_listed_pull_request(work_items):
     )
 
 
-@when('the user presses "i", pastes the off-dashboard pull request\'s URL, and confirms')
-@when('the user presses "i", pastes the listed pull request\'s URL, and confirms')
+@when('the user presses "t" then "i", pastes the off-dashboard pull request\'s URL, and confirms')
+@when('the user presses "t" then "i", pastes the listed pull request\'s URL, and confirms')
 def _submit_include(work_items, scenario_state, include_backend):
     backend, _ = include_backend
     already_listed = any(item.url == _INCLUDE_PR_URL for item in work_items)
@@ -944,7 +944,7 @@ def _submit_include(work_items, scenario_state, include_backend):
                 table._get_row_region(table.row_count - 1).y - table.scroll_y >= table.size.height
             )
         assert str(table.get_row_at(table.cursor_row)[2]).removeprefix("* ") == "Fix the parser"
-        await pilot.press("i")
+        await pilot.press("t", "i")
         assert isinstance(app.screen, IncludeDialog)
         app.screen.query_one("#include-url", Input).value = _INCLUDE_PR_URL
         await pilot.press("enter")

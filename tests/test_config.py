@@ -27,7 +27,9 @@ from workdash.config import (
     install_gh_binary,
     install_zellij_binary,
     load_config,
+    load_pins,
     save_config,
+    save_pins,
     validate_config,
 )
 
@@ -205,6 +207,7 @@ def test_save_config_creates_parent_dirs_and_writes_json(tmp_path):
         "todo_repository": "octocat/todos",
         "listens": [],
         "max_items": 100,
+        "pins": [],
     }
 
 
@@ -1140,6 +1143,42 @@ def test_configure_fills_only_missing_fields(tmp_path, stored_username, selector
     assert config.repositories == (selector,)
 
 
+def test_configure_preserves_stored_pins(tmp_path):
+    config_path = tmp_path / "config.json"
+    pins = ["issue:octocat/repo#1", "pr:octocat/repo#2"]
+    config_path.write_text(
+        json.dumps(
+            {
+                "github_username": "octocat",
+                "open": "existing-open",
+                "open_needs_pane": True,
+                "analysis_viewer": {
+                    "command": "workdash view",
+                    "format": "markdown",
+                    "needs_pane": True,
+                },
+                "agents": {"claude": {"analyze": "claude -p", "launch": "claude"}},
+                "repositories": ["specific/repo"],
+                "workdir": "~/src",
+                "todo_repository": "octocat/todos",
+                "pins": pins,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = configure(
+        config_path,
+        input_fn=lambda prompt: "",
+        which_fn=lambda cmd: (
+            f"/usr/bin/{cmd}" if cmd in ("zellij", "gh", "existing-open", "claude") else None
+        ),
+    )
+
+    assert config.pins == tuple(pins)
+    assert json.loads(config_path.read_text())["pins"] == pins
+
+
 @pytest.mark.parametrize(
     "previous_viewer",
     [
@@ -1187,6 +1226,7 @@ def test_configure_restores_the_analysis_viewer_without_changing_other_settings(
         "analysis_viewer": {"command": "workdash view", "format": "markdown", "needs_pane": True},
         "editors": {},
         "max_items": 100,
+        "pins": [],
     }
 
 
@@ -2324,3 +2364,35 @@ def test_configure_preserves_existing_editors_on_rerun(tmp_path, capsys):
     assert config.editors == {"emacs": EditorConfig(command="emacs {worktree}", needs_pane=True)}
     assert not any("Zellij pane" in prompt for prompt in prompts)
     assert "Detected 'code'" not in capsys.readouterr().out
+
+
+def test_save_and_load_pins_preserve_the_other_settings(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps({"github_username": "octocat", "pins": ["issue:owner/repo#1"]}),
+        encoding="utf-8",
+    )
+
+    assert load_pins(config_path) == ["issue:owner/repo#1"]
+
+    save_pins(["pr:owner/repo#2"], config_path)
+
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    assert raw["pins"] == ["pr:owner/repo#2"]
+    assert raw["github_username"] == "octocat"
+    assert load_config(config_path).pins == ("pr:owner/repo#2",)
+
+
+def test_load_pins_defaults_to_empty(tmp_path):
+    assert load_pins(tmp_path / "missing.json") == []
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    assert load_pins(config_path) == []
+
+
+def test_save_config_round_trips_pins(tmp_path):
+    config_path = tmp_path / "config.json"
+    save_config(WorkdashConfig(pins=("issue:owner/repo#1",)), config_path)
+
+    assert json.loads(config_path.read_text(encoding="utf-8"))["pins"] == ["issue:owner/repo#1"]
+    assert load_config(config_path).pins == ("issue:owner/repo#1",)
