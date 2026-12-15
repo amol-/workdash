@@ -1850,3 +1850,52 @@ def test_load_items_keeps_a_pin_on_an_item_the_max_items_cap_would_drop(
     assert work_items[0].number == 1
     assert work_items[0].pinned is True
     assert load_pins(config_path) == ["issue:owner/repo#1"]
+
+
+def test_load_items_keeps_a_pin_on_a_review_suppressed_pr(tmp_path: Path) -> None:
+    # A suppressed-but-open PR is still returned by GitHub, so its stored pin
+    # must survive the refresh even though the PR is hidden from the list.
+    from workdash.config import load_pins, save_pins
+
+    pr_payload = {
+        "id": "PR-1",
+        "repo": "owner/repo",
+        "number": 1,
+        "title": "Suppressed review",
+        "url": "https://example.com/pr/1",
+        "created_at": "2026-02-01T00:00:00Z",
+        "updated_at": "2026-02-02T00:00:00Z",
+        "is_pull_request": True,
+        "state": "OPEN",
+    }
+
+    class FakeGitHubClient:
+        def list_open_authored_prs(self, login, progress_callback=None):
+            return []
+
+        def list_actionable_review_prs(self, login, tracked_pull_requests, **kwargs):
+            return [], {(WorkItemType.PR, "owner/repo", 1)}
+
+        def list_open_assigned_issues(self, login, progress_callback=None):
+            return []
+
+        def list_open_todo_issues(self, repository, progress_callback=None):
+            return []
+
+        def list_recent_tracked_items(self, search_scope, progress_callback=None):
+            return [pr_payload]
+
+    config_path = tmp_path / "config.json"
+    save_pins(["pr:owner/repo#1"], config_path)
+    backend = WorkdashBackend(
+        github_client=FakeGitHubClient(),
+        analysis_cache=MagicMock(),
+        config=WorkdashConfig(repositories=("owner/repo",)),
+        included_items_store=IncludedItemsStore(tmp_path / "included.json"),
+        config_path=config_path,
+    )
+
+    work_items, _markers = backend.load_items(progress_callback=lambda _: None)
+
+    assert all(item.number != 1 for item in work_items)
+    assert load_pins(config_path) == ["pr:owner/repo#1"]

@@ -1143,6 +1143,42 @@ def test_configure_fills_only_missing_fields(tmp_path, stored_username, selector
     assert config.repositories == (selector,)
 
 
+def test_configure_preserves_stored_pins(tmp_path):
+    config_path = tmp_path / "config.json"
+    pins = ["issue:octocat/repo#1", "pr:octocat/repo#2"]
+    config_path.write_text(
+        json.dumps(
+            {
+                "github_username": "octocat",
+                "open": "existing-open",
+                "open_needs_pane": True,
+                "analysis_viewer": {
+                    "command": "workdash view",
+                    "format": "markdown",
+                    "needs_pane": True,
+                },
+                "agents": {"claude": {"analyze": "claude -p", "launch": "claude"}},
+                "repositories": ["specific/repo"],
+                "workdir": "~/src",
+                "todo_repository": "octocat/todos",
+                "pins": pins,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = configure(
+        config_path,
+        input_fn=lambda prompt: "",
+        which_fn=lambda cmd: (
+            f"/usr/bin/{cmd}" if cmd in ("zellij", "gh", "existing-open", "claude") else None
+        ),
+    )
+
+    assert config.pins == tuple(pins)
+    assert json.loads(config_path.read_text())["pins"] == pins
+
+
 @pytest.mark.parametrize(
     "previous_viewer",
     [

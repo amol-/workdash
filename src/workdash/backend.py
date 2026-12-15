@@ -178,7 +178,9 @@ class WorkdashBackend:
         # cap so they stay at the top, and todo and included items are merged
         # after the cap because the user asked for those by hand and must not
         # lose them to a busy week elsewhere.
-        fetched_identities = {pin_key(item) for item in merged_items}
+        # A pin is pruned only when GitHub stops returning the item, so count the
+        # full fetched set, including review-suppressed PRs the merge drops.
+        fetched_identities = {pin_key(item) for item in merge_discovered_items(review_items, set())}
         if len(merged_items) > self.config.max_items:
             pinned_keys = set(load_pins(self.config_path))
             kept_pinned = [item for item in merged_items if pin_key(item) in pinned_keys]

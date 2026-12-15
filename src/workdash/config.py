@@ -910,6 +910,7 @@ def configure(
         listens=config.listens,
         excluded_repositories=config.excluded_repositories,
         max_items=config.max_items,
+        pins=config.pins,
     )
     save_config(new_config, path, create_only=create_only)
     print(
