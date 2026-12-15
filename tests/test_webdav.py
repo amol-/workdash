@@ -1,3 +1,4 @@
+import hashlib
 import json
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -88,7 +89,7 @@ def test_joplin_can_sync_repository_notes(tmp_path):
     new_id = "a" * 32
     new = f"New note\n\nNew body\n\nid: {new_id}\nparent_id: {folder_id}\ntype_: 1"
     assert request(f"/webdav/{new_id}.md", "PUT", new.encode()).status_int in (200, 201, 204)
-    assert "New body" in (notes / f"{new_id}.md").read_text()
+    assert "New body" in next(notes.glob(f"{new_id}--*.md")).read_text()
     assert request(f"/webdav/{new_id}.md").text.startswith("New note\n\n")
     assert request(note_path, "DELETE").status_int in (200, 204)
     assert not existing.exists()
@@ -127,7 +128,7 @@ def test_joplin_rejects_writes_outside_known_notes(tmp_path):
     body = f"Title\n\nBody\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1".encode()
     assert request(f"/webdav/{note_id}.md", "PUT", body).status_int == 201
     assert (
-        tmp_path / "notes/owner/repo" / f"{note_id}.md"
+        next((tmp_path / "notes/owner/repo").glob(f"{note_id}--*.md"))
     ).read_text() == '<!-- workdash-title: "Title" -->\nBody'
     assert request(analysis_path, "DELETE").status_int == 403
     assert request(analysis_path, "PUT", body).status_int == 403
@@ -165,7 +166,7 @@ def test_joplin_can_create_an_empty_note(tmp_path):
         f"/webdav/{note_id}.md", method="PUT", body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
     ).get_response(app)
     assert response.status_int == 201
-    assert (notes / f"{note_id}.md").read_text() == '<!-- workdash-title: "Empty" -->\n'
+    assert next(notes.glob(f"{note_id}--*.md")).read_text() == '<!-- workdash-title: "Empty" -->\n'
 
 
 @pytest.mark.parametrize("setting", ["encryption_applied: 1", "markup_language: 2", "is_todo: 1"])
@@ -202,6 +203,9 @@ def test_joplin_trash_deletes_source(tmp_path):
     note_id = "e" * 32
     note = notes / f"{note_id}.md"
     note.write_text("# Existing\n\nKeep this")
+    note_id = hashlib.md5(
+        f"notes:owner/repo:{note.name}".encode(), usedforsecurity=False
+    ).hexdigest()
     session = SimpleNamespace(
         backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
     )
@@ -267,7 +271,7 @@ def test_repository_subnotebooks_and_trash(tmp_path):
         body = f"Title\n\nBody\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1".encode()
         path = f"/webdav/{note_id}.md"
         assert request(path, "PUT", body).status_int == 201
-        file = tmp_path / name / "owner/repo" / f"{note_id}.md"
+        file = next((tmp_path / name / "owner/repo").glob(f"{note_id}--*.md"))
         assert "Body" in file.read_text()
         assert (
             request(
@@ -304,7 +308,7 @@ def test_joplin_preserves_body_headings_and_text(tmp_path):
         ),
         server_version="test",
     )
-    path = f"/webdav/{note_id}.md"
+    path = f"/webdav/{hashlib.md5(f'notes:owner/repo:{note.name}'.encode(), usedforsecurity=False).hexdigest()}.md"
 
     def request(method, body=None):
         return Request.blank(
@@ -343,7 +347,11 @@ def test_individual_sync_requests_do_not_read_unrelated_notes(tmp_path, monkeypa
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", tracked)
-    path = "/webdav/" + f"{0:032x}.md"
+    path = (
+        "/webdav/"
+        + hashlib.md5(f"notes:owner/repo:{0:032x}.md".encode(), usedforsecurity=False).hexdigest()
+        + ".md"
+    )
     response = Request.blank(path, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
     assert response.status_int == 200
     assert reads == [notes / f"{0:032x}.md"]
@@ -478,30 +486,6 @@ def test_virtual_paths_do_not_follow_symlinks_outside_repository(tmp_path, categ
         assert outside.read_text() == "private Workdash state"
 
 
-def test_duplicate_client_ids_never_modify_either_repository(tmp_path):
-    note_id = "a" * 32
-    paths = [tmp_path / "notes" / "owner" / repo / f"{note_id}.md" for repo in ("first", "second")]
-    for path in paths:
-        path.parent.mkdir(parents=True)
-        path.write_text("original")
-    session = SimpleNamespace(
-        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
-    )
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
-    for method in ("GET", "PUT", "DELETE"):
-        response = Request.blank(
-            f"/webdav/{note_id}.md", method=method, environ={"REMOTE_ADDR": "127.0.0.1"}
-        ).get_response(app)
-        assert response.status_int == 403
-    assert [path.read_text() for path in paths] == ["original", "original"]
-    paths[1].unlink()
-    response = Request.blank(
-        f"/webdav/{note_id}.md", environ={"REMOTE_ADDR": "127.0.0.1"}
-    ).get_response(app)
-    assert response.status_int == 200
-    assert "original" in response.text
-
-
 def test_individual_note_requests_reflect_external_changes(tmp_path):
     notes = tmp_path / "notes" / "owner" / "repo"
     notes.mkdir(parents=True)
@@ -517,13 +501,18 @@ def test_individual_note_requests_reflect_external_changes(tmp_path):
             path, method=method, environ={"REMOTE_ADDR": "127.0.0.1"}
         ).get_response(app)
 
-    path = f"/webdav/{existing.name}"
+    path = f"/webdav/{hashlib.md5(f'notes:owner/repo:{existing.name}'.encode(), usedforsecurity=False).hexdigest()}.md"
     assert "original body" in request(path).text
     existing.write_text("changed body")
     assert "changed body" in request(path).text
     new = notes / ("b" * 32 + ".md")
     new.write_text("new body")
-    assert "new body" in request(f"/webdav/{new.name}").text
+    assert (
+        "new body"
+        in request(
+            f"/webdav/{hashlib.md5(f'notes:owner/repo:{new.name}'.encode(), usedforsecurity=False).hexdigest()}.md"
+        ).text
+    )
 
 
 def test_invalid_analysis_metadata_does_not_break_listing(tmp_path):
@@ -868,25 +857,6 @@ def test_joplin_listing_survives_restart_and_detects_backdated_changes(tmp_path)
     restarted_listing = listing(restarted)
     assert f"\nupdated_time: {restarted_listing[href].replace('+00:00', 'Z')}\n" in body
     assert restarted_listing[href] > first[href]
-
-
-def test_cached_note_rejects_external_duplicate_id(tmp_path):
-    note_id = "a" * 32
-    first = tmp_path / "notes/owner/first" / f"{note_id}.md"
-    first.parent.mkdir(parents=True)
-    first.write_text("first")
-    session = SimpleNamespace(
-        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
-    )
-    app = _make_turbogears_app(session)
-    Request.blank("/webdav/", method="PROPFIND").get_response(app)
-    path = f"/webdav/{note_id}.md"
-    assert Request.blank(path).get_response(app).status_int == 200
-    second = tmp_path / "notes/owner/second" / f"{note_id}.md"
-    second.parent.mkdir(parents=True)
-    second.write_text("second")
-    Request.blank("/webdav/", method="PROPFIND").get_response(app)
-    assert Request.blank(path).get_response(app).status_int == 403
 
 
 def test_joplin_listing_advances_past_future_mtime(tmp_path):

@@ -273,7 +273,11 @@ def _write_joplin_item(environ, method, path, cache_root, entries, writable, not
             raise ValueError("Read-only item")
         if path in note_paths and not note_paths[path].is_relative_to(root):
             raise ValueError("Cannot move note")
-        destination = note_paths.get(path, root / path)
+        origin = hashlib.md5(
+            f"{root.relative_to(cache_root.parent).as_posix()}:{path}".encode(),
+            usedforsecurity=False,
+        ).hexdigest()
+        destination = note_paths.get(path, root / f"{path[:-3]}--{origin}.md")
         if not destination.resolve().is_relative_to(
             (cache_root.parent / root.relative_to(cache_root.parent).parts[0]).resolve()
         ):
@@ -433,11 +437,17 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sourc
                     )
                 if note_path.suffix != ".md":
                     continue
+                relative = note_path.relative_to(repo_dir)
+                encoded = re.fullmatch(r"([0-9a-f]{32})--([0-9a-f]{32})\.md", relative.as_posix())
+                origin = hashlib.md5(
+                    f"{category}/{repo}:{encoded[1]}.md".encode() if encoded else b"",
+                    usedforsecurity=False,
+                ).hexdigest()
                 note_id = (
-                    note_path.stem
-                    if re.fullmatch(r"[0-9a-f]{32}", note_path.stem)
+                    encoded[1]
+                    if encoded and encoded[2] == origin
                     else hashlib.md5(
-                        f"{category}:{repo}:{note_path.relative_to(repo_dir).as_posix()}".encode(),
+                        f"{category}:{repo}:{relative.as_posix()}".encode(),
                         usedforsecurity=False,
                     ).hexdigest()
                 )
