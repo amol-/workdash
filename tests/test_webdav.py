@@ -575,18 +575,26 @@ def test_literal_files_are_not_projected_as_notes(tmp_path, category):
 
 
 @pytest.mark.parametrize("kind", ["note", "analysis"])
-def test_unreadable_content_fails_listing_without_omitting_notes(tmp_path, monkeypatch, kind):
+def test_unreadable_content_does_not_block_listing(tmp_path, monkeypatch, kind):
+    import hashlib
     from pathlib import Path
 
     if kind == "note":
         target = tmp_path / "notes/owner/repo/note.md"
         target.parent.mkdir(parents=True)
+        (target.parent / "readable.md").write_text("readable content")
+        unreadable_key, readable_key = "notes:owner/repo:note.md", "notes:owner/repo:readable.md"
     else:
         target = tmp_path / "cache/analyses/owner_repo_ISSUE-1.md"
         target.parent.mkdir(parents=True)
-        (target.parent / "owner_repo_ISSUE1.json").write_text(
-            json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
-        )
+        for number in (1, 2):
+            (target.parent / f"owner_repo_ISSUE{number}.json").write_text(
+                json.dumps(
+                    {"work_item": {"repo": "owner/repo", "number": number, "item_type": "issue"}}
+                )
+            )
+        (target.parent / "owner_repo_ISSUE-2.md").write_text("readable content")
+        unreadable_key, readable_key = "analysis:owner/repo:ISSUE:1", "analysis:owner/repo:ISSUE:2"
     target.write_text("content")
     app = _source_and_header_guarded_wsgi_app(
         _make_turbogears_app(
@@ -596,19 +604,23 @@ def test_unreadable_content_fails_listing_without_omitting_notes(tmp_path, monke
         ),
         server_version="test",
     )
-    original = Path.read_bytes
+    original = Path.read_text
 
-    def unreadable(path):
+    def unreadable(path, *args, **kwargs):
         if path == target:
             raise PermissionError("unreadable")
-        return original(path)
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    monkeypatch.setattr(Path, "read_text", unreadable)
     response = Request.blank(
         "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
     ).get_response(app)
-    assert response.status_int == 503
-    assert b"Unable to read repository knowledge" in response.body
+    assert response.status_int == 207
+    hrefs = {node.text for node in ElementTree.fromstring(response.body).iter("{DAV:}href")}
+    unreadable_id = hashlib.md5(unreadable_key.encode(), usedforsecurity=False).hexdigest()
+    readable_id = hashlib.md5(readable_key.encode(), usedforsecurity=False).hexdigest()
+    assert f"/webdav/{readable_id}.md" in hrefs
+    assert f"/webdav/{unreadable_id}.md" not in hrefs
 
 
 def test_two_repositories_have_isolated_notebooks_and_edits(tmp_path):
@@ -718,3 +730,57 @@ def test_webdav_does_not_expose_or_modify_workdash_state(tmp_path):
             assert request(path, "PUT", b"replacement").status_int in (403, 404, 405)
             assert request(path, "DELETE").status_int in (403, 404, 405)
         assert (tmp_path / name).read_text() == content
+
+
+def test_listings_only_read_requested_items_and_isolate_invalid_markdown(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    notes = tmp_path / "notes" / "owner" / "repo"
+    notes.mkdir(parents=True)
+    good = notes / "good.md"
+    bad = notes / "bad.md"
+    good.write_text("# Good\nContent")
+    bad.write_bytes(b"\xff")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    reads = []
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def tracked_bytes(path):
+        reads.append(path)
+        return read_bytes(path)
+
+    def tracked_text(path, *args, **kwargs):
+        reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", tracked_bytes)
+    monkeypatch.setattr(Path, "read_text", tracked_text)
+
+    def request(path, depth="1"):
+        return Request.blank(
+            path,
+            method="PROPFIND",
+            headers={"Depth": depth},
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+        ).get_response(app)
+
+    assert request("/webdav/owner__repo", "1").status_int == 207
+    assert good not in reads and bad not in reads
+    assert request("/webdav/owner__repo/notes/good.md", "0").status_int == 207
+    assert good in reads and bad not in reads
+    reads.clear()
+    listing = request("/webdav/")
+    assert listing.status_int == 207
+    assert good in reads and bad in reads
+    import hashlib
+
+    good_id = hashlib.md5(b"notes:owner/repo:good.md", usedforsecurity=False).hexdigest()
+    bad_id = hashlib.md5(b"notes:owner/repo:bad.md", usedforsecurity=False).hexdigest()
+    assert f"/webdav/{good_id}.md" in listing.text
+    assert f"/webdav/{bad_id}.md" not in listing.text
+    reads.clear()
+    assert request("/webdav/", "0").status_int == 207
+    assert good not in reads and bad not in reads

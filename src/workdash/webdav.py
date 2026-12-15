@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import formatdate
 from pathlib import Path
@@ -18,7 +19,9 @@ def serve_webdav(environ, start_response, cache_root: Path):
     path = environ.get("PATH_INFO", "").removeprefix("/webdav").strip("/")
     try:
         entries, writable, note_paths = _project_knowledge(
-            cache_root, path if method in ("GET", "HEAD") else None, method == "PROPFIND"
+            cache_root,
+            path if method in ("GET", "HEAD", "PROPFIND") else None,
+            method == "PROPFIND" and environ.get("HTTP_DEPTH", "infinity") != "0",
         )
     except (OSError, UnicodeError):
         content = b"Unable to read repository knowledge; retry sync."
@@ -227,6 +230,15 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
             0,
         ),
     }
+
+    def needed(name):
+        return name == requested or (
+            listing
+            and requested is not None
+            and name.startswith(requested + "/" if requested else "")
+            and "/" not in name[len(requested) + bool(requested) :]
+        )
+
     root_id = hashlib.md5(b"workdash", usedforsecurity=False).hexdigest()
     entries[f"{root_id}.md"] = (_serialize_item("Workdash", root_id, "", 0), 0)
     notebooks = {}
@@ -244,26 +256,31 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
             folder_mtime,
         )
         parent_id = hashlib.md5(f"analyses:{repo}".encode(), usedforsecurity=False).hexdigest()
-        data = (
-            _serialize_item(
-                f"{kind}-{number}",
-                note_id,
-                parent_id,
-                modified,
-                analysis.read_text(encoding="utf-8"),
+        item_name = f"{note_id}.md"
+        try:
+            data = (
+                _serialize_item(
+                    f"{kind}-{number}",
+                    note_id,
+                    parent_id,
+                    modified,
+                    analysis.read_text(encoding="utf-8"),
+                )
+                if needed(item_name)
+                else b""
             )
-            if listing or requested == f"{note_id}.md"
-            else b""
-        )
-        entries[f"{note_id}.md"] = (data, modified)
+            entries[item_name] = (data, modified)
+        except (OSError, UnicodeError):
+            pass
         virtual_repo = f"{owner}__{name}"
         entries[virtual_repo] = (None, modified)
         entries[f"{virtual_repo}/analyses"] = (None, modified)
         virtual_analysis = f"{virtual_repo}/analyses/{kind}-{number}.md"
-        entries[virtual_analysis] = (
-            analysis.read_bytes() if listing or requested == virtual_analysis else b"",
-            modified,
-        )
+        with suppress(OSError):
+            entries[virtual_analysis] = (
+                analysis.read_bytes() if needed(virtual_analysis) else b"",
+                modified,
+            )
 
     for owner_dir, repo_dir in _discover_note_repositories(cache_root):
         repo = f"{owner_dir.name}/{repo_dir.name}"
@@ -276,12 +293,12 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
             modified,
         )
 
-    writable = _project_notebooks(cache_root, notebooks, entries, note_paths, requested, listing)
+    writable = _project_notebooks(cache_root, notebooks, entries, note_paths, needed)
 
     return entries, writable, note_paths
 
 
-def _project_notebooks(cache_root, notebooks, entries, note_paths, requested, listing):
+def _project_notebooks(cache_root, notebooks, entries, note_paths, needed):
     writable = {}
     for notebook_id, repo in notebooks.items():
         virtual_repo = repo.replace("/", "__")
@@ -317,10 +334,11 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, requested, li
                 virtual_name = (
                     f"{virtual_repo}/{category}/{note_path.relative_to(repo_dir).as_posix()}"
                 )
-                entries[virtual_name] = (
-                    note_path.read_bytes() if listing or requested == virtual_name else b"",
-                    modified,
-                )
+                with suppress(OSError):
+                    entries[virtual_name] = (
+                        note_path.read_bytes() if needed(virtual_name) else b"",
+                        modified,
+                    )
                 if note_path.suffix != ".md":
                     continue
                 note_id = (
@@ -332,8 +350,13 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, requested, li
                     ).hexdigest()
                 )
                 data = b""
-                if listing or requested == f"{note_id}.md":
-                    body = note_path.read_text(encoding="utf-8")
+                item_path = f"{note_id}.md"
+                note_paths[item_path] = note_path if item_path not in note_paths else None
+                if needed(item_path):
+                    try:
+                        body = note_path.read_text(encoding="utf-8")
+                    except (OSError, UnicodeError):
+                        continue
                     first_line, _, rest = body.partition("\n")
                     if first_line.startswith("<!-- workdash-title: ") and first_line.endswith(
                         " -->"
@@ -352,9 +375,7 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, requested, li
                             else note_path.stem
                         )
                     data = _serialize_item(title, note_id, child_id, modified, body)
-                item_path = f"{note_id}.md"
                 entries[item_path] = (data, modified)
-                note_paths[item_path] = note_path if item_path not in note_paths else None
 
     return writable
 
