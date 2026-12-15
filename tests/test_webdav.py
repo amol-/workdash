@@ -141,6 +141,39 @@ def test_joplin_rejects_writes_outside_known_notes(tmp_path):
     )
 
 
+@pytest.mark.parametrize("category", ["notes", "memory"])
+@pytest.mark.parametrize("target_kind", ["other_repository", "same_repository", "missing"])
+def test_joplin_rejects_symlink_note_destination(tmp_path, category, target_kind):
+    (tmp_path / "notes/owner/first").mkdir(parents=True)
+    root = tmp_path / category / "owner/first"
+    root.mkdir(parents=True, exist_ok=True)
+    other = tmp_path / category / "owner/second"
+    other.mkdir()
+    target = (other if target_kind == "other_repository" else root) / "protected.md"
+    if target_kind != "missing":
+        target.write_text("Protected content")
+    note_id = "a" * 32
+    origin = hashlib.md5(
+        f"{category}/owner/first:{note_id}.md".encode(), usedforsecurity=False
+    ).hexdigest()
+    destination = root / f"{note_id}--{origin}.md"
+    destination.symlink_to(target)
+    app = _make_turbogears_app(
+        SimpleNamespace(
+            backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+        )
+    )
+    folder_id = hashlib.md5(f"{category}:owner/first".encode(), usedforsecurity=False).hexdigest()
+    body = f"Title\n\nReplacement\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1".encode()
+    response = Request.blank(f"/webdav/{note_id}.md", method="PUT", body=body).get_response(app)
+    assert response.status_int == 403
+    assert destination.is_symlink()
+    if target_kind == "missing":
+        assert not target.exists()
+    else:
+        assert target.read_text() == "Protected content"
+
+
 def test_joplin_can_create_an_empty_note(tmp_path):
     notes = tmp_path / "notes" / "owner" / "repo"
     notes.mkdir(parents=True)

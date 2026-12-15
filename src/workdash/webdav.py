@@ -279,9 +279,7 @@ def _write_joplin_item(environ, method, path, cache_root, entries, writable, not
             usedforsecurity=False,
         ).hexdigest()
         destination = note_paths.get(path, root / f"{path[:-3]}--{origin}.md")
-        if not destination.resolve().is_relative_to(
-            (cache_root.parent / root.relative_to(cache_root.parent).parts[0]).resolve()
-        ):
+        if destination.is_symlink() or not destination.resolve().is_relative_to(root.resolve()):
             raise ValueError("Invalid note path")
         if fields.get("deleted_time", "0") != "0":
             if path not in note_paths:
