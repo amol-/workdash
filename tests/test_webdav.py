@@ -401,6 +401,37 @@ def test_virtual_repository_paths_are_readable_and_writable(tmp_path):
     assert request("/webdav/owner__repo/analyses/owner_repo_ISSUE1.json").status_int == 404
 
 
+def test_webdav_listing_hrefs_can_be_followed_with_reserved_characters(tmp_path):
+    notes = tmp_path / "notes/owner/repo"
+    directory = notes / "plans #1?"
+    directory.mkdir(parents=True)
+    (directory / "a#b?.md").write_text("Reserved characters")
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+
+    def request(path, method="GET"):
+        return Request.blank(
+            path, method=method, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    listing = request("/webdav/owner__repo/notes/", "PROPFIND")
+    hrefs = [node.text for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")]
+    directory_href = next(href for href in hrefs if href != "/webdav/owner__repo/notes/")
+    listing = request(directory_href, "PROPFIND")
+    assert listing.status_int == 207
+    hrefs = [node.text for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")]
+    file_href = next(href for href in hrefs if href != directory_href)
+    response = request(file_href)
+    assert response.status_int == 200
+    assert response.text == "Reserved characters"
+
+
 def test_webdav_nested_directories_and_history_setting(tmp_path):
     notes = tmp_path / "notes/owner/repo"
     notes.mkdir(parents=True)

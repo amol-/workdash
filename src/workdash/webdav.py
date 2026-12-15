@@ -9,6 +9,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import formatdate
 from pathlib import Path
+from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 from .analysis_cache import sanitize_cache_filename_component
@@ -58,7 +59,7 @@ def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):
             data, modified = entries[name]
             node = ET.SubElement(root, "{DAV:}response")
             ET.SubElement(node, "{DAV:}href").text = (
-                "/webdav/" + name + ("/" if data is None and name else "")
+                "/webdav/" + quote(name) + ("/" if data is None and name else "")
             )
             propstat = ET.SubElement(node, "{DAV:}propstat")
             prop = ET.SubElement(propstat, "{DAV:}prop")
