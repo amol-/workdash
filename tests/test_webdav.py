@@ -1,0 +1,720 @@
+import json
+from types import SimpleNamespace
+from xml.etree import ElementTree
+
+import pytest
+from webob import Request
+
+from workdash.control import _make_turbogears_app, _source_and_header_guarded_wsgi_app
+
+
+def test_joplin_can_read_analyses_without_access_to_control_state(tmp_path):
+    analyses = tmp_path / "analyses"
+    analyses.mkdir()
+    metadata = {"work_item": {"repo": "owner/repo", "number": 42, "item_type": "issue"}}
+    (analyses / "owner_repo_ISSUE42.json").write_text(json.dumps(metadata))
+    analysis = analyses / "owner_repo_ISSUE-42.md"
+    analysis.write_text("The analysis body")
+    (analyses / "owner_repo_ISSUE43.json").write_text(
+        json.dumps({"work_item": {"repo": "owner/repo", "number": 43, "item_type": "issue"}})
+    )
+    (analyses / "owner_repo_ISSUE43.md").write_text("legacy ignored")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+
+    def request(path, method="GET", **headers):
+        return Request.blank(
+            path, method=method, headers=headers, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    listing = request("/webdav/", "PROPFIND", Depth="1")
+    assert listing.status_int == 207
+    hrefs = [node.text for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")]
+    items = [href for href in hrefs if href.endswith(".md")]
+    assert len(items) == 5
+    contents = [request(item).text for item in items]
+    folder = next(item for item in contents if item.startswith("analyses\n"))
+    note = next(item for item in contents if "type_: 1" in item)
+    assert folder.startswith("analyses\n")
+    assert "ISSUE-42\n\nThe analysis body" in note
+    assert all("legacy ignored" not in content for content in contents)
+    assert request("/webdav/owner__repo/analyses/ISSUE-43.md").status_int == 404
+    assert f"parent_id: {folder.split('id: ')[1].splitlines()[0]}" in note
+    analysis.write_text("Updated analysis")
+    assert "Updated analysis" in request(items[contents.index(note)]).text
+    assert request(items[0], "PUT").status_int == 403
+    assert request("/webdav/owner_repo_ISSUE42.json").status_int == 404
+    assert request("/api/v0/info").status_int == 403
+    assert request("/webdav/", "OPTIONS", Origin="https://example.com").status_int == 403
+
+
+def test_joplin_can_sync_repository_notes(tmp_path):
+    notes = tmp_path / "notes" / "owner" / "repo"
+    notes.mkdir(parents=True)
+    existing = notes / "ideas.md"
+    existing.write_text("# Ideas\n\nOriginal body\n")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+
+    def request(path, method="GET", body=None, **headers):
+        return Request.blank(
+            path,
+            method=method,
+            body=body,
+            headers=headers,
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+        ).get_response(app)
+
+    listing = request("/webdav/", "PROPFIND", Depth="1")
+    items = [
+        node.text
+        for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if node.text.endswith(".md")
+    ]
+    contents = {item: request(item).text for item in items}
+    folder = next(value for value in contents.values() if value.startswith("notes\n"))
+    note_path = next(path for path, value in contents.items() if "type_: 1" in value)
+    folder_id = folder.split("id: ")[1].splitlines()[0]
+    note_id = note_path.rsplit("/", 1)[1][:-3]
+    assert contents[note_path].startswith("Ideas\n\n# Ideas\n\nOriginal body")
+    updated = f"Renamed\n\nUpdated body\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1"
+    assert request(note_path, "PUT", updated.encode()).status_int in (200, 201, 204)
+    assert "Updated body" in existing.read_text()
+    assert request(note_path).text.startswith("Renamed\n\n")
+    new_id = "a" * 32
+    new = f"New note\n\nNew body\n\nid: {new_id}\nparent_id: {folder_id}\ntype_: 1"
+    assert request(f"/webdav/{new_id}.md", "PUT", new.encode()).status_int in (200, 201, 204)
+    assert "New body" in (notes / f"{new_id}.md").read_text()
+    assert request(f"/webdav/{new_id}.md").text.startswith("New note\n\n")
+    assert request(note_path, "DELETE").status_int in (200, 204)
+    assert not existing.exists()
+    assert request(note_path).status_int == 404
+
+
+def test_joplin_rejects_writes_outside_known_notes(tmp_path):
+    analyses = tmp_path / "cache" / "analyses"
+    analyses.mkdir(parents=True)
+    (analyses / "owner_repo_ISSUE1.json").write_text(
+        json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
+    )
+    analysis = analyses / "owner_repo_ISSUE-1.md"
+    analysis.write_text("Protected analysis")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+
+    def request(path, method="GET", body=None, **headers):
+        return Request.blank(
+            path, method=method, body=body, headers=headers, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    listing = request("/webdav/", "PROPFIND", Depth="1")
+    items = [
+        node.text
+        for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if node.text.endswith(".md")
+    ]
+    contents = {path: request(path).text for path in items}
+    folder = next(value for value in contents.values() if value.startswith("notes\n"))
+    analysis_path = next(path for path, value in contents.items() if "type_: 1" in value)
+    folder_id = folder.split("id: ")[1].splitlines()[0]
+    note_id = "b" * 32
+    body = f"Title\n\nBody\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1".encode()
+    assert request(f"/webdav/{note_id}.md", "PUT", body).status_int == 201
+    assert (
+        tmp_path / "notes/owner/repo" / f"{note_id}.md"
+    ).read_text() == '<!-- workdash-title: "Title" -->\nBody'
+    assert request(analysis_path, "DELETE").status_int == 403
+    assert request(analysis_path, "PUT", body).status_int == 403
+    assert analysis.read_text() == "Protected analysis"
+    assert (
+        request(
+            f"/webdav/{'c' * 32}.md", "PUT", body.replace(folder_id.encode(), b"0" * 32)
+        ).status_int
+        == 403
+    )
+
+
+def test_joplin_can_create_an_empty_note(tmp_path):
+    notes = tmp_path / "notes" / "owner" / "repo"
+    notes.mkdir(parents=True)
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    listing = Request.blank(
+        "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    folder = next(
+        node.text
+        for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if node.text.endswith(".md")
+        and Request.blank(node.text, environ={"REMOTE_ADDR": "127.0.0.1"})
+        .get_response(app)
+        .text.startswith("notes\n")
+    )
+    folder_id = folder.rsplit("/", 1)[1][:-3]
+    note_id = "e" * 32
+    body = f"Empty\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1".encode()
+    response = Request.blank(
+        f"/webdav/{note_id}.md", method="PUT", body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    assert response.status_int == 201
+    assert (notes / f"{note_id}.md").read_text() == '<!-- workdash-title: "Empty" -->\n'
+
+
+@pytest.mark.parametrize("setting", ["encryption_applied: 1", "markup_language: 2", "is_todo: 1"])
+def test_joplin_rejects_unsupported_notes(tmp_path, setting):
+    notes = tmp_path / "notes" / "owner" / "repo"
+    notes.mkdir(parents=True)
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    listing = Request.blank(
+        "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    folder = next(
+        node.text
+        for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if node.text.endswith(".md")
+        and Request.blank(node.text, environ={"REMOTE_ADDR": "127.0.0.1"})
+        .get_response(app)
+        .text.startswith("notes\n")
+    )
+    note_id = "e" * 32
+    body = f"Encrypted\n\nciphertext\n\nid: {note_id}\nparent_id: {folder.rsplit('/', 1)[1][:-3]}\n{setting}\ntype_: 1".encode()
+    response = Request.blank(
+        f"/webdav/{note_id}.md", method="PUT", body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    assert response.status_int == 403
+    assert not list(notes.iterdir())
+
+
+def test_joplin_trash_deletes_source(tmp_path):
+    notes = tmp_path / "notes" / "owner" / "repo"
+    notes.mkdir(parents=True)
+    note_id = "e" * 32
+    note = notes / f"{note_id}.md"
+    note.write_text("# Existing\n\nKeep this")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    listing = Request.blank(
+        "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    folder = next(
+        node.text
+        for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if node.text.endswith(".md")
+        and Request.blank(node.text, environ={"REMOTE_ADDR": "127.0.0.1"})
+        .get_response(app)
+        .text.startswith("notes\n")
+    )
+    body = f"Existing\n\nKeep this\n\nid: {note_id}\nparent_id: {folder.rsplit('/', 1)[1][:-3]}\ndeleted_time: 123\ntype_: 1".encode()
+    response = Request.blank(
+        f"/webdav/{note_id}.md", method="PUT", body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    assert response.status_int == 204
+    assert not note.exists()
+
+
+def test_repository_subnotebooks_and_trash(tmp_path):
+    root = tmp_path / "cache"
+    analyses = root / "analyses"
+    analyses.mkdir(parents=True)
+    (analyses / "owner_repo_ISSUE1.json").write_text(
+        json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
+    )
+    (analyses / "owner_repo_ISSUE-1.md").write_text("Read only")
+    memory = tmp_path / "memory/owner/repo"
+    memory.mkdir(parents=True)
+    (memory / "guide.md").write_text("# Guide\n\nMemory")
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=root)))
+        ),
+        server_version="test",
+    )
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    listing = request("/webdav/", "PROPFIND")
+    items = {
+        n.text: request(n.text).text
+        for n in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if n.text.endswith(".md")
+    }
+    folders = {v.splitlines()[0]: (p, v) for p, v in items.items() if "type_: 2" in v}
+    assert set(folders) == {"Workdash", "owner__repo", "analyses", "notes", "memory"}
+    root_id = folders["Workdash"][0].split("/")[-1][:-3]
+    assert f"parent_id: {root_id}" in folders["owner__repo"][1]
+    repo_id = folders["owner__repo"][0].split("/")[-1][:-3]
+    for name in ("analyses", "notes", "memory"):
+        assert f"parent_id: {repo_id}" in folders[name][1]
+    for name in ("notes", "memory"):
+        folder_id = folders[name][0].split("/")[-1][:-3]
+        note_id = ("a" if name == "notes" else "b") * 32
+        body = f"Title\n\nBody\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1".encode()
+        path = f"/webdav/{note_id}.md"
+        assert request(path, "PUT", body).status_int == 201
+        file = tmp_path / name / "owner/repo" / f"{note_id}.md"
+        assert "Body" in file.read_text()
+        assert (
+            request(
+                path, "PUT", body.replace(b"type_: 1", b"deleted_time: 123\ntype_: 1")
+            ).status_int
+            == 204
+        )
+        assert not file.exists()
+    analysis_path, analysis = next((p, v) for p, v in items.items() if v.startswith("ISSUE-1\n"))
+    assert (
+        request(analysis_path, "PUT", (analysis + "\ndeleted_time: 123").encode()).status_int == 403
+    )
+    assert (analyses / "owner_repo_ISSUE-1.md").read_text() == "Read only"
+    memory.rename(tmp_path / "memory/owner/removed")
+    listing = request("/webdav/", "PROPFIND")
+    assert not any(
+        request(n.text).text.startswith("memory\n")
+        for n in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if n.text.endswith(".md")
+    )
+
+
+def test_joplin_preserves_body_headings_and_text(tmp_path):
+    notes = tmp_path / "notes/owner/repo"
+    notes.mkdir(parents=True)
+    note_id = "a" * 32
+    note = notes / f"{note_id}.md"
+    note.write_text("# Old title\n\nOriginal")
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+    path = f"/webdav/{note_id}.md"
+
+    def request(method, body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    original = request("GET").text
+    metadata = original.rsplit("\n\n", 1)[1]
+    body = "# Architecture\n\nKeep all text\n"
+    assert request("PUT", f"Title\n\n{body}\n\n{metadata}".encode()).status_int == 204
+    assert body in note.read_text()
+    assert request("GET").text.rsplit("\n\n", 1)[0] == f"Title\n\n{body}"
+
+
+def test_individual_sync_requests_do_not_read_unrelated_notes(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    notes = tmp_path / "notes/owner/repo"
+    notes.mkdir(parents=True)
+    for i in range(20):
+        (notes / f"{i:032x}.md").write_text(f"# Note {i}\n\nContent")
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+    read_text = Path.read_text
+    reads = []
+
+    def tracked(path, *args, **kwargs):
+        if path.suffix == ".md":
+            reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", tracked)
+    path = "/webdav/" + f"{0:032x}.md"
+    response = Request.blank(path, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
+    assert response.status_int == 200
+    assert reads == [notes / f"{0:032x}.md"]
+    reads.clear()
+    response = Request.blank(
+        path, method="PUT", body=response.body, environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    assert response.status_int == 204
+    assert not reads
+
+
+def test_virtual_repository_paths_are_readable_and_writable(tmp_path):
+    root = tmp_path / "cache"
+    analyses = root / "analyses"
+    analyses.mkdir(parents=True)
+    (analyses / "owner_repo_ISSUE1.json").write_text(
+        json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
+    )
+    (analyses / "owner_repo_ISSUE-1.md").write_text("Analysis")
+    memory = tmp_path / "memory/owner/repo"
+    memory.mkdir(parents=True)
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=root)))
+        ),
+        server_version="test",
+    )
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    assert request("/webdav/owner__repo/", "PROPFIND").status_int == 207
+    analysis = "/webdav/owner__repo/analyses/ISSUE-1.md"
+    assert request(analysis).text == "Analysis"
+    assert request(analysis, "PUT", b"bad").status_int == 403
+    for category in ("notes", "memory"):
+        path = f"/webdav/owner__repo/{category}/test.md"
+        file = tmp_path / category / "owner/repo/test.md"
+        assert request(path, "PUT", b"# Document").status_int == 201
+        assert file.read_bytes() == b"# Document"
+        assert request(path).text == "# Document"
+        assert request(path, "DELETE").status_int == 204
+        assert not file.exists()
+        assert request(path).status_int == 404
+    assert request("/webdav/owner__repo/analyses/owner_repo_ISSUE1.json").status_int == 404
+
+
+def test_webdav_nested_directories_and_history_setting(tmp_path):
+    notes = tmp_path / "notes/owner/repo"
+    notes.mkdir(parents=True)
+    memory = tmp_path / "memory/owner/repo"
+    memory.mkdir(parents=True)
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    info = json.loads(request("/webdav/info.json").text)
+    assert info["revisionServiceEnabled"]["value"] is False
+    original = info.copy()
+    info["syncMigrationId"] = "client-value"
+    assert request("/webdav/info.json", "PUT", json.dumps(info).encode()).status_int == 204
+    assert json.loads(request("/webdav/info.json").text) == original
+    assert not (tmp_path / "cache/joplin-info.json").exists()
+    info["revisionServiceEnabled"]["value"] = True
+    assert request("/webdav/info.json", "PUT", json.dumps(info).encode()).status_int == 403
+    assert json.loads(request("/webdav/info.json").text)["revisionServiceEnabled"]["value"] is False
+    for category in ("notes", "memory"):
+        base = f"/webdav/owner__repo/{category}"
+        assert request(base + "/nested", "MKCOL").status_int == 201
+        assert request(base + "/nested/deeper", "MKCOL").status_int == 201
+        listing = request(base + "/nested", "PROPFIND")
+        assert base + "/nested/deeper/" in listing.text
+        path = base + "/nested/deeper/file.md"
+        assert request(path, "PUT", b"nested note").status_int == 201
+        assert request(path).text == "nested note"
+        assert path in request(base + "/nested/deeper", "PROPFIND").text
+        assert request(base + "/nested", "DELETE").status_int == 403
+        assert request(path, "DELETE").status_int == 204
+        assert request(path).status_int == 404
+        assert request(base + "/nested/deeper", "DELETE").status_int == 204
+        assert request(base + "/nested", "DELETE").status_int == 204
+    assert request("/webdav/owner__repo/analyses/nested", "MKCOL").status_int == 403
+    assert request("/webdav/unknown__repo/notes/nested", "MKCOL").status_int == 403
+    (notes / "link").symlink_to(tmp_path, target_is_directory=True)
+    assert request("/webdav/owner__repo/notes/link/escape", "MKCOL").status_int == 403
+
+
+@pytest.mark.parametrize("category", ["notes", "memory"])
+@pytest.mark.parametrize("link_kind", ["file", "directory"])
+def test_virtual_paths_do_not_follow_symlinks_outside_repository(tmp_path, category, link_kind):
+    root = tmp_path / category / "owner/repo"
+    root.mkdir(parents=True)
+    outside = tmp_path / "cache/state.md"
+    outside.parent.mkdir()
+    outside.write_text("private Workdash state")
+    if link_kind == "file":
+        (root / "link.md").symlink_to(outside)
+        suffix = "link.md"
+    else:
+        (root / "link").symlink_to(outside.parent, target_is_directory=True)
+        suffix = "link/state.md"
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+    path = f"/webdav/owner__repo/{category}/{suffix}"
+    for method in ("GET", "PUT", "DELETE"):
+        response = Request.blank(
+            path,
+            method=method,
+            body=b"replacement" if method == "PUT" else None,
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+        ).get_response(app)
+        assert response.status_int in (403, 404)
+        assert b"private Workdash state" not in response.body
+        assert outside.read_text() == "private Workdash state"
+
+
+def test_duplicate_client_ids_never_modify_either_repository(tmp_path):
+    note_id = "a" * 32
+    paths = [tmp_path / "notes" / "owner" / repo / f"{note_id}.md" for repo in ("first", "second")]
+    for path in paths:
+        path.parent.mkdir(parents=True)
+        path.write_text("original")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    for method in ("GET", "PUT", "DELETE"):
+        response = Request.blank(
+            f"/webdav/{note_id}.md", method=method, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+        assert response.status_int == 403
+    assert [path.read_text() for path in paths] == ["original", "original"]
+    paths[1].unlink()
+    response = Request.blank(
+        f"/webdav/{note_id}.md", environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    assert response.status_int == 200
+    assert "original" in response.text
+
+
+def test_individual_note_requests_reflect_external_changes(tmp_path):
+    notes = tmp_path / "notes" / "owner" / "repo"
+    notes.mkdir(parents=True)
+    existing = notes / ("a" * 32 + ".md")
+    existing.write_text("original body")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+
+    def request(path, method="GET"):
+        return Request.blank(
+            path, method=method, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    path = f"/webdav/{existing.name}"
+    assert "original body" in request(path).text
+    existing.write_text("changed body")
+    assert "changed body" in request(path).text
+    new = notes / ("b" * 32 + ".md")
+    new.write_text("new body")
+    assert "new body" in request(f"/webdav/{new.name}").text
+
+
+def test_invalid_analysis_metadata_does_not_break_listing(tmp_path):
+    analyses = tmp_path / "cache" / "analyses"
+    analyses.mkdir(parents=True)
+    (analyses / "invalid.json").write_text(
+        json.dumps({"work_item": {"repo": None, "number": 1, "item_type": "issue"}})
+    )
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    response = Request.blank(
+        "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    assert response.status_int == 207
+
+
+@pytest.mark.parametrize("category", ["notes", "memory"])
+def test_literal_files_are_not_projected_as_notes(tmp_path, category):
+    for name in ("notes", "memory"):
+        (tmp_path / name / "owner/repo").mkdir(parents=True)
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    path = f"/webdav/owner__repo/{category}/file.txt"
+    assert request(path, "PUT", b"\x00arbitrary\xff").status_int == 201
+    assert request(path).body == b"\x00arbitrary\xff"
+    assert path in request(path.rpartition("/")[0], "PROPFIND").text
+    listing = request("/webdav/", "PROPFIND")
+    assert all(
+        "type_: 1" not in request(n.text).text
+        for n in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if n.text.endswith(".md")
+    )
+    assert request(path, "DELETE").status_int == 204
+    assert request(path).status_int == 404
+
+
+@pytest.mark.parametrize("kind", ["note", "analysis"])
+def test_unreadable_content_fails_listing_without_omitting_notes(tmp_path, monkeypatch, kind):
+    from pathlib import Path
+
+    if kind == "note":
+        target = tmp_path / "notes/owner/repo/note.md"
+        target.parent.mkdir(parents=True)
+    else:
+        target = tmp_path / "cache/analyses/owner_repo_ISSUE-1.md"
+        target.parent.mkdir(parents=True)
+        (target.parent / "owner_repo_ISSUE1.json").write_text(
+            json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
+        )
+    target.write_text("content")
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+    original = Path.read_bytes
+
+    def unreadable(path):
+        if path == target:
+            raise PermissionError("unreadable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    response = Request.blank(
+        "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
+    assert response.status_int == 503
+    assert b"Unable to read repository knowledge" in response.body
+
+
+def test_two_repositories_have_isolated_notebooks_and_edits(tmp_path):
+    for repo in ("first", "second"):
+        for category in ("notes", "memory"):
+            path = tmp_path / category / "owner" / repo / f"{category}.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(f"# {repo} {category}\n\nOriginal {repo} {category}")
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    listing = request("/webdav/", "PROPFIND")
+    items = {
+        n.text: request(n.text).text
+        for n in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if n.text.endswith(".md")
+    }
+    folders = {p.rsplit("/", 1)[1][:-3]: v for p, v in items.items() if "type_: 2" in v}
+    root_id = next(i for i, v in folders.items() if v.startswith("Workdash\n"))
+    for repo in ("first", "second"):
+        repo_id = next(i for i, v in folders.items() if v.startswith(f"owner__{repo}\n"))
+        assert f"parent_id: {root_id}" in folders[repo_id]
+        for category in ("analyses", "notes", "memory"):
+            folder_id = next(
+                i
+                for i, v in folders.items()
+                if v.startswith(f"{category}\n") and f"parent_id: {repo_id}" in v
+            )
+            if category == "analyses":
+                continue
+            path, content = next(
+                (p, v)
+                for p, v in items.items()
+                if v.startswith(f"{repo} {category}\n") and f"parent_id: {folder_id}" in v
+            )
+            updated = content.replace(f"Original {repo} {category}", f"Edited {repo} {category}")
+            assert request(path, "PUT", updated.encode()).status_int == 204
+            assert (
+                f"Edited {repo} {category}"
+                in (tmp_path / category / "owner" / repo / f"{category}.md").read_text()
+            )
+            other = "second" if repo == "first" else "first"
+            other_text = (tmp_path / category / "owner" / other / f"{category}.md").read_text()
+            assert f"{other} {category}" in other_text
+            assert f"Edited {repo} {category}" not in other_text
+
+
+def test_webdav_does_not_expose_or_modify_workdash_state(tmp_path):
+    state = {
+        "config.json": '{"github_username": "private-user"}',
+        "workdash.log": "private log entry",
+        "cache/session.json": '{"session": "private-session"}',
+        "cache/analyses/owner_repo_ISSUE1.json": json.dumps(
+            {
+                "work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"},
+                "private": "private analysis metadata",
+            }
+        ),
+    }
+    for name, content in state.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    (tmp_path / "cache/analyses/owner_repo_ISSUE-1.md").write_text("Public analysis")
+    app = _source_and_header_guarded_wsgi_app(
+        _make_turbogears_app(
+            SimpleNamespace(
+                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+            )
+        ),
+        server_version="test",
+    )
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    listing = request("/webdav/", "PROPFIND")
+    assert listing.status_int == 207
+    hrefs = [node.text for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")]
+    contents = [request(href).text for href in hrefs if href.endswith(".md")]
+    assert any("Public analysis" in content for content in contents)
+    for secret in (
+        "private-user",
+        "private log entry",
+        "private-session",
+        "private analysis metadata",
+    ):
+        assert secret not in listing.text
+        assert all(secret not in item for item in contents)
+    for name, content in state.items():
+        assert name not in listing.text
+        for path in (f"/webdav/{name}", f"/webdav/{name.rsplit('/', 1)[-1]}"):
+            assert request(path).status_int in (403, 404)
+            assert request(path, "PUT", b"replacement").status_int in (403, 404, 405)
+            assert request(path, "DELETE").status_int in (403, 404, 405)
+        assert (tmp_path / name).read_text() == content

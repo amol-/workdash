@@ -108,3 +108,19 @@ Open an issue at <https://github.com/amol-/workdash/issues> with:
 
 By contributing, you agree that your contributions will be licensed under
 the project's GPLv3 license.
+
+## Real Joplin sync tests
+
+Install Node.js and the pinned Joplin terminal client in a temporary directory,
+then run the real-client integration and BDD scenarios (ordinary tests skip them):
+
+```bash
+mkdir -p /tmp/workdash-joplin
+npm install --prefix /tmp/workdash-joplin joplin@3.7.1
+export JOPLIN_CLI=/tmp/workdash-joplin/node_modules/.bin/joplin
+PYTHONPATH=src uv run pytest -n 0 tests/test_joplin_e2e.py
+PYTHONPATH=src uv run pytest -n 0 tests/bdd/test_features.py::test_read_analysis_and_share_notes_with_a_coding_agent
+```
+
+The tests use temporary Joplin profiles and a local WebDAV server; they do not
+modify your Joplin profile.

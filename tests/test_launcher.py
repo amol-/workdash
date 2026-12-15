@@ -1365,6 +1365,7 @@ def test_build_launch_agent_prompt_includes_required_metadata_and_non_start_inst
     assert "- title: Implement launch prompt" in prompt
     assert "- url: https://github.com/owner/repo/pull/42" in prompt
     assert "- expected local checkout path: /tmp/repo" in prompt
+    assert str(Path.home() / ".config/workdash/notes/owner/repo") in prompt
     assert "<state>OPEN</state>" in prompt
     assert "PREVIOUS ANALYSIS" not in prompt
 

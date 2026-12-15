@@ -73,7 +73,8 @@ class AnalysisCache:
     def build_analysis_path(self, item: WorkItem) -> Path:
         """Return the markdown analysis file path for a work item."""
 
-        return self.build_cache_path(item).with_suffix(".md")
+        path = self.build_cache_path(item)
+        return path.with_name(f"{path.stem[: -len(str(item.number))]}-{item.number}.md")
 
     @staticmethod
     def build_analysis_url_path(item: WorkItem) -> str:

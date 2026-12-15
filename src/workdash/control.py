@@ -3174,7 +3174,16 @@ def _make_turbogears_app(session: WorkdashSession):
 
     config = MinimalApplicationConfigurator()
     config.update_blueprint({"root_controller": RootController(session)})
-    return config.make_wsgi_app()
+    app = config.make_wsgi_app()
+
+    def with_webdav(environ, start_response):
+        if environ.get("PATH_INFO", "").split("/")[1:2] == ["webdav"]:
+            from .webdav import serve_webdav
+
+            return serve_webdav(environ, start_response, session.backend.analysis_cache.root)
+        return app(environ, start_response)
+
+    return with_webdav
 
 
 def _handle_json_request(request, response, action) -> dict[str, object]:
@@ -3253,6 +3262,9 @@ def _source_and_header_guarded_wsgi_app(
             and path[1:3] == ["api", "items"]
             and (path[5:] in (["analysis"], ["analysis", "html"]) or path[5:6] == ["files"])
         )
+        webdav = path[1:2] == ["webdav"]
+        if webdav and not environ.get("HTTP_ORIGIN"):
+            return app(environ, start_response)
         if environ.get("REQUEST_METHOD") == "OPTIONS":
             return reject("Cross-origin preflights are denied.")
         client_version = environ.get("HTTP_X_WORKDASH")
