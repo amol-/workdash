@@ -784,3 +784,274 @@ def test_listings_only_read_requested_items_and_isolate_invalid_markdown(tmp_pat
     reads.clear()
     assert request("/webdav/", "0").status_int == 207
     assert good not in reads and bad not in reads
+
+
+def test_joplin_listing_is_incremental(tmp_path):
+    import hashlib
+    import os
+
+    notes = tmp_path / "notes/owner/repo"
+    notes.mkdir(parents=True)
+    note = notes / "note.md"
+    note.write_text("# Note\nFirst")
+    app = _make_turbogears_app(
+        SimpleNamespace(
+            backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+        )
+    )
+
+    def request(path, method="GET"):
+        return Request.blank(path, method=method).get_response(app)
+
+    def modified():
+        listing = ElementTree.fromstring(request("/webdav/", "PROPFIND").body)
+        item = next(node for node in listing if node.find("{DAV:}href").text == href)
+        return item.find(".//{DAV:}getlastmodified").text
+
+    href = (
+        "/webdav/"
+        + hashlib.md5(b"notes:owner/repo:note.md", usedforsecurity=False).hexdigest()
+        + ".md"
+    )
+    first = modified()
+    assert modified() == first
+    assert "First" in request(href).text
+    stat = note.stat()
+    note.write_text("# Note\nSecond")
+    os.utime(note, ns=(stat.st_atime_ns, stat.st_mtime_ns - 1_000_000_000))
+    body = request(href).text
+    changed = modified()
+    assert changed > first
+    assert "Second" in body
+    assert f"\nupdated_time: {changed.replace('+00:00', 'Z')}\n" in body
+    assert request(href).text == body
+
+
+def test_joplin_listing_survives_restart_and_detects_backdated_changes(tmp_path):
+    import hashlib
+    import os
+    import time
+
+    notes = tmp_path / "notes/owner/repo"
+    notes.mkdir(parents=True)
+    note = notes / "note.md"
+    note.write_text("First")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+
+    def listing(app):
+        response = Request.blank("/webdav/", method="PROPFIND").get_response(app)
+        return {
+            node.find("{DAV:}href").text: node.find(".//{DAV:}getlastmodified").text
+            for node in ElementTree.fromstring(response.body)
+        }
+
+    app = _make_turbogears_app(session)
+    first = listing(app)
+    restarted = _make_turbogears_app(session)
+    assert listing(restarted) == first
+    href = (
+        f"/webdav/{hashlib.md5(b'notes:owner/repo:note.md', usedforsecurity=False).hexdigest()}.md"
+    )
+    original_mtime = note.stat().st_mtime_ns
+    time.sleep(0.01)
+    note.write_text("Second\nupdated_time: body text")
+    os.utime(note, ns=(original_mtime, original_mtime))
+    changed = listing(app)
+    body = Request.blank(href).get_response(app).text
+    assert changed[href] > first[href]
+    assert f"\nupdated_time: {changed[href].replace('+00:00', 'Z')}\n" in body
+    assert "Second\nupdated_time: body text" in body
+    restarted = _make_turbogears_app(session)
+    body = Request.blank(href).get_response(restarted).text
+    restarted_listing = listing(restarted)
+    assert f"\nupdated_time: {restarted_listing[href].replace('+00:00', 'Z')}\n" in body
+    assert restarted_listing[href] > first[href]
+
+
+def test_cached_note_rejects_external_duplicate_id(tmp_path):
+    note_id = "a" * 32
+    first = tmp_path / "notes/owner/first" / f"{note_id}.md"
+    first.parent.mkdir(parents=True)
+    first.write_text("first")
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    app = _make_turbogears_app(session)
+    Request.blank("/webdav/", method="PROPFIND").get_response(app)
+    path = f"/webdav/{note_id}.md"
+    assert Request.blank(path).get_response(app).status_int == 200
+    second = tmp_path / "notes/owner/second" / f"{note_id}.md"
+    second.parent.mkdir(parents=True)
+    second.write_text("second")
+    Request.blank("/webdav/", method="PROPFIND").get_response(app)
+    assert Request.blank(path).get_response(app).status_int == 403
+
+
+def test_joplin_listing_advances_past_future_mtime(tmp_path):
+    import hashlib
+    import os
+    import time
+
+    notes = tmp_path / "notes/owner/repo"
+    notes.mkdir(parents=True)
+    note = notes / "note.md"
+    note.write_text("First")
+    future = time.time() + 86400
+    os.utime(note, (future, future))
+    app = _make_turbogears_app(
+        SimpleNamespace(
+            backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+        )
+    )
+    href = (
+        f"/webdav/{hashlib.md5(b'notes:owner/repo:note.md', usedforsecurity=False).hexdigest()}.md"
+    )
+
+    def modified():
+        listing = ElementTree.fromstring(
+            Request.blank("/webdav/", method="PROPFIND").get_response(app).body
+        )
+        return next(
+            node.find(".//{DAV:}getlastmodified").text
+            for node in listing
+            if node.find("{DAV:}href").text == href
+        )
+
+    first = modified()
+    note.write_text("Second")
+    assert modified() > first
+
+
+def test_joplin_downloads_listed_notes_and_analyses_without_rediscovery(tmp_path):
+    import hashlib
+    from unittest.mock import patch
+
+    from workdash import webdav
+
+    notes = tmp_path / "notes/owner/repo"
+    notes.mkdir(parents=True)
+    for name in ("one", "two"):
+        (notes / f"{name}.md").write_text(f"Note {name}")
+    analyses = tmp_path / "cache/analyses"
+    analyses.mkdir(parents=True)
+    for number in (1, 2):
+        (analyses / f"owner_repo_ISSUE{number}.json").write_text(
+            json.dumps(
+                {"work_item": {"repo": "owner/repo", "number": number, "item_type": "issue"}}
+            )
+        )
+        (analyses / f"owner_repo_ISSUE-{number}.md").write_text(f"Analysis {number}")
+    app = _make_turbogears_app(
+        SimpleNamespace(
+            backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+        )
+    )
+    assert Request.blank("/webdav/", method="PROPFIND").get_response(app).status_int == 207
+    ids = [f"notes:owner/repo:{name}.md" for name in ("one", "two")]
+    ids += [f"analysis:owner/repo:ISSUE:{number}" for number in (1, 2)]
+    with (
+        patch.object(webdav, "_discover_notes", wraps=webdav._discover_notes) as note_scan,
+        patch.object(
+            webdav, "_discover_analyses", wraps=webdav._discover_analyses
+        ) as analysis_scan,
+    ):
+        for item, body in zip(
+            ids, ("Note one", "Note two", "Analysis 1", "Analysis 2"), strict=True
+        ):
+            path = f"/webdav/{hashlib.md5(item.encode(), usedforsecurity=False).hexdigest()}.md"
+            response = Request.blank(path).get_response(app)
+            assert response.status_int == 200 and body in response.text
+        assert note_scan.call_count == analysis_scan.call_count == 0
+
+
+def test_listed_download_does_not_check_unrelated_directories(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    notes = tmp_path / "notes/owner/repo"
+    notes.mkdir(parents=True)
+    (notes / "note.md").write_text("My note")
+    unrelated = []
+    for number in range(20):
+        directory = notes / f"other{number}"
+        directory.mkdir()
+        unrelated.append(directory)
+    app = _make_turbogears_app(
+        SimpleNamespace(
+            backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+        )
+    )
+    assert Request.blank("/webdav/", method="PROPFIND").get_response(app).status_int == 207
+    original = Path.lstat
+    checked = []
+
+    def tracked(path, *args, **kwargs):
+        if path in unrelated:
+            checked.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", tracked)
+    note_id = hashlib.md5(b"notes:owner/repo:note.md", usedforsecurity=False).hexdigest()
+    response = Request.blank(f"/webdav/{note_id}.md").get_response(app)
+    assert response.status_int == 200 and "My note" in response.text
+    assert not checked
+
+
+def test_cached_analysis_disappears_when_metadata_is_removed(tmp_path):
+    import hashlib
+
+    analyses = tmp_path / "cache/analyses"
+    analyses.mkdir(parents=True)
+    metadata = analyses / "owner_repo_ISSUE1.json"
+    metadata.write_text(
+        json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
+    )
+    (analyses / "owner_repo_ISSUE-1.md").write_text("analysis")
+    app = _make_turbogears_app(
+        SimpleNamespace(
+            backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+        )
+    )
+    href = f"/webdav/{hashlib.md5(b'analysis:owner/repo:ISSUE:1', usedforsecurity=False).hexdigest()}.md"
+    Request.blank("/webdav/", method="PROPFIND").get_response(app)
+    assert Request.blank(href).get_response(app).status_int == 200
+    metadata.unlink()
+    assert Request.blank(href).get_response(app).status_int == 404
+
+
+def test_future_mtime_does_not_hide_edit_after_restart(tmp_path):
+    import hashlib
+    import os
+    import time
+
+    note = tmp_path / "notes/owner/repo/note.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("First")
+    future = time.time() + 86400
+    os.utime(note, (future, future))
+    session = SimpleNamespace(
+        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
+    )
+    href = (
+        f"/webdav/{hashlib.md5(b'notes:owner/repo:note.md', usedforsecurity=False).hexdigest()}.md"
+    )
+
+    def modified():
+        listing = ElementTree.fromstring(
+            Request.blank("/webdav/", method="PROPFIND")
+            .get_response(_make_turbogears_app(session))
+            .body
+        )
+        return next(
+            node.find(".//{DAV:}getlastmodified").text
+            for node in listing
+            if node.find("{DAV:}href").text == href
+        )
+
+    first = modified()
+    time.sleep(0.01)
+    note.write_text("Second")
+    os.utime(note, (future, future))
+    assert modified() > first

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -36,6 +37,16 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
         backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
     )
     app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    downloaded = []
+    underlying_app = app
+
+    def app(environ, start_response):
+        if environ["REQUEST_METHOD"] == "GET" and re.fullmatch(
+            r"/webdav/[0-9a-f]{32}\.md", environ.get("PATH_INFO", "")
+        ):
+            downloaded.append(environ["PATH_INFO"])
+        return underlying_app(environ, start_response)
+
     server = make_server("127.0.0.1", 0, app)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
@@ -62,6 +73,9 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         joplin("sync")
+        downloaded.clear()
+        joplin("sync")
+        assert downloaded == []
         assert "false" in joplin("config", "revisionService.enabled").lower()
         assert not (tmp_path / "cache/joplin-info.json").exists()
         tree = joplin("ls", "-l", "/")
@@ -127,7 +141,10 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
         other("use", "notes")
         assert "First same-second version" in other("cat", "Same-second note")
         local_note.write_text("# Same-second note\n\nSecond same-second version")
-        os.utime(local_note, (base + 0.8, base + 0.8))
+        os.utime(local_note, (base + 0.1, base + 0.1))
+        underlying_app = _source_and_header_guarded_wsgi_app(
+            _make_turbogears_app(session), server_version="test"
+        )
         joplin("sync")
         other("sync")
         joplin("use", "notes")

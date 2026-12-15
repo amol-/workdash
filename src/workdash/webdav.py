@@ -14,14 +14,12 @@ from xml.etree import ElementTree as ET
 from .analysis_cache import sanitize_cache_filename_component
 
 
-def serve_webdav(environ, start_response, cache_root: Path):
+def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):
     method = environ["REQUEST_METHOD"]
     path = environ.get("PATH_INFO", "").removeprefix("/webdav").strip("/")
     try:
-        entries, writable, note_paths = _project_knowledge(
-            cache_root,
-            path if method in ("GET", "HEAD", "PROPFIND") else None,
-            method == "PROPFIND" and environ.get("HTTP_DEPTH", "infinity") != "0",
+        entries, writable, note_paths = _sync_projection(
+            cache_root, sync_state, method, path, environ.get("HTTP_DEPTH", "infinity")
         )
     except (OSError, UnicodeError):
         content = b"Unable to read repository knowledge; retry sync."
@@ -67,10 +65,14 @@ def serve_webdav(environ, start_response, cache_root: Path):
             resource = ET.SubElement(prop, "{DAV:}resourcetype")
             if data is None:
                 ET.SubElement(resource, "{DAV:}collection")
-            # Joplin's WebDAV delta cursor otherwise misses older or same-second edits.
-            if not path and re.fullmatch(r"[0-9a-f]{32}\.md", name):
-                modified = time.time()
-            ET.SubElement(prop, "{DAV:}getlastmodified").text = formatdate(modified, usegmt=True)
+            if not path and name in sync_state.get("changes", {}):
+                timestamp = sync_state["changes"][name][1] / 1000
+                last_modified = datetime.fromtimestamp(timestamp, UTC).isoformat(
+                    timespec="milliseconds"
+                )
+            else:
+                last_modified = formatdate(modified, usegmt=True)
+            ET.SubElement(prop, "{DAV:}getlastmodified").text = last_modified
             ET.SubElement(prop, "{DAV:}getcontentlength").text = str(len(data or b""))
             ET.SubElement(
                 prop, "{DAV:}getetag"
@@ -108,9 +110,95 @@ def serve_webdav(environ, start_response, cache_root: Path):
         status = "403 Forbidden"
     else:
         status = "404 Not Found"
+    if method in ("PUT", "DELETE", "MKCOL") and status.startswith(("201", "204")):
+        sync_state.pop("items", None)
     headers.append(("Content-Length", str(len(content))))
     start_response(status, headers)
     return [b"" if method == "HEAD" else content]
+
+
+def _sync_projection(cache_root, sync_state, method, path, depth):
+    cached = sync_state.get("items", {}).get(path)
+    if method in ("GET", "HEAD") and cached:
+        data, modified, source, metadata, signature = cached
+        stat = None
+        if source and not any(p.is_symlink() for p in (source, *source.parents)):
+            with suppress(OSError):
+                stat = source.stat()
+        current = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size) if stat else None
+        if metadata:
+            current = (current, _file_signature(metadata))
+        if source is None or current == signature:
+            entries, writable, note_paths = {path: (data, modified)}, {}, {}
+        else:
+            cached = None
+    if method not in ("GET", "HEAD") or not cached:
+        root_listing = method == "PROPFIND" and not path and depth != "0"
+        entries, writable, note_paths, sources = _project_knowledge(
+            cache_root,
+            path if method in ("GET", "HEAD", "PROPFIND") else None,
+            method == "PROPFIND" and depth != "0",
+        )
+        if root_listing or method in ("GET", "HEAD"):
+            items = {}
+            changes = sync_state.setdefault("changes", {})
+            fingerprints = {
+                name: hashlib.md5(data, usedforsecurity=False).digest()
+                for name, (data, _) in entries.items()
+                if data is not None
+                and re.fullmatch(r"[0-9a-f]{32}\.md", name)
+                and (root_listing or name == path)
+            }
+            # Joplin compares listing timestamps, including for backdated edits.
+            if any(
+                name not in changes or changes[name][0] != digest
+                for name, digest in fingerprints.items()
+            ):
+                sync_state["clock"] = max(
+                    time.time_ns() // 1_000_000, sync_state.get("clock", 0) + 1
+                )
+            for name, digest in fingerprints.items():
+                source, metadata = sources.get(name, (None, None))
+                stat = source.stat() if source else None
+                if name not in changes:
+                    modified = entries[name][1]
+                    changes[name] = (
+                        digest,
+                        stat.st_ctime_ns // 1_000_000 if stat else int(modified * 1000),
+                    )
+                elif changes[name][0] != digest:
+                    changed_at = stat.st_ctime_ns // 1_000_000 if stat else sync_state["clock"]
+                    changes[name] = (digest, max(changed_at, changes[name][1] + 1))
+                timestamp = (
+                    datetime.fromtimestamp(changes[name][1] / 1000, UTC)
+                    .isoformat(timespec="milliseconds")
+                    .replace("+00:00", "Z")
+                )
+                data, modified = entries[name]
+                before, separator, after = data.rpartition(b"\nupdated_time: ")
+                data = before + separator + timestamp.encode() + after[after.index(b"\n") :]
+                entries[name] = (data, modified)
+                signature = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size) if stat else None
+                if metadata:
+                    signature = (signature, _file_signature(metadata))
+                if name not in note_paths or note_paths[name] is not None:
+                    items[name] = (*entries[name], source, metadata, signature)
+            if root_listing:
+                sync_state["items"] = items
+                sync_state["changes"] = {name: changes[name] for name in fingerprints}
+            else:
+                sync_state.setdefault("items", {}).pop(path, None)
+                sync_state["items"].update(items)
+    return entries, writable, note_paths
+
+
+def _file_signature(path):
+    if path.is_symlink():
+        return None
+    with suppress(OSError):
+        stat = path.stat()
+        return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+    return None
 
 
 def _write_direct(environ, method, path, writable):
@@ -243,7 +331,10 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
     entries[f"{root_id}.md"] = (_serialize_item("Workdash", root_id, "", 0), 0)
     notebooks = {}
     note_paths = {}
-    for repo, owner, name, kind, number, analysis, modified in _discover_analyses(cache_root):
+    sources = {}
+    for repo, owner, name, kind, number, analysis, metadata, modified in _discover_analyses(
+        cache_root
+    ):
         notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
         notebooks[notebook_id] = repo
         note_id = hashlib.md5(
@@ -257,6 +348,7 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
         )
         parent_id = hashlib.md5(f"analyses:{repo}".encode(), usedforsecurity=False).hexdigest()
         item_name = f"{note_id}.md"
+        sources[item_name] = (analysis, metadata)
         try:
             data = (
                 _serialize_item(
@@ -293,12 +385,12 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
             modified,
         )
 
-    writable = _project_notebooks(cache_root, notebooks, entries, note_paths, needed)
+    writable = _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sources)
 
-    return entries, writable, note_paths
+    return entries, writable, note_paths, sources
 
 
-def _project_notebooks(cache_root, notebooks, entries, note_paths, needed):
+def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sources):
     writable = {}
     for notebook_id, repo in notebooks.items():
         virtual_repo = repo.replace("/", "__")
@@ -352,6 +444,7 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, needed):
                 data = b""
                 item_path = f"{note_id}.md"
                 note_paths[item_path] = note_path if item_path not in note_paths else None
+                sources[item_path] = (note_path, None)
                 if needed(item_path):
                     try:
                         body = note_path.read_text(encoding="utf-8")
@@ -404,7 +497,7 @@ def _discover_analyses(cache_root: Path):
             modified = analysis.stat().st_mtime
         except (ValueError, KeyError, TypeError, UnicodeError):
             continue
-        yield repo, owner, name, kind, number, analysis, modified
+        yield repo, owner, name, kind, number, analysis, metadata, modified
 
 
 def _discover_note_repositories(cache_root: Path):

@@ -3176,11 +3176,15 @@ def _make_turbogears_app(session: WorkdashSession):
     config.update_blueprint({"root_controller": RootController(session)})
     app = config.make_wsgi_app()
 
+    webdav_state = {}
+
     def with_webdav(environ, start_response):
         if environ.get("PATH_INFO", "").split("/")[1:2] == ["webdav"]:
             from .webdav import serve_webdav
 
-            return serve_webdav(environ, start_response, session.backend.analysis_cache.root)
+            return serve_webdav(
+                environ, start_response, session.backend.analysis_cache.root, webdav_state
+            )
         return app(environ, start_response)
 
     return with_webdav
