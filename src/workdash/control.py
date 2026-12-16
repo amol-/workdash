@@ -2796,10 +2796,22 @@ def _make_turbogears_app(session: WorkdashSession):
             except WorkdashControlError as error:
                 return envelope_response(error.status, error.code, str(error))
             except HTTPException as error:
-                return envelope_response(*error_parts(error))
+                return self._error_response(error)
             if isinstance(result, HTTPException):
-                return envelope_response(*error_parts(result))
+                return self._error_response(result)
             return result
+
+        def _error_response(self, error: HTTPException) -> Response:
+            # Dispatcher-raised errors (unknown routes) never reach a
+            # controller's before_call hooks, so the X-Workdash version check
+            # runs here too when dispatch resolved no action.
+            state = getattr(request, "dispatch_state", None)
+            if getattr(state, "action", None) is None:
+                try:
+                    require_client_version((), {})
+                except HTTPException as version_error:
+                    return envelope_response(*error_parts(version_error))
+            return envelope_response(*error_parts(error))
 
     def require_client_version(remainder, params):
         """Enforce the X-Workdash header on routed requests.
@@ -2811,7 +2823,8 @@ def _make_turbogears_app(session: WorkdashSession):
         expected = request.environ.get("workdash.server_version")
         if expected is None:
             return
-        action = getattr(request.dispatch_state, "action", None)
+        state = getattr(request, "dispatch_state", None)
+        action = getattr(state, "action", None)
         if request.method == "GET" and getattr(action, "_browser_read", False):
             return
         client_version = request.headers.get("X-Workdash")

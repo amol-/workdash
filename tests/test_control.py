@@ -7686,6 +7686,34 @@ def test_unknown_routes_return_the_404_envelope():
     assert response.json["error"]["code"] == "version_mismatch"
 
 
+def test_unrouted_paths_still_require_the_version_header():
+    session = MagicMock()
+    app = control_module._source_and_header_guarded_wsgi_app(
+        control_module._make_turbogears_app(session)
+    )
+
+    def call(path, method, header=True):
+        headers = {"X-Workdash": version("workdash")} if header else {}
+        request = Request.blank(path, method=method, headers=headers)
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    # Dispatcher-raised 404s never reach a controller's before_call hooks, so
+    # the version check must fire for them too: no header means 403 first.
+    for path, method in (
+        ("/", "GET"),
+        ("/nonexistent", "GET"),
+        ("/api", "POST"),
+        ("/api/v0", "GET"),
+    ):
+        response = call(path, method, header=False)
+        assert response.status_int == 403, path
+        assert response.json["error"]["code"] == "version_mismatch", path
+        response = call(path, method, header=True)
+        assert response.status_int == 404, path
+        assert response.json["error"]["code"] == "not_found", path
+
+
 def test_items_routes_reject_non_get_methods():
     session = MagicMock()
     app = control_module._source_and_header_guarded_wsgi_app(
