@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
+from textual.widgets import TextArea
 
 import workdash.branchdiff as branchdiff_module
 import workdash.launcher as launcher
@@ -1096,3 +1097,60 @@ def _release_only_pr(scenario_state, tmp_path, monkeypatch):
             }
         },
     )
+
+
+@given("the diff viewer is open on a changed file")
+def _note_diff(scenario_state, tmp_path):
+    repo = _create_git_repo(tmp_path)
+    path = repo / "README.md"
+    path.write_text("first\n  changed\nlast\n")
+    scenario_state.update(note_repo=repo, note_file=path)
+
+
+@when(
+    "I press Ctrl+Down to select a working-tree line, press n, paste an indented first line, press Enter, type a second line, and press Shift+Enter"
+)
+def _write_note(scenario_state):
+    async def run():
+        app = branchdiff_module.BranchDiffApp(["README.md"], scenario_state["note_repo"], "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press("ctrl+down")
+            assert "▶2" in _screen_text(app)
+            await pilot.press("n")
+            app.copy_to_clipboard("\t  first note")
+            await pilot.press("ctrl+v", "enter", "s", "e", "c", "o", "n", "d", "shift+enter")
+            scenario_state["note_screen"] = await _wait_for_diff_screen(
+                pilot, lambda screen: "first note" in screen and "second" in screen
+            )
+
+    asyncio.run(run())
+
+
+@when("I press n, start writing, and press Escape")
+def _cancel_note(scenario_state):
+    async def run():
+        app = branchdiff_module.BranchDiffApp(["README.md"], scenario_state["note_repo"], "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press("n")
+            assert app.screen.query_one("#insert-editor", TextArea)
+            await pilot.press("x")
+            assert app.screen.query_one("#insert-editor", TextArea).text == "x"
+            await pilot.press("escape")
+            assert not app.screen.query("#insert-editor")
+
+    asyncio.run(run())
+
+
+@then("the inserted text retains its indentation above that line and the refreshed diff shows it")
+def _note_inserted(scenario_state):
+    assert (
+        scenario_state["note_file"].read_text()
+        == "first\n\t  first note\n\t  second\n  changed\nlast\n"
+    )
+    assert "first note" in scenario_state["note_screen"]
+    assert "second" in scenario_state["note_screen"]
+
+
+@then("the editor closes and the file remains unchanged")
+def _note_cancelled(scenario_state):
+    assert scenario_state["note_file"].read_text() == "first\n  changed\nlast\n"

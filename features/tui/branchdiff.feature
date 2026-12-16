@@ -1,5 +1,5 @@
 @feature:F-TUI-BRANCHDIFF-VIEW
-Feature: Read changes in the branch diff viewer
+Feature: Review and write changes in the branch diff viewer
 
   @id:F-BRANCHDIFF-S004
   Scenario: Review changes in a different file
@@ -12,3 +12,15 @@ Feature: Read changes in the branch diff viewer
     Given the diff viewer is open on a changed line whose end is off screen
     When I press Right to read farther along the line and Left to return
     Then I see the end of the changed line before returning to its beginning
+
+  @id:F-BRANCHDIFF-S010
+  Scenario: Insert text above a working-tree line
+    Given the diff viewer is open on a changed file
+    When I press Ctrl+Down to select a working-tree line, press n, paste an indented first line, press Enter, type a second line, and press Shift+Enter
+    Then the inserted text retains its indentation above that line and the refreshed diff shows it
+
+  @id:F-BRANCHDIFF-S011
+  Scenario: Cancel writing above a working-tree line
+    Given the diff viewer is open on a changed file
+    When I press n, start writing, and press Escape
+    Then the editor closes and the file remains unchanged

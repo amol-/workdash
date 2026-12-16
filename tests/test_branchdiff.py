@@ -6,9 +6,10 @@ import re
 import subprocess
 from pathlib import Path
 from threading import Event
+from unittest.mock import MagicMock
 
 import pytest
-from textual.widgets import DataTable, Static
+from textual.widgets import DataTable, Static, TextArea
 from textual_diff_view import DiffView
 
 import workdash.branchdiff as branchdiff
@@ -1027,3 +1028,240 @@ def test_branchdiff_uses_one_replaceable_git_for_initial_display_and_refresh(mon
     assert factory.call_count == 1
     assert git.get_changed_files.call_count == 2
     assert git.get_file_diff.call_count == 2
+
+
+@pytest.mark.parametrize("line", [2, 4])
+def test_insert_above_selected_line_with_context_and_deletion(tmp_path: Path, line: int) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path = tmp_path / "example.txt"
+    path.write_text("context first\ndeleted\ncontext middle\nold change\ncontext last\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    lines = ["context first\n", "context middle\n", "new change\n", "context last\n"]
+    path.write_text("".join(lines))
+    path.chmod(0o751)
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press(*(["ctrl+down"] * (line - 1)))
+            screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+            assert f"▶{line}" in screen
+            await pilot.press("n", "n", "o", "t", "e", "shift+enter")
+            assert path.read_text() == "".join([*lines[: line - 1], "note\n", *lines[line - 1 :]])
+            assert path.stat().st_mode & 0o777 == 0o751
+
+    asyncio.run(run())
+
+
+def test_insert_copies_typed_tab_indentation(tmp_path: Path) -> None:
+    path = tmp_path / "example.txt"
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path.write_text("old\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_text("displayed\n")
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test() as pilot:
+            await pilot.press("n", "tab", "x", "enter", "y", "shift+enter")
+            assert path.read_text() == "\tx\n\ty\ndisplayed\n"
+
+    asyncio.run(run())
+
+
+def test_insert_preserves_final_empty_editor_line(tmp_path: Path) -> None:
+    path = tmp_path / "example.txt"
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path.write_text("old\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_text("displayed\n")
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test() as pilot:
+            await pilot.press("n", "n", "o", "t", "e", "enter", "shift+enter")
+            assert path.read_text() == "note\n\ndisplayed\n"
+            assert app.screen.query_one("#diff-view", DiffView).code_modified == path.read_text()
+
+    asyncio.run(run())
+
+
+def test_insert_refuses_changed_displayed_file(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "example.txt"
+    path.write_text("displayed\n")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path.write_text("old\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_text("displayed\n")
+    git = branchdiff.GitHelper()
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main", git=git)
+        async with app.run_test() as pilot:
+            notify = MagicMock()
+            monkeypatch.setattr(app.screen, "notify", notify)
+            path.write_text("agent added\ndisplayed\n")
+            await pilot.press("n", "x", "shift+enter")
+            assert path.read_text() == "agent added\ndisplayed\n"
+            message = str(notify.call_args).lower()
+            assert all(word in message for word in ("copy", "escape", "refresh"))
+            assert app.screen.query_one("#insert-editor", TextArea).text == "x"
+            await pilot.press("escape", "r")
+            assert path.read_text() == "agent added\ndisplayed\n"
+
+    asyncio.run(run())
+
+
+def test_insert_write_failure_preserves_file(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "example.txt"
+    path.write_bytes(b"displayed\r\n")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path.write_text("old\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_bytes(b"displayed\r\n")
+    git = branchdiff.GitHelper()
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main", git=git)
+        async with app.run_test() as pilot:
+            notify = MagicMock()
+            monkeypatch.setattr(app.screen, "notify", notify)
+            fdopen = os.fdopen
+
+            def fail_write(fd, *args, **kwargs):
+                file = fdopen(fd, *args, **kwargs)
+                wrapper = MagicMock()
+                wrapper.__enter__.return_value = wrapper
+                wrapper.__exit__.side_effect = lambda *args: file.close()
+
+                def write_partial(text):
+                    file.write(text[:2])
+                    raise OSError("disk error")
+
+                wrapper.write.side_effect = write_partial
+                return wrapper
+
+            monkeypatch.setattr(branchdiff.os, "fdopen", fail_write)
+            await pilot.press("n")
+            assert "Ctrl+S" in "\n".join(
+                strip.text for strip in app.screen._compositor.render_strips()
+            )
+            await pilot.press("x", "enter", "y", "ctrl+s")
+            assert path.read_bytes() == b"displayed\r\n"
+            assert app.screen.query_one("#insert-editor", TextArea).text == "x\ny"
+            assert "disk error" in str(notify.call_args).lower()
+            assert sorted(p.name for p in tmp_path.iterdir()) == [".git", "example.txt"]
+            monkeypatch.setattr(branchdiff.os, "fdopen", fdopen)
+            await pilot.press("ctrl+s")
+            assert path.read_bytes() == b"x\r\ny\r\ndisplayed\r\n"
+
+    asyncio.run(run())
+
+
+def test_insert_preserves_crlf(tmp_path: Path) -> None:
+    path = tmp_path / "example.txt"
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path.write_bytes(b"old\r\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_bytes(b"displayed\r\n")
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test() as pilot:
+            await pilot.press("n", "a", "enter", "b", "shift+enter")
+            assert path.read_bytes() == b"a\r\nb\r\ndisplayed\r\n"
+
+    asyncio.run(run())
+
+
+def test_insert_into_tab_indented_file(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path = tmp_path / "example.txt"
+    path.write_text("old\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_text("\tdisplayed\n")
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test() as pilot:
+            await pilot.press("n", "x", "shift+enter")
+            assert path.read_text() == "x\n\tdisplayed\n"
+
+    asyncio.run(run())
+
+
+def test_insert_in_later_separated_hunk_refreshes_diff(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path = tmp_path / "example.txt"
+    lines = [f"line {i}\n" for i in range(80)]
+    path.write_text("".join(lines))
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    lines[2] = "first change\n"
+    lines[60] = "later change\n"
+    path.write_text("".join(lines))
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            view = app.screen.query_one("#diff-view", DiffView)
+            assert len(view.grouped_opcodes) == 2
+            await pilot.press(*(["ctrl+down"] * 27))
+            screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+            assert "▶61" in screen, screen
+            await pilot.press("n", "x", "shift+enter")
+            expected = "".join([*lines[:60], "x\n", *lines[60:]])
+            assert path.read_text() == expected
+            assert app.screen.query_one("#diff-view", DiffView).code_modified == expected
+
+    asyncio.run(run())
+
+
+def test_insert_after_switching_files_targets_selected_file(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    first.write_text("old first\n")
+    second.write_text("old second\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    first.write_text("changed first\n")
+    second.write_text("changed second\n")
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([first.name, second.name], tmp_path, "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press("k")
+            assert app.screen.query_one("#diff-view", DiffView).code_modified == "changed second\n"
+            await pilot.press("n", "x", "shift+enter")
+            assert first.read_text() == "changed first\n"
+            assert second.read_text() == "x\nchanged second\n"
+            assert (
+                app.screen.query_one("#diff-view", DiffView).code_modified == "x\nchanged second\n"
+            )
+
+    asyncio.run(run())

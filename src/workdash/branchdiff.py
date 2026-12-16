@@ -17,6 +17,7 @@ import asyncio
 import difflib
 import os
 import sys
+import tempfile
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -27,11 +28,13 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.color import Color
 from textual.containers import Container, Horizontal
-from textual.screen import Screen
+from textual.content import Content
+from textual.screen import ModalScreen, Screen
 from textual.style import Style
-from textual.widgets import DataTable, Footer, Static
+from textual.widgets import DataTable, Footer, Static, TextArea
 from textual.worker import WorkerCancelled
 from textual_diff_view import DiffView
+from textual_diff_view._diff_view import LineAnnotations
 
 from . import launcher
 from .branchinfo import BranchContext
@@ -72,6 +75,73 @@ class WorkdashDiffView(DiffView):
             foreground=Color.parse("#ff7b72"),
             bold=True,
         )
+
+    @property
+    def working_tree_lines(self) -> list[int]:
+        return [
+            line
+            for group in self.grouped_opcodes
+            for _, _, _, start, end in group
+            for line in range(start + 1, end + 1)
+        ]
+
+    def mark_line(self, selected: int) -> None:
+        # DiffView exposes no line-selection API; its split gutters follow each diff group.
+        gutters = list(self.query(LineAnnotations))[2::4]
+        for group, gutter in zip(self.grouped_opcodes, gutters, strict=False):
+            lines: list[int | None] = []
+            for tag, i1, i2, j1, j2 in group:
+                lines.extend(range(j1 + 1, j2 + 1))
+                if tag in {"delete", "replace"}:
+                    lines.extend([None] * max(i2 - i1 - (j2 - j1), 0))
+            for index, line in enumerate(lines):
+                if line is not None:
+                    marker = "▶" if line == selected else "▎"
+                    gutter.numbers[index] = Content(marker) + gutter.numbers[index][1:]
+                    if line == selected:
+                        y = gutter.region.y - self.region.y + self.scroll_y + index
+                        self.scroll_to(y=y, animate=False, force=True)
+            gutter.refresh()
+
+
+class InsertTextScreen(ModalScreen[str | None]):
+    """Edit text to insert above the selected line."""
+
+    DEFAULT_CSS = """
+    InsertTextScreen { align: center middle; }
+    #insert-dialog { width: 80%; height: 50%; }
+    #insert-editor { height: 1fr; border: solid $accent; }
+    """
+    BINDINGS = [
+        Binding("shift+enter", "submit", "Insert", priority=True),
+        Binding("ctrl+s", "submit", "Insert", priority=True),
+        Binding("enter", "newline", show=False, priority=True),
+        Binding("escape", "cancel", "Cancel", priority=True),
+    ]
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__()
+        self._text = text
+
+    def compose(self) -> ComposeResult:
+        with Container(id="insert-dialog"):
+            yield Static("Ctrl+S or Shift+Enter: save, Escape: cancel")
+            editor = TextArea(self._text, id="insert-editor", tab_behavior="indent")
+            editor.indent_type = "tabs"
+            yield editor
+
+    def action_newline(self) -> None:
+        editor = self.query_one(TextArea)
+        start, end = sorted(editor.selection)
+        line = editor.document.get_line(start[0])[: start[1]]
+        indentation = line[: len(line) - len(line.lstrip(" \t"))]
+        editor.replace("\n" + indentation, start, end, maintain_selection_offset=False)
+
+    def action_submit(self) -> None:
+        self.dismiss(self.query_one(TextArea).text)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class FileListTable(DataTable):
@@ -157,6 +227,9 @@ class BranchDiffScreen(Screen[None]):
         ),
         Binding("space", "scroll_diff_page_down", "Scroll diff page", priority=True),
         Binding("ctrl+c", "screen.copy_text", "Copy selected text"),
+        Binding("ctrl+up", "previous_line", "Previous line", priority=True),
+        Binding("ctrl+down", "next_line", "Next line", priority=True),
+        ("n", "insert_text", "Insert above line"),
         ("r", "refresh_diff", "Refresh"),
         ("q", "quit", "Close"),
         ("enter", "view_file", "View file"),
@@ -182,6 +255,7 @@ class BranchDiffScreen(Screen[None]):
         self._branch_context: BranchContext | None = None
         self._context_worker = None
         self._selected_index = 0
+        self._selected_line = 1
         self._cache: dict[str, tuple[str, str]] = {}
         self._replace_diff_view_lock = asyncio.Lock()
 
@@ -202,6 +276,7 @@ class BranchDiffScreen(Screen[None]):
         if self._files:
             file_list.move_cursor(row=0)
         self._start_context_worker()
+        self.call_after_refresh(self._initial_line)
 
     async def action_next_file(self) -> None:
         file_list = self.query_one("#file-list", DataTable)
@@ -235,6 +310,24 @@ class BranchDiffScreen(Screen[None]):
         diff_view = self._diff_view()
         if diff_view is not None:
             diff_view.scroll_up(animate=False, force=True)
+
+    def action_next_line(self) -> None:
+        self._move_line(1)
+
+    def action_previous_line(self) -> None:
+        self._move_line(-1)
+
+    def action_insert_text(self) -> None:
+        if not self._files:
+            return
+        path = self._repo_path / self._files[self._selected_index]
+        if path.is_symlink():
+            self.notify("Cannot insert into a symlink", severity="error")
+            return
+        if not path.is_file():
+            self.notify("The selected file is not in the working tree", severity="error")
+            return
+        self.app.push_screen(InsertTextScreen(), self._insert_text)
 
     def action_scroll_diff_right(self) -> None:
         self._scroll_diff_horizontally(1)
@@ -314,6 +407,59 @@ class BranchDiffScreen(Screen[None]):
         self.app._driver.write("\x1b[2J")
         self._refresh_header(event.size.width)
 
+    def _move_line(self, delta: int) -> None:
+        diff_view = self._diff_view()
+        if diff_view is None:
+            return
+        numbers = diff_view.working_tree_lines
+        candidates = [number for number in numbers if (number - self._selected_line) * delta > 0]
+        if candidates:
+            self._selected_line = min(candidates) if delta > 0 else max(candidates)
+        diff_view.mark_line(self._selected_line)
+
+    def _initial_line(self) -> None:
+        diff_view = self._diff_view()
+        if diff_view is None:
+            return
+        numbers = diff_view.working_tree_lines
+        if numbers and self._selected_line not in numbers:
+            self._selected_line = numbers[0]
+        diff_view.mark_line(self._selected_line)
+
+    async def _insert_text(self, text: str | None) -> None:
+        if not text:
+            return
+        path = self._repo_path / self._files[self._selected_index]
+        try:
+            if path.is_symlink():
+                raise ValueError("Cannot insert into a symlink")
+            with path.open("r", encoding="utf-8", newline="") as file:
+                content = file.read()
+            displayed = self._get_file_diff_cached(self._files[self._selected_index])[1]
+            if content.replace("\r\n", "\n").replace("\r", "\n") != displayed:
+                raise ValueError(
+                    "File changed since the diff was displayed; copy your draft, then press Escape and refresh"
+                )
+            lines = content.splitlines(keepends=True)
+            if self._selected_line > len(lines):
+                raise ValueError("Selected line is no longer available")
+            newline = "\r\n" if "\r\n" in content else "\n"
+            lines.insert(self._selected_line - 1, text.replace("\n", newline) + newline)
+            fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
+                    file.write("".join(lines))
+                os.chmod(temp_name, path.stat().st_mode)
+                os.replace(temp_name, path)
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(temp_name)
+        except (OSError, UnicodeError, ValueError) as error:
+            self.notify(f"Could not insert text: {error}. Your text is retained.", severity="error")
+            self.app.push_screen(InsertTextScreen(text), self._insert_text)
+            return
+        await self.action_refresh_diff()
+
     # TODO(EVO-002): Handle binary files and encoding errors gracefully
     # Why: Some files cannot be displayed as text (binary, encoding issues).
     # Done: get_file_diff handles FileNotFoundError and UnicodeDecodeError by returning empty strings.
@@ -343,9 +489,9 @@ class BranchDiffScreen(Screen[None]):
             )
         return self._cache[filepath]
 
-    def _diff_view(self) -> DiffView | None:
+    def _diff_view(self) -> WorkdashDiffView | None:
         widget = self.query_one("#diff-view")
-        return widget if isinstance(widget, DiffView) else None
+        return widget if isinstance(widget, WorkdashDiffView) else None
 
     async def _read_branch_context(self) -> BranchContext:
         return await asyncio.to_thread(
@@ -470,6 +616,7 @@ class BranchDiffScreen(Screen[None]):
             return
 
         self._selected_index = index
+        self._selected_line = 1
         await self._replace_diff_view(index)
 
     async def _replace_diff_view(self, index: int) -> None:
@@ -477,6 +624,7 @@ class BranchDiffScreen(Screen[None]):
             diff_pane = self.query_one("#diff-pane", Container)
             await diff_pane.remove_children()
             await diff_pane.mount(self._make_diff_view(index))
+            self.call_after_refresh(self._initial_line)
 
 
 class BranchDiffApp(App[None]):
