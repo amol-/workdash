@@ -1124,6 +1124,37 @@ def test_insert_refuses_changed_displayed_file(tmp_path: Path, monkeypatch) -> N
     asyncio.run(run())
 
 
+def test_insert_refuses_file_changed_during_save(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "example.txt"
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path.write_text("old\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_text("displayed\n")
+    chmod = os.chmod
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test() as pilot:
+            notify = MagicMock()
+            monkeypatch.setattr(app.screen, "notify", notify)
+
+            def change_during_save(*args, **kwargs):
+                chmod(*args, **kwargs)
+                path.write_text("agent added\ndisplayed\n")
+
+            monkeypatch.setattr(branchdiff.os, "chmod", change_during_save)
+            await pilot.press("n", "x", "shift+enter")
+            assert path.read_text() == "agent added\ndisplayed\n"
+            assert app.screen.query_one("#insert-editor", TextArea).text == "x"
+            assert "changed" in str(notify.call_args).lower()
+            assert sorted(p.name for p in tmp_path.iterdir()) == [".git", "example.txt"]
+
+    asyncio.run(run())
+
+
 def test_insert_write_failure_preserves_file(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "example.txt"
     path.write_bytes(b"displayed\r\n")

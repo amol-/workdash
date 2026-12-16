@@ -450,6 +450,11 @@ class BranchDiffScreen(Screen[None]):
                 with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
                     file.write("".join(lines))
                 os.chmod(temp_name, path.stat().st_mode)
+                with path.open("r", encoding="utf-8", newline="") as file:
+                    if file.read() != content:
+                        raise ValueError(
+                            "File changed since the diff was displayed; copy your draft, then press Escape and refresh"
+                        )
                 os.replace(temp_name, path)
             finally:
                 with suppress(FileNotFoundError):
