@@ -2811,7 +2811,7 @@ def _make_turbogears_app(session: WorkdashSession):
         expected = request.environ.get("workdash.server_version")
         if expected is None:
             return
-        action = getattr(request._dispatch_state, "action", None)
+        action = getattr(request.dispatch_state, "action", None)
         if request.method == "GET" and getattr(action, "_browser_read", False):
             return
         client_version = request.headers.get("X-Workdash")
@@ -2824,6 +2824,11 @@ def _make_turbogears_app(session: WorkdashSession):
         """Mark a route as readable by browsers without the X-Workdash header."""
         func._browser_read = True
         return func
+
+    def require_get_method():
+        """Everything under /api/items is read-only; other methods get the 405 envelope."""
+        if request.method != "GET":
+            raise abort(405, "method_not_allowed", "Only GET is supported.")
 
     def json_action(func):
         """Expose a POST JSON endpoint: method check, JSON decode, ok/error envelope."""
@@ -3035,9 +3040,11 @@ def _make_turbogears_app(session: WorkdashSession):
         @expose()
         @before_call(require_client_version)
         def _default(self, *path):
+            require_get_method()
             raise abort(404, "not_found", "Unknown endpoint.")
 
         def _serve(self, *, html: bool) -> bytes:
+            require_get_method()
             item = self._session._require_item(self._item_id)
             analysis = self._session.backend.analysis_cache.load_analysis(item)
             if analysis is None:
@@ -3060,11 +3067,14 @@ def _make_turbogears_app(session: WorkdashSession):
         @before_call(require_client_version)
         def _default(self, *path):
             try:
-                if request.method != "GET":
-                    raise abort(405, "method_not_allowed", "Only GET is supported.")
+                require_get_method()
                 item = self._session._require_item(self._item_id)
                 parts = tuple(path)
                 listing = not parts
+                # The dispatcher strips trailing empty segments, so a trailing
+                # slash on an artifact path is detected on the raw path instead.
+                if request.path_info.endswith("/") and not request.path_info.endswith("/files/"):
+                    raise abort(404, "not_found", "Artifact not found.")
                 if not listing and (
                     parts[0] != ".workdash" or any(p in (".", "..", "") for p in parts)
                 ):
@@ -3163,12 +3173,14 @@ def _make_turbogears_app(session: WorkdashSession):
         @expose()
         @before_call(require_client_version)
         def _default(self, *path):
+            require_get_method()
             raise abort(404, "not_found", "Unknown endpoint.")
 
     class UnknownEndpointController(TGController):
         @expose()
         @before_call(require_client_version)
         def _default(self, *path):
+            require_get_method()
             raise abort(404, "not_found", "Unknown endpoint.")
 
     class ItemsController(TGController):
