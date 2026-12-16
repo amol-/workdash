@@ -7526,6 +7526,129 @@ def test_control_boundary_allows_trailing_slash_analysis_documents():
         assert call(path, method).status_int == 403, path
 
 
+def test_browser_read_routes_skip_the_version_header_other_routes_require_it(tmp_path, monkeypatch):
+    worktree = tmp_path / "checkout"
+    artifacts = worktree / ".workdash"
+    artifacts.mkdir(parents=True)
+    (artifacts / "review.md").write_text("real review")
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="one")],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    session.backend.analysis_cache.load_analysis.return_value = "# Analysis"
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+    )
+    app = control_module._source_and_header_guarded_wsgi_app(
+        control_module._make_turbogears_app(session)
+    )
+
+    def call(path, method="GET", header=None):
+        headers = {"X-Workdash": header} if header is not None else {}
+        request = Request.blank(path, method=method, headers=headers)
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    item = "/api/items/owner/repo%23ISSUE-1"
+    # Browser reads: plain GET without the version header.
+    assert call(f"{item}/analysis").status_int == 200
+    assert call(f"{item}/analysis/html").status_int == 200
+    assert call(f"{item}/files/.workdash/review.md").status_int == 200
+    assert call(f"{item}/files/").status_int == 200
+    # Every other route still requires the matching version header.
+    for path, method in (
+        ("/api/v0/list", "POST"),
+        (f"{item}/analysis/extra", "GET"),
+        (f"{item}/files/.workdash/review.md", "POST"),
+        (f"{item}/unknown", "GET"),
+    ):
+        assert call(path, method).status_int == 403, path
+        assert call(path, method, header="wrong").status_int == 403, path
+        assert call(path, method, header=version("workdash")).status_int != 403, path
+
+
+def test_static_controller_refuses_path_traversal(tmp_path, monkeypatch):
+    worktree = tmp_path / "checkout"
+    artifacts = worktree / ".workdash"
+    artifacts.mkdir(parents=True)
+    (artifacts / "review.md").write_text("real review")
+    (worktree / "secret").write_text("secret")
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="one")],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+    )
+    app = control_module._source_and_header_guarded_wsgi_app(
+        control_module._make_turbogears_app(session)
+    )
+
+    def get(path):
+        request = Request.blank(path, headers={"X-Workdash": version("workdash")})
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    base = "/api/items/owner/repo%23ISSUE-1/files/"
+    assert get(base + ".workdash/review.md").status_int == 200
+    for path in (
+        ".workdash/../secret",
+        ".workdash/%2e%2e/secret",
+        ".workdash/..%2fsecret",
+        ".workdash/..%252fsecret",
+        "../secret",
+        "/etc/passwd",
+    ):
+        response = get(base + path)
+        assert response.status_int in (403, 404), path
+        assert response.json["ok"] is False, path
+        assert "secret" not in response.text, path
+
+
+def test_unknown_routes_return_the_404_envelope():
+    session = MagicMock()
+    app = control_module._source_and_header_guarded_wsgi_app(
+        control_module._make_turbogears_app(session)
+    )
+
+    def call(path, method="GET"):
+        request = Request.blank(path, method=method, headers={"X-Workdash": version("workdash")})
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    response = call("/api/v0/no-such-endpoint", method="POST")
+    assert response.status_int == 404
+    assert response.json == {
+        "ok": False,
+        "error": {"code": "not_found", "message": "Unknown Workdash API endpoint."},
+    }
+    response = call("/api/items/owner/repo%23ISSUE-1/no-such-endpoint")
+    assert response.status_int == 404
+    assert response.json == {
+        "ok": False,
+        "error": {"code": "not_found", "message": "Unknown endpoint."},
+    }
+    response = call("/api/items")
+    assert response.status_int == 404
+    assert response.json["error"]["code"] == "not_found"
+    # Without the version header the same unknown API routes are refused first.
+    request = Request.blank("/api/v0/no-such-endpoint", method="POST")
+    request.environ["REMOTE_ADDR"] = "127.0.0.1"
+    response = request.get_response(app)
+    assert response.status_int == 403
+    assert response.json["error"]["code"] == "version_mismatch"
+
+
 def test_fresh_analysis_needs_a_session_before_preparing_worktree(tmp_path, monkeypatch):
     item = _work_item(number=1, title="Issue")
     workdir = tmp_path / "work"
