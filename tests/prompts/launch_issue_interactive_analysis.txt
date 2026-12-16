@@ -19,6 +19,7 @@ WORK ITEM:
 LOCAL REPOSITORY:
 - expected local checkout path: /tmp/wd-prompt-fixture/workdash
 - confirm this checkout corresponds to workdash/workdash before any code changes.
+- repository notes: /tmp/wd-prompt-fixture/.config/workdash/notes/workdash/workdash
 - git merge-base: 4b8f0d1
 - use this as the diff target to see only this branch's changes: git diff 4b8f0d1..HEAD
 

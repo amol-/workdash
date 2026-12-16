@@ -113,7 +113,9 @@ def test_cache_save_and_load_roundtrip_with_analysis(tmp_path: Path) -> None:
 
     assert cache.is_valid(item)
     assert cache.load_analysis(item) == "## Summary\nDetailed analysis"
-    assert cache.build_analysis_path(item).exists()
+    assert cache.build_cache_path(item).name == "owner_repo_ISSUE16.json"
+    assert cache.build_analysis_path(item).name == "owner_repo_ISSUE-16.md"
+    assert cache.build_analysis_path(item).read_text() == "## Summary\nDetailed analysis"
 
 
 def test_cache_load_returns_none_when_item_updated_at_changed(tmp_path: Path) -> None:

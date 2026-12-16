@@ -445,7 +445,8 @@ def test_goldens_cover_every_prompt_exactly_once() -> None:
 
 
 @pytest.mark.parametrize("name", sorted(PROMPTS))
-def test_prompt_matches_golden(name: str) -> None:
+def test_prompt_matches_golden(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(FIXTURE_ROOT))
     golden = GOLDENS_DIR / f"{name}.txt"
     text = PROMPTS[name]()
     if os.environ.get("WORKDASH_UPDATE_PROMPTS") == "1":

@@ -48,6 +48,7 @@ from .steps import (
 from .steps import (
     ready as _ready,
 )
+from .steps import repository_knowledge as _repository_knowledge
 from .steps import review as _review
 from .steps import (
     setup as _setup,
@@ -101,6 +102,7 @@ for _step_module in (
     _branchinfo,
     _ready,
     _review,
+    _repository_knowledge,
     _dispatch,
     _edit,
     _view,
