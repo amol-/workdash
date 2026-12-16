@@ -7572,6 +7572,72 @@ def test_browser_read_routes_skip_the_version_header_other_routes_require_it(tmp
         assert call(path, method, header=version("workdash")).status_int != 403, path
 
 
+def test_browser_read_exemption_requires_a_canonical_path(tmp_path, monkeypatch):
+    worktree = tmp_path / "checkout"
+    artifacts = worktree / ".workdash"
+    artifacts.mkdir(parents=True)
+    (artifacts / "review.md").write_text("real review")
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="one")],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    session.backend.analysis_cache.load_analysis.return_value = "# Analysis"
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+    )
+    app = control_module._source_and_header_guarded_wsgi_app(
+        control_module._make_turbogears_app(session)
+    )
+
+    def call(path):
+        request = Request.blank(path)
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    item = "/api/items/owner/repo%23ISSUE-1"
+    # The dispatcher drops empty segments when resolving the action, but the
+    # version exemption must not fire for non-canonical paths.
+    for path in (
+        f"{item}//analysis",
+        f"{item}/analysis//html",
+        f"{item}//files/",
+        f"{item}//files/.workdash/review.md",
+        f"{item}/files//.workdash/review.md",
+        "/api//items/owner/repo%23ISSUE-1/analysis",
+    ):
+        response = call(path)
+        assert response.status_int == 403, path
+        assert response.json["error"]["code"] == "version_mismatch", path
+
+
+@pytest.mark.parametrize("failure", [OSError("disk gone"), RuntimeError("boom")])
+def test_analysis_serve_converts_backend_errors_into_the_404_envelope(failure):
+    session = MagicMock()
+    session.backend.analysis_cache.load_analysis.side_effect = failure
+    app = control_module._source_and_header_guarded_wsgi_app(
+        control_module._make_turbogears_app(session)
+    )
+
+    def call(path):
+        request = Request.blank(path)
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    item = "/api/items/owner/repo%23ISSUE-1"
+    for path in (f"{item}/analysis", f"{item}/analysis/html"):
+        response = call(path)
+        assert response.status_int == 404, path
+        assert response.json == {
+            "ok": False,
+            "error": {"code": "not_found", "message": "Artifact not found."},
+        }
+
+
 def test_static_controller_refuses_path_traversal(tmp_path, monkeypatch):
     worktree = tmp_path / "checkout"
     artifacts = worktree / ".workdash"

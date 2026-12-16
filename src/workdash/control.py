@@ -2825,7 +2825,11 @@ def _make_turbogears_app(session: WorkdashSession):
             return
         state = getattr(request, "dispatch_state", None)
         action = getattr(state, "action", None)
-        if request.method == "GET" and getattr(action, "_browser_read", False):
+        # The dispatcher drops empty segments when resolving the action, so a
+        # non-canonical path like //analysis still resolves to a browser-read
+        # action; only canonical paths get the exemption.
+        canonical = "" not in request.path_info.rstrip("/").split("/")[1:]
+        if request.method == "GET" and canonical and getattr(action, "_browser_read", False):
             return
         client_version = request.headers.get("X-Workdash")
         if client_version != expected:
@@ -3057,16 +3061,21 @@ def _make_turbogears_app(session: WorkdashSession):
             raise abort(404, "not_found", "Unknown endpoint.")
 
         def _serve(self, *, html: bool) -> bytes:
-            require_get_method()
-            item = self._session._require_item(self._item_id)
-            analysis = self._session.backend.analysis_cache.load_analysis(item)
-            if analysis is None:
-                raise abort(404, "not_found", "No cached analysis for this item.")
-            if html:
-                response.content_type = "text/html; charset=utf-8"
-                return launcher.render_analysis_html(analysis).encode("utf-8")
-            response.content_type = "text/markdown; charset=utf-8"
-            return analysis.encode("utf-8")
+            try:
+                require_get_method()
+                item = self._session._require_item(self._item_id)
+                analysis = self._session.backend.analysis_cache.load_analysis(item)
+                if analysis is None:
+                    raise abort(404, "not_found", "No cached analysis for this item.")
+                if html:
+                    response.content_type = "text/html; charset=utf-8"
+                    return launcher.render_analysis_html(analysis).encode("utf-8")
+                response.content_type = "text/markdown; charset=utf-8"
+                return analysis.encode("utf-8")
+            except WorkdashControlError:
+                raise
+            except (OSError, ValueError, RuntimeError):
+                raise abort(404, "not_found", "Artifact not found.") from None
 
     class StaticFilesController(TGController):
         """Serves the .workdash artifacts of one item; the file path is the route."""
