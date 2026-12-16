@@ -3177,10 +3177,14 @@ def _make_turbogears_app(session: WorkdashSession):
 
         @expose()
         def _lookup(self, *args):
-            args = tuple(urllib.request.url2pathname(arg) for arg in args)
+            # _lookup receives the still URL-encoded segments, while the dispatcher
+            # decodes the remainder once more before calling the action. Forward the
+            # remainder unchanged so artifact names are decoded exactly once, and
+            # decode only the item id here.
             if len(args) >= 2:
+                item_id = "/".join(urllib.request.url2pathname(arg) for arg in args[:2])
                 return (
-                    ItemController(self._session, f"{args[0]}/{args[1]}"),
+                    ItemController(self._session, item_id),
                     tuple(args[2:]),
                 )
             return UnknownEndpointController(), args

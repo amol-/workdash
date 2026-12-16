@@ -7615,6 +7615,43 @@ def test_static_controller_refuses_path_traversal(tmp_path, monkeypatch):
         assert "secret" not in response.text, path
 
 
+def test_static_controller_serves_artifact_names_with_literal_percent(tmp_path, monkeypatch):
+    worktree = tmp_path / "checkout"
+    artifacts = worktree / ".workdash"
+    artifacts.mkdir(parents=True)
+    (artifacts / "x%20y.txt").write_text("literal percent")
+    (artifacts / "x y.txt").write_text("plain space")
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="one")],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+    )
+    app = control_module._source_and_header_guarded_wsgi_app(
+        control_module._make_turbogears_app(session)
+    )
+
+    def get(path):
+        request = Request.blank(path, headers={"X-Workdash": version("workdash")})
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    base = "/api/items/owner/repo%23ISSUE-1/files/.workdash/"
+    # %2520 decodes once to the literal name "x%20y.txt", not to "x y.txt".
+    response = get(base + "x%2520y.txt")
+    assert response.status_int == 200
+    assert response.body == b"literal percent"
+    response = get(base + "x%20y.txt")
+    assert response.status_int == 200
+    assert response.body == b"plain space"
+
+
 def test_unknown_routes_return_the_404_envelope():
     session = MagicMock()
     app = control_module._source_and_header_guarded_wsgi_app(
