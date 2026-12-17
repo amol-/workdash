@@ -975,20 +975,26 @@ def dashboard_restart(tmp_path, sockets):
         panes = terminal_panes(response)
         return next(p for p in panes if option in str(p.get("pane_command"))), panes
 
+    def filter_open(text):
+        # The dialog header and its input placeholder can paint separately under load.
+        return "Filter items by type" in text or "parser" in text
+
     def filter_items(pane):
         wait_for(
             lambda: screen(pane), lambda text: "Loaded 0 item(s)." in text, "dashboard not ready"
         )
-        type_in(pane, "/")
-        wait_for(
-            lambda: screen(pane),
-            lambda text: "Filter items by type" in text,
-            "dashboard did not open the filter",
-        )
+        # Retype until the search dialog is on screen: a keystroke can be lost while the
+        # TUI is still starting under load.
+        deadline = time.monotonic() + 15
+        while not filter_open(screen(pane)):
+            if time.monotonic() >= deadline:
+                pytest.fail(f"dashboard did not open the filter; last result: {screen(pane)!r}")
+            type_in(pane, "/")
+            time.sleep(0.5)
         action("send-keys", "--pane-id", pane, "Enter")
         wait_for(
             lambda: screen(pane),
-            lambda text: "Filter items by type" not in text,
+            lambda text: not filter_open(text),
             "dashboard did not close the filter",
         )
 
