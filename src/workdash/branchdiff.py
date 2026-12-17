@@ -18,6 +18,7 @@ import difflib
 import os
 import sys
 import tempfile
+from collections.abc import Iterator
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -43,6 +44,8 @@ from .github_client import GitHubClient
 from .models import ci_status_symbol
 
 _SCROLL_DIFF_BINDING_GROUP = Binding.Group("Scroll diff", compact=True)
+_FILE_BINDING_GROUP = Binding.Group("Prev/Next file", compact=True)
+_LINE_BINDING_GROUP = Binding.Group("Insert/Edit/Delete line", compact=True)
 
 
 class WorkdashDiffView(DiffView):
@@ -85,27 +88,84 @@ class WorkdashDiffView(DiffView):
             for line in range(start + 1, end + 1)
         ]
 
-    def mark_line(self, selected: int) -> None:
+    def working_tree_rows(self) -> dict[int, int]:
+        """Map working-tree line numbers to rows relative to the viewport."""
+        top = self.scrollable_content_region.y
+        return {
+            line: gutter.region.y - top + index
+            for gutter, lines in self._working_tree_gutters()
+            for index, line in enumerate(lines)
+            if line is not None
+        }
+
+    def mark_line(self, selected: int, *, screen_row: int | None = None) -> None:
+        y = self._paint_selection(selected)
+        viewport = self.scrollable_content_region
+        if y is None or viewport.height <= 0:
+            return
+        row = y - viewport.y
+        target = max(0, min(row if screen_row is None else screen_row, viewport.height - 1))
+        if row != target:
+            self.scroll_to(
+                y=self.scroll_offset.y + row - target,
+                animate=False,
+                force=True,
+                immediate=screen_row is not None,
+            )
+
+    def page_down(self, selected: int | None) -> int | None:
+        height = self.scrollable_content_region.height
+        scroll_y = self.scroll_offset.y
+        next_y = min(scroll_y + height, self.max_scroll_y)
+        if next_y <= scroll_y:
+            return selected
+
+        advance = next_y - scroll_y
+        rows = self.working_tree_rows()
+        preferred_row = advance + max(0, min(rows.get(selected or 0, 0), height - 1))
+        selected = min(
+            (line for line, row in rows.items() if advance <= row < advance + height),
+            key=lambda line: abs(rows[line] - preferred_row),
+            default=None,
+        )
+        self._paint_selection(selected)
+        self.scroll_to(y=next_y, animate=False, force=True)
+        return selected
+
+    @property
+    def code_scroll_x(self) -> float:
+        return max((widget.scroll_x for widget in self.query("DiffScrollContainer")), default=0)
+
+    def scroll_code_to(self, x: float, *, immediate: bool = False) -> None:
+        for container in self.query("DiffScrollContainer"):
+            container.scroll_to(x=x, animate=False, force=True, immediate=immediate)
+
+    def _paint_selection(self, selected: int | None) -> int | None:
+        y = None
+        for gutter, lines in self._working_tree_gutters():
+            for index, line in enumerate(lines):
+                if line is None:
+                    continue
+                marker = "▶" if line == selected else "▎"
+                gutter.numbers[index] = Content(marker) + gutter.numbers[index][1:]
+                if line == selected:
+                    y = gutter.region.y + index
+            gutter.refresh()
+        return y
+
+    def _working_tree_gutters(self) -> Iterator[tuple[LineAnnotations, list[int | None]]]:
         # DiffView exposes no line-selection API; its split gutters follow each diff group.
         gutters = list(self.query(LineAnnotations))[2::4]
         for group, gutter in zip(self.grouped_opcodes, gutters, strict=False):
             lines: list[int | None] = []
-            for tag, i1, i2, j1, j2 in group:
+            for _, i1, i2, j1, j2 in group:
                 lines.extend(range(j1 + 1, j2 + 1))
-                if tag in {"delete", "replace"}:
-                    lines.extend([None] * max(i2 - i1 - (j2 - j1), 0))
-            for index, line in enumerate(lines):
-                if line is not None:
-                    marker = "▶" if line == selected else "▎"
-                    gutter.numbers[index] = Content(marker) + gutter.numbers[index][1:]
-                    if line == selected:
-                        y = gutter.region.y - self.region.y + self.scroll_y + index
-                        self.scroll_to(y=y, animate=False, force=True)
-            gutter.refresh()
+                lines.extend([None] * max(i2 - i1 - (j2 - j1), 0))
+            yield gutter, lines
 
 
 class InsertTextScreen(ModalScreen[str | None]):
-    """Edit text to insert above the selected line."""
+    """Compose text to insert above or replace the selected line."""
 
     DEFAULT_CSS = """
     InsertTextScreen { align: center middle; }
@@ -113,8 +173,8 @@ class InsertTextScreen(ModalScreen[str | None]):
     #insert-editor { height: 1fr; border: solid $accent; }
     """
     BINDINGS = [
-        Binding("shift+enter", "submit", "Insert", priority=True),
-        Binding("ctrl+s", "submit", "Insert", priority=True),
+        Binding("shift+enter", "submit", "Save", priority=True),
+        Binding("ctrl+s", "submit", "Save", priority=True),
         Binding("enter", "newline", show=False, priority=True),
         Binding("escape", "cancel", "Cancel", priority=True),
     ]
@@ -129,6 +189,11 @@ class InsertTextScreen(ModalScreen[str | None]):
             editor = TextArea(self._text, id="insert-editor", tab_behavior="indent")
             editor.indent_type = "tabs"
             yield editor
+
+    def on_mount(self) -> None:
+        editor = self.query_one(TextArea)
+        end = editor.document.end
+        editor.selection = (end, end)
 
     def action_newline(self) -> None:
         editor = self.query_one(TextArea)
@@ -147,6 +212,12 @@ class InsertTextScreen(ModalScreen[str | None]):
 class FileListTable(DataTable):
     """File list table that keeps long path scroll while changing rows."""
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        # The diff owns the arrows, including their order in the footer.
+        if action in {"cursor_up", "cursor_down", "cursor_left", "cursor_right"}:
+            return False
+        return super().check_action(action, parameters)
+
     def _scroll_cursor_into_view(self, animate: bool = False) -> None:
         scroll_x = self.scroll_x
         super()._scroll_cursor_into_view(animate=False)
@@ -154,7 +225,7 @@ class FileListTable(DataTable):
         self.call_after_refresh(setattr, self, "scroll_x", scroll_x)
 
 
-class BranchDiffScreen(Screen[None]):
+class BranchDiffScreen(Screen[None], inherit_bindings=False):
     """Textual screen for displaying branch diff with file navigation.
 
     Two-panel layout:
@@ -190,12 +261,11 @@ class BranchDiffScreen(Screen[None]):
     }
     """
 
+    # Textual's inherited Copy binding would retain its earlier footer position.
     BINDINGS = [
-        ("k", "next_file", "Next file"),
-        ("j", "previous_file", "Previous file"),
         Binding(
             "up",
-            "scroll_diff_up",
+            "previous_line",
             "Scroll diff",
             key_display="↑",
             priority=True,
@@ -203,7 +273,7 @@ class BranchDiffScreen(Screen[None]):
         ),
         Binding(
             "down",
-            "scroll_diff_down",
+            "next_line",
             "Scroll diff",
             key_display="↓",
             priority=True,
@@ -225,11 +295,22 @@ class BranchDiffScreen(Screen[None]):
             priority=True,
             group=_SCROLL_DIFF_BINDING_GROUP,
         ),
-        Binding("space", "scroll_diff_page_down", "Scroll diff page", priority=True),
+        Binding(
+            "space",
+            "scroll_diff_page_down",
+            "Scroll diff",
+            key_display="/space",
+            priority=True,
+            group=_SCROLL_DIFF_BINDING_GROUP,
+        ),
+        Binding("j", "previous_file", "Previous file", group=_FILE_BINDING_GROUP),
+        Binding("k", "next_file", "Next file", key_display="/k", group=_FILE_BINDING_GROUP),
         Binding("ctrl+c", "screen.copy_text", "Copy selected text"),
-        Binding("ctrl+up", "previous_line", "Previous line", priority=True),
-        Binding("ctrl+down", "next_line", "Next line", priority=True),
-        ("n", "insert_text", "Insert above line"),
+        Binding("super+c", "screen.copy_text", "Copy selected text", show=False),
+        *(binding for binding in Screen.BINDINGS if binding.action != "screen.copy_text"),
+        Binding("i", "write_line", "Insert above line", group=_LINE_BINDING_GROUP),
+        Binding("e", "write_line(True)", "Edit line", key_display="/e", group=_LINE_BINDING_GROUP),
+        Binding("d", "delete_line", "Delete line", key_display="/d", group=_LINE_BINDING_GROUP),
         ("r", "refresh_diff", "Refresh"),
         ("q", "quit", "Close"),
         ("enter", "view_file", "View file"),
@@ -255,7 +336,8 @@ class BranchDiffScreen(Screen[None]):
         self._branch_context: BranchContext | None = None
         self._context_worker = None
         self._selected_index = 0
-        self._selected_line = 1
+        self._selected_line: int | None = 1
+        self._refreshing = False
         self._cache: dict[str, tuple[str, str]] = {}
         self._replace_diff_view_lock = asyncio.Lock()
 
@@ -301,33 +383,31 @@ class BranchDiffScreen(Screen[None]):
         if file_list.cursor_row is not None:
             await self._select_file(file_list.cursor_row)
 
-    def action_scroll_diff_down(self) -> None:
-        diff_view = self._diff_view()
-        if diff_view is not None:
-            diff_view.scroll_down(animate=False, force=True)
-
-    def action_scroll_diff_up(self) -> None:
-        diff_view = self._diff_view()
-        if diff_view is not None:
-            diff_view.scroll_up(animate=False, force=True)
-
     def action_next_line(self) -> None:
         self._move_line(1)
 
     def action_previous_line(self) -> None:
         self._move_line(-1)
 
-    def action_insert_text(self) -> None:
-        if not self._files:
+    def action_write_line(self, replace: bool = False) -> None:
+        if not self._files or self._selected_line is None:
             return
-        path = self._repo_path / self._files[self._selected_index]
+        filepath = self._files[self._selected_index]
+        path = self._repo_path / filepath
         if path.is_symlink():
-            self.notify("Cannot insert into a symlink", severity="error")
+            operation = "edit" if replace else "insert into"
+            self.notify(f"Cannot {operation} a symlink", severity="error")
             return
         if not path.is_file():
             self.notify("The selected file is not in the working tree", severity="error")
             return
-        self.app.push_screen(InsertTextScreen(), self._insert_text)
+        text = ""
+        if replace:
+            displayed = self._get_file_diff_cached(filepath)[1].splitlines()
+            if not 1 <= self._selected_line <= len(displayed):
+                return
+            text = displayed[self._selected_line - 1].lstrip(" \t")
+        self.app.push_screen(InsertTextScreen(text), partial(self._write_line, replace=replace))
 
     def action_scroll_diff_right(self) -> None:
         self._scroll_diff_horizontally(1)
@@ -336,39 +416,48 @@ class BranchDiffScreen(Screen[None]):
         self._scroll_diff_horizontally(-1)
 
     def action_scroll_diff_page_down(self) -> None:
-        diff_view = self._diff_view()
-        if diff_view is not None:
-            diff_view.scroll_page_down(animate=False, force=True)
+        if (diff_view := self._diff_view()) is not None:
+            self._selected_line = diff_view.page_down(self._selected_line)
 
-    async def action_refresh_diff(self) -> None:
+    async def action_refresh_diff(self, *, edit_position: tuple[int, float] | None = None) -> None:
         previous_file = self._files[self._selected_index] if self._files else None
-        # Cancel only the latest lookup; older ones may still be reaping gh.
-        if self._context_worker is not None and not self._context_worker.is_finished:
-            self._context_worker.cancel()
-        context = await self._read_branch_context()
-        self._files = self._git.get_changed_files(self._base_branch, self._repo_path)
-        self._cache.clear()
+        previous_line = self._selected_line
+        # Rebuilding the file list fires row-highlight events; ignore them so
+        # they cannot reset the selected file/line mid-refresh.
+        self._refreshing = True
+        try:
+            # Cancel only the latest lookup; older ones may still be reaping gh.
+            if self._context_worker is not None and not self._context_worker.is_finished:
+                self._context_worker.cancel()
+            context = await self._read_branch_context()
+            self._files = self._git.get_changed_files(self._base_branch, self._repo_path)
+            self._cache.clear()
 
-        with self.app.batch_update():
-            file_list = self.query_one("#file-list", DataTable)
-            scroll_x = file_list.scroll_x
-            file_list.clear(columns=False)
-            for filepath in self._files:
-                file_list.add_row(filepath)
+            with self.app.batch_update():
+                file_list = self.query_one("#file-list", DataTable)
+                scroll_x = file_list.scroll_x
+                file_list.clear(columns=False)
+                for filepath in self._files:
+                    file_list.add_row(filepath)
 
-            if previous_file in self._files:
-                next_index = self._files.index(previous_file)
-            else:
-                next_index = min(self._selected_index, len(self._files) - 1)
-            self._selected_index = max(next_index, 0)
+                if previous_file in self._files:
+                    next_index = self._files.index(previous_file)
+                else:
+                    next_index = min(self._selected_index, len(self._files) - 1)
+                self._selected_index = max(next_index, 0)
+                self._selected_line = previous_line
 
-            if self._files:
-                file_list.move_cursor(row=self._selected_index)
-                self._restore_file_list_scroll_x(file_list, scroll_x)
-            file_list.focus()
-            self._branch_context = context
-            self._refresh_header()
-            await self._replace_diff_view(self._selected_index)
+                if self._files:
+                    file_list.move_cursor(row=self._selected_index)
+                    self._restore_file_list_scroll_x(file_list, scroll_x)
+                file_list.focus()
+                self._branch_context = context
+                self._refresh_header()
+                await self._replace_diff_view(
+                    self._selected_index, edit_position if previous_file in self._files else None
+                )
+        finally:
+            self._refreshing = False
         self._start_context_worker(context)
 
     async def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -411,59 +500,136 @@ class BranchDiffScreen(Screen[None]):
         diff_view = self._diff_view()
         if diff_view is None:
             return
-        numbers = diff_view.working_tree_lines
-        candidates = [number for number in numbers if (number - self._selected_line) * delta > 0]
+        selected = self._selected_line
+        if selected is None:
+            height = diff_view.scrollable_content_region.height
+            candidates = [
+                line
+                for line, row in diff_view.working_tree_rows().items()
+                if (row >= 0 if delta > 0 else row < height)
+            ]
+        else:
+            candidates = [
+                number for number in diff_view.working_tree_lines if (number - selected) * delta > 0
+            ]
         if candidates:
             self._selected_line = min(candidates) if delta > 0 else max(candidates)
-        diff_view.mark_line(self._selected_line)
+        if self._selected_line is not None:
+            diff_view.mark_line(self._selected_line)
 
-    def _initial_line(self) -> None:
+    def _initial_line(self, edit_position: tuple[int, float] | None = None) -> None:
         diff_view = self._diff_view()
         if diff_view is None:
             return
         numbers = diff_view.working_tree_lines
-        if numbers and self._selected_line not in numbers:
-            self._selected_line = numbers[0]
-        diff_view.mark_line(self._selected_line)
-
-    async def _insert_text(self, text: str | None) -> None:
-        if not text:
+        if not numbers:
+            self._selected_line = None
             return
+        selected = self._selected_line
+        if selected is None:
+            selected = numbers[0]
+        elif selected not in numbers:
+            selected = (
+                min(numbers, key=lambda line: (abs(line - selected), -line))
+                if edit_position is not None
+                else numbers[0]
+            )
+        self._selected_line = selected
+        if edit_position is None:
+            diff_view.mark_line(selected)
+        else:
+            row, scroll_x = edit_position
+            diff_view.mark_line(selected, screen_row=row)
+            diff_view.scroll_code_to(scroll_x, immediate=True)
+
+    def _read_checked_lines(self, path: Path) -> tuple[str, list[str]]:
+        if path.is_symlink():
+            raise ValueError("Cannot edit a symlink")
+        with path.open("r", encoding="utf-8", newline="") as file:
+            content = file.read()
+        displayed = self._get_file_diff_cached(self._files[self._selected_index])[1]
+        if content.replace("\r\n", "\n").replace("\r", "\n") != displayed:
+            raise ValueError("File changed since the diff was displayed; refresh and try again")
+        return content, content.splitlines(keepends=True)
+
+    def _write_checked_lines(self, path: Path, content: str, lines: list[str]) -> None:
+        fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
+                file.write("".join(lines))
+            os.chmod(temp_name, path.stat().st_mode)
+            with path.open("r", encoding="utf-8", newline="") as file:
+                if file.read() != content:
+                    raise ValueError(
+                        "File changed since the diff was displayed; refresh and try again"
+                    )
+            os.replace(temp_name, path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temp_name)
+
+    def _edit_position(self) -> tuple[int, float] | None:
+        diff_view = self._diff_view()
+        if diff_view is not None and self._selected_line is not None:
+            row = diff_view.working_tree_rows().get(self._selected_line)
+            if row is not None:
+                return row, diff_view.code_scroll_x
+        return None
+
+    async def _write_line(self, text: str | None, *, replace: bool) -> None:
+        selected = self._selected_line
+        if selected is None or text is None or (not replace and not text):
+            return
+        edit_position = self._edit_position()
         path = self._repo_path / self._files[self._selected_index]
         try:
-            if path.is_symlink():
-                raise ValueError("Cannot insert into a symlink")
-            with path.open("r", encoding="utf-8", newline="") as file:
-                content = file.read()
-            displayed = self._get_file_diff_cached(self._files[self._selected_index])[1]
-            if content.replace("\r\n", "\n").replace("\r", "\n") != displayed:
-                raise ValueError(
-                    "File changed since the diff was displayed; copy your draft, then press Escape and refresh"
-                )
-            lines = content.splitlines(keepends=True)
-            if self._selected_line > len(lines):
+            content, lines = self._read_checked_lines(path)
+            if not 1 <= selected <= len(lines):
                 raise ValueError("Selected line is no longer available")
+            target = lines[selected - 1]
+            target_text = target.splitlines()[0]
+            unindented = target_text.lstrip(" \t")
+            if replace and text == unindented:
+                return
+            indentation = target_text[: len(target_text) - len(unindented)]
             newline = "\r\n" if "\r\n" in content else "\n"
-            lines.insert(self._selected_line - 1, text.replace("\n", newline) + newline)
-            fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
-                    file.write("".join(lines))
-                os.chmod(temp_name, path.stat().st_mode)
-                with path.open("r", encoding="utf-8", newline="") as file:
-                    if file.read() != content:
-                        raise ValueError(
-                            "File changed since the diff was displayed; copy your draft, then press Escape and refresh"
-                        )
-                os.replace(temp_name, path)
-            finally:
-                with suppress(FileNotFoundError):
-                    os.unlink(temp_name)
+            ending = target[len(target_text) :] if replace else newline
+            written = (ending or newline).join(
+                indentation + line if line.strip() else line for line in text.split("\n")
+            ) + ending
+            if replace:
+                if written == target:
+                    return
+                lines[selected - 1] = written
+            else:
+                lines.insert(selected - 1, written)
+            self._write_checked_lines(path, content, lines)
         except (OSError, UnicodeError, ValueError) as error:
-            self.notify(f"Could not insert text: {error}. Your text is retained.", severity="error")
-            self.app.push_screen(InsertTextScreen(text), self._insert_text)
+            operation = "edit line" if replace else "insert text"
+            self.notify(
+                f"Could not {operation}: {error}. Copy your draft, then press Escape and refresh.",
+                severity="error",
+            )
+            self.app.push_screen(InsertTextScreen(text), partial(self._write_line, replace=replace))
             return
-        await self.action_refresh_diff()
+        await self.action_refresh_diff(edit_position=edit_position)
+
+    async def action_delete_line(self) -> None:
+        selected = self._selected_line
+        if not self._files or selected is None:
+            return
+        edit_position = self._edit_position()
+        path = self._repo_path / self._files[self._selected_index]
+        try:
+            content, lines = self._read_checked_lines(path)
+            if not 1 <= selected <= len(lines):
+                raise ValueError("Selected line is no longer available")
+            del lines[selected - 1]
+            self._write_checked_lines(path, content, lines)
+        except (OSError, UnicodeError, ValueError) as error:
+            self.notify(f"Could not delete line: {error}", severity="error")
+            return
+        await self.action_refresh_diff(edit_position=edit_position)
 
     # TODO(EVO-002): Handle binary files and encoding errors gracefully
     # Why: Some files cannot be displayed as text (binary, encoding issues).
@@ -472,16 +638,8 @@ class BranchDiffScreen(Screen[None]):
 
     def _scroll_diff_horizontally(self, delta: int) -> None:
         diff_view = self._diff_view()
-        if diff_view is None:
-            return
-
-        scroll_containers = list(diff_view.query("DiffScrollContainer"))
-        if not scroll_containers:
-            return
-
-        scroll_x = max(container.scroll_x for container in scroll_containers) + delta
-        for container in scroll_containers:
-            container.scroll_to(x=scroll_x, animate=False, force=True)
+        if diff_view is not None:
+            diff_view.scroll_code_to(diff_view.code_scroll_x + delta)
 
     def _restore_file_list_scroll_x(self, file_list: DataTable, scroll_x: float) -> None:
         file_list.scroll_x = scroll_x
@@ -615,6 +773,8 @@ class BranchDiffScreen(Screen[None]):
 
     async def _select_file(self, index: int) -> None:
         """Display the diff for a file-list row."""
+        if self._refreshing:
+            return
         if not 0 <= index < len(self._files):
             return
         if index == self._selected_index:
@@ -624,12 +784,20 @@ class BranchDiffScreen(Screen[None]):
         self._selected_line = 1
         await self._replace_diff_view(index)
 
-    async def _replace_diff_view(self, index: int) -> None:
+    async def _replace_diff_view(
+        self, index: int, edit_position: tuple[int, float] | None = None
+    ) -> None:
         async with self._replace_diff_view_lock:
             diff_pane = self.query_one("#diff-pane", Container)
             await diff_pane.remove_children()
             await diff_pane.mount(self._make_diff_view(index))
-            self.call_after_refresh(self._initial_line)
+            if edit_position is None:
+                self.call_after_refresh(self._initial_line)
+            else:
+                # Measure the replacement and apply its scroll offsets before the refresh batch paints.
+                self._refresh_layout()
+                self._initial_line(edit_position)
+                self._refresh_layout(scroll=True)
 
 
 class BranchDiffApp(App[None]):

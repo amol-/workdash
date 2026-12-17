@@ -211,8 +211,8 @@ def test_branchdiff_groups_scroll_arrow_bindings_in_footer() -> None:
     }
 
     scroll_bindings = [
-        bindings_by_action["scroll_diff_up"],
-        bindings_by_action["scroll_diff_down"],
+        bindings_by_action["previous_line"],
+        bindings_by_action["next_line"],
         bindings_by_action["scroll_diff_left"],
         bindings_by_action["scroll_diff_right"],
     ]
@@ -376,12 +376,12 @@ def test_branchdiff_app_scrolls_vertically_and_refreshes(monkeypatch, tmp_path: 
             await pilot.press("down")
 
             assert table.cursor_row == 0
-            assert diff_view.scroll_y > 0
+            assert app.screen._selected_line == 2
 
             await pilot.press("up")
 
             assert table.cursor_row == 0
-            assert diff_view.scroll_y == 0
+            assert app.screen._selected_line == 1
 
             await pilot.press("space")
 
@@ -410,6 +410,28 @@ def test_branchdiff_app_scrolls_vertically_and_refreshes(monkeypatch, tmp_path: 
             assert app.return_code == 0
 
     asyncio.run(run_smoke())
+
+
+def test_page_of_removed_lines_cannot_delete_offscreen_working_tree_line(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path = tmp_path / "example.txt"
+    path.write_text("kept\n" + "".join(f"removed {i}\n" for i in range(60)))
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_text("kept\n")
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press("space")
+            screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+            assert "removed 30" in screen and "▶" not in screen
+            await pilot.press("d")
+            assert path.read_text() == "kept\n"
+
+    asyncio.run(run())
 
 
 def test_branchdiff_erases_the_display_when_the_pane_is_resized(
@@ -1046,10 +1068,12 @@ def test_insert_above_selected_line_with_context_and_deletion(tmp_path: Path, li
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test(size=(100, 25)) as pilot:
-            await pilot.press(*(["ctrl+down"] * (line - 1)))
+            await pilot.press(*(["down"] * (line - 1)))
             screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
             assert f"▶{line}" in screen
-            await pilot.press("n", "n", "o", "t", "e", "shift+enter")
+            await pilot.press("n")
+            assert not app.screen.query("#insert-editor")
+            await pilot.press("i", "n", "o", "t", "e", "shift+enter")
             assert path.read_text() == "".join([*lines[: line - 1], "note\n", *lines[line - 1 :]])
             assert path.stat().st_mode & 0o777 == 0o751
 
@@ -1069,7 +1093,7 @@ def test_insert_copies_typed_tab_indentation(tmp_path: Path) -> None:
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test() as pilot:
-            await pilot.press("n", "tab", "x", "enter", "y", "shift+enter")
+            await pilot.press("i", "tab", "x", "enter", "y", "shift+enter")
             assert path.read_text() == "\tx\n\ty\ndisplayed\n"
 
     asyncio.run(run())
@@ -1088,7 +1112,7 @@ def test_insert_preserves_final_empty_editor_line(tmp_path: Path) -> None:
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test() as pilot:
-            await pilot.press("n", "n", "o", "t", "e", "enter", "shift+enter")
+            await pilot.press("i", "n", "o", "t", "e", "enter", "shift+enter")
             assert path.read_text() == "note\n\ndisplayed\n"
             assert app.screen.query_one("#diff-view", DiffView).code_modified == path.read_text()
 
@@ -1113,7 +1137,7 @@ def test_insert_refuses_changed_displayed_file(tmp_path: Path, monkeypatch) -> N
             notify = MagicMock()
             monkeypatch.setattr(app.screen, "notify", notify)
             path.write_text("agent added\ndisplayed\n")
-            await pilot.press("n", "x", "shift+enter")
+            await pilot.press("i", "x", "shift+enter")
             assert path.read_text() == "agent added\ndisplayed\n"
             message = str(notify.call_args).lower()
             assert all(word in message for word in ("copy", "escape", "refresh"))
@@ -1124,7 +1148,8 @@ def test_insert_refuses_changed_displayed_file(tmp_path: Path, monkeypatch) -> N
     asyncio.run(run())
 
 
-def test_insert_refuses_file_changed_during_save(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("key", ["i", "e"])
+def test_line_write_refuses_file_changed_during_save(tmp_path: Path, monkeypatch, key: str) -> None:
     path = tmp_path / "example.txt"
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
@@ -1146,7 +1171,7 @@ def test_insert_refuses_file_changed_during_save(tmp_path: Path, monkeypatch) ->
                 path.write_text("agent added\ndisplayed\n")
 
             monkeypatch.setattr(branchdiff.os, "chmod", change_during_save)
-            await pilot.press("n", "x", "shift+enter")
+            await pilot.press(key, "f7", "x", "shift+enter")
             assert path.read_text() == "agent added\ndisplayed\n"
             assert app.screen.query_one("#insert-editor", TextArea).text == "x"
             assert "changed" in str(notify.call_args).lower()
@@ -1155,16 +1180,17 @@ def test_insert_refuses_file_changed_during_save(tmp_path: Path, monkeypatch) ->
     asyncio.run(run())
 
 
-def test_insert_write_failure_preserves_file(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("key", ["i", "e"])
+def test_line_write_failure_preserves_file(tmp_path: Path, monkeypatch, key: str) -> None:
     path = tmp_path / "example.txt"
-    path.write_bytes(b"displayed\r\n")
+    path.write_bytes(b"  displayed\r\n")
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
     path.write_text("old\n")
     subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
     subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
-    path.write_bytes(b"displayed\r\n")
+    path.write_bytes(b"  displayed\r\n")
     git = branchdiff.GitHelper()
 
     async def run() -> None:
@@ -1188,18 +1214,21 @@ def test_insert_write_failure_preserves_file(tmp_path: Path, monkeypatch) -> Non
                 return wrapper
 
             monkeypatch.setattr(branchdiff.os, "fdopen", fail_write)
-            await pilot.press("n")
+            await pilot.press(key)
+            editor = app.screen.query_one("#insert-editor", TextArea)
+            assert editor.text == ("displayed" if key == "e" else "")
             assert "Ctrl+S" in "\n".join(
                 strip.text for strip in app.screen._compositor.render_strips()
             )
-            await pilot.press("x", "enter", "y", "ctrl+s")
-            assert path.read_bytes() == b"displayed\r\n"
+            await pilot.press("f7", "x", "enter", "y", "ctrl+s")
+            assert path.read_bytes() == b"  displayed\r\n"
             assert app.screen.query_one("#insert-editor", TextArea).text == "x\ny"
             assert "disk error" in str(notify.call_args).lower()
             assert sorted(p.name for p in tmp_path.iterdir()) == [".git", "example.txt"]
             monkeypatch.setattr(branchdiff.os, "fdopen", fdopen)
             await pilot.press("ctrl+s")
-            assert path.read_bytes() == b"x\r\ny\r\ndisplayed\r\n"
+            suffix = b"  displayed\r\n" if key == "i" else b""
+            assert path.read_bytes() == b"  x\r\n  y\r\n" + suffix
 
     asyncio.run(run())
 
@@ -1217,13 +1246,52 @@ def test_insert_preserves_crlf(tmp_path: Path) -> None:
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test() as pilot:
-            await pilot.press("n", "a", "enter", "b", "shift+enter")
+            await pilot.press("i", "a", "enter", "b", "shift+enter")
             assert path.read_bytes() == b"a\r\nb\r\ndisplayed\r\n"
 
     asyncio.run(run())
 
 
-def test_insert_into_tab_indented_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("target", "keys", "expected"),
+    [
+        (b"\t changed\r\n", ("x", "enter", "y"), b"\t changedx\r\n\t y\r\n"),
+        (b"\t changed\r", ("x", "enter", "y"), b"\t changedx\r\t y\r"),
+        (b"\t changed\n", ("x", "enter", "y"), b"\t changedx\n\t y\n"),
+        (b"\t changed", ("x", "enter", "y"), b"\t changedx\r\n\t y"),
+        (b"\t changed\r\n", (), b"\t changed\r\n"),
+        (b"\t \r\n", (), b"\t \r\n"),
+    ],
+)
+def test_edit_preserves_target_ending_and_skips_unchanged_writes(
+    tmp_path: Path, target: bytes, keys: tuple[str, ...], expected: bytes
+) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path = tmp_path / "example.txt"
+    path.write_bytes(b"context\r\nold\r\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_bytes(b"context\r\n" + target)
+    before = path.stat()
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test() as pilot:
+            await pilot.press("down", "e")
+            editor = app.screen.query_one("#insert-editor", TextArea)
+            assert editor.text == target.strip(b" \t\r\n").decode()
+            await pilot.press(*keys, "ctrl+s")
+            assert path.read_bytes() == b"context\r\n" + expected
+            if not keys:
+                after = path.stat()
+                assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+    asyncio.run(run())
+
+
+def test_insert_does_not_indent_empty_lines(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
@@ -1236,13 +1304,16 @@ def test_insert_into_tab_indented_file(tmp_path: Path) -> None:
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test() as pilot:
-            await pilot.press("n", "x", "shift+enter")
-            assert path.read_text() == "x\n\tdisplayed\n"
+            await pilot.press("i", "x", "enter", "enter", "y", "shift+enter")
+            assert path.read_text() == "\tx\n\n\ty\n\tdisplayed\n"
 
     asyncio.run(run())
 
 
-def test_insert_in_later_separated_hunk_refreshes_diff(tmp_path: Path) -> None:
+@pytest.mark.parametrize("edit", ["insert", "delete"])
+def test_edit_in_later_separated_hunk_keeps_viewport(
+    tmp_path: Path, edit: str, monkeypatch
+) -> None:
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
@@ -1253,6 +1324,7 @@ def test_insert_in_later_separated_hunk_refreshes_diff(tmp_path: Path) -> None:
     subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
     lines[2] = "first change\n"
     lines[60] = "later change\n"
+    lines[61] = "successor " + "." * 15 + "KEEP HERE" + "." * 50 + "\n"
     path.write_text("".join(lines))
 
     async def run() -> None:
@@ -1260,13 +1332,99 @@ def test_insert_in_later_separated_hunk_refreshes_diff(tmp_path: Path) -> None:
         async with app.run_test(size=(100, 25)) as pilot:
             view = app.screen.query_one("#diff-view", DiffView)
             assert len(view.grouped_opcodes) == 2
-            await pilot.press(*(["ctrl+down"] * 27))
-            screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
-            assert "▶61" in screen, screen
-            await pilot.press("n", "x", "shift+enter")
-            expected = "".join([*lines[:60], "x\n", *lines[60:]])
+            await pilot.press(*(["down"] * 30), "up", "up", "up", *(["right"] * 15))
+            before = [strip.text for strip in app.screen._compositor.render_strips()]
+            row = next(i for i, text in enumerate(before) if "▶61" in text)
+            column = before[row + 1].index("KEEP HERE")
+            expected = "".join(
+                [*lines[:60], "x\n", *lines[60:]]
+                if edit == "insert"
+                else [*lines[:60], *lines[61:]]
+            )
+            successor_row = row + 2 if edit == "insert" else row
+            replacement_frames = []
+            display = app._display
+
+            def capture_paint(screen, update):
+                if update is not None and not app._batch_count:
+                    diff = next(iter(screen.query(DiffView)), None)
+                    if diff is not None and diff.code_modified == expected:
+                        replacement_frames.append(
+                            [strip.text for strip in screen._compositor.render_strips()]
+                        )
+                display(screen, update)
+
+            monkeypatch.setattr(app, "_display", capture_paint)
+            if edit == "insert":
+                await pilot.press("i", "x", "shift+enter")
+            else:
+                await pilot.press("d")
             assert path.read_text() == expected
             assert app.screen.query_one("#diff-view", DiffView).code_modified == expected
+            assert replacement_frames
+            for frame in replacement_frames:
+                assert "▶61" in frame[row], "\n".join(frame)
+                assert frame[successor_row].index("KEEP HERE") == column
+
+    asyncio.run(run())
+
+
+def test_line_selection_scrolls_only_when_leaving_viewport(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path = tmp_path / "example.txt"
+    lines = [f"line {i}\n" for i in range(80)]
+    path.write_text("".join(lines))
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    lines[60] = "later change\n"
+    path.write_text("".join(lines))
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            view = app.screen.query_one("#diff-view", DiffView)
+            selectable = view.working_tree_lines
+            await pilot.press("down")
+            assert app.screen._selected_line == selectable[1]
+            assert view.scroll_y == 0
+            await pilot.press(*(["down"] * 40))
+            assert app.screen._selected_line == selectable[-1]
+            bottom_scroll = view.scroll_y
+            assert bottom_scroll > 0
+            screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+            assert f"▶{app.screen._selected_line}" in screen, screen
+            await pilot.press(*(["up"] * 45))
+            assert app.screen._selected_line == selectable[0]
+            assert 0 < view.scroll_y < bottom_scroll
+            screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+            assert f"▶{app.screen._selected_line}" in screen, screen
+
+    asyncio.run(run())
+
+
+def test_delete_line_removes_selected_line(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    path = tmp_path / "example.txt"
+    path.write_text("first\nlast\n")
+    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    path.write_text("first\n  added\n  kept\nlast\n")
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press("down")
+            assert app.screen._selected_line == 2
+            await pilot.press("d")
+            assert path.read_text() == "first\n  kept\nlast\n"
+            assert app.screen._selected_line == 2
+            screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+            assert "▶2" in screen, screen
+            assert "added" not in screen
 
     asyncio.run(run())
 
@@ -1288,7 +1446,7 @@ def test_insert_after_switching_files_targets_selected_file(tmp_path: Path) -> N
         async with app.run_test(size=(100, 25)) as pilot:
             await pilot.press("k")
             assert app.screen.query_one("#diff-view", DiffView).code_modified == "changed second\n"
-            await pilot.press("n", "x", "shift+enter")
+            await pilot.press("i", "x", "shift+enter")
             assert first.read_text() == "changed first\n"
             assert second.read_text() == "x\nchanged second\n"
             assert (
