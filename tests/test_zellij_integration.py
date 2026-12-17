@@ -1054,6 +1054,32 @@ def dashboard_restart(tmp_path, sockets):
         assert tui_panes == [f"terminal_{reopened['id']}"]
         return f"terminal_{reopened['id']}", shell, tui_panes
 
+    def reopen_dashboard_alone_in_tab(panes):
+        dashboard, shell = panes
+        # Keep the session alive past the dashboard tab, then leave the stale pane as
+        # the tab's only pane: closing it on restart destroys the whole tab.
+        action("new-tab", "--name", "work")
+        type_in(dashboard, "q")
+        wait_for(
+            lambda: screen(dashboard),
+            lambda text: "Ctrl+Q" in text,
+            "dashboard did not quit with session-exit guidance",
+        )
+        action("close-pane", "-p", shell)
+        start("--debug")
+        reopened, panes = dashboard_pane("--debug")
+        assert reopened["tab_name"] == "dashboard"
+        remaining = {f"terminal_{p['id']}" for p in panes}
+        assert dashboard not in remaining, "stale workdash tui pane was not closed on restart"
+        tui_panes = [
+            f"terminal_{p['id']}"
+            for p in panes
+            if p.get("title") == "workdash tui" and p.get("tab_name") == "dashboard"
+        ]
+        assert tui_panes == [f"terminal_{reopened['id']}"]
+        filter_items(f"terminal_{reopened['id']}")
+        return f"terminal_{reopened['id']}", tui_panes
+
     def verify_reopened_dashboard_and_shell(panes):
         dashboard, shell = panes
         filter_items(dashboard)
@@ -1071,6 +1097,7 @@ def dashboard_restart(tmp_path, sockets):
             "refresh_from_shell": refresh_from_shell,
             "verify_original_dashboard": verify_original_dashboard,
             "reopen_dashboard": reopen_dashboard,
+            "reopen_dashboard_alone_in_tab": reopen_dashboard_alone_in_tab,
             "verify_reopened_dashboard_and_shell": verify_reopened_dashboard_and_shell,
         }
     finally:

@@ -1025,6 +1025,25 @@ class Zellij:
             panes = Zellij.load_zellij_panes(session_name)
             prefix = [zellij, "--session", session_name, "action"]
             try:
+                # The identity probe above proved no dashboard serves this session, so a
+                # leftover "workdash tui" pane in the dashboard tab is stale: close it
+                # before launching its replacement.
+                stale_closed = False
+                for pane in panes:
+                    if (
+                        pane.get("tab_name") == "dashboard"
+                        and pane.get("title") == "workdash tui"
+                        and pane.get("is_plugin") is not True
+                    ):
+                        stale_id = _format_zellij_pane_id(pane.get("id"))
+                        if stale_id is not None:
+                            Zellij.close_zellij_pane(session_name, stale_id)
+                            stale_closed = True
+                # Closing a tab's last pane destroys the tab, so after a close the
+                # dashboard tab must be re-resolved from fresh panes, re-creating it
+                # if the close removed it.
+                if stale_closed:
+                    panes = Zellij.load_zellij_panes(session_name)
                 tab = next(
                     (pane.get("tab_id") for pane in panes if pane.get("tab_name") == "dashboard"),
                     None,
@@ -1036,18 +1055,6 @@ class Zellij:
                         capture_output=True,
                         text=True,
                     ).stdout.strip()
-                # The identity probe above proved no dashboard serves this session, so a
-                # leftover "workdash tui" pane in the dashboard tab is stale: close it
-                # before launching its replacement.
-                for pane in panes:
-                    if (
-                        pane.get("tab_name") == "dashboard"
-                        and pane.get("title") == "workdash tui"
-                        and pane.get("is_plugin") is not True
-                    ):
-                        stale_id = _format_zellij_pane_id(pane.get("id"))
-                        if stale_id is not None:
-                            Zellij.close_zellij_pane(session_name, stale_id)
                 pane_id = _launch_zellij_pane(
                     [
                         "env",

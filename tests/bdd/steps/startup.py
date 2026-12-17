@@ -231,6 +231,22 @@ def _dashboard_tab_has_single_tui_pane(reopened_panes):
     assert tui_panes == [dashboard]
 
 
+@when(
+    "the user opens another tab, closes the dashboard tab's shell pane, quits the dashboard, and runs `workdash --debug`",
+    target_fixture="reopened_alone_panes",
+)
+def _quit_and_reopen_alone_in_tab(dashboard_lifecycle, original_panes):
+    return dashboard_lifecycle["reopen_dashboard_alone_in_tab"](original_panes)
+
+
+@then(
+    "the `dashboard` tab is recreated with exactly one `workdash tui` pane: the reopened dashboard"
+)
+def _dashboard_tab_recreated_with_single_tui_pane(reopened_alone_panes):
+    dashboard, tui_panes = reopened_alone_panes
+    assert tui_panes == [dashboard]
+
+
 @given(
     "the dashboard is running at the selected address",
     target_fixture="address_recovery",

@@ -14,6 +14,14 @@ Feature: Start and reopen a persistent dashboard
     Then the reopened dashboard is usable and the sibling shell still holds the user's work
     And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
 
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S027
+  Scenario: Restart the dashboard when its tab holds only the stale pane
+    Given the user is outside Zellij and has not yet opened a Workdash session
+    When the user launches `workdash` from the terminal
+    Then the dashboard responds to `/` and its sibling shell accepts work
+    When the user opens another tab, closes the dashboard tab's shell pane, quits the dashboard, and runs `workdash --debug`
+    Then the `dashboard` tab is recreated with exactly one `workdash tui` pane: the reopened dashboard
+
   @id:F-STARTUP-ZELLIJ-WRAPPER-S015
   Scenario: Start a second dashboard on a different port
     Given the dashboard is running at the selected address

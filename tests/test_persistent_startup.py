@@ -60,9 +60,13 @@ def test_existing_session_restarts_dashboard_in_its_tab(
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(sys, "argv", ["workdash"])
 
+    pane_reads = 0
+
     def load_panes(session):
+        nonlocal pane_reads
+        pane_reads += 1
         assert session == SESSION
-        if exited:
+        if exited and pane_reads == 1:
             assert calls[-1][-3:] == ["attach", "-b", session]
             assert "-f" not in calls[-1]
         return [
