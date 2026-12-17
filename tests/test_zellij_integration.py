@@ -976,8 +976,9 @@ def dashboard_restart(tmp_path, sockets):
         return next(p for p in panes if option in str(p.get("pane_command"))), panes
 
     def filter_open(text):
-        # The dialog header and its input placeholder can paint separately under load.
-        return "Filter items by type" in text or "parser" in text
+        # Under load the dialog can paint only its border; the dashboard screen itself
+        # has no box-drawing characters, so the border means the dialog is open.
+        return "Filter items by type" in text or "parser" in text or "└──" in text
 
     def filter_items(pane):
         wait_for(
