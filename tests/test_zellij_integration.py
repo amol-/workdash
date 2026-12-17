@@ -983,6 +983,8 @@ def dashboard_restart(tmp_path, sockets):
         wait_for(
             lambda: screen(pane), lambda text: "Loaded 0 item(s)." in text, "dashboard not ready"
         )
+        # Interact only with a focused pane, like an attached client would.
+        action("focus-pane-id", pane)
         # Retype until the search dialog is on screen: a keystroke can be lost while the
         # TUI is still starting under load.
         deadline = time.monotonic() + 15
