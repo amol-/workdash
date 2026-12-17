@@ -1035,16 +1035,15 @@ def dashboard_restart(tmp_path, sockets):
         start("--debug")
         reopened, panes = dashboard_pane("--debug")
         assert reopened["tab_name"] == "dashboard"
-        old = next(p for p in panes if f"terminal_{p['id']}" == dashboard)
-        assert old["title"] == "workdash tui" and old["pane_command"] == "/bin/sh -i"
-        remaining = f"terminal_{reopened['id']}", shell
-        type_in(dashboard, "exit 23", enter=True)
-        wait_for(
-            pane_response,
-            lambda text: {f"terminal_{p['id']}" for p in terminal_panes(text)} == set(remaining),
-            "exit 23 did not close only the original dashboard shell",
-        )
-        return remaining
+        remaining = {f"terminal_{p['id']}" for p in panes}
+        assert dashboard not in remaining, "stale workdash tui pane was not closed on restart"
+        tui_panes = [
+            f"terminal_{p['id']}"
+            for p in panes
+            if p.get("title") == "workdash tui" and p.get("tab_name") == "dashboard"
+        ]
+        assert tui_panes == [f"terminal_{reopened['id']}"]
+        return f"terminal_{reopened['id']}", shell, tui_panes
 
     def verify_reopened_dashboard_and_shell(panes):
         dashboard, shell = panes

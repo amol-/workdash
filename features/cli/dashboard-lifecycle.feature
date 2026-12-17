@@ -12,6 +12,7 @@ Feature: Start and reopen a persistent dashboard
     Then Workdash reports that the new options are ignored and leaves the original dashboard running
     When the user presses `q` in the dashboard and runs `workdash --debug` from another terminal
     Then the reopened dashboard is usable and the sibling shell still holds the user's work
+    And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S015
   Scenario: Start a second dashboard on a different port

@@ -222,7 +222,13 @@ def _quit_and_reopen_dashboard(dashboard_lifecycle, original_panes):
 
 @then("the reopened dashboard is usable and the sibling shell still holds the user's work")
 def _reopened_dashboard_preserves_shell_work(dashboard_lifecycle, reopened_panes):
-    dashboard_lifecycle["verify_reopened_dashboard_and_shell"](reopened_panes)
+    dashboard_lifecycle["verify_reopened_dashboard_and_shell"](reopened_panes[:2])
+
+
+@then("the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard")
+def _dashboard_tab_has_single_tui_pane(reopened_panes):
+    dashboard, _, tui_panes = reopened_panes
+    assert tui_panes == [dashboard]
 
 
 @given(
