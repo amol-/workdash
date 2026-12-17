@@ -3330,7 +3330,10 @@ def test_autodispatch_refresh_preserves_search_selection_and_viewport() -> None:
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
             app._pending_autodispatch.add("owner/repo#ISSUE-1")
             await app._refresh_autodispatch_items()
-            await pilot.pause()
+            for _ in range(100):
+                await pilot.pause(0.01)
+                if table._get_row_region(table.cursor_row).y - table.scroll_y < table.size.height:
+                    break
             assert app._selected_item() == selected
             assert table._get_row_region(table.cursor_row).y - table.scroll_y < table.size.height
 
