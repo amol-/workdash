@@ -2902,7 +2902,9 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
 
     panes: list[dict[str, object]] = []
 
-    def fake_launch_agent_context(repo, prompt, agent_command_tokens=None, *, zellij_session=None):
+    def fake_launch_agent_context(
+        repo, prompt, agent_command_tokens=None, *, zellij_session=None, group=None
+    ):
         agent_calls.append((repo, prompt, agent_command_tokens, zellij_session))
         panes.append({"id": 4, "title": "code_wt", "pane_cwd": repo})
         return SimpleNamespace(

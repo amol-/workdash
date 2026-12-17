@@ -213,6 +213,12 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
                     "reviewThreads": {"nodes": []},
                 }
                 payload = json.dumps({"data": {"repository": {"pullRequest": discussion}}})
+            case _ if Path(command[0]).name == "zellij" and "new-tab" in command:
+                name = next(
+                    arg.removeprefix("--name=") for arg in command if arg.startswith("--name=")
+                )
+                scenario_state.setdefault("zellij_tabs", []).append(name)
+                payload = "2"
             case _ if Path(command[0]).name == "zellij":
                 assert "new-pane" in command, command
                 cwd = command[command.index("--cwd") + 1]

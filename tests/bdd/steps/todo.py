@@ -349,7 +349,7 @@ def _find_todo_id(scenario_state, monkeypatch, capsys):
     workdir = Path(session.config.workdir)
     _install_fake_git(scenario_state, monkeypatch, workdir=workdir)
 
-    def launch(cwd, *, zellij_session):
+    def launch(cwd, *, zellij_session, group=None):
         assert Path(cwd).is_dir()
         scenario_state["terminal_cwd"] = cwd
         return SimpleNamespace(

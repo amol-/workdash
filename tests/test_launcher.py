@@ -1930,6 +1930,16 @@ def test_terminal_launch_uses_public_zellij_operation(monkeypatch):
     result = launch_terminal_context("/tmp/repo", zellij_session="workdash-main")
     assert result is fake.launch_pane.return_value
     fake.launch_pane.assert_called_once()
+    assert fake.launch_pane.call_args.kwargs["group"] is None
+
+
+def test_terminal_launch_forwards_group_to_zellij_launch(monkeypatch):
+    from unittest.mock import MagicMock
+
+    fake = MagicMock(spec=["launch_pane"])
+    monkeypatch.setattr(launcher_module, "zellij", fake)
+    launch_terminal_context("/tmp/repo", zellij_session="workdash-main", group="epic")
+    assert fake.launch_pane.call_args.kwargs["group"] == "epic"
 
 
 def _fake_zellij_pane_read(monkeypatch, *answers):

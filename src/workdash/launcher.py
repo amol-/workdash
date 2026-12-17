@@ -819,7 +819,7 @@ def prepare_launch_agent_prompt(
 
 
 def launch_terminal_context(
-    repo_path: str, *, zellij_session: str | None = None
+    repo_path: str, *, zellij_session: str | None = None, group: str | None = None
 ) -> ZellijPaneLaunch:
     """Open a terminal in zellij rooted at the given repository path."""
 
@@ -833,6 +833,7 @@ def launch_terminal_context(
         context="Failed to launch terminal in zellij",
         work_action="terminal",
         zellij_session=zellij_session,
+        group=group,
     )
 
 

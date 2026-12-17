@@ -1795,7 +1795,11 @@ def test_terminal_failure_reports_details_and_clears_progress(
     else:
         session.git.create_worktree.side_effect = lambda _main, path, *_: path.mkdir()
 
-    def fail_launch(command, *, timeout, **_kwargs):
+    def fail_launch(command, *, timeout=None, **_kwargs):
+        if "list-panes" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
+        if "new-tab" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="2\n", stderr="")
         assert "new-pane" in command
         if failure == "worktree":
             pytest.fail("Zellij must not launch a terminal after worktree preparation fails")
@@ -1856,7 +1860,7 @@ def test_terminal_opens_when_zellij_cannot_list_existing_panes(monkeypatch, tmp_
 
     asyncio.run(exercise())
     list_panes.assert_called_once_with("workdash")
-    launch.assert_called_once_with(str(worktree), zellij_session="workdash")
+    launch.assert_called_once_with(str(worktree), zellij_session="workdash", group="repo")
 
 
 @pytest.mark.parametrize(

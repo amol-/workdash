@@ -150,6 +150,7 @@ def _run_workdash(
                 if endpoint == "terminal":
                     return scenario_state["api_session"].terminal(
                         target=payload["target"],
+                        group=payload.get("group"),
                     )
                 if endpoint == "ready":
                     return scenario_state["api_session"].ready(scope=payload["scope"])
@@ -184,9 +185,9 @@ def _run_workdash(
         monkeypatch.setattr(
             control_module,
             "launch_terminal_context",
-            lambda repo_path, *, zellij_session=None: (
+            lambda repo_path, *, zellij_session=None, group=None: (
                 scenario_state.setdefault("terminal_launch_calls", []).append(
-                    (repo_path, zellij_session)
+                    (repo_path, zellij_session, group)
                 )
                 or SimpleNamespace(
                     session=zellij_session,
@@ -446,6 +447,20 @@ def _run_terminal(
 ) -> None:
     _run_workdash(
         ["terminal", "owner/repo#ISSUE-1"],
+        scenario_state,
+        monkeypatch,
+        capsys,
+    )
+
+
+@when("the user runs `workdash terminal owner/repo#ISSUE-1 --group epic`")
+def _run_grouped_terminal(
+    scenario_state: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _run_workdash(
+        ["terminal", "owner/repo#ISSUE-1", "--group", "epic"],
         scenario_state,
         monkeypatch,
         capsys,
@@ -743,6 +758,20 @@ def _reports_launched_agent(item_id: str, scenario_state: dict[str, Any]) -> Non
     lines = scenario_state["stdout"].splitlines()
     assert {"Status: launched", f"Item: {item_id}", "Agent: pi"} <= set(lines)
     assert any(line.startswith("Pane id: terminal_") for line in lines)
+
+
+@then(
+    parsers.parse("the command reports that pi launched in a pane for `{item_id}` in tab `{tab}`")
+)
+def _reports_launched_agent_in_tab(item_id: str, tab: str, scenario_state: dict[str, Any]) -> None:
+    _reports_launched_agent(item_id, scenario_state)
+    assert f"Tab: {tab}" in scenario_state["stdout"].splitlines()
+
+
+@then(parsers.parse("the terminal opens in tab `{tab}`"))
+def _terminal_opens_in_tab(tab: str, scenario_state: dict[str, Any]) -> None:
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    assert scenario_state["terminal_launch_calls"][-1][2] == tab
 
 
 @then("the command shows the existing pull request checkout as the pane's working directory")

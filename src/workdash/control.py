@@ -1439,7 +1439,7 @@ class WorkdashSession:
             prompt,
             agent_command_tokens=command_tokens,
             zellij_session=self.zellij_session,
-            **({"group": group} if group is not None else {}),
+            group=group or _default_group(item),
         )
         for check in range(_LAUNCH_VISIBILITY_CHECKS):
             if check:
@@ -1547,9 +1547,10 @@ class WorkdashSession:
             )
         return None
 
-    def terminal(self, *, target: str) -> dict[str, object]:
+    def terminal(self, *, target: str, group: str | None = None) -> dict[str, object]:
         """Open a terminal for an explicit target."""
 
+        _validate_group(group)
         item = self._require_item(target)
         with self._lock:
             item_id = format_work_item_id(item)
@@ -1563,6 +1564,7 @@ class WorkdashSession:
             launch = launch_terminal_context(
                 repo_path,
                 zellij_session=self.zellij_session,
+                group=group or _default_group(item),
             )
             return {
                 "item_id": item_id,
@@ -2911,6 +2913,7 @@ def _make_turbogears_app(session: WorkdashSession):
                 response,
                 lambda payload: self._session.terminal(
                     target=_required_text(payload, "target"),
+                    **({"group": _required_text(payload, "group")} if "group" in payload else {}),
                 ),
             )
 

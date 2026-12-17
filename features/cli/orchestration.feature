@@ -167,6 +167,29 @@ Feature: CLI orchestration commands
     When the user runs `workdash code owner/repo#ISSUE-1 --group epic --host dashboard.lan`
     Then the command reports a new agent in tab `epic`
 
+  @id:F-CLI-ORCHESTRATION-S048
+  Scenario: Start a coding agent in the project's own tab by default
+    Given a server-backed Workdash session is ready to answer
+    And GitHub repository `owner/repo` has open issue #1
+    When the user runs `workdash code owner/repo#ISSUE-1 --agent pi`
+    Then the command reports that pi launched in a pane for `owner/repo#ISSUE-1` in tab `repo`
+
+  @id:F-CLI-ORCHESTRATION-S049
+  Scenario: Open a shell in the project's own tab by default
+    Given a server-backed Workdash session has loaded dashboard items
+    And the current Workdash items include an assigned issue
+    When the user runs `workdash terminal owner/repo#ISSUE-1`
+    Then the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`
+    And the terminal opens in tab `repo`
+
+  @id:F-CLI-ORCHESTRATION-S050
+  Scenario: Open a shell in a named tab
+    Given a server-backed Workdash session has loaded dashboard items
+    And the current Workdash items include an assigned issue
+    When the user runs `workdash terminal owner/repo#ISSUE-1 --group epic`
+    Then the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`
+    And the terminal opens in tab `epic`
+
   @id:F-CLI-ORCHESTRATION-S046
   Scenario: Start a pull request review
     Given an open pull request is available for review
