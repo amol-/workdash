@@ -1340,6 +1340,202 @@ def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
         launcher_module.zellij.exec_zellij_wrapped_workdash([])
 
 
+def _existing_session_start(
+    monkeypatch: pytest.MonkeyPatch, pane_snapshots: list[list[dict]]
+) -> tuple[list[list], list[dict]]:
+    """Run the wrapper against an existing session with no dashboard.
+
+    Each entry of pane_snapshots is returned by one pane listing; the last entry
+    repeats. Returns the recorded commands and the _launch_zellij_pane kwargs.
+    """
+    commands: list[list] = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        if command[1:3] == ["list-sessions", "--no-formatting"]:
+            return subprocess.CompletedProcess(command, 0, "workdash-8765 [Created 2m ago]\n", "")
+        if "new-tab" in command:
+            return subprocess.CompletedProcess(command, 0, "7\n", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    reads = iter(pane_snapshots)
+
+    def fake_read(session):
+        try:
+            return next(reads)
+        except StopIteration:
+            return pane_snapshots[-1]
+
+    exec_calls: list[list[str]] = []
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+    monkeypatch.setattr(
+        shutil, "which", lambda command: "/usr/bin/zellij" if command == "zellij" else None
+    )
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
+    monkeypatch.setattr(launcher_module, "_read_zellij_panes", fake_read)
+    launched = []
+
+    def fake_launch(command, **kwargs):
+        launched.append(kwargs)
+        return "terminal_9"
+
+    monkeypatch.setattr(launcher_module, "_launch_zellij_pane", fake_launch)
+
+    def fake_execvp(file, args):
+        exec_calls.append(args)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(launcher_module.os, "execvp", fake_execvp)
+    with pytest.raises(SystemExit):
+        launcher_module.zellij.exec_zellij_wrapped_workdash([])
+    assert exec_calls == [["/usr/bin/zellij", "attach", "workdash-8765"]]
+    assert len(launched) == 1 and launched[0]["name"] == "workdash tui"
+    return commands, launched
+
+
+def test_exec_zellij_wrapped_workdash_closes_stale_dashboard_pane_in_existing_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands, launched = _existing_session_start(
+        monkeypatch,
+        [
+            [
+                {
+                    "id": 3,
+                    "is_plugin": False,
+                    "tab_name": "dashboard",
+                    "tab_id": 0,
+                    "title": "workdash tui",
+                    "exited": True,
+                },
+                {
+                    "id": 4,
+                    "is_plugin": False,
+                    "tab_name": "dashboard",
+                    "tab_id": 0,
+                    "title": "workdash tui",
+                },
+                {
+                    "id": 5,
+                    "is_plugin": False,
+                    "tab_name": "dashboard",
+                    "tab_id": 0,
+                    "title": "shell",
+                },
+                {
+                    "id": 6,
+                    "is_plugin": False,
+                    "tab_name": "other",
+                    "tab_id": 1,
+                    "title": "workdash tui",
+                },
+                {
+                    "id": 7,
+                    "is_plugin": True,
+                    "tab_name": "dashboard",
+                    "tab_id": 0,
+                    "title": "workdash tui",
+                },
+            ],
+            # The dashboard tab survives the closes because the shell pane remains.
+            [
+                {
+                    "id": 5,
+                    "is_plugin": False,
+                    "tab_name": "dashboard",
+                    "tab_id": 0,
+                    "title": "shell",
+                },
+            ],
+        ],
+    )
+    closes = [c for c in commands if "close-pane" in c]
+    assert closes == [
+        [
+            "/usr/bin/zellij",
+            "--session",
+            "workdash-8765",
+            "action",
+            "close-pane",
+            "-p",
+            "terminal_3",
+        ],
+        [
+            "/usr/bin/zellij",
+            "--session",
+            "workdash-8765",
+            "action",
+            "close-pane",
+            "-p",
+            "terminal_4",
+        ],
+    ]
+    assert not any("new-tab" in c for c in commands)
+    assert launched[0]["tab_id"] == 0
+
+
+def test_exec_zellij_wrapped_workdash_recreates_dashboard_tab_closed_with_its_stale_pane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands, launched = _existing_session_start(
+        monkeypatch,
+        [
+            [
+                {
+                    "id": 3,
+                    "is_plugin": False,
+                    "tab_name": "dashboard",
+                    "tab_id": 0,
+                    "title": "workdash tui",
+                    "exited": True,
+                },
+                {"id": 5, "is_plugin": False, "tab_name": "work", "tab_id": 1, "title": "shell"},
+            ],
+            # Closing the tab's last pane destroyed the dashboard tab.
+            [{"id": 5, "is_plugin": False, "tab_name": "work", "tab_id": 1, "title": "shell"}],
+        ],
+    )
+    closes = [c for c in commands if "close-pane" in c]
+    assert closes == [
+        [
+            "/usr/bin/zellij",
+            "--session",
+            "workdash-8765",
+            "action",
+            "close-pane",
+            "-p",
+            "terminal_3",
+        ],
+    ]
+    new_tabs = [c for c in commands if "new-tab" in c]
+    assert new_tabs == [
+        [
+            "/usr/bin/zellij",
+            "--session",
+            "workdash-8765",
+            "action",
+            "new-tab",
+            "--name",
+            "dashboard",
+        ],
+    ]
+    # The replacement pane must launch into the re-created tab, not the dead tab id 0.
+    assert launched[0]["tab_id"] == "7"
+
+
+def test_exec_zellij_wrapped_workdash_keeps_session_untouched_without_stale_pane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands, launched = _existing_session_start(
+        monkeypatch,
+        [[{"id": 5, "is_plugin": False, "tab_name": "dashboard", "tab_id": 0, "title": "shell"}]],
+    )
+    assert not any("close-pane" in c for c in commands)
+    assert not any("new-tab" in c for c in commands)
+    assert launched[0]["tab_id"] == 0
+
+
 def test_build_launch_agent_prompt_includes_required_metadata_and_non_start_instruction() -> None:
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.PR),
