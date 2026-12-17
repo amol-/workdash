@@ -171,7 +171,10 @@ def test_running_ready_descendant_is_not_reported_as_missing(scenario_state, mon
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("d", "1", "n")
             footer = app.query_one("#status-footer", Static)
-            for _ in range(100):
+            # The footer poll ticks once per second, so under parallel load the
+            # finished outcome can arrive well after the session ends.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
                 await pilot.pause(0.02)
                 if "no work available to dispatch" in footer.render().plain:
                     break
