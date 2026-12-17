@@ -17,8 +17,7 @@ an explicit user action at every step.
   should not become an API scenario just because the TUI or CLI uses HTTP.
 - **The website is not Workdash.** Never cover `site/` in BDD scenarios; it is
   repository content, not a product journey. Test it in plain tests under
-  `tests/site/`. The demo video pipeline lives in
-  [amol-/workdash-video](https://github.com/amol-/workdash-video).
+  `tests/site/`.
 - **Everything else** goes in plain tests under `tests/`: corner cases,
   internal rules, failure handling that requires no user action, and layout
   regressions. Use the smallest test that proves the behavior; use a TUI or

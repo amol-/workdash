@@ -13,8 +13,6 @@
 - **Keep changes focused.** One logical change per pull request.
 - **No unrelated cleanup.** Don't mix refactors with feature or bug fix PRs.
 
-The demo video pipeline lives in [amol-/workdash-video](https://github.com/amol-/workdash-video).
-
 ## Product behavior
 
 Canonical product behavior is described in [`features/`](features/). The
