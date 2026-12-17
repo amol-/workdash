@@ -2996,7 +2996,11 @@ def test_code_api_launches_the_selected_agent(monkeypatch, tmp_path):
         },
     }
     launch_agent.assert_called_once_with(
-        str(worktree), "PROMPT", agent_command_tokens=["pi"], zellij_session="workdash-main"
+        str(worktree),
+        "PROMPT",
+        agent_command_tokens=["pi"],
+        zellij_session="workdash-main",
+        group="repo",
     )
 
 
@@ -3128,7 +3132,7 @@ def test_actions_use_items_outside_the_dashboard_without_including_them(
         assert result["status"] == "launched"
         assert [pane["pane_cwd"] for pane in panes] == [worktree]
     else:
-        terminal.assert_called_once_with(worktree, zellij_session="workdash-main")
+        terminal.assert_called_once_with(worktree, zellij_session="workdash-main", group="repo")
     github.fetch_item.assert_called_once_with(
         repo, number, github_username=config.github_username, todo_repository=config.todo_repository
     )
@@ -3187,7 +3191,74 @@ def test_terminal_resolves_issue_references(monkeypatch, tmp_path, target, hidde
     assert backend.github_client.fetch_item.call_args.args == ("owner/repo", 42)
     assert prepare.call_args.args == (str(tmp_path), item)
     assert prepare.call_count == 1
-    launch.assert_called_once_with(worktree, zellij_session="workdash-main")
+    launch.assert_called_once_with(worktree, zellij_session="workdash-main", group="repo")
+
+
+def _terminal_group_session(monkeypatch, tmp_path):
+    item = _work_item(number=1, title="Issue")
+    backend = MagicMock()
+    backend.github_client.fetch_item.return_value = item
+    session = WorkdashSession(
+        config=WorkdashConfig(workdir=str(tmp_path)),
+        backend=backend,
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash-main",
+    )
+    worktree = str(tmp_path / "owner_repo_1")
+    monkeypatch.setattr(control_module, "ensure_worktree", MagicMock(return_value=worktree))
+    launch = MagicMock(
+        return_value=SimpleNamespace(
+            session="workdash-main",
+            cwd=worktree,
+            pane_title="terminal_owner_repo_1",
+            pane_id="terminal_23",
+        )
+    )
+    monkeypatch.setattr(control_module, "launch_terminal_context", launch)
+    return session, backend, worktree, launch
+
+
+def test_terminal_defaults_group_to_the_project_name(monkeypatch, tmp_path):
+    session, _, worktree, launch = _terminal_group_session(monkeypatch, tmp_path)
+
+    session.terminal(target="owner/repo#1")
+
+    launch.assert_called_once_with(worktree, zellij_session="workdash-main", group="repo")
+
+
+def test_terminal_forwards_an_explicit_group(monkeypatch, tmp_path):
+    session, _, worktree, launch = _terminal_group_session(monkeypatch, tmp_path)
+
+    session.terminal(target="owner/repo#1", group="epic")
+
+    launch.assert_called_once_with(worktree, zellij_session="workdash-main", group="epic")
+
+
+def test_terminal_rejects_a_blank_group_before_looking_up_item(monkeypatch, tmp_path):
+    session, backend, _, launch = _terminal_group_session(monkeypatch, tmp_path)
+
+    with pytest.raises(control_module.WorkdashControlError) as error:
+        session.terminal(target="owner/repo#1", group="  ")
+
+    assert error.value.code == "bad_request"
+    backend.github_client.fetch_item.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_terminal_api_forwards_group_and_rejects_invalid_group():
+    session = MagicMock()
+    session.terminal.return_value = {"status": "launched"}
+    app = control_module._make_turbogears_app(session)
+    for group, status in [("epic", 200), ("", 400), ([], 400)]:
+        request = Request.blank(
+            "/api/v0/terminal",
+            method="POST",
+            content_type="application/json",
+            body=json.dumps({"target": "owner/repo#1", "group": group}).encode(),
+        )
+        assert request.get_response(app).status_int == status
+    session.terminal.assert_called_once_with(target="owner/repo#1", group="epic")
 
 
 def test_terminal_resolves_an_unlisted_targeted_todo_not_the_targets_issue(monkeypatch, tmp_path):
@@ -3221,7 +3292,7 @@ def test_terminal_resolves_an_unlisted_targeted_todo_not_the_targets_issue(monke
     workdir, item = prepare.call_args.args
     assert workdir == str(tmp_path)
     assert (item.repo, item.number, item.todo_target) == ("testuser/todos", 42, "owner/repo")
-    launch.assert_called_once_with(worktree, zellij_session="workdash-main")
+    launch.assert_called_once_with(worktree, zellij_session="workdash-main", group="repo")
     assert session.work_items == []
 
 
@@ -3308,7 +3379,7 @@ def test_terminal_reuses_matching_todo_worktree_when_main_clone_is_unrelated(tmp
 
     assert session.terminal(target="owner/repo#ISSUE-WT110")["cwd"] == str(worktree)
 
-    launch.assert_called_once_with(str(worktree), zellij_session="workdash-main")
+    launch.assert_called_once_with(str(worktree), zellij_session="workdash-main", group="repo")
     assert pulls == [worktree]
     assert (main / "work.txt").read_text() == "other repository work"
     assert (worktree / "work.txt").read_text() == "uncommitted todo work"
@@ -4245,6 +4316,14 @@ def test_grouped_code_forwards_group_and_reports_live_tab(monkeypatch, tmp_path)
     assert launch.call_args.kwargs["group"] == "epic"
     assert result["status"] == "launched"
     assert result["tab_name"] == "epic"
+
+
+def test_code_defaults_group_to_the_project_name(monkeypatch, tmp_path):
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _, _, launch = _coding_session(monkeypatch, tmp_path, [])
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi")
+    assert launch.call_args.kwargs["group"] == "repo"
+    assert result["status"] == "launched"
 
 
 def test_code_rejects_blank_group_before_looking_up_item():
@@ -6961,7 +7040,7 @@ def test_terminal_api_prepares_worktree_with_session_git(monkeypatch, tmp_path) 
     session.git = git
     worktree = tmp_path / "owner_repo_1"
 
-    def open_terminal(path, *, zellij_session):
+    def open_terminal(path, *, zellij_session, group=None):
         assert git.create_worktree.called, "prepare the worktree before opening the terminal"
         return SimpleNamespace(
             session=zellij_session,
@@ -6986,7 +7065,7 @@ def test_terminal_api_prepares_worktree_with_session_git(monkeypatch, tmp_path) 
             "pane_id": "terminal_23",
         },
     }
-    launch.assert_called_once_with(str(worktree), zellij_session="workdash-main")
+    launch.assert_called_once_with(str(worktree), zellij_session="workdash-main", group="repo")
     git.create_worktree.assert_called_once_with(
         tmp_path / "owner_repo", worktree, "issue-1", "origin/HEAD"
     )
@@ -6999,12 +7078,11 @@ def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, t
         backend=SimpleNamespace(github_client=GitHubClient()),
         work_items=[item],
         suggestion_markers={},
-        zellij_session=None,
+        zellij_session="workdash-main",
     )
     worktree = str(tmp_path / "owner_repo_1")
     prepare = MagicMock(return_value=worktree)
     monkeypatch.setattr(control_module, "ensure_worktree", prepare)
-    monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setattr(
         launcher_module.shutil,
         "which",
@@ -7012,6 +7090,11 @@ def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, t
     )
 
     def run_zellij(argv, **kwargs):
+        if "list-panes" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+        if "new-tab" in argv:
+            assert "--name=repo" in argv
+            return subprocess.CompletedProcess(argv, 0, stdout="2\n", stderr="")
         mark_pane_started(argv, "23")
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -7021,9 +7104,9 @@ def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, t
     session.terminal(target="owner/repo#ISSUE-1")
 
     assert prepare.call_args.args == (str(tmp_path), item)
-    run.assert_called_once()
     zellij_args, _ = pane_launch(run.call_args.args[0])
-    assert zellij_args[:3] == ["/usr/bin/zellij", "action", "new-pane"]
+    assert zellij_args[:4] == ["/usr/bin/zellij", "--session", "workdash-main", "action"]
+    assert zellij_args[zellij_args.index("--tab-id") + 1] == "2"
     assert zellij_args[zellij_args.index("--cwd") + 1] == worktree
 
 
@@ -7157,7 +7240,7 @@ def test_shared_agent_execution_can_simulate_analysis_and_coding(monkeypatch, tm
         def launch_editor(self, command_tokens, *, cwd=None):
             self.calls.append(("editor", command_tokens, cwd))
 
-        def launch(self, repo_path, prompt, agent_command_tokens, *, zellij_session):
+        def launch(self, repo_path, prompt, agent_command_tokens, *, zellij_session, group=None):
             self.calls.append(("code", repo_path, prompt, agent_command_tokens, zellij_session))
             panes.append({"id": 30, "title": "code_owner_repo_1", "pane_cwd": repo_path})
             return SimpleNamespace(

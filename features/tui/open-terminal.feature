@@ -9,6 +9,7 @@ Feature: Work in an item's terminal
     And the selected item does not have a worktree yet
     When the user presses "c" then "t" to open a terminal
     Then a plain shell opens in the selected item's new worktree
+    And the shell opens in the project's `repo` tab
     And the TUI reports that a terminal was opened
 
   @id:F-TERMINAL-OPEN-S006

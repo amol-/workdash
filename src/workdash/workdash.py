@@ -389,11 +389,14 @@ class WorkdashCommands:
             _print_edit_result(result)
         return 0
 
-    def terminal_cli(self, *, target: str, json_output: bool) -> int:
+    def terminal_cli(self, *, target: str, group: str | None, json_output: bool) -> int:
         """Launch a terminal through the local Workdash server."""
 
+        payload: dict[str, object] = {"target": target}
+        if group is not None:
+            payload["group"] = group
         try:
-            result = self._client.request("terminal", {"target": target})
+            result = self._client.request("terminal", payload)
         except WorkdashControlError as error:
             _print_control_error(error)
             return 1
@@ -836,6 +839,7 @@ def _run_server_backed_command(commands: WorkdashCommands, options: CLIOptions) 
     if options.command == "terminal":
         return commands.terminal_cli(
             target=options.target or "",
+            group=options.group,
             json_output=options.json_output,
         )
     if options.command == "todo":
@@ -1080,6 +1084,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
     terminal_parser.add_argument(
         "target", metavar="ITEM", help="Workdash item ID, owner/repo#NUMBER issue, or GitHub URL."
     )
+    terminal_parser.add_argument("--group", help="Zellij tab for the terminal pane.")
     terminal_parser.add_argument(
         "--json",
         dest="json_output",
