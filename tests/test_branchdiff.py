@@ -1073,7 +1073,7 @@ def test_insert_above_selected_line_with_context_and_deletion(tmp_path: Path, li
             assert f"▶{line}" in screen
             await pilot.press("n")
             assert not app.screen.query("#insert-editor")
-            await pilot.press("i", "n", "o", "t", "e", "shift+enter")
+            await pilot.press("i", "n", "o", "t", "e", "enter")
             assert path.read_text() == "".join([*lines[: line - 1], "note\n", *lines[line - 1 :]])
             assert path.stat().st_mode & 0o777 == 0o751
 
@@ -1093,7 +1093,10 @@ def test_insert_copies_typed_tab_indentation(tmp_path: Path) -> None:
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test() as pilot:
-            await pilot.press("i", "tab", "x", "enter", "y", "shift+enter")
+            await pilot.press("i", "tab", "x", "ctrl+s")
+            assert path.read_text() == "displayed\n"
+            assert app.screen.query_one("#insert-editor", TextArea).text == "\tx"
+            await pilot.press("shift+enter", "y", "enter")
             assert path.read_text() == "\tx\n\ty\ndisplayed\n"
 
     asyncio.run(run())
@@ -1112,7 +1115,7 @@ def test_insert_preserves_final_empty_editor_line(tmp_path: Path) -> None:
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test() as pilot:
-            await pilot.press("i", "n", "o", "t", "e", "enter", "shift+enter")
+            await pilot.press("i", "n", "o", "t", "e", "shift+enter", "enter")
             assert path.read_text() == "note\n\ndisplayed\n"
             assert app.screen.query_one("#diff-view", DiffView).code_modified == path.read_text()
 
@@ -1137,7 +1140,7 @@ def test_insert_refuses_changed_displayed_file(tmp_path: Path, monkeypatch) -> N
             notify = MagicMock()
             monkeypatch.setattr(app.screen, "notify", notify)
             path.write_text("agent added\ndisplayed\n")
-            await pilot.press("i", "x", "shift+enter")
+            await pilot.press("i", "x", "enter")
             assert path.read_text() == "agent added\ndisplayed\n"
             message = str(notify.call_args).lower()
             assert all(word in message for word in ("copy", "escape", "refresh"))
@@ -1171,7 +1174,7 @@ def test_line_write_refuses_file_changed_during_save(tmp_path: Path, monkeypatch
                 path.write_text("agent added\ndisplayed\n")
 
             monkeypatch.setattr(branchdiff.os, "chmod", change_during_save)
-            await pilot.press(key, "f7", "x", "shift+enter")
+            await pilot.press(key, "f7", "x", "enter")
             assert path.read_text() == "agent added\ndisplayed\n"
             assert app.screen.query_one("#insert-editor", TextArea).text == "x"
             assert "changed" in str(notify.call_args).lower()
@@ -1217,16 +1220,16 @@ def test_line_write_failure_preserves_file(tmp_path: Path, monkeypatch, key: str
             await pilot.press(key)
             editor = app.screen.query_one("#insert-editor", TextArea)
             assert editor.text == ("displayed" if key == "e" else "")
-            assert "Ctrl+S" in "\n".join(
+            assert "Enter: save, Shift+Enter: newline, Escape: cancel" in "\n".join(
                 strip.text for strip in app.screen._compositor.render_strips()
             )
-            await pilot.press("f7", "x", "enter", "y", "ctrl+s")
+            await pilot.press("f7", "x", "shift+enter", "y", "enter")
             assert path.read_bytes() == b"  displayed\r\n"
             assert app.screen.query_one("#insert-editor", TextArea).text == "x\ny"
             assert "disk error" in str(notify.call_args).lower()
             assert sorted(p.name for p in tmp_path.iterdir()) == [".git", "example.txt"]
             monkeypatch.setattr(branchdiff.os, "fdopen", fdopen)
-            await pilot.press("ctrl+s")
+            await pilot.press("enter")
             suffix = b"  displayed\r\n" if key == "i" else b""
             assert path.read_bytes() == b"  x\r\n  y\r\n" + suffix
 
@@ -1246,7 +1249,7 @@ def test_insert_preserves_crlf(tmp_path: Path) -> None:
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test() as pilot:
-            await pilot.press("i", "a", "enter", "b", "shift+enter")
+            await pilot.press("i", "a", "shift+enter", "b", "enter")
             assert path.read_bytes() == b"a\r\nb\r\ndisplayed\r\n"
 
     asyncio.run(run())
@@ -1255,10 +1258,10 @@ def test_insert_preserves_crlf(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("target", "keys", "expected"),
     [
-        (b"\t changed\r\n", ("x", "enter", "y"), b"\t changedx\r\n\t y\r\n"),
-        (b"\t changed\r", ("x", "enter", "y"), b"\t changedx\r\t y\r"),
-        (b"\t changed\n", ("x", "enter", "y"), b"\t changedx\n\t y\n"),
-        (b"\t changed", ("x", "enter", "y"), b"\t changedx\r\n\t y"),
+        (b"\t changed\r\n", ("x", "shift+enter", "y"), b"\t changedx\r\n\t y\r\n"),
+        (b"\t changed\r", ("x", "shift+enter", "y"), b"\t changedx\r\t y\r"),
+        (b"\t changed\n", ("x", "shift+enter", "y"), b"\t changedx\n\t y\n"),
+        (b"\t changed", ("x", "shift+enter", "y"), b"\t changedx\r\n\t y"),
         (b"\t changed\r\n", (), b"\t changed\r\n"),
         (b"\t \r\n", (), b"\t \r\n"),
     ],
@@ -1282,7 +1285,7 @@ def test_edit_preserves_target_ending_and_skips_unchanged_writes(
             await pilot.press("down", "e")
             editor = app.screen.query_one("#insert-editor", TextArea)
             assert editor.text == target.strip(b" \t\r\n").decode()
-            await pilot.press(*keys, "ctrl+s")
+            await pilot.press(*keys, "enter")
             assert path.read_bytes() == b"context\r\n" + expected
             if not keys:
                 after = path.stat()
@@ -1304,7 +1307,7 @@ def test_insert_does_not_indent_empty_lines(tmp_path: Path) -> None:
     async def run() -> None:
         app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
         async with app.run_test() as pilot:
-            await pilot.press("i", "x", "enter", "enter", "y", "shift+enter")
+            await pilot.press("i", "x", "shift+enter", "shift+enter", "y", "enter")
             assert path.read_text() == "\tx\n\n\ty\n\tdisplayed\n"
 
     asyncio.run(run())
@@ -1356,7 +1359,7 @@ def test_edit_in_later_separated_hunk_keeps_viewport(
 
             monkeypatch.setattr(app, "_display", capture_paint)
             if edit == "insert":
-                await pilot.press("i", "x", "shift+enter")
+                await pilot.press("i", "x", "enter")
             else:
                 await pilot.press("d")
             assert path.read_text() == expected
@@ -1446,7 +1449,7 @@ def test_insert_after_switching_files_targets_selected_file(tmp_path: Path) -> N
         async with app.run_test(size=(100, 25)) as pilot:
             await pilot.press("k")
             assert app.screen.query_one("#diff-view", DiffView).code_modified == "changed second\n"
-            await pilot.press("i", "x", "shift+enter")
+            await pilot.press("i", "x", "enter")
             assert first.read_text() == "changed first\n"
             assert second.read_text() == "x\nchanged second\n"
             assert (

@@ -19,7 +19,7 @@ Feature: Review and write changes in the branch diff viewer
     Given the diff viewer is open on a changed file with an indented line farther down
     When I press Space then Down to select the indented line and press i
     Then the editor opens blank with the cursor at the start of the first line
-    When I type a first line, press Enter, indent a second line, and press Shift+Enter
+    When I type a first line, press Shift+Enter, indent a second line, and press Enter
     Then both lines are inserted above the target with its indentation and the second line's extra indentation is preserved
     And the first inserted line is selected at the target's previous screen row without a jump to the top
 
@@ -34,7 +34,7 @@ Feature: Review and write changes in the branch diff viewer
     Given the diff viewer is open on a changed file with an indented line farther down
     When I press Space then Down to select the indented line and press e
     Then the editor opens with the selected line's text flush left
-    When I append to the text, add a second line, and save
+    When I append to the text, press Shift+Enter, type a second line, and press Enter
     Then the new text replaces the selected line and inherits its indentation
     And the first replacement line is selected at the target's previous screen row without a jump to the top
 
@@ -49,7 +49,7 @@ Feature: Review and write changes in the branch diff viewer
   Scenario: Blank a selected working-tree line without removing it
     Given the diff viewer is open on a changed file with an indented line farther down
     When I press Space then Down to select the indented line and press e
-    And I clear the text and save
+    And I clear the text and press Enter
     Then the selected line is blank and the following line has not moved
 
   @id:F-BRANCHDIFF-S012

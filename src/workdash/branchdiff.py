@@ -173,9 +173,8 @@ class InsertTextScreen(ModalScreen[str | None]):
     #insert-editor { height: 1fr; border: solid $accent; }
     """
     BINDINGS = [
-        Binding("shift+enter", "submit", "Save", priority=True),
-        Binding("ctrl+s", "submit", "Save", priority=True),
-        Binding("enter", "newline", show=False, priority=True),
+        Binding("enter", "submit", "Save", priority=True),
+        Binding("shift+enter", "newline", show=False, priority=True),
         Binding("escape", "cancel", "Cancel", priority=True),
     ]
 
@@ -185,7 +184,7 @@ class InsertTextScreen(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         with Container(id="insert-dialog"):
-            yield Static("Ctrl+S or Shift+Enter: save, Escape: cancel")
+            yield Static("Enter: save, Shift+Enter: newline, Escape: cancel")
             editor = TextArea(self._text, id="insert-editor", tab_behavior="indent")
             editor.indent_type = "tabs"
             yield editor

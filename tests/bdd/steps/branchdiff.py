@@ -1158,14 +1158,12 @@ def _blank_note_editor(scenario_state):
     assert editor.cursor_location == (0, 0)
 
 
-@when("I type a first line, press Enter, indent a second line, and press Shift+Enter")
+@when("I type a first line, press Shift+Enter, indent a second line, and press Enter")
 def _write_note(scenario_state, monkeypatch):
     async def write():
         pilot = scenario_state["note_pilot"]
-        await pilot.press(*"first note", "enter", "space", "space", *"second")
-        return await _first_edited_frame(
-            pilot, scenario_state["note_lines"], monkeypatch, "shift+enter"
-        )
+        await pilot.press(*"first note", "shift+enter", "space", "space", *"second")
+        return await _first_edited_frame(pilot, scenario_state["note_lines"], monkeypatch, "enter")
 
     scenario_state["note_screen"] = scenario_state["note_runner"].run(write())
 
@@ -1214,12 +1212,12 @@ def _prefilled_editor(scenario_state):
     assert editor.text == f"changed {scenario_state['target_line'] - 1}"
 
 
-@when("I append to the text, add a second line, and save")
+@when("I append to the text, press Shift+Enter, type a second line, and press Enter")
 def _replace_note_line(scenario_state, monkeypatch):
     async def write():
         pilot = scenario_state["note_pilot"]
-        await pilot.press("end", *" updated", "enter", *"second")
-        return await _first_edited_frame(pilot, scenario_state["note_lines"], monkeypatch, "ctrl+s")
+        await pilot.press("end", *" updated", "shift+enter", *"second")
+        return await _first_edited_frame(pilot, scenario_state["note_lines"], monkeypatch, "enter")
 
     scenario_state["note_screen"] = scenario_state["note_runner"].run(write())
 
@@ -1256,10 +1254,10 @@ def _line_edit_cancelled(scenario_state):
     assert scenario_state["note_file"].read_text() == "".join(scenario_state["note_lines"])
 
 
-@when("I clear the text and save")
+@when("I clear the text and press Enter")
 def _blank_line(scenario_state):
     scenario_state["note_runner"].run(
-        scenario_state["note_pilot"].press("f7", "backspace", "ctrl+s")
+        scenario_state["note_pilot"].press("f7", "backspace", "enter")
     )
 
 
