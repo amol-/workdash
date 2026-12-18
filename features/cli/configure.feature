@@ -94,18 +94,17 @@ Feature: Configure Workdash from the command line
     Given the user has saved their settings except for the analysis viewer, work directory, and todo destination
     When the user runs `workdash --configure` and answers the wizard:
       | prompt          | answer |
-      | Analysis viewer      | Enter  |
-      | Conversational agent | Enter  |
-      | Work directory       | ~/src  |
-      | Todo repository      | Enter  |
-    Then the wizard asks for the missing settings and confirms the conversational agent
+      | Analysis viewer | Enter  |
+      | Work directory  | ~/src  |
+      | Todo repository | Enter  |
+    Then the wizard asks only for the missing settings
     And the wizard saves `~/src` as the work directory without changing the saved repositories
 
   @id:F-SETUP-CONFIGURE-S016
   Scenario: Learn how to hide repositories without re-entering settings
     Given the user already has a complete configuration with agents
     When the user completes `workdash --configure`
-    Then the wizard saves the configuration after confirming the conversational agent
+    Then the wizard saves the configuration without prompting
     And the wizard explains how to hide repositories from the dashboard
 
   @id:F-SETUP-CONFIGURE-S023
@@ -179,7 +178,7 @@ Feature: Configure Workdash from the command line
   Scenario: Keep saved editors when running setup again
     Given the user already has a complete configuration with agents and a custom editor
     When the user completes `workdash --configure`
-    Then the wizard saves the configuration after confirming the conversational agent
+    Then the wizard saves the configuration without prompting
     And the saved editors are unchanged
 
   @id:F-SETUP-CONFIGURE-S037

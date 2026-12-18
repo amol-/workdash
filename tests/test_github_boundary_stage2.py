@@ -1,8 +1,15 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
+import pytest
+
 from workdash import repo_worktree
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
 def test_worktree_uses_supplied_client_for_github_clone(tmp_path, monkeypatch):

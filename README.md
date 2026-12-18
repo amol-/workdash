@@ -144,7 +144,7 @@ sessions, read and write agent panes, and capture todos — while a human keeps
 interacting with the same dashboard discursively through that intermediate
 agent.
 
-The wizard links the [`workdash-control` skill](skills/workdash-control/SKILL.md)
+The wizard links the [`workdash-control` skill](src/workdash/skills/workdash-control/SKILL.md)
 in the work directory, and the selected conversational agent starts below the dashboard.
 It can use `workdash` subcommands to manage work, for example:
 

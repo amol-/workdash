@@ -341,11 +341,10 @@ def reports_installation(setup_cli, tool):
     assert binary.name in result.stdout.lower()
 
 
-@then("the wizard asks for the missing settings and confirms the conversational agent")
-def asks_for_missing_settings_and_confirms_agent(setup_cli):
+@then("the wizard asks only for the missing settings")
+def asks_only_for_missing_settings(setup_cli):
     assert setup_cli["prompts"] == [
         "Analysis viewer [workdash view]: ",
-        "Conversational agent [1]: ",
         "Work directory [~/wrk]: ",
         "Todo repository [octocat/todos]: ",
     ]
@@ -361,11 +360,10 @@ def saves_work_directory(setup_cli, directory):
     keeps_repositories(setup_cli)
 
 
-@then("the wizard saves the configuration after confirming the conversational agent")
-def saves_after_confirming_agent(setup_cli):
+@then("the wizard saves the configuration without prompting")
+def saves_without_prompting(setup_cli):
     reports_saved_path(setup_cli)
-    assert setup_cli["prompts"] == ["Conversational agent [1]: "]
-    assert config.load_config(setup_cli["path"]).conversational_agent == "claude"
+    assert setup_cli["prompts"] == []
 
 
 @then("the wizard explains how to hide repositories from the dashboard")
@@ -386,10 +384,7 @@ def saves_default_analysis_viewer(setup_cli, command):
 
 @then("all other settings are unchanged")
 def keeps_settings_after_viewer_repair(setup_cli, settings_before_viewer_repair):
-    assert setup_cli["prompts"] == [
-        "Analysis viewer [workdash view]: ",
-        "Conversational agent [1]: ",
-    ]
+    assert setup_cli["prompts"] == ["Analysis viewer [workdash view]: "]
     saved = json.loads(setup_cli["path"].read_text())
     del saved["analysis_viewer"]
     del saved["editors"]
@@ -519,6 +514,12 @@ def _missing_dependency(setup_cli, monkeypatch, command, *, real_zellij=False):
     monkeypatch.setattr(urllib.request, "urlopen", release_response)
 
 
+def _drop_conversational_agent(setup_cli):
+    settings = json.loads(setup_cli["path"].read_text())
+    del settings["conversational_agent"]
+    setup_cli["path"].write_text(json.dumps(settings))
+
+
 def _save_existing_settings(setup_cli, **updates):
     settings = {
         "github_username": "octocat",
@@ -645,6 +646,7 @@ def multiple_conversational_agents(setup_cli):
     _save_existing_settings(
         setup_cli, agents={"claude": {"launch": "claude"}, "aider": {"launch": "aider"}}
     )
+    _drop_conversational_agent(setup_cli)
 
 
 @when("the user runs `workdash --configure` and chooses a conversational agent by number")
@@ -672,9 +674,7 @@ def control_skill_available(setup_cli):
 @given("the user's configuration has no conversational agent")
 def missing_conversational_agent(setup_cli):
     _save_existing_settings(setup_cli)
-    settings = json.loads(setup_cli["path"].read_text())
-    del settings["conversational_agent"]
-    setup_cli["path"].write_text(json.dumps(settings))
+    _drop_conversational_agent(setup_cli)
 
 
 @when("the user starts Workdash")

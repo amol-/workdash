@@ -1573,7 +1573,7 @@ def test_configure_preserves_excluded_repositories(tmp_path, exclusions):
     assert load_config(path).require_valid() == config
 
 
-def test_configure_keeps_second_conversational_agent_when_accepting_default(tmp_path):
+def test_configure_keeps_conversational_agent_without_prompting_when_valid(tmp_path):
     path = tmp_path / "config.json"
     save_config(
         WorkdashConfig(
@@ -1588,15 +1588,13 @@ def test_configure_keeps_second_conversational_agent_when_accepting_default(tmp_
         ),
         path,
     )
-    prompts = []
 
-    def input_fn(prompt):
-        prompts.append(prompt)
-        return ""
+    configure(
+        path,
+        input_fn=lambda prompt: pytest.fail(f"Unexpected prompt: {prompt}"),
+        which_fn=_on_path("zellij", "gh", "xdg-open"),
+    )
 
-    configure(path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open"))
-
-    assert prompts == ["Conversational agent [2]: "]
     assert load_config(path).require_valid().conversational_agent == "aider"
 
 
@@ -1608,7 +1606,6 @@ def test_configure_reprompts_for_invalid_conversational_agent_number(tmp_path, c
             open_command="xdg-open",
             analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
             agents={"claude": AgentConfig(launch="claude"), "aider": AgentConfig(launch="aider")},
-            conversational_agent="claude",
             repositories=("octocat/*",),
             workdir=str(tmp_path),
             todo_repository="octocat/todos",
@@ -1628,6 +1625,35 @@ def test_configure_reprompts_for_invalid_conversational_agent_number(tmp_path, c
     assert prompts == ["Conversational agent [1]: "] * 2
     assert "Choose an agent by number." in capsys.readouterr().out
     assert load_config(path).require_valid().conversational_agent == "aider"
+
+
+def test_configure_errors_when_no_launch_agent_is_added(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "github_username": "octocat",
+                "open": "xdg-open",
+                "analysis_viewer": {
+                    "command": "workdash view",
+                    "format": "markdown",
+                    "needs_pane": True,
+                },
+                "agents": {"aider": {"analyze": "aider --yes"}},
+                "repositories": ["specific/repo"],
+                "workdir": "~/src",
+                "todo_repository": "octocat/todos",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="No agent with a launch command"):
+        configure(
+            config_path,
+            input_fn=lambda prompt: "",
+            which_fn=_on_path("zellij", "gh", "xdg-open"),
+        )
 
 
 def test_configure_tells_where_to_edit_agents_even_when_agents_are_configured(tmp_path, capsys):

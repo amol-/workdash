@@ -825,26 +825,28 @@ def configure(
             print("At least one agent is required.")
     print(f"To add or edit agents later, edit 'agents' in {path}.")
     launch_agents = [name for name, agent in agents.items() if _is_configured_command(agent.launch)]
-    while not launch_agents:
-        print("At least one agent with a launch command is required.")
-        _prompt_agents(input_fn, agents, "Agents for code", "launch", _MAX_AGENTS)
-        launch_agents = [
-            name for name, agent in agents.items() if _is_configured_command(agent.launch)
-        ]
-    print("Conversational agents:")
-    for number, name in enumerate(launch_agents, 1):
-        print(f"  {number}. {name}")
-    default = (
-        launch_agents.index(config.conversational_agent) + 1
-        if config.conversational_agent in launch_agents
-        else 1
-    )
-    while True:
-        choice = input_fn(f"Conversational agent [{default}]: ").strip() or str(default)
-        if choice.isdigit() and 1 <= int(choice) <= len(launch_agents):
-            conversational_agent = launch_agents[int(choice) - 1]
-            break
-        print("Choose an agent by number.")
+    conversational_agent = config.conversational_agent
+    if conversational_agent not in launch_agents:
+        if not launch_agents:
+            print("At least one agent with a launch command is required.")
+            _prompt_agents(input_fn, agents, "Agents for code", "launch", _MAX_AGENTS)
+            launch_agents = [
+                name for name, agent in agents.items() if _is_configured_command(agent.launch)
+            ]
+            if not launch_agents:
+                raise RuntimeError(
+                    f"No agent with a launch command was added. Add one to 'agents' in {path} "
+                    "and rerun 'workdash --configure'."
+                )
+        print("Conversational agents:")
+        for number, name in enumerate(launch_agents, 1):
+            print(f"  {number}. {name}")
+        while True:
+            choice = input_fn("Conversational agent [1]: ").strip() or "1"
+            if choice.isdigit() and 1 <= int(choice) <= len(launch_agents):
+                conversational_agent = launch_agents[int(choice) - 1]
+                break
+            print("Choose an agent by number.")
 
     # Editors are configured separately from agents: existing entries are kept
     # as they are, and only a missing section is filled in from detection.

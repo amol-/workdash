@@ -170,7 +170,6 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
                 "first": AgentConfig(launch="wrong-agent"),
                 "second": AgentConfig(launch=str(agent)),
             },
-            conversational_agent="first",
             repositories=("alice/*",),
             workdir=str(workdir),
             todo_repository="alice/todos",

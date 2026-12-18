@@ -50,6 +50,11 @@ def _existing_config_path(monkeypatch, tmp_path):
     monkeypatch.setattr(workdash_module, "CONFIG_PATH", config_path)
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
 _VALID_CONFIG = WorkdashConfig(
     github_username="testuser",
     open_command="xdg-open",
