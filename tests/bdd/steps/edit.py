@@ -89,7 +89,9 @@ def _open_from_edit_menu(choice, scenario_state, tmp_path, monkeypatch):
         work_items=[item],
         session=session,
         interactions=interactions,
-        launch_callback=lambda item, agent: pytest.fail(f"Unexpected agent launch: {agent}"),
+        launch_callback=lambda item, agent, autostart=False: pytest.fail(
+            f"Unexpected agent launch: {agent}"
+        ),
         edit_callback=lambda item, editor: session.edit(
             target=format_work_item_id(item), editor=editor
         ),

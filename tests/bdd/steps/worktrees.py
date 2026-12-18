@@ -18,7 +18,7 @@ from gh_work_state_fake import AFTER_PUSH, comment, install_fake_github, thread
 from workdash.backend import WorkdashBackend
 from workdash.control import WorkdashSession, format_work_item_id
 from workdash.models import WorkItemKind, WorkItemType
-from workdash.tui import CodeDialog
+from workdash.tui import CodeDialog, YesNoDialog
 from zellij_pane_launch import mark_pane_started
 
 from .common import (
@@ -265,7 +265,7 @@ def _select_authored_pr(scenario_state, worktree_remote):
 @given("my selected issue has a running coding agent")
 def _start_agent(scenario_state, worktree_remote, tmp_path, monkeypatch):
     _select_new_issue(scenario_state, worktree_remote)
-    _open_from_code_menu("1", scenario_state, tmp_path, monkeypatch)
+    _launch_from_code_menu("1", "n", scenario_state, tmp_path, monkeypatch)
     assert len(scenario_state["agent_launches"]) == 1
     [pane] = scenario_state["panes"]
     scenario_state["running_agent"] = f"terminal_{pane['id']}"
@@ -321,7 +321,72 @@ def _publish_new_code(worktree_remote):
 
 @when(parsers.parse('I press "c" and choose "{choice}" from the code menu'))
 def _open_from_code_menu(choice, scenario_state, tmp_path, monkeypatch):
+    _launch_from_code_menu(choice, None, scenario_state, tmp_path, monkeypatch)
+
+
+@when('I press "c" to return to the running agent')
+def _focus_running_agent(scenario_state, tmp_path, monkeypatch):
     item = scenario_state["dashboard_item"]
+    config, session = _make_session(item, tmp_path, monkeypatch)
+
+    async def interactions(app, pilot):
+        footer = app.query_one("#status-footer", Static)
+        await pilot.press("c")
+        async with asyncio.timeout(5):
+            while not (status := footer.render().plain).startswith("Focused"):
+                assert not set(modal_screen_names(app)) & {"CodeDialog", "YesNoDialog"}
+                await asyncio.sleep(0.01)
+        assert not modal_screen_names(app)
+        scenario_state["worktree_status"] = status
+
+    def unexpected_launch(item, tool, autostart=False):
+        pytest.fail(f"Unexpected launch of {tool} for {item}")
+
+    run_app(
+        config=config,
+        work_items=[item],
+        session=session,
+        interactions=interactions,
+        launch_callback=unexpected_launch,
+        focus_callback=scenario_state.setdefault("focused_panes", []).append,
+    )
+
+
+@when(parsers.parse('I press "c", choose "{choice}" from the code menu, and decline autostart'))
+def _open_from_code_menu_decline(choice, scenario_state, tmp_path, monkeypatch):
+    _launch_from_code_menu(choice, "n", scenario_state, tmp_path, monkeypatch)
+
+
+@when(parsers.parse('I press "c", choose "{choice}" from the code menu, and accept autostart'))
+def _open_from_code_menu_accept(choice, scenario_state, tmp_path, monkeypatch):
+    _launch_from_code_menu(choice, "y", scenario_state, tmp_path, monkeypatch)
+
+
+@when(
+    parsers.parse(
+        'I press "c", choose "{choice}" from the code menu, and back out of the autostart prompt'
+    )
+)
+def _back_out_of_autostart_prompt(choice, scenario_state):
+    launches: list[tuple[str, bool]] = []
+
+    async def interactions(app, pilot):
+        await pilot.press("c", choice)
+        assert isinstance(app.screen, YesNoDialog)
+        await pilot.press("escape")
+        scenario_state["backed_out_of_autostart"] = not modal_screen_names(app)
+
+    run_app(
+        work_items=[scenario_state["dashboard_item"]],
+        launch_callback=lambda item, agent, autostart=False: (
+            launches.append((agent, autostart)) or {"status": "launched"}
+        ),
+        interactions=interactions,
+    )
+    scenario_state["autostart_launches"] = launches
+
+
+def _make_session(item, tmp_path, monkeypatch):
     config = replace(make_valid_config(), workdir=str(tmp_path / "work"))
     backend = WorkdashBackend(config=config, cache_root=tmp_path / "cache")
     monkeypatch.setattr(backend.github_client, "work_pull_request", lambda *_args, **_kwargs: None)
@@ -332,10 +397,17 @@ def _open_from_code_menu(choice, scenario_state, tmp_path, monkeypatch):
         suggestion_markers={},
         zellij_session="workdash-main",
     )
+    return config, session
+
+
+def _launch_from_code_menu(choice, autostart_answer, scenario_state, tmp_path, monkeypatch):
+    item = scenario_state["dashboard_item"]
+    config, session = _make_session(item, tmp_path, monkeypatch)
 
     async def interactions(app, pilot):
         footer = app.query_one("#status-footer", Static)
-        await pilot.press("c", choice)
+        keys = ["c", choice] + ([autostart_answer] if autostart_answer else [])
+        await pilot.press(*keys)
         async with asyncio.timeout(5):
             while not (status := footer.render().plain).startswith(
                 ("Launched", "Opened terminal", "Focused", "Launch failed", "Terminal failed")
@@ -348,8 +420,8 @@ def _open_from_code_menu(choice, scenario_state, tmp_path, monkeypatch):
         work_items=[item],
         session=session,
         interactions=interactions,
-        launch_callback=lambda item, agent: session.code(
-            target=format_work_item_id(item), agent=agent
+        launch_callback=lambda item, agent, autostart=False: session.code(
+            target=format_work_item_id(item), agent=agent, autostart=autostart
         ),
         terminal_callback=lambda item: session.terminal(target=format_work_item_id(item)),
         focus_callback=scenario_state.setdefault("focused_panes", []).append,
@@ -389,6 +461,19 @@ def _agent_starts_plan_first(scenario_state):
     assert "Propose a concrete implementation plan" in prompt
     assert "Do not start implementing code yet." in prompt
     assert "AUTOSTART:" not in prompt
+
+
+@then("the agent is briefed to work autonomously and publish a pull request")
+def _agent_briefed_autonomous(scenario_state):
+    [(_, prompt, _, _)] = scenario_state["agent_launches"]
+    assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in prompt
+    assert "Propose a concrete implementation plan" not in prompt
+
+
+@then("I return to the dashboard without starting an agent")
+def _backed_out_starts_no_agent(scenario_state):
+    assert scenario_state["backed_out_of_autostart"]
+    assert scenario_state["autostart_launches"] == []
 
 
 @then("the agent opens in my existing issue checkout")
@@ -445,7 +530,7 @@ def _cancel_code_menu(scenario_state):
         await pilot.press("escape")
         scenario_state["cancelled_code_menu"] = not modal_screen_names(app)
 
-    def unexpected_launch(item, tool):
+    def unexpected_launch(item, tool, autostart=False):
         pytest.fail(f"Unexpected launch of {tool} for {item}")
 
     def unexpected_prepare(item):
@@ -498,7 +583,7 @@ def _issue_with_development_default(scenario_state, worktree_remote):
 
 @when("I start a coding agent for the issue")
 def _start_issue_agent(scenario_state, tmp_path, monkeypatch):
-    _open_from_code_menu("1", scenario_state, tmp_path, monkeypatch)
+    _launch_from_code_menu("1", "n", scenario_state, tmp_path, monkeypatch)
 
 
 @then("the agent opens with the current default-branch code")

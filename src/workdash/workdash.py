@@ -706,10 +706,10 @@ class WorkdashCommands:
                 needs_pane=config.open_needs_pane,
                 zellij_session=zellij_session,
             ),
-            launch_callback=lambda item, tool: session.code(
+            launch_callback=lambda item, tool, autostart: session.code(
                 target=format_work_item_id(item),
                 agent=tool,
-                autostart=False,
+                autostart=autostart,
                 autoclose=False,
             ),
             edit_callback=lambda item, editor: session.edit(

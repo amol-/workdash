@@ -447,7 +447,7 @@ def _choose_todo_coding_agent(scenario_state, monkeypatch):
     install_zellij_agent_fakes(scenario_state, monkeypatch)
 
     async def interactions(app, pilot):
-        await pilot.press("c", "1")
+        await pilot.press("c", "1", "n")
         footer = app.query_one("#status-footer", Static)
         async with asyncio.timeout(3):
             while not _static_text(footer).startswith(("Launched ", "Launch failed: ")):
@@ -458,8 +458,8 @@ def _choose_todo_coding_agent(scenario_state, monkeypatch):
         work_items=session.work_items,
         session=session,
         config=session.config,
-        launch_callback=lambda item, agent: session.code(
-            target=format_work_item_id(item), agent=agent
+        launch_callback=lambda item, agent, autostart=False: session.code(
+            target=format_work_item_id(item), agent=agent, autostart=autostart
         ),
         interactions=interactions,
     )

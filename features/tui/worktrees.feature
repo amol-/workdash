@@ -6,7 +6,7 @@ Feature: Start and resume work on the dashboard
   @id:F-CODING-LAUNCH-S001
   Scenario: Start coding an issue without cloning the repository first
     Given an issue is selected for a repository I have not cloned
-    When I press "c" and choose "1" from the code menu
+    When I press "c", choose "1" from the code menu, and decline autostart
     Then the chosen coding agent opens with the repository's current default-branch code
     And the agent is preloaded with the issue's GitHub context
     And the TUI reports that the session was launched for that issue
@@ -22,20 +22,20 @@ Feature: Start and resume work on the dashboard
   @id:F-CODING-LAUNCH-S006
   Scenario: Continue an authored pull request with a coding agent
     Given my own pull request is selected on the dashboard
-    When I press "c" and choose "1" from the code menu
+    When I press "c", choose "1" from the code menu, and decline autostart
     Then the coding agent opens on my pull request's branch to plan how to build on my changes
     And the agent is told to preserve the pull request's base
 
   @id:F-CODING-LAUNCH-S007
   Scenario: Open an interactive review of another author's pull request
     Given a pull request by another author is selected
-    When I press "c" and choose "1" from the code menu
+    When I press "c", choose "1" from the code menu, and decline autostart
     Then the coding agent opens on the pull request's branch to discuss review findings, not to implement changes
 
   @id:F-CODING-LAUNCH-S019
   Scenario: Return to a running coding agent from the dashboard
     Given my selected issue has a running coding agent
-    When I press "c" and choose "1" from the code menu
+    When I press "c" to return to the running agent
     Then I return to the running agent's pane without starting a new agent
 
   @id:F-CODING-LAUNCH-S003
@@ -69,7 +69,7 @@ Feature: Start and resume work on the dashboard
   Scenario: Plan how to continue linked pull request work from the issue checkout
     Given I closed the terminal for an issue after making local edits
     And my authored pull request closes the issue and has review feedback
-    When I press "c" and choose "1" from the code menu
+    When I press "c", choose "1" from the code menu, and decline autostart
     Then the agent opens in my existing issue checkout
     And the agent is asked to plan how to build on the pull request and address its review feedback
 
@@ -78,3 +78,17 @@ Feature: Start and resume work on the dashboard
     Given an issue in a repository whose default branch metadata is unavailable
     When I start a coding agent for the issue
     Then the agent is told to use GitHub's default branch as the base for a new pull request
+
+  @id:F-CODING-LAUNCH-S049
+  Scenario: Start an autonomous coding session after accepting autostart
+    Given an issue is selected for a repository I have not cloned
+    When I press "c", choose "1" from the code menu, and accept autostart
+    Then the chosen coding agent opens with the repository's current default-branch code
+    And the TUI reports that the session was launched for that issue
+    And the agent is briefed to work autonomously and publish a pull request
+
+  @id:F-CODING-LAUNCH-S050
+  Scenario: Back out of the autostart prompt without starting work
+    Given an issue is selected for a repository I have not cloned
+    When I press "c", choose "1" from the code menu, and back out of the autostart prompt
+    Then I return to the dashboard without starting an agent
