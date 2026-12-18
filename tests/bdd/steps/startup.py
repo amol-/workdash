@@ -40,6 +40,7 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
             open_command="/bin/true",
             analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
             agents={"agent": AgentConfig(launch="sh")},
+            conversational_agent="agent",
             repositories=("owner/repo",),
             workdir=str(tmp_path),
             todo_repository="testuser/todos",
@@ -181,8 +182,9 @@ def _return_does_not_run_setup(returning_cli_output, moved_config_path):
     assert not moved_config_path.exists()
 
 
+@given("the user has configured a conversational agent", target_fixture="dashboard_lifecycle")
 @given(
-    "the user is outside Zellij and has not yet opened a Workdash session",
+    "the user is outside Zellij and has configured a conversational agent",
     target_fixture="dashboard_lifecycle",
 )
 def _before_first_launch(tmp_path):
@@ -192,24 +194,15 @@ def _before_first_launch(tmp_path):
         yield from dashboard_restart(tmp_path, sockets)
 
 
+@when("the user starts a new Workdash session", target_fixture="original_panes")
 @when("the user launches `workdash` from the terminal", target_fixture="original_panes")
 def _launch_dashboard(dashboard_lifecycle):
     return dashboard_lifecycle["launch_dashboard"]()
 
 
-@then("the dashboard responds to `/` and its sibling shell accepts work")
-def _dashboard_and_shell_are_usable(dashboard_lifecycle, original_panes):
-    dashboard_lifecycle["verify_dashboard_and_shell"](original_panes)
-
-
-@when("the user runs `workdash --refresh` in the sibling shell")
-def _refresh_from_sibling_shell(dashboard_lifecycle, original_panes):
-    dashboard_lifecycle["refresh_from_shell"](original_panes)
-
-
-@then("Workdash reports that the new options are ignored and leaves the original dashboard running")
-def _original_dashboard_keeps_running(dashboard_lifecycle, original_panes):
-    dashboard_lifecycle["verify_original_dashboard"](original_panes)
+@then("the dashboard responds to `/` and the user types text in the conversational agent pane")
+def _dashboard_and_agent_are_usable(dashboard_lifecycle, original_panes):
+    dashboard_lifecycle["verify_dashboard_and_agent"](original_panes)
 
 
 @when(
@@ -220,9 +213,9 @@ def _quit_and_reopen_dashboard(dashboard_lifecycle, original_panes):
     return dashboard_lifecycle["reopen_dashboard"](original_panes)
 
 
-@then("the reopened dashboard is usable and the sibling shell still holds the user's work")
-def _reopened_dashboard_preserves_shell_work(dashboard_lifecycle, reopened_panes):
-    dashboard_lifecycle["verify_reopened_dashboard_and_shell"](reopened_panes[:2])
+@then("the reopened dashboard is usable and the existing conversational agent pane remains open")
+def _reopened_dashboard_preserves_agent_work(dashboard_lifecycle, reopened_panes):
+    dashboard_lifecycle["verify_reopened_dashboard_and_agent"](reopened_panes[:2])
 
 
 @then("the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard")
@@ -232,7 +225,7 @@ def _dashboard_tab_has_single_tui_pane(reopened_panes):
 
 
 @when(
-    "the user opens another tab, closes the dashboard tab's shell pane, quits the dashboard, and runs `workdash --debug`",
+    "the user opens another tab, closes the dashboard tab's agent pane, quits the dashboard, and runs `workdash --debug`",
     target_fixture="reopened_alone_panes",
 )
 def _quit_and_reopen_alone_in_tab(dashboard_lifecycle, original_panes):
@@ -290,3 +283,58 @@ def _host_env_conflict_is_reported(host_conflict):
     assert host_conflict.returncode == 2
     assert "--host" in host_conflict.stderr
     assert "WORKDASH_HOST" in host_conflict.stderr
+
+
+@then(
+    "the dashboard is above the conversational agent in the work directory, prompted to help manage Workdash projects using its CLI and control skill"
+)
+def _agent_layout_and_prompt(dashboard_lifecycle, original_panes):
+    dashboard_lifecycle["verify_agent_layout"](original_panes)
+
+
+@given(
+    "a Workdash session already exists with a legacy shell pane", target_fixture="existing_session"
+)
+def _existing_session(tmp_path):
+    if not shutil.which("zellij"):
+        pytest.skip("Zellij is not installed")
+    with _shared_socket_dir() as sockets:
+        for lifecycle in dashboard_restart(tmp_path, sockets):
+            yield lifecycle, lifecycle["launch_legacy_dashboard"]()
+
+
+@given("a dashboard is running alongside a sibling shell", target_fixture="original_panes")
+def _dashboard_with_sibling_shell(dashboard_lifecycle):
+    return dashboard_lifecycle["launch_legacy_dashboard"]()
+
+
+@then("the dashboard responds to `/` and its sibling shell accepts work")
+def _dashboard_and_shell_are_usable(dashboard_lifecycle, original_panes):
+    dashboard_lifecycle["verify_dashboard_and_shell"](original_panes)
+
+
+@when("the user runs `workdash --refresh` in the sibling shell")
+def _refresh_from_sibling_shell(dashboard_lifecycle, original_panes):
+    dashboard_lifecycle["refresh_from_shell"](original_panes)
+
+
+@then("Workdash reports that the new options are ignored and leaves the original dashboard running")
+def _original_dashboard_keeps_running(dashboard_lifecycle, original_panes):
+    dashboard_lifecycle["verify_original_dashboard"](original_panes)
+
+
+@then("the reopened dashboard is usable and the sibling shell still holds the user's work")
+def _reopened_dashboard_preserves_shell_work(dashboard_lifecycle, reopened_panes):
+    dashboard_lifecycle["verify_reopened_dashboard_and_shell"](reopened_panes[:2])
+
+
+@when("the user opens Workdash again")
+def _reattach(existing_session):
+    lifecycle, panes = existing_session
+    lifecycle["reattach"](panes)
+
+
+@then("Workdash reuses the existing session without launching a conversational agent")
+def _existing_agent_preserved(existing_session):
+    lifecycle, panes = existing_session
+    lifecycle["verify_legacy_layout"](panes)

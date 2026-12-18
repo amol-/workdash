@@ -32,6 +32,7 @@ def build(root: Path, work: Path):
             "claude": {"analyze": "agent", "launch": "agent"},
             "codex": {"analyze": "agent", "launch": "agent"},
         },
+        "conversational_agent": "claude",
         "listens": [],
     }
     (config_dir / "config.json").write_text(json.dumps(config))

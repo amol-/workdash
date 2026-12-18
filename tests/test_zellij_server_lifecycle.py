@@ -702,8 +702,11 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
         "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
-        "agents={'agent': AgentConfig(launch='sh')}, repositories=('owner/repo',), "
+        "agents={'agent': AgentConfig(launch='sh')}, conversational_agent='agent', "
+        "repositories=('owner/repo',), "
         f"workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
+        "import workdash.launcher as launcher\n"
+        "launcher.load_config = cli.load_config\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
         "raise SystemExit(cli.main())\n"
     )

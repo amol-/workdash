@@ -2,11 +2,19 @@
 Feature: Start and reopen a persistent dashboard
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S008
-  @id:F-STARTUP-ZELLIJ-WRAPPER-S017
   @id:F-STARTUP-ZELLIJ-WRAPPER-S011
-  Scenario: Open a dashboard and restart it without losing shell work
-    Given the user is outside Zellij and has not yet opened a Workdash session
+  Scenario: Restart the dashboard while preserving the conversational agent pane
+    Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
+    Then the dashboard responds to `/` and the user types text in the conversational agent pane
+    When the user presses `q` in the dashboard and runs `workdash --debug` from another terminal
+    Then the reopened dashboard is usable and the existing conversational agent pane remains open
+    And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
+
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S017
+  Scenario: Refresh from a sibling shell without replacing the running dashboard
+    Given the user is outside Zellij and has configured a conversational agent
+    And a dashboard is running alongside a sibling shell
     Then the dashboard responds to `/` and its sibling shell accepts work
     When the user runs `workdash --refresh` in the sibling shell
     Then Workdash reports that the new options are ignored and leaves the original dashboard running
@@ -16,10 +24,10 @@ Feature: Start and reopen a persistent dashboard
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S027
   Scenario: Restart the dashboard when its tab holds only the stale pane
-    Given the user is outside Zellij and has not yet opened a Workdash session
+    Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
-    Then the dashboard responds to `/` and its sibling shell accepts work
-    When the user opens another tab, closes the dashboard tab's shell pane, quits the dashboard, and runs `workdash --debug`
+    Then the dashboard responds to `/` and the user types text in the conversational agent pane
+    When the user opens another tab, closes the dashboard tab's agent pane, quits the dashboard, and runs `workdash --debug`
     Then the `dashboard` tab is recreated with exactly one `workdash tui` pane: the reopened dashboard
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S015
@@ -33,3 +41,15 @@ Feature: Start and reopen a persistent dashboard
     Given the dashboard is running at the selected address
     When the user runs `workdash --host` with a free port while `WORKDASH_HOST` is set
     Then Workdash exits with an error that `--host` and `WORKDASH_HOST` cannot be combined
+
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S028
+  Scenario: Start a conversational agent in a new dashboard session
+    Given the user has configured a conversational agent
+    When the user starts a new Workdash session
+    Then the dashboard is above the conversational agent in the work directory, prompted to help manage Workdash projects using its CLI and control skill
+
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S029
+  Scenario: Reattach without starting another conversational agent
+    Given a Workdash session already exists with a legacy shell pane
+    When the user opens Workdash again
+    Then Workdash reuses the existing session without launching a conversational agent

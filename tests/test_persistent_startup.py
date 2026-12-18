@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from workdash import launcher
+from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashControlError
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
 from zellij_pane_launch import mark_pane_started, pane_launch
@@ -365,7 +366,24 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(
     assert any("new-pane" in command for command in calls)
 
 
-def test_start_sets_workdash_host_for_the_zellij_session(monkeypatch, no_dashboard_at_address):
+@pytest.fixture
+def startup_config(monkeypatch, tmp_path):
+    config = WorkdashConfig(
+        github_username="test",
+        open_command="open",
+        analysis_viewer={"command": "view", "format": "markdown", "needs_pane": True},
+        agents={"agent": AgentConfig(launch="agent")},
+        conversational_agent="agent",
+        repositories=("test/repo",),
+        workdir=str(tmp_path),
+        todo_repository="test/todos",
+    )
+    monkeypatch.setattr(launcher, "load_config", lambda: config)
+
+
+def test_start_sets_workdash_host_for_the_zellij_session(
+    monkeypatch, no_dashboard_at_address, startup_config
+):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(
         launcher.subprocess,
@@ -387,7 +405,7 @@ def test_start_sets_workdash_host_for_the_zellij_session(monkeypatch, no_dashboa
     assert f'session_name "{SESSION}"' in layout
 
 
-def test_host_flag_is_not_forwarded_to_the_dashboard_pane(monkeypatch):
+def test_host_flag_is_not_forwarded_to_the_dashboard_pane(monkeypatch, startup_config):
     # _parse_args rewrites a plain-start --host into WORKDASH_HOST; the launcher then
     # derives the session from that address and strips --host from the inner command.
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")

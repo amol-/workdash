@@ -105,6 +105,11 @@ def make_valid_config(
             "codex": AgentConfig(analyze="codex exec", launch="codex"),
             "pi": AgentConfig(launch="pi"),
         },
+        conversational_agent=next(
+            name
+            for name, agent in (agents or {"claude": AgentConfig(launch="claude")}).items()
+            if agent.launch
+        ),
         editors=editors or {},
         repositories=("owner/repo",),
         workdir="/tmp/workdash-bdd",
@@ -264,6 +269,7 @@ def api_config(tmp_path: Path) -> WorkdashConfig:
             "claude": AgentConfig(analyze="claude -p", launch="claude"),
             "pi": AgentConfig(launch="pi"),
         },
+        conversational_agent="codex",
         repositories=("owner/repo",),
         workdir=str(tmp_path / "wrk"),
         todo_repository="testuser/todos",

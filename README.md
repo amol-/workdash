@@ -50,6 +50,11 @@ Agents for code (at most 9), commands that start an interactive coding session, 
   claude: claude
   codex: codex
 Agents for code, add a command (empty to finish):
+To add or edit agents later, edit 'agents' in /home/octocat/.config/workdash/config.json.
+Conversational agents:
+  1. claude
+  2. codex
+Conversational agent [1]:
 GitHub username: octocat
 Work directory [~/wrk]:
 Repositories set to: octocat/*
@@ -61,7 +66,7 @@ Run 'workdash' again to start the dashboard.
 
 The wizard asks for your GitHub username, the viewer command, the analysis
 viewer, the agents to use (tools found on your `PATH` are added automatically),
-the working directory for per-item worktrees, the repositories to track
+the conversational agent, the working directory for per-item worktrees, the repositories to track
 (`<username>/*` by default), and the todo repository. Re-run it at any time
 with `workdash --configure`.
 
@@ -139,10 +144,9 @@ sessions, read and write agent panes, and capture todos — while a human keeps
 interacting with the same dashboard discursively through that intermediate
 agent.
 
-To let an agent orchestrate Workdash, install the [`workdash-control`
-skill](skills/workdash-control/SKILL.md) in that agent. The skill teaches it to
-use only `workdash` subcommands against the running server (never Zellij,
-GitHub, or the filesystem directly), e.g.:
+The wizard links the [`workdash-control` skill](skills/workdash-control/SKILL.md)
+in the work directory, and the selected conversational agent starts below the dashboard.
+It can use `workdash` subcommands to manage work, for example:
 
 ```bash
 workdash ready any --json                 # what is actionable next
@@ -168,6 +172,7 @@ values.
 | `open_needs_pane` | Whether the viewer needs its own terminal pane. | `true` / `false` |
 | `analysis_viewer` | Viewer for analyses. | `{"command": ..., "format": "markdown"\|"html", "needs_pane": bool}`; default `workdash view` |
 | `agents` | Agent tools for analysis and coding. | Map of name → `{"analyze": cmd, "launch": cmd}`; the first entry is the default |
+| `conversational_agent` | Agent started alongside the dashboard. | Name of an agent with a launch command |
 | `editors` | Editors for the edit menu and `workdash edit`. | Map of name → `{"command": cmd, "needs_pane": bool}`; `{worktree}` in the command is the item's worktree path |
 | `listens` | Extra LAN listeners for the control API. | List of `"HOST@IP1,IP2"` entries (trusted clients only) |
 | `max_items` | How many dashboard rows are kept; the oldest discovered work beyond this is dropped. | Positive integer; default `100` |
@@ -188,6 +193,7 @@ Example with customized values:
     "claude": {"analyze": "claude -p", "launch": "claude"},
     "codex": {"analyze": "codex exec", "launch": "codex"}
   },
+  "conversational_agent": "claude",
   "editors": {
     "vscode": {"command": "code --new-window {worktree}", "needs_pane": false},
     "vim": {"command": "vim .", "needs_pane": true}

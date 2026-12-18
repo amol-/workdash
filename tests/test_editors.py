@@ -44,6 +44,7 @@ def test_require_valid_rejects_more_than_max_editors():
         open_command="xdg-open",
         analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
         agents={"claude": AgentConfig(launch="claude")},
+        conversational_agent="claude",
         editors=_editors(MAX_EDITORS + 1),
         repositories=("owner/repo",),
         workdir="~/src",

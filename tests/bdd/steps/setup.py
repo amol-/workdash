@@ -71,6 +71,7 @@ def setup_cli(tmp_path, monkeypatch, capsys):
             "Open command": "",
             "Does the viewer require": "",
             "Analysis viewer": "",
+            "Conversational agent": "",
             "Agents for analyze": "",
             "Agents for code": "",
             "GitHub username": "octocat",
@@ -78,6 +79,7 @@ def setup_cli(tmp_path, monkeypatch, capsys):
             "Todo repository": "",
         }
         remaining = list(answers)
+        used_defaults = set()
         prompts.clear()
 
         def reply(prompt):
@@ -90,6 +92,9 @@ def setup_cli(tmp_path, monkeypatch, capsys):
                 return "" if answer == "Enter" else answer
             for label, answer in defaults.items():
                 if prompt.startswith(label):
+                    if prompt in used_defaults:
+                        pytest.fail(f"No scripted answer for repeated wizard prompt: {prompt!r}")
+                    used_defaults.add(prompt)
                     return answer
             pytest.fail(f"Unexpected wizard prompt: {prompt!r}")
 
@@ -308,11 +313,11 @@ def requires_an_agent(setup_cli):
     assert "At least one agent is required" in setup_cli["output"]
 
 
-@then(parsers.parse("the wizard saves `{name}` as an analysis agent without a launch command"))
+@then(parsers.parse("the wizard saves `{name}` for analysis and coding"))
 def saves_analysis_agent(setup_cli, name):
     agent = config.load_config(setup_cli["path"]).agents[name]
     assert agent.analyze == "aider --yes"
-    assert agent.launch == ""
+    assert agent.launch == "aider"
 
 
 @then("the wizard saves the replacement URL opener for use in a terminal")
@@ -336,10 +341,11 @@ def reports_installation(setup_cli, tool):
     assert binary.name in result.stdout.lower()
 
 
-@then("the wizard asks only for the missing settings")
-def asks_only_for_missing_settings(setup_cli):
+@then("the wizard asks for the missing settings and confirms the conversational agent")
+def asks_for_missing_settings_and_confirms_agent(setup_cli):
     assert setup_cli["prompts"] == [
         "Analysis viewer [workdash view]: ",
+        "Conversational agent [1]: ",
         "Work directory [~/wrk]: ",
         "Todo repository [octocat/todos]: ",
     ]
@@ -355,10 +361,11 @@ def saves_work_directory(setup_cli, directory):
     keeps_repositories(setup_cli)
 
 
-@then("the wizard saves the configuration without prompting")
-def saves_without_prompting(setup_cli):
+@then("the wizard saves the configuration after confirming the conversational agent")
+def saves_after_confirming_agent(setup_cli):
     reports_saved_path(setup_cli)
-    assert setup_cli["prompts"] == []
+    assert setup_cli["prompts"] == ["Conversational agent [1]: "]
+    assert config.load_config(setup_cli["path"]).conversational_agent == "claude"
 
 
 @then("the wizard explains how to hide repositories from the dashboard")
@@ -379,7 +386,10 @@ def saves_default_analysis_viewer(setup_cli, command):
 
 @then("all other settings are unchanged")
 def keeps_settings_after_viewer_repair(setup_cli, settings_before_viewer_repair):
-    assert setup_cli["prompts"] == ["Analysis viewer [workdash view]: "]
+    assert setup_cli["prompts"] == [
+        "Analysis viewer [workdash view]: ",
+        "Conversational agent [1]: ",
+    ]
     saved = json.loads(setup_cli["path"].read_text())
     del saved["analysis_viewer"]
     del saved["editors"]
@@ -520,6 +530,7 @@ def _save_existing_settings(setup_cli, **updates):
         "todo_repository": "octocat/todos",
         "workdir": "~/projects",
         "agents": {"claude": {"analyze": "claude -p", "launch": "claude"}},
+        "conversational_agent": "claude",
         **updates,
     }
     setup_cli["path"].write_text(
@@ -530,7 +541,6 @@ def _save_existing_settings(setup_cli, **updates):
 @when("the user runs `workdash` to open the dashboard again")
 def relaunch_dashboard(setup_cli, tmp_path, request):
     from test_zellij_integration import (
-        _SHELL_READY,
         ZELLIJ_TEST_CONFIG,
         _cleanup_sessions,
         _free_dashboard_address,
@@ -580,7 +590,6 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
     zellij_config.write_text(ZELLIJ_TEST_CONFIG)
     env = {
         **os.environ,
-        "PS1": _SHELL_READY,
         "PATH": str(setup_cli["bin"]),
         "PYTHONPATH": str(Path(workdash.__file__).resolve().parents[1]),
         "TERM": "xterm-256color",
@@ -601,7 +610,7 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
             os._exit(127)
     session = f"workdash-{env['WORKDASH_HOST'].rsplit(':', maxsplit=1)[1]}"
     request.addfinalizer(lambda: _cleanup_sessions(zellij, env, [(session, pid, fd)]))
-    _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
+    _wait_for_initial_pty_output(fd, b"Type    Repo", timeout=15)
     setup_cli["dashboard"] = (zellij, env, fd, session)
 
 
@@ -629,3 +638,52 @@ def shows_tracked_issue(setup_cli, title):
             return
         time.sleep(0.1)
     pytest.fail(f"No {title!r} on screen: {result.stdout}\n{result.stderr}\n{output[-2000:]!r}")
+
+
+@given("the user has configured multiple agents with launch commands")
+def multiple_conversational_agents(setup_cli):
+    _save_existing_settings(
+        setup_cli, agents={"claude": {"launch": "claude"}, "aider": {"launch": "aider"}}
+    )
+
+
+@when("the user runs `workdash --configure` and chooses a conversational agent by number")
+def select_conversational_agent(setup_cli):
+    status, setup_cli["output"] = setup_cli["run"](["--configure"], [("Conversational agent", "2")])
+    assert status == 0, setup_cli["output"]
+
+
+@then("the chosen agent is saved for conversation")
+def chosen_conversational_agent(setup_cli):
+    assert "Conversational agents:\n  1. claude\n  2. aider" in setup_cli["output"]
+    assert config.load_config(setup_cli["path"]).conversational_agent == "aider"
+
+
+@then("the work directory provides the Workdash control skill")
+def control_skill_available(setup_cli):
+    skill = (
+        Path(config.load_config(setup_cli["path"]).workdir).expanduser()
+        / ".agents/skills/workdash-control"
+    )
+    assert skill.is_symlink()
+    assert (skill / "SKILL.md").is_file()
+
+
+@given("the user's configuration has no conversational agent")
+def missing_conversational_agent(setup_cli):
+    _save_existing_settings(setup_cli)
+    settings = json.loads(setup_cli["path"].read_text())
+    del settings["conversational_agent"]
+    setup_cli["path"].write_text(json.dumps(settings))
+
+
+@when("the user starts Workdash")
+def start_with_missing_conversational_agent(setup_cli):
+    status, setup_cli["output"] = setup_cli["run"]([])
+    assert status != 0
+
+
+@then("Workdash asks the user to run `workdash --configure`")
+def asks_to_configure(setup_cli):
+    assert "conversational_agent" in setup_cli["output"]
+    assert "workdash --configure" in setup_cli["output"]

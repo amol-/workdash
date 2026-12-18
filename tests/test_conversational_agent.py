@@ -1,0 +1,214 @@
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from workdash.config import (
+    AgentConfig,
+    WorkdashConfig,
+    WorkdashConfigValidationError,
+    load_config,
+    save_config,
+)
+from workdash.launcher import _write_zellij_startup_layout
+
+
+def test_conversational_agent_round_trips_and_must_have_a_launch_command(tmp_path):
+    path = tmp_path / "config.json"
+    config = WorkdashConfig(
+        github_username="alice",
+        open_command="open",
+        analysis_viewer={"command": "view", "format": "markdown", "needs_pane": True},
+        agents={
+            "chat": AgentConfig(launch="chat --interactive"),
+            "analyzer": AgentConfig(analyze="analyze"),
+        },
+        conversational_agent="chat",
+        repositories=("alice/*",),
+        workdir=str(tmp_path),
+        todo_repository="alice/todos",
+    )
+    save_config(config, path)
+    assert load_config(path).require_valid().conversational_agent == "chat"
+    save_config(replace(config, conversational_agent="analyzer"), path)
+    with pytest.raises(WorkdashConfigValidationError, match="conversational_agent"):
+        load_config(path).require_valid()
+
+
+def test_new_session_layout_launches_agent_with_prompt_in_workdir(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    layout = Path(
+        _write_zellij_startup_layout(
+            ["workdash"],
+            session_name="workdash-1",
+            agent_command=["agent", "--flag"],
+            workdir=str(tmp_path),
+        )
+    )
+    try:
+        contents = layout.read_text()
+        assert 'name="workdash tui"' in contents
+        assert 'name="workdash agent"' in contents
+        assert str(tmp_path) in contents
+        assert "agent --flag" in contents
+        assert 'command="/bin/bash"' in contents
+        assert 'args "-ic"' in contents
+        assert str(tmp_path / ".agents/skills/workdash-control/SKILL.md") in contents
+    finally:
+        layout.unlink()
+
+
+def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
+    import json
+    import shlex
+    import subprocess
+
+    output = tmp_path / "output.json"
+    agent = tmp_path / "agent"
+    agent.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(output)!r}, 'w').write(json.dumps([os.environ['API_KEY'], sys.argv[1:]]))\n"
+    )
+    agent.chmod(0o755)
+    layout = Path(
+        _write_zellij_startup_layout(
+            ["workdash"],
+            session_name="workdash-1",
+            agent_command=shlex.split(f'API_KEY="hello world" {shlex.quote(str(agent))}'),
+            workdir=str(tmp_path / "it's $(false)"),
+        )
+    )
+    try:
+        line = next(line for line in layout.read_text().splitlines() if 'args "-ic"' in line)
+        command = json.loads(line.split('args "-ic" ', 1)[1])
+        subprocess.run(["/bin/sh", "-c", command], check=True)
+        key, args = json.loads(output.read_text())
+        assert key == "hello world"
+        assert len(args) == 1
+        assert "conversational interface to Workdash" in args[0]
+        assert "it's $(false)" in args[0]
+    finally:
+        layout.unlink()
+
+
+def test_installed_distribution_configures_skill_link(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("pyproject.toml", "README.md", "LICENSE"):
+        shutil.copy(root / name, source / name)
+    shutil.copytree(root / "src", source / "src")
+    dist = tmp_path / "dist"
+    subprocess.run(["uv", "build", "--wheel", "--out-dir", str(dist), str(source)], check=True)
+    installed = tmp_path / "installed"
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--no-deps",
+            "--target",
+            str(installed),
+            str(next(dist.glob("*.whl"))),
+        ],
+        check=True,
+    )
+    workdir = tmp_path / "work"
+    script = f"""
+from pathlib import Path
+from workdash.config import configure
+answers = iter(["", "", "", "", "octocat", {str(workdir)!r}, ""])
+configure(Path("config.json"), input_fn=lambda prompt: "" if prompt.startswith(("Analysis viewer [", "Conversational agent [")) else next(answers),
+          which_fn=lambda name: "/bin/true" if name in ("zellij", "gh", "pi", "xdg-open") else None)
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(installed)},
+        check=True,
+    )
+    skill = workdir / ".agents/skills/workdash-control"
+    assert skill.is_symlink()
+    assert (skill / "SKILL.md").resolve() == installed / "workdash/skills/workdash-control/SKILL.md"
+    assert "workdash" in (skill / "SKILL.md").read_text().lower()
+
+
+def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import sys
+
+    from workdash import config, launcher
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    output = tmp_path / "record.json"
+    agent = tmp_path / "agent"
+    agent.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(output)!r}).write_text(json.dumps({{"
+        "'cwd': os.getcwd(), 'prompt': sys.argv[1], "
+        "'skill': Path('.agents/skills/workdash-control/SKILL.md').read_text()}}))\n"
+    )
+    agent.chmod(0o755)
+    path = tmp_path / "config.json"
+    save_config(
+        WorkdashConfig(
+            github_username="alice",
+            open_command="open",
+            analysis_viewer={"command": "view", "format": "markdown", "needs_pane": True},
+            agents={
+                "first": AgentConfig(launch="wrong-agent"),
+                "second": AgentConfig(launch=str(agent)),
+            },
+            conversational_agent="first",
+            repositories=("alice/*",),
+            workdir=str(workdir),
+            todo_repository="alice/todos",
+        ),
+        path,
+    )
+    config.configure(path, input_fn=lambda prompt: "2", which_fn=lambda name: "/bin/true")
+    assert load_config(path).require_valid().conversational_agent == "second"
+    zellij = tmp_path / "zellij"
+    zellij.write_text("#!/bin/sh\nexit 0\n")
+    zellij.chmod(0o755)
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: str(zellij))
+    monkeypatch.setattr(launcher, "_dashboard_session_at", lambda address: None)
+    monkeypatch.setattr(launcher, "load_config", lambda: load_config(path))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+
+    class Launched(Exception):
+        pass
+
+    def launch_zellij(binary, args):
+        layout = Path(args[args.index("--layout") + 1])
+        try:
+            lines = layout.read_text().splitlines()
+            pane = next(line for line in lines if 'pane name="workdash agent"' in line)
+            cwd = json.loads(pane.split("cwd=", 1)[1].split(" command=", 1)[0])
+            command = json.loads(
+                next(line for line in lines if 'args "-ic"' in line).split('args "-ic" ', 1)[1]
+            )
+            subprocess.run(["/bin/sh", "-c", command], cwd=cwd, check=True)
+        finally:
+            layout.unlink()
+        raise Launched
+
+    monkeypatch.setattr(launcher.os, "execvp", launch_zellij)
+    with pytest.raises(Launched):
+        launcher.Zellij.exec_zellij_wrapped_workdash([])
+    recorded = json.loads(output.read_text())
+    assert recorded["cwd"] == str(workdir)
+    assert "conversational interface to Workdash" in recorded["prompt"]
+    assert str(workdir / ".agents/skills/workdash-control/SKILL.md") in recorded["prompt"]
+    assert "workdash" in recorded["skill"].lower()

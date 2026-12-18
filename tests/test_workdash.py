@@ -59,6 +59,7 @@ _VALID_CONFIG = WorkdashConfig(
         "claude": AgentConfig(analyze="claude -p", launch="claude"),
         "pi": AgentConfig(launch="pi --no-tips"),
     },
+    conversational_agent="codex",
     repositories=("owner/*",),
     workdir="~/wrk",
     todo_repository="testuser/todos",
@@ -365,7 +366,8 @@ def test_main_passes_configured_agent_choices_and_separate_viewers_to_tui(
         open_command='term-copy --label "two words"',
         open_needs_pane=needs_pane,
         analysis_viewer={"command": "analysis-viewer", "format": "html", "needs_pane": needs_pane},
-        agents={"codex": AgentConfig(analyze="codex exec")},
+        agents={"codex": AgentConfig(analyze="codex exec", launch="codex")},
+        conversational_agent="codex",
         repositories=("owner/*",),
         workdir="~/wrk",
         todo_repository="testuser/todos",
@@ -1122,6 +1124,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
     load = MagicMock(wraps=partial(load_config, path))
     monkeypatch.setattr(workdash_module, "load_config", load)
+    monkeypatch.setattr(launcher, "load_config", partial(load_config, path))
     monkeypatch.setattr(
         workdash_module,
         "configure",
@@ -1242,14 +1245,19 @@ def test_first_run_replaces_private_gh_without_a_system_install(
         gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         return str(gh)
 
-    answers = iter(["/bin/sh", "", "", "", "", "octocat", "", ""])
     monkeypatch.setattr(
         workdash_module,
         "configure",
         lambda **kwargs: config_module.configure(
             config_path,
             **kwargs,
-            input_fn=lambda prompt: next(answers),
+            input_fn=lambda prompt: (
+                "/bin/sh"
+                if prompt.startswith("Open command")
+                else "octocat"
+                if prompt == "GitHub username: "
+                else ""
+            ),
             install_zellij_fn=lambda: str(private_bin / "zellij"),
             install_gh_fn=install_gh,
         ),
@@ -1316,7 +1324,10 @@ def test_main_reports_a_dangling_config_symlink_without_running_the_wizard(
     ("config", "missing"),
     [
         (WorkdashConfig(), ("github_username", "repositories", "workdir")),
-        (replace(_VALID_CONFIG, agents={}), ("agents",)),
+        (
+            replace(_VALID_CONFIG, agents={}, conversational_agent=""),
+            ("agents", "conversational_agent"),
+        ),
     ],
     ids=["incomplete", "no-agents"],
 )
@@ -1340,8 +1351,6 @@ def test_main_exits_with_error_when_config_incomplete(
         line.removeprefix(prefix) for line in error.splitlines() if line.startswith(prefix)
     )
     assert set(missing) <= set(fields.split(", "))
-    if missing == ("agents",):
-        assert fields == "agents"
     assert "--configure" in error
 
 
@@ -2772,6 +2781,7 @@ def test_main_does_not_attach_to_a_dashboard_serving_a_foreign_session(
     monkeypatch.setattr(control_module, "probe_dashboard_session", lambda address: "other")
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
+    monkeypatch.setattr(workdash_module.launcher, "load_config", lambda: _VALID_CONFIG)
 
     with pytest.raises(SystemExit):
         workdash_module.main([])

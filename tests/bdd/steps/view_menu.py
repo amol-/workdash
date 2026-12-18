@@ -66,6 +66,7 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
                     "needs_pane": True,
                 },
                 "agents": {"test": {"launch": "sh"}},
+                "conversational_agent": "test",
                 "repositories": ["owner/repo"],
                 "workdir": str(tmp_path),
                 "todo_repository": "test/todos",

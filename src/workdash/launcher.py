@@ -22,7 +22,7 @@ import markdown
 import nh3
 
 from .agent_context import render_github_context
-from .config import LOCAL_BIN_PATH
+from .config import LOCAL_BIN_PATH, load_config
 from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
@@ -422,7 +422,13 @@ def _quote_kdl_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _write_zellij_startup_layout(workdash_command: Sequence[str], *, session_name: str) -> str:
+def _write_zellij_startup_layout(
+    workdash_command: Sequence[str],
+    *,
+    session_name: str,
+    agent_command: Sequence[str],
+    workdir: str,
+) -> str:
     if not workdash_command:
         raise ValueError("Workdash command must not be empty.")
     if not session_name:
@@ -430,6 +436,20 @@ def _write_zellij_startup_layout(workdash_command: Sequence[str], *, session_nam
 
     command = _quote_kdl_string(workdash_command[0])
     args = " ".join(_quote_kdl_string(argument) for argument in workdash_command[1:])
+    prompt = (
+        "Help manage Workdash projects as the conversational interface to Workdash. "
+        "Use the workdash CLI and workdash-control skill. "
+        f"Read the skill at {Path(workdir).expanduser() / '.agents/skills/workdash-control/SKILL.md'}. "
+        "Introduce yourself in one or two "
+        "short lines saying you are available and what you do; stay quiet otherwise."
+    )
+    assignments = []
+    for token in agent_command:
+        if not re.match(r"[A-Za-z_]\w*=", token):
+            break
+        name, value = token.split("=", 1)
+        assignments.append(f"{name}={shlex.quote(value)}")
+    agent = " ".join([*assignments, shlex.join([*agent_command[len(assignments) :], prompt])])
     layout = (
         f"session_name {_quote_kdl_string(session_name)}\n"
         'on_force_close "detach"\n'
@@ -452,7 +472,9 @@ def _write_zellij_startup_layout(workdash_command: Sequence[str], *, session_nam
         f'            pane name="workdash tui" command={command} size="75%" close_on_exit=true {{\n'
         f"                args {args}\n"
         "            }\n"
-        '            pane size="25%"\n'
+        f'            pane name="workdash agent" size="25%" cwd={_quote_kdl_string(str(Path(workdir).expanduser()))} command={_quote_kdl_string(os.environ.get("SHELL", "/bin/sh"))} {{\n'
+        f'                args "-ic" {_quote_kdl_string(agent)}\n'
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1080,7 +1102,13 @@ class Zellij:
         else:
             if not preflight():
                 return
-            layout_path = _write_zellij_startup_layout(workdash_command, session_name=session_name)
+            config = load_config().require_valid()
+            layout_path = _write_zellij_startup_layout(
+                workdash_command,
+                session_name=session_name,
+                agent_command=config.code_agent_launch_command_tokens(config.conversational_agent),
+                workdir=config.workdir,
+            )
             command = [zellij, "--layout", layout_path]
         # The Zellij server and every pane inherit the resolved address, which is how
         # panes find the dashboard they belong to.

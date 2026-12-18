@@ -129,6 +129,7 @@ class WorkdashConfig:
     open_needs_pane: bool = False
     analysis_viewer: dict = field(default_factory=dict)
     agents: dict[str, AgentConfig] = field(default_factory=dict)
+    conversational_agent: str = ""
     editors: dict[str, EditorConfig] = field(default_factory=dict)
     repositories: tuple[str, ...] = ()
     workdir: str = ""
@@ -203,6 +204,11 @@ class WorkdashConfig:
                 f"editors: at most {MAX_EDITORS} editors keep the edit menu's branchdiff "
                 "entry on a single-character key"
             )
+        if (
+            self.conversational_agent
+            and self.conversational_agent not in self.configured_code_agents()
+        ):
+            invalid.append("conversational_agent: expected an agent with a launch command")
         if missing or invalid:
             raise WorkdashConfigValidationError(missing, invalid)
         return self
@@ -268,6 +274,7 @@ def _config_to_json(config: WorkdashConfig) -> str:
                     name: {"analyze": agent.analyze, "launch": agent.launch}
                     for name, agent in config.agents.items()
                 },
+                "conversational_agent": config.conversational_agent,
                 "editors": editors_to_json(config.editors),
                 "repositories": list(config.repositories),
                 "excluded_repositories": config.excluded_repositories,
@@ -379,6 +386,7 @@ def _config_from_json(raw: dict) -> WorkdashConfig:
             for name, entry in agents_raw.items()
             if isinstance(entry, dict)
         },
+        conversational_agent=raw.get("conversational_agent", ""),
         editors=parse_editors(raw.get("editors")),
         repositories=repositories,
         workdir=raw.get("workdir", "") or raw.get("source_directory", ""),
@@ -443,6 +451,8 @@ def validate_config(config: WorkdashConfig) -> list[str]:
         missing.append("todo_repository")
     if not _has_agent(config.agents):
         missing.append("agents")
+    if not config.conversational_agent:
+        missing.append("conversational_agent")
     return missing
 
 
@@ -814,6 +824,27 @@ def configure(
                 break
             print("At least one agent is required.")
     print(f"To add or edit agents later, edit 'agents' in {path}.")
+    launch_agents = [name for name, agent in agents.items() if _is_configured_command(agent.launch)]
+    while not launch_agents:
+        print("At least one agent with a launch command is required.")
+        _prompt_agents(input_fn, agents, "Agents for code", "launch", _MAX_AGENTS)
+        launch_agents = [
+            name for name, agent in agents.items() if _is_configured_command(agent.launch)
+        ]
+    print("Conversational agents:")
+    for number, name in enumerate(launch_agents, 1):
+        print(f"  {number}. {name}")
+    default = (
+        launch_agents.index(config.conversational_agent) + 1
+        if config.conversational_agent in launch_agents
+        else 1
+    )
+    while True:
+        choice = input_fn(f"Conversational agent [{default}]: ").strip() or str(default)
+        if choice.isdigit() and 1 <= int(choice) <= len(launch_agents):
+            conversational_agent = launch_agents[int(choice) - 1]
+            break
+        print("Choose an agent by number.")
 
     # Editors are configured separately from agents: existing entries are kept
     # as they are, and only a missing section is filled in from detection.
@@ -903,6 +934,7 @@ def configure(
         open_needs_pane=open_needs_pane,
         analysis_viewer=analysis_viewer,
         agents=agents,
+        conversational_agent=conversational_agent,
         editors=editors,
         repositories=repositories,
         workdir=workdir,
@@ -912,6 +944,18 @@ def configure(
         max_items=config.max_items,
         pins=config.pins,
     )
+    skill = Path(workdir).expanduser() / ".agents" / "skills" / "workdash-control"
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    if skill.is_symlink():
+        skill.unlink()
+    try:
+        skill.symlink_to(
+            Path(__file__).parent / "skills" / "workdash-control", target_is_directory=True
+        )
+    except FileExistsError as error:
+        raise RuntimeError(
+            f"Cannot install workdash-control skill at {skill}; move or remove it and rerun configuration."
+        ) from error
     save_config(new_config, path, create_only=create_only)
     print(
         f'Configuration saved to {path}. Add trusted LAN listeners to "listens", e.g. "10.0.0.50@10.0.0.213".'

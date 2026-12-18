@@ -59,9 +59,11 @@ Feature: Configure Workdash from the command line
       | Agents for analyze | aider --yes |
       | Agent name         | aider       |
       | Agents for analyze | Enter       |
+      | Agents for code    | aider       |
+      | Agent name         | aider       |
       | Agents for code    | Enter       |
     Then the wizard explains that an agent is required
-    And the wizard saves `aider` as an analysis agent without a launch command
+    And the wizard saves `aider` for analysis and coding
 
   @id:F-SETUP-CONFIGURE-S011
   Scenario: Replace an unavailable URL opener
@@ -92,17 +94,18 @@ Feature: Configure Workdash from the command line
     Given the user has saved their settings except for the analysis viewer, work directory, and todo destination
     When the user runs `workdash --configure` and answers the wizard:
       | prompt          | answer |
-      | Analysis viewer | Enter  |
-      | Work directory  | ~/src  |
-      | Todo repository | Enter  |
-    Then the wizard asks only for the missing settings
+      | Analysis viewer      | Enter  |
+      | Conversational agent | Enter  |
+      | Work directory       | ~/src  |
+      | Todo repository      | Enter  |
+    Then the wizard asks for the missing settings and confirms the conversational agent
     And the wizard saves `~/src` as the work directory without changing the saved repositories
 
   @id:F-SETUP-CONFIGURE-S016
   Scenario: Learn how to hide repositories without re-entering settings
     Given the user already has a complete configuration with agents
     When the user completes `workdash --configure`
-    Then the wizard saves the configuration without prompting
+    Then the wizard saves the configuration after confirming the conversational agent
     And the wizard explains how to hide repositories from the dashboard
 
   @id:F-SETUP-CONFIGURE-S023
@@ -176,7 +179,7 @@ Feature: Configure Workdash from the command line
   Scenario: Keep saved editors when running setup again
     Given the user already has a complete configuration with agents and a custom editor
     When the user completes `workdash --configure`
-    Then the wizard saves the configuration without prompting
+    Then the wizard saves the configuration after confirming the conversational agent
     And the saved editors are unchanged
 
   @id:F-SETUP-CONFIGURE-S037
@@ -186,3 +189,16 @@ Feature: Configure Workdash from the command line
     When the user runs `workdash --dependencies`
     Then Workdash reports usable local installations of Zellij and GitHub CLI
     And Workdash exits without prompting or saving a configuration
+
+  @id:F-SETUP-CONFIGURE-S039
+  Scenario: Choose the conversational agent
+    Given the user has configured multiple agents with launch commands
+    When the user runs `workdash --configure` and chooses a conversational agent by number
+    Then the chosen agent is saved for conversation
+    And the work directory provides the Workdash control skill
+
+  @id:F-SETUP-CONFIGURE-S040
+  Scenario: Require configuration after an upgrade
+    Given the user's configuration has no conversational agent
+    When the user starts Workdash
+    Then Workdash asks the user to run `workdash --configure`
