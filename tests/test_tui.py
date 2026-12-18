@@ -28,7 +28,6 @@ from workdash.editors import EditorConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui import (
     AnalyzeDialog,
-    AutostartDialog,
     BusyScreen,
     CodeDialog,
     EditDialog,
@@ -36,6 +35,7 @@ from workdash.tui import (
     SearchDialog,
     ViewDialog,
     WorkdashApp,
+    YesNoDialog,
     _type_column,
 )
 from workdash.work_state import ReadyWork, ScopedReadyWork
@@ -2091,13 +2091,12 @@ def test_code_action_asks_autostart_and_passes_the_answer_to_the_launch() -> Non
             await _wait_for_footer(footer, "Launched codex for pr owner/repo#22.", pilot)
             assert launch_calls == [("claude", True), ("codex", False)]
 
-            # Esc backs out of the autostart prompt without launching.
+            # Esc at the autostart prompt counts as "no" and launches plan-first.
             await pilot.press("c", "1")
-            assert isinstance(app.screen, AutostartDialog)
+            assert isinstance(app.screen, YesNoDialog)
             await pilot.press("escape")
-            await pilot.pause()
-            _assert_no_modal_screens(app)
-            assert launch_calls == [("claude", True), ("codex", False)]
+            await _wait_for_footer(footer, "Launched claude for pr owner/repo#22.", pilot)
+            assert launch_calls == [("claude", True), ("codex", False), ("claude", False)]
 
             await pilot.press("q")
 

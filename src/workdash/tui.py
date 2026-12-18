@@ -291,36 +291,21 @@ class ReviewDialog(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class AutomergeDialog(ModalScreen[bool | None]):
-    """Choose whether the new session may merge its pull requests."""
+class YesNoDialog(ModalScreen[bool | None]):
+    """Ask a yes/no question. Esc dismisses with None; each caller decides what that means."""
 
     DEFAULT_CSS = ReviewDialog.DEFAULT_CSS
     BINDINGS = [("escape", "cancel", "Cancel")]
 
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(id="review-shell"):
-            yield Static("Enable automerge?", classes="review-line")
-            yield Static("(y) Yes  (n) No  (Esc) Cancel", classes="review-line")
-
-    def on_key(self, event) -> None:
-        if event.key in ("y", "n"):
-            event.stop()
-            self.dismiss(event.key == "y")
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class AutostartDialog(ModalScreen[bool | None]):
-    """Choose whether the new coding session starts working autonomously."""
-
-    DEFAULT_CSS = ReviewDialog.DEFAULT_CSS
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    def __init__(self, prompt: str, hint: str = "(y) Yes  (n) No  (Esc) Cancel") -> None:
+        super().__init__()
+        self._prompt = prompt
+        self._hint = hint
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="review-shell"):
-            yield Static("Autostart?", classes="review-line")
-            yield Static("(y) Yes  (n) No  (Esc) Cancel", classes="review-line")
+            yield Static(self._prompt, classes="review-line")
+            yield Static(self._hint, classes="review-line")
 
     def on_key(self, event) -> None:
         if event.key in ("y", "n"):
@@ -1592,7 +1577,7 @@ class WorkdashApp(App[None]):
                     lambda: self._start_dashboard_dispatch(item, agent, automerge)
                 )
 
-        await self.push_screen(AutomergeDialog(), callback=on_choice)
+        await self.push_screen(YesNoDialog("Enable automerge?"), callback=on_choice)
 
     async def _start_dashboard_dispatch(
         self, item: WorkItem, agent: str, automerge: bool = False
@@ -1682,10 +1667,12 @@ class WorkdashApp(App[None]):
 
     async def _choose_code_autostart(self, item: WorkItem, agent: str) -> None:
         def on_choice(autostart: bool | None) -> None:
-            if autostart is not None:
-                self._run_after_dialog(lambda: self._perform_launch(item, agent, autostart))
+            # Esc counts as "no": it launches plan-first, exactly like pressing "n".
+            self._run_after_dialog(lambda: self._perform_launch(item, agent, autostart is True))
 
-        await self.push_screen(AutostartDialog(), callback=on_choice)
+        await self.push_screen(
+            YesNoDialog("Autostart?", hint="(y) Yes  (n) No  (Esc) No"), callback=on_choice
+        )
 
     async def action_launch_edit(self) -> None:
         selected_item = self._selected_item()

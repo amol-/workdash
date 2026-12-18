@@ -18,7 +18,7 @@ from gh_work_state_fake import AFTER_PUSH, comment, install_fake_github, thread
 from workdash.backend import WorkdashBackend
 from workdash.control import WorkdashSession, format_work_item_id
 from workdash.models import WorkItemKind, WorkItemType
-from workdash.tui import AutostartDialog, CodeDialog
+from workdash.tui import CodeDialog
 from zellij_pane_launch import mark_pane_started
 
 from .common import (
@@ -336,26 +336,11 @@ def _open_from_code_menu_accept(choice, scenario_state, tmp_path, monkeypatch):
 
 @when(
     parsers.parse(
-        'I press "c", choose "{choice}" from the code menu, and back out of the autostart prompt'
+        'I press "c", choose "{choice}" from the code menu, and press Esc at the autostart prompt'
     )
 )
-def _back_out_of_autostart_prompt(choice, scenario_state):
-    launches: list[tuple[str, bool]] = []
-
-    async def interactions(app, pilot):
-        await pilot.press("c", choice)
-        assert isinstance(app.screen, AutostartDialog)
-        await pilot.press("escape")
-        scenario_state["backed_out_of_autostart"] = not modal_screen_names(app)
-
-    run_app(
-        work_items=[scenario_state["dashboard_item"]],
-        launch_callback=lambda item, agent, autostart=False: (
-            launches.append((agent, autostart)) or {"status": "launched"}
-        ),
-        interactions=interactions,
-    )
-    scenario_state["autostart_launches"] = launches
+def _esc_at_autostart_prompt(choice, scenario_state, tmp_path, monkeypatch):
+    _launch_from_code_menu(choice, "escape", scenario_state, tmp_path, monkeypatch)
 
 
 def _launch_from_code_menu(choice, autostart_answer, scenario_state, tmp_path, monkeypatch):
@@ -435,12 +420,6 @@ def _agent_briefed_autonomous(scenario_state):
     [(_, prompt, _, _)] = scenario_state["agent_launches"]
     assert "AUTOSTART: ACT, PUBLISH AND VERIFY" in prompt
     assert "Propose a concrete implementation plan" not in prompt
-
-
-@then("I return to the dashboard without starting an agent")
-def _backed_out_starts_no_agent(scenario_state):
-    assert scenario_state["backed_out_of_autostart"]
-    assert scenario_state["autostart_launches"] == []
 
 
 @then("the agent opens in my existing issue checkout")
