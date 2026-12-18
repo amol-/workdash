@@ -436,13 +436,11 @@ def _write_zellij_startup_layout(
 
     command = _quote_kdl_string(workdash_command[0])
     args = " ".join(_quote_kdl_string(argument) for argument in workdash_command[1:])
-    prompt = (
-        "Help manage Workdash projects as the conversational interface to Workdash. "
-        "Use the workdash CLI and workdash-control skill. "
-        f"Read the skill at {Path(workdir).expanduser() / '.agents/skills/workdash-control/SKILL.md'}. "
-        "Introduce yourself in one or two "
-        "short lines saying you are available and what you do; stay quiet otherwise."
-    )
+    # Strip the template's trailing newline: KDL strings cannot hold raw newlines.
+    prompt = render_prompt(
+        "conversational_agent.txt",
+        skill_path=Path(workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md",
+    ).strip()
     assignments = []
     for token in agent_command:
         if not re.match(r"[A-Za-z_]\w*=", token):

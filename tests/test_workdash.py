@@ -1326,21 +1326,26 @@ def test_main_reports_a_dangling_config_symlink_without_running_the_wizard(
 
 
 @pytest.mark.parametrize(
-    ("config", "missing"),
+    ("config", "expected_fields"),
     [
-        (WorkdashConfig(), ("github_username", "repositories", "workdir")),
+        (
+            WorkdashConfig(),
+            "github_username, open, analysis_viewer, repositories, workdir, "
+            "todo_repository, agents, conversational_agent",
+        ),
         (
             replace(_VALID_CONFIG, agents={}, conversational_agent=""),
-            ("agents", "conversational_agent"),
+            "agents, conversational_agent",
         ),
+        (replace(_VALID_CONFIG, conversational_agent=""), "conversational_agent"),
     ],
-    ids=["incomplete", "no-agents"],
+    ids=["incomplete", "no-agents", "upgrade-missing-conversational-agent"],
 )
 def test_main_exits_with_error_when_config_incomplete(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     config: WorkdashConfig,
-    missing: tuple[str, ...],
+    expected_fields: str,
 ) -> None:
     monkeypatch.setattr(github_client_module.shutil, "which", lambda cmd: "/usr/bin/gh")
     _auth_status_succeeds(monkeypatch)
@@ -1355,7 +1360,7 @@ def test_main_exits_with_error_when_config_incomplete(
     fields = next(
         line.removeprefix(prefix) for line in error.splitlines() if line.startswith(prefix)
     )
-    assert set(missing) <= set(fields.split(", "))
+    assert fields == expected_fields
     assert "--configure" in error
 
 
