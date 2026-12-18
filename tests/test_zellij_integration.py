@@ -1088,7 +1088,11 @@ def dashboard_restart(tmp_path, sockets):
         )
         response = wait_for(pane_response, terminal_panes, "could not list terminal panes")
         assert {f"terminal_{p['id']}" for p in terminal_panes(response)} == set(panes)
-        filter_items(dashboard)
+        wait_for(
+            lambda: screen(dashboard),
+            lambda text: "(q)uit" in text,
+            "original dashboard is not running",
+        )
 
     def reopen_dashboard(panes):
         dashboard, shell = panes
