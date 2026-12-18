@@ -156,7 +156,7 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
         "from pathlib import Path\n"
         f"Path({str(output)!r}).write_text(json.dumps({{"
         "'cwd': os.getcwd(), 'prompt': sys.argv[1], "
-        "'skill': Path('.agents/skills/workdash-control/SKILL.md').read_text()}}))\n"
+        f"'skill': Path('.agents/skills/workdash-control/SKILL.md').read_text()}}))\n"
     )
     agent.chmod(0o755)
     path = tmp_path / "config.json"
@@ -176,7 +176,11 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
         ),
         path,
     )
-    config.configure(path, input_fn=lambda prompt: "2", which_fn=lambda name: "/bin/true")
+    config.configure(
+        path,
+        input_fn=lambda prompt: "2" if prompt.startswith("Conversational agent") else "",
+        which_fn=lambda name: "/bin/true",
+    )
     assert load_config(path).require_valid().conversational_agent == "second"
     zellij = tmp_path / "zellij"
     zellij.write_text("#!/bin/sh\nexit 0\n")
