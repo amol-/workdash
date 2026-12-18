@@ -311,6 +311,26 @@ class AutomergeDialog(ModalScreen[bool | None]):
         self.dismiss(None)
 
 
+class AutostartDialog(ModalScreen[bool | None]):
+    """Choose whether the new coding session starts working autonomously."""
+
+    DEFAULT_CSS = ReviewDialog.DEFAULT_CSS
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="review-shell"):
+            yield Static("Autostart?", classes="review-line")
+            yield Static("(y) Yes  (n) No  (Esc) Cancel", classes="review-line")
+
+    def on_key(self, event) -> None:
+        if event.key in ("y", "n"):
+            event.stop()
+            self.dismiss(event.key == "y")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class CodeDialog(ModalScreen[str | None]):
     """Modal dialog for choosing a coding action for the selected item."""
 
@@ -696,7 +716,7 @@ class WorkdashApp(App[None]):
         view_callback: Callable[[WorkItem], None] | None = None,
         refresh_callback: Callable[[], RefreshCallbackResult] | None = None,
         analyze_callback: Callable[[WorkItem, str], AnalyzeCallbackResult] | None = None,
-        launch_callback: Callable[[WorkItem, str], dict[str, object]] | None = None,
+        launch_callback: Callable[[WorkItem, str, bool], dict[str, object]] | None = None,
         review_callback: Callable[[WorkItem, str], dict[str, object]] | None = None,
         worktree_callback: Callable[[WorkItem], str] | None = None,
         analyze_choices: Sequence[WorkdashAgentChoice] | None = None,
@@ -1656,9 +1676,16 @@ class WorkdashApp(App[None]):
             elif choice == ":review":
                 self._run_after_dialog(lambda: self._choose_review_agent(selected_item))
             else:
-                self._run_after_dialog(lambda: self._perform_launch(selected_item, choice))
+                self._run_after_dialog(lambda: self._choose_code_autostart(selected_item, choice))
 
         await self.push_screen(CodeDialog(choices=self._code_choices), callback=_on_dialog_result)
+
+    async def _choose_code_autostart(self, item: WorkItem, agent: str) -> None:
+        def on_choice(autostart: bool | None) -> None:
+            if autostart is not None:
+                self._run_after_dialog(lambda: self._perform_launch(item, agent, autostart))
+
+        await self.push_screen(AutostartDialog(), callback=on_choice)
 
     async def action_launch_edit(self) -> None:
         selected_item = self._selected_item()
@@ -1698,7 +1725,7 @@ class WorkdashApp(App[None]):
             f"Opened {tool_label} for {item.item_type.value} {item.repo}#{item.number}."
         )
 
-    async def _perform_launch(self, item: WorkItem, choice: str) -> None:
+    async def _perform_launch(self, item: WorkItem, choice: str, autostart: bool = False) -> None:
         """Execute coding tool launch after the user picks from the dialog."""
 
         if self._launch_callback is None:
@@ -1708,7 +1735,7 @@ class WorkdashApp(App[None]):
         try:
             result = await self._run_with_busy_screen(
                 message=f"Launching {tool_label}...",
-                callback=lambda c=choice: self._launch_callback(item, c),
+                callback=lambda c=choice, a=autostart: self._launch_callback(item, c, a),
             )
         except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
             self._update_status(f"Launch failed: {error}")

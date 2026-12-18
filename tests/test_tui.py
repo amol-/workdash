@@ -28,6 +28,7 @@ from workdash.editors import EditorConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui import (
     AnalyzeDialog,
+    AutostartDialog,
     BusyScreen,
     CodeDialog,
     EditDialog,
@@ -729,7 +730,7 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
 
         return "/tmp/analyses/analysis.md"
 
-    def launch_callback(item: WorkItem, tool: str = "codex") -> None:
+    def launch_callback(item: WorkItem, tool: str = "codex", autostart: bool = False) -> None:
         launch_calls.append((item.item_type, item.number, tool))
 
     def edit_callback(item: WorkItem, editor: str = "code") -> dict[str, object]:
@@ -766,12 +767,10 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
             await pilot.press("1")
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
-            await pilot.press("c")
-            await pilot.press("2")
+            await pilot.press("c", "2", "n")
 
             # Press "c" to open CodeDialog, then "3" to choose pi
-            await pilot.press("c")
-            await pilot.press("3")
+            await pilot.press("c", "3", "n")
 
             # Press "e" to open EditDialog, then "1" to choose the code editor
             await pilot.press("e")
@@ -1007,7 +1006,7 @@ def test_workdash_app_footer_shows_success_status_for_actions(
         open_callback=lambda _: None,
         refresh_callback=lambda: [work_item],
         analyze_callback=analyze_callback,
-        launch_callback=lambda _, __tool="codex": {"status": "launched"},
+        launch_callback=lambda _, __tool="codex", __autostart=False: {"status": "launched"},
         edit_callback=lambda _, __editor="code": {"status": "launched"},
         analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
         code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
@@ -1034,13 +1033,11 @@ def test_workdash_app_footer_shows_success_status_for_actions(
             assert footer.render().plain == "Analyzed pr owner/repo#22 with claude."
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
-            await pilot.press("c")
-            await pilot.press("2")
+            await pilot.press("c", "2", "n")
             assert footer.render().plain == "Launched codex for pr owner/repo#22."
 
             # Press "c" to open CodeDialog, then "3" to choose pi
-            await pilot.press("c")
-            await pilot.press("3")
+            await pilot.press("c", "3", "n")
             assert footer.render().plain == "Launched pi for pr owner/repo#22."
 
             # Press "e" to open EditDialog, then "1" to choose the code editor
@@ -1326,7 +1323,7 @@ def test_code_dialog_shows_every_choice_without_scrolling() -> None:
     app = WorkdashApp(
         work_items=[work_item],
         code_choices=config.tui_code_choices(),
-        launch_callback=lambda item, tool: {"status": "launched"},
+        launch_callback=lambda item, tool, autostart=False: {"status": "launched"},
         now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
     )
 
@@ -1582,7 +1579,7 @@ def test_agent_names_with_markup_characters_are_shown_literally() -> None:
         work_items=[work_item],
         code_choices=config.tui_code_choices(),
         worktree_callback=lambda item: "/tmp/worktree",
-        launch_callback=lambda item, tool: {"status": "launched"},
+        launch_callback=lambda item, tool, autostart=False: {"status": "launched"},
         now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
     )
 
@@ -1592,7 +1589,7 @@ def test_agent_names_with_markup_characters_are_shown_literally() -> None:
             assert isinstance(app.screen, CodeDialog)
             lines = [str(line.render()) for line in app.screen.query(".code-line")]
             assert "(1) a[/b]" in lines
-            await pilot.press("1")
+            await pilot.press("1", "n")
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 "Launched a[/b] for pr owner/repo#22.",
@@ -1627,7 +1624,7 @@ def test_workdash_app_uses_only_configured_tui_agent_choices(
             analyze_calls.append((item, tool)) or "/tmp/analysis.md"
         ),
         worktree_callback=lambda item: worktree_attempts.append(item) or "/tmp/worktree",
-        launch_callback=lambda item, tool="codex": (
+        launch_callback=lambda item, tool="codex", autostart=False: (
             launch_calls.append((item, tool)) or {"status": "launched"}
         ),
         analyze_choices=WorkdashConfig(
@@ -1783,7 +1780,9 @@ def test_workdash_app_footer_shows_error_status_for_action_failures() -> None:
     def failing_refresh_callback() -> list[WorkItem]:
         raise RuntimeError("gh refresh failed")
 
-    def failing_launch_callback(_: WorkItem, __tool: str = "codex") -> None:
+    def failing_launch_callback(
+        _: WorkItem, __tool: str = "codex", __autostart: bool = False
+    ) -> None:
         raise RuntimeError("codex launch failed")
 
     def failing_terminal_callback(_: WorkItem) -> None:
@@ -1813,8 +1812,7 @@ def test_workdash_app_footer_shows_error_status_for_action_failures() -> None:
             assert _listed_titles(app) == [work_item.title]
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
-            await pilot.press("c")
-            await pilot.press("2")
+            await pilot.press("c", "2", "n")
             await _wait_for_footer(footer, "Launch failed: codex launch failed", pilot)
             _assert_no_modal_screens(app)
 
@@ -1993,8 +1991,8 @@ def test_code_selection_handles_launch_failures_and_late_claims(
     app = WorkdashApp(
         session=session,
         code_choices=session.config.tui_code_choices(),
-        launch_callback=lambda item, agent: session.code(
-            target=format_work_item_id(item), agent=agent
+        launch_callback=lambda item, agent, autostart=False: session.code(
+            target=format_work_item_id(item), agent=agent, autostart=autostart
         ),
         focus_callback=focus,
     )
@@ -2006,7 +2004,7 @@ def test_code_selection_handles_launch_failures_and_late_claims(
             assert isinstance(app.screen, CodeDialog)
             if outcome == "late agent":
                 panes.append({"id": 9, "title": "code_wt", "pane_cwd": str(worktree)})
-            await pilot.press("1")
+            await pilot.press("1", "n")
             await _wait_for_footer(footer, status, pilot)
             _assert_no_modal_screens(app)
 
@@ -2048,10 +2046,58 @@ def test_workdash_app_code_reports_a_failed_focus_of_the_running_agent_pane() ->
         async with app.run_test() as pilot:
             footer = app.query_one("#status-footer", Static)
 
-            await pilot.press("c", "1")
+            await pilot.press("c", "1", "n")
             await _wait_for_footer(footer, "Failed to focus pane: pane is gone", pilot)
             _assert_no_modal_screens(app)
             launch_callback.assert_called_once()
+
+            await pilot.press("q")
+
+    asyncio.run(run_smoke())
+
+
+def test_code_action_asks_autostart_and_passes_the_answer_to_the_launch() -> None:
+    work_item = WorkItem(
+        kind=WorkItemKind.TRACKED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=22,
+        title="Implement renderer",
+        created_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/pull/22",
+    )
+    launch_calls: list[tuple[str, bool]] = []
+    app = WorkdashApp(
+        work_items=[work_item],
+        launch_callback=lambda item, tool, autostart: (
+            launch_calls.append((tool, autostart)) or {"status": "launched"}
+        ),
+        code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
+        now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            footer = app.query_one("#status-footer", Static)
+
+            # "y" at the autostart prompt launches with autostart enabled.
+            await pilot.press("c", "1", "y")
+            await _wait_for_footer(footer, "Launched claude for pr owner/repo#22.", pilot)
+            assert launch_calls == [("claude", True)]
+
+            # "n" launches exactly as before, without autostart.
+            await pilot.press("c", "2", "n")
+            await _wait_for_footer(footer, "Launched codex for pr owner/repo#22.", pilot)
+            assert launch_calls == [("claude", True), ("codex", False)]
+
+            # Esc backs out of the autostart prompt without launching.
+            await pilot.press("c", "1")
+            assert isinstance(app.screen, AutostartDialog)
+            await pilot.press("escape")
+            await pilot.pause()
+            _assert_no_modal_screens(app)
+            assert launch_calls == [("claude", True), ("codex", False)]
 
             await pilot.press("q")
 

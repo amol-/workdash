@@ -2935,10 +2935,14 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
 
     assert workdash_module.main([]) == 0
 
-    result = captured_callback["launch"](item, tool)
+    result = captured_callback["launch"](item, tool, False)
 
-    # The TUI stays plan-first and unsupervised: its launch asks for neither option.
-    assert [(call["autostart"], call["autoclose"]) for call in code_calls] == [(False, False)]
+    # The launch callback passes the TUI's autostart answer through, always unsupervised.
+    captured_callback["launch"](item, tool, True)
+    assert [(call["autostart"], call["autoclose"]) for call in code_calls] == [
+        (False, False),
+        (True, False),
+    ]
     assert agent_calls == [("/tmp/wt", "PROMPT", expected_tokens, "workdash-main")]
     assert (result["status"], result["pane_id"]) == ("launched", "terminal_4")
 
@@ -3000,7 +3004,7 @@ def test_main_launch_callback_raises_on_unknown_tool(
     with pytest.raises(
         control_module.WorkdashControlError, match="Agent 'bogus' is not configured"
     ):
-        captured_callback["launch"](item, "bogus")
+        captured_callback["launch"](item, "bogus", False)
 
 
 def test_print_work_items_prefixes_suggested_title_with_marker(
