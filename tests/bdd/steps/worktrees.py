@@ -324,6 +324,34 @@ def _open_from_code_menu(choice, scenario_state, tmp_path, monkeypatch):
     _launch_from_code_menu(choice, None, scenario_state, tmp_path, monkeypatch)
 
 
+@when('I press "c" to return to the running agent')
+def _focus_running_agent(scenario_state, tmp_path, monkeypatch):
+    item = scenario_state["dashboard_item"]
+    config, session = _make_session(item, tmp_path, monkeypatch)
+
+    async def interactions(app, pilot):
+        footer = app.query_one("#status-footer", Static)
+        await pilot.press("c")
+        async with asyncio.timeout(5):
+            while not (status := footer.render().plain).startswith("Focused"):
+                assert not set(modal_screen_names(app)) & {"CodeDialog", "YesNoDialog"}
+                await asyncio.sleep(0.01)
+        assert not modal_screen_names(app)
+        scenario_state["worktree_status"] = status
+
+    def unexpected_launch(item, tool, autostart=False):
+        pytest.fail(f"Unexpected launch of {tool} for {item}")
+
+    run_app(
+        config=config,
+        work_items=[item],
+        session=session,
+        interactions=interactions,
+        launch_callback=unexpected_launch,
+        focus_callback=scenario_state.setdefault("focused_panes", []).append,
+    )
+
+
 @when(parsers.parse('I press "c", choose "{choice}" from the code menu, and decline autostart'))
 def _open_from_code_menu_decline(choice, scenario_state, tmp_path, monkeypatch):
     _launch_from_code_menu(choice, "n", scenario_state, tmp_path, monkeypatch)
@@ -358,8 +386,7 @@ def _back_out_of_autostart_prompt(choice, scenario_state):
     scenario_state["autostart_launches"] = launches
 
 
-def _launch_from_code_menu(choice, autostart_answer, scenario_state, tmp_path, monkeypatch):
-    item = scenario_state["dashboard_item"]
+def _make_session(item, tmp_path, monkeypatch):
     config = replace(make_valid_config(), workdir=str(tmp_path / "work"))
     backend = WorkdashBackend(config=config, cache_root=tmp_path / "cache")
     monkeypatch.setattr(backend.github_client, "work_pull_request", lambda *_args, **_kwargs: None)
@@ -370,6 +397,12 @@ def _launch_from_code_menu(choice, autostart_answer, scenario_state, tmp_path, m
         suggestion_markers={},
         zellij_session="workdash-main",
     )
+    return config, session
+
+
+def _launch_from_code_menu(choice, autostart_answer, scenario_state, tmp_path, monkeypatch):
+    item = scenario_state["dashboard_item"]
+    config, session = _make_session(item, tmp_path, monkeypatch)
 
     async def interactions(app, pilot):
         footer = app.query_one("#status-footer", Static)

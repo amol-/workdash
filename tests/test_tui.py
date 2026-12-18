@@ -2110,7 +2110,6 @@ def test_code_action_asks_autostart_and_passes_the_answer_to_the_launch() -> Non
             await pilot.press("c", "1")
             assert isinstance(app.screen, YesNoDialog)
             await pilot.press("escape")
-            await pilot.pause()
             _assert_no_modal_screens(app)
             assert launch_calls == [("claude", True), ("codex", False)]
 

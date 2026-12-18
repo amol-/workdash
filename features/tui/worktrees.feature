@@ -35,7 +35,7 @@ Feature: Start and resume work on the dashboard
   @id:F-CODING-LAUNCH-S019
   Scenario: Return to a running coding agent from the dashboard
     Given my selected issue has a running coding agent
-    When I press "c", choose "1" from the code menu, and decline autostart
+    When I press "c" to return to the running agent
     Then I return to the running agent's pane without starting a new agent
 
   @id:F-CODING-LAUNCH-S003
