@@ -1651,6 +1651,11 @@ class WorkdashApp(App[None]):
         if selected_item is None:
             self._update_status("Code launch skipped.")
             return
+        if self._session is not None:
+            pane_id = await self._existing_agent_pane(selected_item)
+            if pane_id is not None:
+                await self._focus_pane(pane_id)
+                return
 
         def _on_dialog_result(choice: str | None) -> None:
             if choice is None:
@@ -1766,6 +1771,22 @@ class WorkdashApp(App[None]):
         # A repeated request waits on the running review, whose agent may differ.
         reviewed_label = self._choice_tool_label(self._analyze_choices, str(result["agent"]))
         self._update_status(f"Reviewed {item_label} with {reviewed_label}.")
+
+    async def _existing_agent_pane(self, item: WorkItem) -> str | None:
+        """Return the pane ID of the live agent pane for ``item``, if one exists.
+
+        The server ties agent panes to work items by their launch title, so a
+        pane opened by ``code`` or by autodispatch is found alike.
+        """
+        try:
+            panes = (await asyncio.to_thread(self._session.info, panes="work"))["panes"]
+        except Exception:  # noqa: BLE001 - a failed pane check must not block launching
+            return None
+        item_id = format_work_item_id(item)
+        for pane in panes:
+            if pane.get("kind") == "agent" and pane.get("item") == item_id and pane.get("pane_id"):
+                return str(pane["pane_id"])
+        return None
 
     async def _focus_pane(self, pane_id: str) -> None:
         """Focus a Zellij pane by its ID."""

@@ -1936,18 +1936,29 @@ def test_code_menu_lists_numbered_agents_in_configuration_order_before_actions(
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **k: worktree)
     panes = [{"id": 7, "title": "code_wt", "pane_cwd": str(worktree)}] if agent_running else []
     monkeypatch.setattr(launcher_module.zellij, "load_zellij_panes", lambda _: panes)
-    app = WorkdashApp(session=session, code_choices=session.config.tui_code_choices())
+    focus = MagicMock()
+    app = WorkdashApp(
+        session=session,
+        code_choices=session.config.tui_code_choices(),
+        focus_callback=focus,
+    )
 
     async def exercise():
         async with app.run_test() as pilot:
-            await pilot.press("c")
-            assert isinstance(app.screen, CodeDialog)
             panes_at_menu = [
                 (pane["pane_id"], pane["state"], pane["item"]) for pane in session.info()["panes"]
             ]
             assert panes_at_menu == (
                 [("terminal_7", "running", format_work_item_id(item))] if agent_running else []
             )
+            await pilot.press("c")
+            if agent_running:
+                # A live agent pane for the selected item is focused, no dialog.
+                footer = app.query_one("#status-footer", Static)
+                await _wait_for_footer(footer, "Focused pane terminal_7.", pilot)
+                assert not isinstance(app.screen, CodeDialog)
+                return
+            assert isinstance(app.screen, CodeDialog)
             options = [str(line.render()) for line in app.screen.query(".code-line")][1:]
             assert options == [
                 *(f"({index}) {name}" for index, name in enumerate(agent_names, 1)),
@@ -1957,6 +1968,10 @@ def test_code_menu_lists_numbered_agents_in_configuration_order_before_actions(
             ]
 
     asyncio.run(exercise())
+    if agent_running:
+        focus.assert_called_once_with("terminal_7")
+    else:
+        focus.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2102,6 +2117,100 @@ def test_code_action_asks_autostart_and_passes_the_answer_to_the_launch() -> Non
             await pilot.press("q")
 
     asyncio.run(run_smoke())
+
+
+def test_code_action_focuses_a_live_agent_pane_instead_of_opening_the_dialog() -> None:
+    item = WorkItem(
+        kind=WorkItemKind.TRACKED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=22,
+        title="Implement renderer",
+        created_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/pull/22",
+    )
+    session = _dashboard_session()
+    session.work_items = [item]
+    session.info = MagicMock(
+        return_value={
+            "panes": [
+                {
+                    "kind": "agent",
+                    "item": format_work_item_id(item),
+                    "pane_id": "terminal_7",
+                    "title": "code_owner_repo_22",
+                }
+            ]
+        }
+    )
+    focus = MagicMock()
+    launch_callback = MagicMock()
+    app = WorkdashApp(
+        work_items=[item],
+        session=session,
+        launch_callback=launch_callback,
+        code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
+        focus_callback=focus,
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            footer = app.query_one("#status-footer", Static)
+            await pilot.press("c")
+            await _wait_for_footer(footer, "Focused pane terminal_7.", pilot)
+            assert not isinstance(app.screen, CodeDialog)
+            await pilot.press("q")
+
+    asyncio.run(run_smoke())
+    focus.assert_called_once_with("terminal_7")
+    launch_callback.assert_not_called()
+
+
+def test_code_action_opens_the_dialog_when_the_live_pane_belongs_to_another_item() -> None:
+    item = WorkItem(
+        kind=WorkItemKind.TRACKED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=22,
+        title="Implement renderer",
+        created_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/pull/22",
+    )
+    session = _dashboard_session()
+    session.work_items = [item]
+    session.info = MagicMock(
+        return_value={
+            "panes": [
+                {
+                    "kind": "agent",
+                    "item": "owner/repo#23",
+                    "pane_id": "terminal_8",
+                    "title": "code_owner_repo_23",
+                }
+            ]
+        }
+    )
+    focus = MagicMock()
+    app = WorkdashApp(
+        work_items=[item],
+        session=session,
+        launch_callback=MagicMock(),
+        code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
+        focus_callback=focus,
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("c")
+            await pilot.pause()
+            assert isinstance(app.screen, CodeDialog)
+            await pilot.press("escape")
+            await pilot.press("q")
+
+    asyncio.run(run_smoke())
+    focus.assert_not_called()
 
 
 def test_workdash_app_include_recomputes_suggestion_marker(monkeypatch, tmp_path) -> None:
