@@ -1425,13 +1425,11 @@ def test_tui_progress_keeps_a_failed_error_on_one_plain_line():
         # Wide enough that the row is not clipped by the screen, so the assertion below
         # proves the truncation rather than the terminal width.
         async with app.run_test(size=(200, 24)):
-            rows = [strip.text for strip in app.screen._compositor.render_strips()]
-            [progress] = [row for row in rows if "Failed: first line" in row]
-            assert ("first line second line " + "x" * 200)[
-                : _MAX_PROGRESS_ERROR_WIDTH - 1
-            ] + "…" in progress
-            assert "\x1b" not in progress
-            assert sum("second line" in row for row in rows) == 1
+            region = app.query_one("#autodispatch-progress", Static).region
+            [progress] = app.screen._compositor.render_strips()[region.y : region.bottom]
+            truncated = ("first line second line " + "x" * 200)[: _MAX_PROGRESS_ERROR_WIDTH - 1]
+            assert f"Failed: {truncated}…" in progress.text
+            assert "\x1b" not in progress.text
 
     asyncio.run(exercise())
 
