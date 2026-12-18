@@ -3,6 +3,7 @@ import re
 import subprocess
 import sys
 from datetime import UTC, datetime
+from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -13,6 +14,7 @@ import workdash.control as control
 import workdash.github_client as github_client
 from pane_launch_fake import install_pane_launch
 from workdash.config import AgentConfig, WorkdashConfig
+from workdash.control_http import make_control_app
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 
@@ -1119,11 +1121,13 @@ def test_concurrent_reviews_reuse_same_pr_but_allow_other_pr(setup_review, monke
             assert started.wait(5)
             request = Request.blank(
                 "/api/v0/review",
+                environ={"REMOTE_ADDR": "127.0.0.1"},
+                headers={"X-Workdash": version("workdash")},
                 method="POST",
                 content_type="application/json",
                 body=b'{"target":"owner/repo#PR-2","agent":"other"}',
             )
-            response = request.get_response(control._make_turbogears_app(session))
+            response = request.get_response(make_control_app(session))
             assert response.status_int == 200
             assert response.json["result"]["status"] == "started"
             assert response.json["result"]["agent"] == "agent"
@@ -1247,15 +1251,15 @@ def test_review_api_returns_while_agent_is_blocked(setup_review, monkeypatch):
     install_agent(monkeypatch, run)
     request = Request.blank(
         "/api/v0/review",
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+        headers={"X-Workdash": version("workdash")},
         method="POST",
         content_type="application/json",
         body=json.dumps({"target": "owner/repo#PR-2"}).encode(),
     )
     result = []
     thread = threading.Thread(
-        target=lambda: result.append(
-            request.get_response(control._make_turbogears_app(session)).json
-        )
+        target=lambda: result.append(request.get_response(make_control_app(session)).json)
     )
     thread.start()
     try:

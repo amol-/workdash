@@ -3191,7 +3191,7 @@ def test_host_is_rejected_for_nonclient_commands(monkeypatch, capsys, args):
     assert "--host" in message and "client" in message
 
 
-def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatch):
+def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatch, tmp_path):
     with socket.socket() as first, socket.socket() as second:
         first.bind(("127.0.0.1", 0))
         second.bind(("127.0.0.1", 0))
@@ -3239,7 +3239,9 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
     )
     loads = iter(zip(items, markers))
     backend = SimpleNamespace(
-        load_items=lambda **kwargs: next(loads), toggle_pin=lambda item: False
+        load_items=lambda **kwargs: next(loads),
+        toggle_pin=lambda item: False,
+        analysis_cache=SimpleNamespace(root=tmp_path / "cache"),
     )
     monkeypatch.setattr(workdash_module, "WorkdashBackend", lambda **kwargs: backend)
     monkeypatch.setattr(
@@ -3251,7 +3253,9 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
     assert len(dashboards) == 2
 
 
-def test_startup_reports_an_occupied_server_address_before_running_tui(monkeypatch, capsys):
+def test_startup_reports_an_occupied_server_address_before_running_tui(
+    monkeypatch, capsys, tmp_path
+):
     def bind_occupied(host, port, app):
         assert (host, port) == ("127.0.0.1", 18765)
         raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
@@ -3261,7 +3265,11 @@ def test_startup_reports_an_occupied_server_address_before_running_tui(monkeypat
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:18765")
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
-    backend = SimpleNamespace(load_items=lambda **kwargs: ([], {}), toggle_pin=lambda item: False)
+    backend = SimpleNamespace(
+        load_items=lambda **kwargs: ([], {}),
+        toggle_pin=lambda item: False,
+        analysis_cache=SimpleNamespace(root=tmp_path / "cache"),
+    )
     monkeypatch.setattr(workdash_module, "WorkdashBackend", lambda **kwargs: backend)
     app = MagicMock()
     monkeypatch.setattr(workdash_module, "WorkdashApp", app)

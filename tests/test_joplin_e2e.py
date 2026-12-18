@@ -12,7 +12,7 @@ from wsgiref.simple_server import make_server
 
 import pytest
 
-from workdash.control import _make_turbogears_app, _source_and_header_guarded_wsgi_app
+from workdash.control_http import make_control_app
 
 
 def test_joplin_syncs_analysis_and_notes(tmp_path):
@@ -33,10 +33,8 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
     local_memory = memory / "memory.md"
     local_note.write_text("# Local note\n\nLocal note content")
     local_memory.write_text("# Local memory\n\nLocal memory content")
-    session = SimpleNamespace(
-        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
-    )
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    app = make_control_app(session, server_version="test")
     downloaded = []
     underlying_app = app
 
@@ -142,9 +140,7 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
         assert "First same-second version" in other("cat", "Same-second note")
         local_note.write_text("# Same-second note\n\nSecond same-second version")
         os.utime(local_note, (base + 0.1, base + 0.1))
-        underlying_app = _source_and_header_guarded_wsgi_app(
-            _make_turbogears_app(session), server_version="test"
-        )
+        underlying_app = make_control_app(session, server_version="test")
         joplin("sync")
         other("sync")
         joplin("use", "notes")

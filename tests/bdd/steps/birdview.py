@@ -9,7 +9,7 @@ from webob import Request
 
 from workdash import launcher
 from workdash.autodispatch import _AutodispatchSession
-from workdash.control import _make_turbogears_app, _source_and_header_guarded_wsgi_app
+from workdash.control_http import make_control_app
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.workdash import main
 
@@ -49,7 +49,7 @@ def server(scenario_state, work_items, tmp_path, monkeypatch):
             {"id": 4, "title": "code_other", "exited": False},
         ],
     )
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session))
+    app = make_control_app(session)
 
     class AppReply(BytesIO):
         def __init__(self, data, url):

@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from workdash import control, launcher
+from workdash import control, control_http, launcher
 
 
 @pytest.mark.browser
@@ -46,25 +46,25 @@ def test_analysis_images_and_control_security_in_browser(tmp_path, monkeypatch):
     images = ThreadingHTTPServer(("127.0.0.1", 0), Images)
     thread = threading.Thread(target=images.serve_forever, daemon=True)
     thread.start()
-    session = MagicMock()
+    session = MagicMock(version=version("workdash"))
     session.show_config.return_value = {"ok": True}
     monkeypatch.setattr(control, "server_address", lambda: ("127.0.0.1", 0))
     requests = []
-    source_filter = control._source_and_header_guarded_wsgi_app
+    make_app = control_http.make_control_app
 
-    def observe(app, *args):
-        filtered = source_filter(app, *args)
+    def observe(*args, **kwargs):
+        app = make_app(*args, **kwargs)
 
         def observed(environ, start_response):
             def record(status, headers, *args):
                 requests.append((environ["REQUEST_METHOD"], environ["PATH_INFO"], status))
                 return start_response(status, headers, *args)
 
-            return filtered(environ, record)
+            return app(environ, record)
 
         return observed
 
-    monkeypatch.setattr(control, "_source_and_header_guarded_wsgi_app", observe)
+    monkeypatch.setattr(control_http, "make_control_app", observe)
     worktree = tmp_path / "checkout"
     artifacts = worktree / ".workdash"
     artifacts.mkdir(parents=True)
@@ -77,12 +77,12 @@ def test_analysis_images_and_control_security_in_browser(tmp_path, monkeypatch):
         gzip.compress(b'<svg xmlns="http://www.w3.org/2000/svg" width="7" height="7"></svg>')
     )
 
-    def pin_worktree(*args, pinned, git):
+    def pin_worktree(item, stack):
         fd = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY)
-        pinned.callback(os.close, fd)
+        stack.callback(os.close, fd)
         return worktree, fd
 
-    monkeypatch.setattr(control, "existing_worktree_path", pin_worktree)
+    session.pin_item_worktree.side_effect = pin_worktree
     server = control.WorkdashControlServer(session)
     try:
         server.start()
@@ -107,7 +107,7 @@ def test_analysis_images_and_control_security_in_browser(tmp_path, monkeypatch):
             f"![png]({artifact}/image.png)\n\n![svgz]({artifact}/image.svgz)\n\n"
             f"![attack]({action})"
         )
-        session.backend.analysis_cache.load_analysis.return_value = markdown
+        session.load_cached_analysis.return_value = markdown
         local = tmp_path / "analysis.html"
         local.write_text(launcher.render_analysis_html(markdown))
         for index, url in enumerate(

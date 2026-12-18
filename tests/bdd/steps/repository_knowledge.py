@@ -10,7 +10,7 @@ from wsgiref.simple_server import make_server
 import pytest
 from pytest_bdd import given, then, when
 
-from workdash.control import _make_turbogears_app, _source_and_header_guarded_wsgi_app
+from workdash.control_http import make_control_app
 from workdash.launcher import build_launch_agent_prompt
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
@@ -28,10 +28,8 @@ def knowledge(tmp_path, monkeypatch):
         json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
     )
     (analyses / "owner_repo_ISSUE-1.md").write_text("Analysis for the coding agent")
-    session = SimpleNamespace(
-        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=root / "cache"))
-    )
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    session = SimpleNamespace(webdav_cache_root=root / "cache")
+    app = make_control_app(session, server_version="test")
     server = make_server("127.0.0.1", 0, app)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()

@@ -5,6 +5,7 @@ import subprocess
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import version
 from unittest.mock import MagicMock, call
 
 import pytest
@@ -23,6 +24,7 @@ from conftest import stub_session_dispatch
 from workdash.backend import IncludeResult
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession, format_work_item_id
+from workdash.control_http import make_control_app
 from workdash.editors import EditorConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui import (
@@ -4688,10 +4690,12 @@ def _control_post(session, operation, payload):
     # Consume the WSGI response on the request thread, where TurboGears stores its context.
     response = Request.blank(
         f"/api/v0/{operation}",
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+        headers={"X-Workdash": version("workdash")},
         method="POST",
         content_type="application/json",
         body=json.dumps(payload).encode(),
-    ).get_response(control_module._make_turbogears_app(session))
+    ).get_response(make_control_app(session))
     return response.status_int, response.json
 
 

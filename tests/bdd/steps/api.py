@@ -14,11 +14,8 @@ from pytest_bdd import given, parsers, then, when
 from webob import Request
 
 import workdash.control as control_module
-from workdash.control import (
-    _make_turbogears_app,
-    _source_and_header_guarded_wsgi_app,
-    format_work_item_id,
-)
+from workdash.control import format_work_item_id
+from workdash.control_http import make_control_app
 from workdash.models import WorkItem, WorkItemType, worktree_item_number
 from workdash.repo_worktree import worktree_path
 
@@ -38,9 +35,7 @@ def _call_api(
     endpoint: str,
     payload: dict[str, object] | None = None,
 ) -> None:
-    app = _source_and_header_guarded_wsgi_app(
-        _make_turbogears_app(ensure_api_session(scenario_state, work_items, tmp_path))
-    )
+    app = make_control_app(ensure_api_session(scenario_state, work_items, tmp_path))
     request = Request.blank(
         f"/api/v0/{endpoint}",
         method="POST",

@@ -506,7 +506,7 @@ class _AutodispatchSession:
                 item = (
                     resumed.target.pr
                     if resumed
-                    else self.owner._require_item(str(review["item_id"]))
+                    else self.owner.require_item(str(review["item_id"]))
                 )
                 head = review.get("head_sha")
             self._diagnostic_stage = "merge"
