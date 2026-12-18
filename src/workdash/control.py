@@ -33,7 +33,7 @@ from wsgiref.simple_server import make_server
 from . import agent_execution, launcher
 from .analysis_cache import AnalysisCache
 from .autoclose import AutocloseSupervisor
-from .autodispatch import _AutodispatchSession, _ResumedPullRequestTarget
+from .autodispatch import AutodispatchCompletion, _AutodispatchSession, _ResumedPullRequestTarget
 from .backend import IncludeResult, SuggestionMarkers, WorkdashBackend, compute_suggestion_markers
 from .birdview import DEFAULT_TOP, FORMATS, birdview
 from .config import WorkdashConfig
@@ -220,6 +220,7 @@ class WorkdashSession:
         host, port = server_address()
         self.addresses = [f"{host}:{port}"]
         self.items_changed_callback = items_changed_callback
+        self.autodispatch_completed_callback: Callable[[AutodispatchCompletion], None] | None = None
         self._lock = threading.RLock()
         self._todo_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
@@ -1747,7 +1748,10 @@ class WorkdashSession:
                 None,
             )
         return self.start_autodispatch(
-            scope=scope, agent=agent, automerge=automerge, _selected_pr=selected_pr
+            scope=scope,
+            agent=agent,
+            automerge=automerge,
+            _selected_pr=selected_pr,
         )
 
     def prepare_autodispatch(self, scope: str, *, take_over: bool = True) -> IssueWorkState | None:
