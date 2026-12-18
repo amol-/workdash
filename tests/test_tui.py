@@ -20,6 +20,7 @@ import workdash.control as control_module
 import workdash.launcher as launcher_module
 import workdash.tui as tui_module
 from conftest import stub_session_dispatch
+from workdash.autodispatch import AutodispatchCompletion
 from workdash.backend import IncludeResult
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession, format_work_item_id
@@ -184,7 +185,18 @@ def test_dashboard_todo_type_and_search() -> None:
     asyncio.run(exercise())
 
 
-def test_dashboard_reports_finished_blocker_at_startup() -> None:
+@pytest.mark.parametrize(
+    ("status", "iteration", "error", "outcome", "expected"),
+    [
+        ("finished", 2, None, "blocked by other/repo#4", "blocked by other/repo#4"),
+        ("finished", 1, None, None, "no work available to dispatch"),
+        ("finished", 2, None, None, "Loaded 0 item(s)."),
+        ("failed", 0, "GitHub unavailable", None, "Dispatch failed: GitHub unavailable"),
+    ],
+)
+def test_dashboard_reports_dispatch_outcomes_at_startup(
+    status, iteration, error, outcome, expected
+) -> None:
     session = MagicMock()
     session.config = _DEFAULT_TUI_CONFIG
     session.work_items = []
@@ -193,11 +205,12 @@ def test_dashboard_reports_finished_blocker_at_startup() -> None:
     session.autodispatch_sessions.return_value = [
         {
             "id": "session-1",
-            "status": "finished",
+            "status": status,
             "scope": "owner/repo#ISSUE-42",
             "current_item": None,
-            "iteration": 1,
-            "outcome": "blocked by other/repo#4",
+            "iteration": iteration,
+            "error": error,
+            "outcome": outcome,
         }
     ]
     app = WorkdashApp(session=session)
@@ -205,14 +218,15 @@ def test_dashboard_reports_finished_blocker_at_startup() -> None:
     async def exercise() -> None:
         async with app.run_test() as pilot:
             footer = app.query_one("#status-footer", Static)
-            assert "blocked by other/repo#4" in footer.render().plain
+            assert expected in footer.render().plain
             await pilot.pause(1.2)
-            assert "blocked by other/repo#4" in footer.render().plain
+            assert expected in footer.render().plain
 
     asyncio.run(exercise())
 
 
-def test_dashboard_preserves_blocker_reported_during_start() -> None:
+@pytest.mark.parametrize("start_source", ["cli", "dashboard"])
+def test_dashboard_preserves_blocker_reported_during_start(monkeypatch, start_source) -> None:
     session = MagicMock()
     session.config = _DEFAULT_TUI_CONFIG
     session.work_items = []
@@ -221,38 +235,78 @@ def test_dashboard_preserves_blocker_reported_during_start() -> None:
     session.autodispatch_sessions.return_value = []
     app = WorkdashApp(session=session)
     started = {"id": "session-1", "scope": "owner/repo#ISSUE-42"}
-    finished = {
-        **started,
-        "status": "finished",
-        "current_item": None,
-        "iteration": 1,
-        "outcome": "blocked by other/repo#4",
-    }
+    running = _started_session(started["id"], started["scope"])
+    other = _started_session("other-session", "owner/other")
+    poll_progress = app._poll_autodispatch_progress
+    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
+    completion = AutodispatchCompletion(
+        started["id"], started["scope"], 1, outcome="blocked by other/repo#4"
+    )
 
     async def exercise() -> None:
-        async with app.run_test():
+        async with app.run_test() as pilot:
             starting = asyncio.Event()
             release = asyncio.Event()
+            acknowledgement = started
 
             async def start_with_busy_screen(**kwargs):
                 starting.set()
                 await release.wait()
-                return started
+                return acknowledgement
 
             app._run_with_busy_screen = start_with_busy_screen
             task = asyncio.create_task(app._start_dashboard_dispatch(MagicMock(), "claude"))
-            await starting.wait()
-            session.autodispatch_sessions.return_value = [finished]
-            await app._poll_autodispatch_progress()
-            assert (
-                "blocked by other/repo#4" in app.query_one("#status-footer", Static).render().plain
-            )
-            release.set()
-            await task
-            await app._poll_autodispatch_progress()
-            assert (
-                "blocked by other/repo#4" in app.query_one("#status-footer", Static).render().plain
-            )
+            captured = asyncio.Event()
+            release_poll = threading.Event()
+            loop = asyncio.get_running_loop()
+
+            def blocked_panes():
+                loop.call_soon_threadsafe(captured.set)
+                assert release_poll.wait(5)
+                return []
+
+            session.autoclose.blocked_panes.side_effect = blocked_panes
+            stale = _started_session("stale-session", "owner/stale")
+            snapshot = [running, stale]
+            if start_source == "cli":
+                snapshot.append(other)
+            session.autodispatch_sessions.return_value = snapshot
+            poll = asyncio.create_task(poll_progress())
+            footer = app.query_one("#status-footer", Static)
+            try:
+                await asyncio.wait_for(starting.wait(), 5)
+                await asyncio.wait_for(captured.wait(), 5)
+                session.autodispatch_completed_callback(completion)
+                await pilot.pause()
+                assert "blocked by other/repo#4" in footer.render().plain
+                # An older poll still saw the completed session running.
+                release_poll.set()
+                await asyncio.wait_for(poll, 5)
+                if start_source == "dashboard":
+                    release.set()
+                    await asyncio.wait_for(task, 5)
+                    acknowledgement = other
+                    await app._start_dashboard_dispatch(MagicMock(), "claude")
+                else:
+                    progress = app.query_one("#autodispatch-progress", Static)
+                    assert "owner/other" in progress.render().plain
+                # The queued CLI start is stale if the worker has already finished.
+                session.autodispatch_completed_callback(
+                    AutodispatchCompletion(stale["id"], stale["scope"], 2)
+                )
+                assert "blocked by other/repo#4" in footer.render().plain
+            finally:
+                release_poll.set()
+                release.set()
+                await asyncio.wait_for(asyncio.gather(task, poll), 5)
+            assert "blocked by other/repo#4" in footer.render().plain
+            # No additional progress polls run after the start has been discovered.
+            async with asyncio.timeout(3):
+                while (
+                    footer.render().plain != "Started autodispatch for owner/other: other-session."
+                ):
+                    assert "stale-session" not in footer.render().plain
+                    await pilot.pause(0.02)
 
     asyncio.run(exercise())
 

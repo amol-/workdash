@@ -6,17 +6,20 @@ import asyncio
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual import events
+from textual import events, on
 from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
+from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.widgets import DataTable, Input, Static
 
+from .autodispatch import AutodispatchCompletion
 from .backend import IncludeResult, compute_suggestion_markers
 from .config import WorkdashAgentChoice
 from .control import format_short_item_label, format_work_item_id
@@ -624,6 +627,11 @@ class DashboardScreen(Screen):
         self.app._update_autodispatch_progress(self.app._autodispatch_sessions)
 
 
+@dataclass
+class _DispatchCompleted(Message):
+    completion: AutodispatchCompletion
+
+
 class WorkdashApp(App[None]):
     """Main Textual app shell."""
 
@@ -736,8 +744,9 @@ class WorkdashApp(App[None]):
         self._pin_callback = pin_callback
         self._now_utc = now_utc or datetime.now(UTC)
         self._focus_callback = focus_callback
-        self._dispatch_session_ids: set[str] = set()
-        self._reported_dispatch_outcomes: set[str] = set()
+        self._completed_autodispatch: set[str] = set()
+        self._pending_dispatch_notices: dict[str, str | AutodispatchCompletion] = {}
+        self._dispatch_notice_active = False
         self._status_message = "Ready."
         self._current_autodispatch: set[tuple[str, int] | str] = set()
         self._pending_autodispatch: set[str] = set()
@@ -765,6 +774,11 @@ class WorkdashApp(App[None]):
     def on_mount(self) -> None:
         self.query_one("#work-items", DataTable).focus()
         if self._session is not None:
+
+            def dispatch_completed(completion: AutodispatchCompletion) -> None:
+                self.post_message(_DispatchCompleted(completion))
+
+            self._session.autodispatch_completed_callback = dispatch_completed
             self.set_interval(1, self._poll_autodispatch_progress)
             self.set_interval(0.2, self._sync_busy_screen)
             # Sessions already running at startup are not newly started.
@@ -774,9 +788,102 @@ class WorkdashApp(App[None]):
             self.refresh_from_session()
             self._update_status(f"Loaded {self._listed_item_count} item(s).")
             self._update_autodispatch_progress(sessions)
+            # The control server can finish a CLI dispatch before the app mounts.
+            for entry in sessions:
+                status = entry["status"]
+                if status in {"finished", "failed"}:
+                    session_id = str(entry["id"])
+                    self._queue_dispatch_notice(
+                        session_id,
+                        AutodispatchCompletion(
+                            session_id,
+                            str(entry["scope"]),
+                            cast(int, entry.get("iteration", 0)),
+                            error=str(entry["error"] or "") if status == "failed" else None,
+                            outcome=cast(str | None, entry.get("outcome")),
+                        ),
+                    )
         else:
             self._sync_table()
             self._update_status(f"Loaded {self._listed_item_count} item(s).")
+
+    def on_unmount(self) -> None:
+        if self._session is not None:
+            self._session.autodispatch_completed_callback = None
+
+    @on(_DispatchCompleted)
+    def _on_dispatch_completed(self, message: _DispatchCompleted) -> None:
+        completion = message.completion
+        self._queue_dispatch_notice(completion.session_id, completion)
+
+    def _queue_dispatch_notice(self, session_id: str, notice: str | AutodispatchCompletion) -> None:
+        """Queue a start scope or worker completion for the autodispatch footer."""
+        if not self.is_running or session_id in self._completed_autodispatch:
+            return
+        if isinstance(notice, AutodispatchCompletion):
+            self._completed_autodispatch.add(session_id)
+            # A queued or late start should not announce a session that has already finished.
+            self._pending_dispatch_notices.pop(session_id, None)
+            if notice.error is None and not notice.outcome and notice.iteration != 1:
+                return
+        elif session_id in self._known_autodispatch:
+            return
+        self._known_autodispatch.add(session_id)
+        self._pending_dispatch_notices[session_id] = notice
+        if not self._dispatch_notice_active:
+            self._show_next_dispatch_notice()
+
+    def _show_next_dispatch_notice(self) -> None:
+        self._dispatch_notice_active = False
+        if not self._pending_dispatch_notices:
+            return
+        session_id = next(iter(self._pending_dispatch_notices))
+        notice = self._pending_dispatch_notices.pop(session_id)
+        if isinstance(notice, str):
+            message = f"Started autodispatch for {notice}: {session_id}."
+        elif notice.error is not None:
+            message = self._format_dispatch_failure(
+                notice.scope, notice.error, "Dispatch failed: ", self.size.width - 2
+            )
+        else:
+            outcome = notice.outcome or "no work available to dispatch"
+            message = f"Dispatch: {outcome}. ({format_short_item_label(notice.scope)})"
+        self._update_status(message)
+        if isinstance(notice, AutodispatchCompletion) or self._pending_dispatch_notices:
+            self._dispatch_notice_active = True
+            self.query_one("#status-footer", Static).set_timer(1, self._show_next_dispatch_notice)
+
+    @staticmethod
+    def _format_dispatch_failure(scope: str, error: str, prefix: str, width: int) -> str:
+        """Render a failed session as one line within ``width`` cells.
+
+        The reason is capped at ``_MAX_PROGRESS_ERROR_WIDTH``; ``workdash info`` shows the
+        full error.
+        """
+
+        def fit(text: Text, room: int) -> Text:
+            if room <= 0:
+                return Text()
+            text.truncate(room, overflow="ellipsis")
+            return text
+
+        error = " ".join(ANSI_ESCAPE_RE.sub("", error).split())
+        scope = Text(format_short_item_label(scope))
+        scope_width = max(
+            0, width - cell_len(prefix) - min(cell_len(error), _MIN_FAILURE_REASON_WIDTH) - 3
+        )
+        issue = re.search(r"#\d+$", scope.plain)
+        if issue and scope.cell_len > scope_width:
+            # Keep the issue number visible; the repository name shrinks or disappears.
+            scope = fit(Text(scope.plain[: issue.start()]), scope_width - cell_len(issue.group()))
+            scope.append(issue.group())
+        else:
+            scope = fit(scope, scope_width)
+        reason = fit(
+            Text(error),
+            min(_MAX_PROGRESS_ERROR_WIDTH, width - cell_len(prefix) - scope.cell_len - 3),
+        )
+        return f"{prefix}{reason.plain} ({scope.plain})"
 
     async def _sync_busy_screen(self) -> None:
         """Show the operation holding the session, and clear it when the session frees up.
@@ -816,16 +923,11 @@ class WorkdashApp(App[None]):
             self._autodispatch_sessions = sessions
             self._blocked_panes = blocked_panes
             for entry in sessions:
-                # A session first seen already finished is reported by its outcome, not
-                # as started, which would hide that outcome from the status bar.
-                if (
-                    entry["status"] in {"running", "blocked"}
-                    and str(entry["id"]) not in self._known_autodispatch
-                ):
-                    self._update_status(
-                        f"Started autodispatch for {entry['scope']}: {entry['id']}."
-                    )
-            self._known_autodispatch.update(str(entry["id"]) for entry in sessions)
+                session_id = str(entry["id"])
+                if entry["status"] in {"running", "blocked"}:
+                    self._queue_dispatch_notice(session_id, str(entry["scope"]))
+                else:
+                    self._known_autodispatch.add(session_id)
             self._update_autodispatch_progress(sessions)
 
     def _update_autodispatch_progress(
@@ -851,63 +953,7 @@ class WorkdashApp(App[None]):
             self._autodispatch_refreshing = True
             asyncio.create_task(self._refresh_autodispatch_items())
 
-        def failure(entry: dict, prefix: str, width: int) -> str:
-            """Render a failed session as one line within ``width`` cells.
-
-            The reason is capped at ``_MAX_PROGRESS_ERROR_WIDTH``; ``workdash info`` shows the
-            full error.
-            """
-
-            def fit(text: Text, room: int) -> Text:
-                if room <= 0:
-                    return Text()
-                text.truncate(room, overflow="ellipsis")
-                return text
-
-            error = " ".join(ANSI_ESCAPE_RE.sub("", str(entry["error"])).split())
-            scope = Text(format_short_item_label(entry["scope"]))
-            scope_width = max(
-                0, width - cell_len(prefix) - min(cell_len(error), _MIN_FAILURE_REASON_WIDTH) - 3
-            )
-            issue = re.search(r"#\d+$", scope.plain)
-            if issue and scope.cell_len > scope_width:
-                # Keep the issue number visible; the repository name shrinks or disappears.
-                scope = fit(
-                    Text(scope.plain[: issue.start()]), scope_width - cell_len(issue.group())
-                )
-                scope.append(issue.group())
-            else:
-                scope = fit(scope, scope_width)
-            reason = fit(
-                Text(error),
-                min(_MAX_PROGRESS_ERROR_WIDTH, width - cell_len(prefix) - scope.cell_len - 3),
-            )
-            return f"{prefix}{reason.plain} ({scope.plain})"
-
         failed = [entry for entry in sessions if entry["status"] == "failed"]
-        self._dispatch_session_ids.intersection_update(entry.get("id") for entry in sessions)
-        self._reported_dispatch_outcomes.intersection_update(entry.get("id") for entry in sessions)
-        for entry in sessions:
-            session_id = str(entry["id"])
-            if (
-                session_id in self._reported_dispatch_outcomes
-                or not (
-                    session_id in self._dispatch_session_ids
-                    or (entry["status"] == "finished" and entry.get("outcome"))
-                )
-                or entry["status"] not in {"failed", "finished", "stopped"}
-            ):
-                continue
-            self._dispatch_session_ids.discard(session_id)
-            self._reported_dispatch_outcomes.add(session_id)
-            if entry["status"] == "failed":
-                self._update_status(failure(entry, "Dispatch failed: ", self.size.width - 2))
-                break
-            if entry["status"] == "finished" and (entry["iteration"] == 1 or entry.get("outcome")):
-                self._update_status(
-                    f"Dispatch: {entry.get('outcome') or 'no work available to dispatch'}. ({format_short_item_label(entry['scope'])})"
-                )
-                break
         empty = [
             entry
             for entry in sessions
@@ -938,7 +984,9 @@ class WorkdashApp(App[None]):
             if entry.get("standalone"):
                 line = f"blocked {entry['pane_id']}: {entry['error']}  {format_short_item_label(entry['item'])}"
             elif entry["status"] == "failed":
-                line = failure(entry, "Failed: ", self.size.width - 6)
+                line = self._format_dispatch_failure(
+                    str(entry["scope"]), str(entry["error"]), "Failed: ", self.size.width - 6
+                )
                 suffix = f"  ({entry['id']})"
                 if cell_len(line + suffix) <= self.size.width - 6:
                     line += suffix
@@ -1544,11 +1592,7 @@ class WorkdashApp(App[None]):
             self._update_status("Cannot dispatch a pull request without a linked issue.")
             self.notify("Cannot dispatch a pull request without a linked issue.", severity="error")
             return
-        session_id = str(started["id"])
-        if session_id not in self._reported_dispatch_outcomes:
-            self._dispatch_session_ids.add(session_id)
-            self._update_status(f"Started autodispatch for {started['scope']}: {started['id']}.")
-        self._known_autodispatch.add(session_id)
+        self._queue_dispatch_notice(str(started["id"]), str(started["scope"]))
 
     async def action_show_branchdiff(self, item: WorkItem | None = None) -> None:
         """Launch branchdiff command in a new zellij pane for ``item``.
