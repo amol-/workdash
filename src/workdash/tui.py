@@ -297,15 +297,14 @@ class YesNoDialog(ModalScreen[bool | None]):
     DEFAULT_CSS = ReviewDialog.DEFAULT_CSS
     BINDINGS = [("escape", "cancel", "Cancel")]
 
-    def __init__(self, prompt: str, hint: str = "(y) Yes  (n) No  (Esc) Cancel") -> None:
+    def __init__(self, prompt: str) -> None:
         super().__init__()
         self._prompt = prompt
-        self._hint = hint
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="review-shell"):
             yield Static(self._prompt, classes="review-line")
-            yield Static(self._hint, classes="review-line")
+            yield Static("(y) Yes  (n) No  (Esc) Cancel", classes="review-line")
 
     def on_key(self, event) -> None:
         if event.key in ("y", "n"):
@@ -1667,12 +1666,10 @@ class WorkdashApp(App[None]):
 
     async def _choose_code_autostart(self, item: WorkItem, agent: str) -> None:
         def on_choice(autostart: bool | None) -> None:
-            # Esc counts as "no": it launches plan-first, exactly like pressing "n".
-            self._run_after_dialog(lambda: self._perform_launch(item, agent, autostart is True))
+            if autostart is not None:
+                self._run_after_dialog(lambda: self._perform_launch(item, agent, autostart))
 
-        await self.push_screen(
-            YesNoDialog("Autostart?", hint="(y) Yes  (n) No  (Esc) No"), callback=on_choice
-        )
+        await self.push_screen(YesNoDialog("Autostart?"), callback=on_choice)
 
     async def action_launch_edit(self) -> None:
         selected_item = self._selected_item()

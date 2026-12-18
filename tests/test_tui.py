@@ -2091,12 +2091,13 @@ def test_code_action_asks_autostart_and_passes_the_answer_to_the_launch() -> Non
             await _wait_for_footer(footer, "Launched codex for pr owner/repo#22.", pilot)
             assert launch_calls == [("claude", True), ("codex", False)]
 
-            # Esc at the autostart prompt counts as "no" and launches plan-first.
+            # Esc backs out of the autostart prompt without launching.
             await pilot.press("c", "1")
             assert isinstance(app.screen, YesNoDialog)
             await pilot.press("escape")
-            await _wait_for_footer(footer, "Launched claude for pr owner/repo#22.", pilot)
-            assert launch_calls == [("claude", True), ("codex", False), ("claude", False)]
+            await pilot.pause()
+            _assert_no_modal_screens(app)
+            assert launch_calls == [("claude", True), ("codex", False)]
 
             await pilot.press("q")
 
