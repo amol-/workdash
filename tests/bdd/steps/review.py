@@ -1,5 +1,6 @@
 """Review journeys through the CLI and dashboard."""
 
+import asyncio
 import re
 import subprocess
 import threading
@@ -125,8 +126,9 @@ def review_started(review_state):
 
 
 @when("the user presses `c`, `r`, then `2` to choose a review agent")
-def review_from_code_menu(review_state):
+def review_from_code_menu(review_state, monkeypatch):
     session = review_state["session"]
+    monkeypatch.setattr(control.launcher.zellij, "load_zellij_panes", lambda _: [])
     release = threading.Event()
 
     def review_callback(item, tool):
@@ -135,7 +137,9 @@ def review_from_code_menu(review_state):
 
     async def interactions(app, pilot):
         await pilot.press("c")
-        assert isinstance(app.screen, CodeDialog)
+        async with asyncio.timeout(5):
+            while not isinstance(app.screen, CodeDialog):
+                await asyncio.sleep(0.01)
         await pilot.press("r")
         assert isinstance(app.screen, ReviewDialog)
         review_state["review_dialog_lines"] = [
