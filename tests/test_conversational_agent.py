@@ -1,3 +1,4 @@
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -92,9 +93,9 @@ def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
         layout.unlink()
 
 
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
 def test_installed_distribution_configures_skill_link(tmp_path):
     import os
-    import shutil
     import subprocess
     import sys
 

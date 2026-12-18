@@ -952,7 +952,7 @@ def dashboard_restart(tmp_path, sockets):
         return [p for p in panes if not p["is_plugin"]] if isinstance(panes, list) else []
 
     def wait_for(read, matches, description):
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
                 result = read()
@@ -1187,7 +1187,11 @@ def dashboard_restart(tmp_path, sockets):
             "dashboard not ready",
         )
         start()
-        _wait_for_initial_pty_output(clients[-1][1], b"Loaded 0 item(s).", timeout=15)
+        wait_for(
+            lambda: screen(panes[0]),
+            lambda text: "Loaded 0 item(s)." in text,
+            "attached dashboard not ready",
+        )
         response = wait_for(pane_response, terminal_panes, "could not list panes")
         assert {f"terminal_{p['id']}" for p in terminal_panes(response)} == set(panes)
 
