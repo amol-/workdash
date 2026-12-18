@@ -52,9 +52,6 @@ test = [
   "pytest-xdist>=3",
   "PyYAML>=6",
 ]
-video_narration = [
-  "kokoro-onnx==0.4.9",
-]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

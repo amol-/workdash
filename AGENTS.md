@@ -59,3 +59,13 @@ each variant more than once before concluding.
 - For rare or obscure cases outside the expected flow, fail gracefully with a clear error instead of adding complex recovery heuristics.
 - If GitHub can't provide issue or PR data, treat it as unavailable rather than adding complex heuristics to reconstruct it.
 - Match existing style; see `pyproject.toml` for lint/format config and run `ruff check` and `ruff format`.
+
+## Never touch the running server or its Zellij session
+
+Workdash agents may be running right now against the default server port (8765) and its Zellij session; killing either destroys in-flight work.
+
+- Never stop, restart, or reconfigure a Workdash server or its Zellij session on the default port (8765) from an agent session, a test, or a shell command. That includes `workdash` server shutdown commands, `zellij kill-session`, `pkill`/`killall` on `workdash` or `zellij`, and anything else that would terminate the dashboard or its panes.
+- Never kill or restart the main Zellij session, even "just to clean up". It owns every running agent pane.
+- If a test or experiment needs a server, use a different port and a separate session (e.g. `WORKDASH_HOST`/port override, a dedicated Zellij session name), and tear only that one down.
+- Process cleanup in tests must target only processes the test itself started; never sweep processes by name. See "Process cleanup" above: avoid killing the terminal running the command.
+- If something looks stuck, report it and stop. Do not "fix" it by restarting the shared infrastructure.

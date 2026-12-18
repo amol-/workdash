@@ -1,5 +1,6 @@
 """Autodispatch behavior at the dispatch and pane boundaries."""
 
+import asyncio
 import json
 import os
 import re
@@ -498,26 +499,24 @@ def dashboard_press_dispatch(scenario_state, automerge=False):
 
     async def interact(app, pilot):
         footer = app.query_one("#status-footer", Static)
+        progress = app.query_one("#autodispatch-progress", Static)
         before = footer.render().plain
         await pilot.press("d", "1", "y" if automerge else "n")
         for _ in range(100):
             await pilot.pause(0.02)
             status = footer.render().plain
             if scenario_state.get("expect_no_ready"):
-                if (
-                    "no work available to dispatch" in status.lower()
-                    or "blocked by" in status.lower()
+                if any(
+                    outcome in status.lower() and outcome in progress.render().plain.lower()
+                    for outcome in ("no work available to dispatch", "blocked by")
                 ):
                     break
             elif status != before:
                 break
         scenario_state["dispatch_status"] = footer.render().plain
-        scenario_state["dispatch_progress"] = (
-            app.query_one("#autodispatch-progress", Static).render().plain
-        )
+        scenario_state["dispatch_progress"] = progress.render().plain
 
         if triage_item is not None:
-            progress = app.query_one("#autodispatch-progress", Static)
             for _ in range(100):
                 if "developing" in progress.render().plain:
                     break
@@ -531,6 +530,22 @@ def dashboard_press_dispatch(scenario_state, automerge=False):
             scenario_state["progress_after_triage"] = progress.render().plain
 
     run_app(work_items=session.work_items, session=session, interactions=interact)
+
+
+@when("the user runs `workdash autodispatch other/repo#ISSUE-3`")
+def cli_dispatch_not_ready(scenario_state, monkeypatch):
+    session = scenario_state["dashboard_session"]
+    _install_cli(monkeypatch, session)
+
+    async def interact(app, pilot):
+        assert await asyncio.to_thread(main, ["autodispatch", "other/repo#ISSUE-3"]) == 0
+        footer = app.query_one("#status-footer", Static)
+        async with asyncio.timeout(2):
+            while "no work available to dispatch" not in footer.render().plain:
+                await pilot.pause(0.02)
+        scenario_state["dispatch_status"] = footer.render().plain
+
+    run_app(work_items=[], session=session, interactions=interact)
 
 
 @when("the user presses d, chooses an autodispatch agent, and enables automerge")

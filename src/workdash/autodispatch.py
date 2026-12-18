@@ -33,6 +33,17 @@ _AUTODISPATCH_POLL_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
+class AutodispatchCompletion:
+    """The terminal result of a finished or failed autodispatch worker."""
+
+    session_id: str
+    scope: str
+    iteration: int
+    error: str | None = None
+    outcome: str | None = None
+
+
+@dataclass(frozen=True)
 class _ResumedPullRequestTarget:
     """The exact PR to work on and the issue that scopes the session."""
 
@@ -390,9 +401,20 @@ class _AutodispatchSession:
                     self.owner.completed_autodispatch_item(self.current_item)
         finally:
             self.initial_check.set()
+            completion = None
             with self.lock:
                 if self._diagnostic_stage in {"review", "merge"} and self.stop_event.is_set():
                     self.owner.completed_autodispatch_item(self.current_item)
+                if self.status in {self.Status.FINISHED, self.Status.FAILED}:
+                    completion = AutodispatchCompletion(
+                        self.id,
+                        self.scope,
+                        self.iteration,
+                        error=self.error,
+                        outcome=self.outcome,
+                    )
+            if completion is not None and (callback := self.owner.autodispatch_completed_callback):
+                callback(completion)
 
     def _review_and_merge(
         self, result: dict[str, object], resumed: _ResumedPullRequest | None, selected: str

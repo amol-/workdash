@@ -975,20 +975,29 @@ def dashboard_restart(tmp_path, sockets):
         panes = terminal_panes(response)
         return next(p for p in panes if option in str(p.get("pane_command"))), panes
 
+    def filter_open(text):
+        # Under load the dialog can paint only its border; the dashboard screen itself
+        # has no box-drawing characters, so the border means the dialog is open.
+        return "Filter items by type" in text or "parser" in text or "└──" in text
+
     def filter_items(pane):
         wait_for(
             lambda: screen(pane), lambda text: "Loaded 0 item(s)." in text, "dashboard not ready"
         )
-        type_in(pane, "/")
-        wait_for(
-            lambda: screen(pane),
-            lambda text: "Filter items by type" in text,
-            "dashboard did not open the filter",
-        )
+        # Interact only with a focused pane, like an attached client would.
+        action("focus-pane-id", pane)
+        # Retype until the search dialog is on screen: a keystroke can be lost while the
+        # TUI is still starting under load.
+        deadline = time.monotonic() + 15
+        while not filter_open(screen(pane)):
+            if time.monotonic() >= deadline:
+                pytest.fail(f"dashboard did not open the filter; last result: {screen(pane)!r}")
+            type_in(pane, "/")
+            time.sleep(0.5)
         action("send-keys", "--pane-id", pane, "Enter")
         wait_for(
             lambda: screen(pane),
-            lambda text: "Filter items by type" not in text,
+            lambda text: not filter_open(text),
             "dashboard did not close the filter",
         )
 
@@ -1035,16 +1044,41 @@ def dashboard_restart(tmp_path, sockets):
         start("--debug")
         reopened, panes = dashboard_pane("--debug")
         assert reopened["tab_name"] == "dashboard"
-        old = next(p for p in panes if f"terminal_{p['id']}" == dashboard)
-        assert old["title"] == "workdash tui" and old["pane_command"] == "/bin/sh -i"
-        remaining = f"terminal_{reopened['id']}", shell
-        type_in(dashboard, "exit 23", enter=True)
+        remaining = {f"terminal_{p['id']}" for p in panes}
+        assert dashboard not in remaining, "stale workdash tui pane was not closed on restart"
+        tui_panes = [
+            f"terminal_{p['id']}"
+            for p in panes
+            if p.get("title") == "workdash tui" and p.get("tab_name") == "dashboard"
+        ]
+        assert tui_panes == [f"terminal_{reopened['id']}"]
+        return f"terminal_{reopened['id']}", shell, tui_panes
+
+    def reopen_dashboard_alone_in_tab(panes):
+        dashboard, shell = panes
+        # Keep the session alive past the dashboard tab, then leave the stale pane as
+        # the tab's only pane: closing it on restart destroys the whole tab.
+        action("new-tab", "--name", "work")
+        type_in(dashboard, "q")
         wait_for(
-            pane_response,
-            lambda text: {f"terminal_{p['id']}" for p in terminal_panes(text)} == set(remaining),
-            "exit 23 did not close only the original dashboard shell",
+            lambda: screen(dashboard),
+            lambda text: "Ctrl+Q" in text,
+            "dashboard did not quit with session-exit guidance",
         )
-        return remaining
+        action("close-pane", "-p", shell)
+        start("--debug")
+        reopened, panes = dashboard_pane("--debug")
+        assert reopened["tab_name"] == "dashboard"
+        remaining = {f"terminal_{p['id']}" for p in panes}
+        assert dashboard not in remaining, "stale workdash tui pane was not closed on restart"
+        tui_panes = [
+            f"terminal_{p['id']}"
+            for p in panes
+            if p.get("title") == "workdash tui" and p.get("tab_name") == "dashboard"
+        ]
+        assert tui_panes == [f"terminal_{reopened['id']}"]
+        filter_items(f"terminal_{reopened['id']}")
+        return f"terminal_{reopened['id']}", tui_panes
 
     def verify_reopened_dashboard_and_shell(panes):
         dashboard, shell = panes
@@ -1063,6 +1097,7 @@ def dashboard_restart(tmp_path, sockets):
             "refresh_from_shell": refresh_from_shell,
             "verify_original_dashboard": verify_original_dashboard,
             "reopen_dashboard": reopen_dashboard,
+            "reopen_dashboard_alone_in_tab": reopen_dashboard_alone_in_tab,
             "verify_reopened_dashboard_and_shell": verify_reopened_dashboard_and_shell,
         }
     finally:

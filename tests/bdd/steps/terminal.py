@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from pytest_bdd import given, then, when
+from pytest_bdd import given, parsers, then, when
 from textual.widgets import Static
 
 from workdash.control import WorkdashSession, format_work_item_id
@@ -60,9 +60,15 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
     session.git.create_worktree.side_effect = lambda _main, path, *_: path.mkdir()
 
     def launch_pane(command, **_kwargs):
+        if "new-tab" in command:
+            name = next(arg.removeprefix("--name=") for arg in command if arg.startswith("--name="))
+            scenario_state.setdefault("terminal_tabs", []).append(name)
+            return subprocess.CompletedProcess(command, 0, stdout="3\n", stderr="")
         args, program = pane_launch(command)
         cwd = Path(args[args.index("--cwd") + 1])
         assert cwd.is_dir(), "the worktree must exist when the shell opens"
+        tab_id = args[args.index("--tab-id") + 1] if "--tab-id" in args else None
+        scenario_state.setdefault("terminal_launch_tabs", []).append(tab_id)
         launches.append((cwd, program))
         mark_pane_started(command, "22")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
@@ -113,6 +119,12 @@ def _plain_shell_opens(scenario_state):
         (scenario_state["terminal_worktree"], ["/bin/sh", "-i"])
     ]
     scenario_state["agent_launch"].assert_not_called()
+
+
+@then(parsers.parse("the shell opens in the project's `{tab}` tab"))
+def _shell_opens_in_project_tab(scenario_state, tab):
+    assert scenario_state["terminal_tabs"] == [tab]
+    assert scenario_state["terminal_launch_tabs"] == ["3"]
 
 
 @then("the TUI reports that a terminal was opened")

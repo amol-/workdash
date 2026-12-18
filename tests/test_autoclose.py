@@ -147,7 +147,9 @@ class Supervision:
             {"id": 21, "title": f"code_{Path(repo_path).name}", "pane_cwd": repo_path}
         )
 
-    def _launch(self, repo_path, _prompt, agent_command_tokens=None, *, zellij_session=None):
+    def _launch(
+        self, repo_path, _prompt, agent_command_tokens=None, *, zellij_session=None, group=None
+    ):
         self._create_agent_pane(repo_path)
         return SimpleNamespace(
             session=zellij_session,

@@ -141,8 +141,10 @@ def _client_requests_terminal(
 ) -> None:
     _install_fake_ensure_worktree(scenario_state, monkeypatch)
 
-    def fake_launch_terminal(repo_path, *, zellij_session=None):
-        scenario_state.setdefault("terminal_launch_calls", []).append((repo_path, zellij_session))
+    def fake_launch_terminal(repo_path, *, zellij_session=None, group=None):
+        scenario_state.setdefault("terminal_launch_calls", []).append(
+            (repo_path, zellij_session, group)
+        )
         return SimpleNamespace(
             session=zellij_session,
             pane_id="terminal_23",
@@ -229,7 +231,9 @@ def _server_runs_action_in_worktree(
         assert [launch[0] for launch in scenario_state["agent_launches"]] == [worktree]
         assert result["status"] == "launched"
     else:
-        assert scenario_state["terminal_launch_calls"] == [(worktree, "workdash-main")]
+        assert scenario_state["terminal_launch_calls"] == [
+            (worktree, "workdash-main", repo.rsplit("/", 1)[-1])
+        ]
 
 
 @then(parsers.parse("the API returns error `{code}` with HTTP status {status:d}"))

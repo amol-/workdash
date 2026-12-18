@@ -32,7 +32,7 @@ from wsgiref.simple_server import make_server
 from . import agent_execution, launcher
 from .analysis_cache import AnalysisCache
 from .autoclose import AutocloseSupervisor
-from .autodispatch import _AutodispatchSession, _ResumedPullRequestTarget
+from .autodispatch import AutodispatchCompletion, _AutodispatchSession, _ResumedPullRequestTarget
 from .backend import IncludeResult, SuggestionMarkers, WorkdashBackend, compute_suggestion_markers
 from .birdview import birdview
 from .config import WorkdashConfig
@@ -219,6 +219,7 @@ class WorkdashSession:
         host, port = server_address()
         self.addresses = [f"{host}:{port}"]
         self.items_changed_callback = items_changed_callback
+        self.autodispatch_completed_callback: Callable[[AutodispatchCompletion], None] | None = None
         self._lock = threading.RLock()
         self._todo_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
@@ -1447,7 +1448,7 @@ class WorkdashSession:
             prompt,
             agent_command_tokens=command_tokens,
             zellij_session=self.zellij_session,
-            **({"group": group} if group is not None else {}),
+            group=group or _default_group(item),
         )
         for check in range(_LAUNCH_VISIBILITY_CHECKS):
             if check:
@@ -1555,9 +1556,10 @@ class WorkdashSession:
             )
         return None
 
-    def terminal(self, *, target: str) -> dict[str, object]:
+    def terminal(self, *, target: str, group: str | None = None) -> dict[str, object]:
         """Open a terminal for an explicit target."""
 
+        _validate_group(group)
         item = self.require_item(target)
         with self._lock:
             item_id = format_work_item_id(item)
@@ -1571,6 +1573,7 @@ class WorkdashSession:
             launch = launch_terminal_context(
                 repo_path,
                 zellij_session=self.zellij_session,
+                group=group or _default_group(item),
             )
             return {
                 "item_id": item_id,
@@ -1753,7 +1756,10 @@ class WorkdashSession:
                 None,
             )
         return self.start_autodispatch(
-            scope=scope, agent=agent, automerge=automerge, _selected_pr=selected_pr
+            scope=scope,
+            agent=agent,
+            automerge=automerge,
+            _selected_pr=selected_pr,
         )
 
     def prepare_autodispatch(self, scope: str, *, take_over: bool = True) -> IssueWorkState | None:

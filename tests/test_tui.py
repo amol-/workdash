@@ -21,6 +21,7 @@ import workdash.control as control_module
 import workdash.launcher as launcher_module
 import workdash.tui as tui_module
 from conftest import stub_session_dispatch
+from workdash.autodispatch import AutodispatchCompletion
 from workdash.backend import IncludeResult
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashSession, format_work_item_id
@@ -36,6 +37,7 @@ from workdash.tui import (
     SearchDialog,
     ViewDialog,
     WorkdashApp,
+    YesNoDialog,
     _type_column,
 )
 from workdash.work_state import ReadyWork, ScopedReadyWork
@@ -186,7 +188,18 @@ def test_dashboard_todo_type_and_search() -> None:
     asyncio.run(exercise())
 
 
-def test_dashboard_reports_finished_blocker_at_startup() -> None:
+@pytest.mark.parametrize(
+    ("status", "iteration", "error", "outcome", "expected"),
+    [
+        ("finished", 2, None, "blocked by other/repo#4", "blocked by other/repo#4"),
+        ("finished", 1, None, None, "no work available to dispatch"),
+        ("finished", 2, None, None, "Loaded 0 item(s)."),
+        ("failed", 0, "GitHub unavailable", None, "Dispatch failed: GitHub unavailable"),
+    ],
+)
+def test_dashboard_reports_dispatch_outcomes_at_startup(
+    status, iteration, error, outcome, expected
+) -> None:
     session = MagicMock()
     session.config = _DEFAULT_TUI_CONFIG
     session.work_items = []
@@ -195,11 +208,12 @@ def test_dashboard_reports_finished_blocker_at_startup() -> None:
     session.autodispatch_sessions.return_value = [
         {
             "id": "session-1",
-            "status": "finished",
+            "status": status,
             "scope": "owner/repo#ISSUE-42",
             "current_item": None,
-            "iteration": 1,
-            "outcome": "blocked by other/repo#4",
+            "iteration": iteration,
+            "error": error,
+            "outcome": outcome,
         }
     ]
     app = WorkdashApp(session=session)
@@ -207,14 +221,15 @@ def test_dashboard_reports_finished_blocker_at_startup() -> None:
     async def exercise() -> None:
         async with app.run_test() as pilot:
             footer = app.query_one("#status-footer", Static)
-            assert "blocked by other/repo#4" in footer.render().plain
+            assert expected in footer.render().plain
             await pilot.pause(1.2)
-            assert "blocked by other/repo#4" in footer.render().plain
+            assert expected in footer.render().plain
 
     asyncio.run(exercise())
 
 
-def test_dashboard_preserves_blocker_reported_during_start() -> None:
+@pytest.mark.parametrize("start_source", ["cli", "dashboard"])
+def test_dashboard_preserves_blocker_reported_during_start(monkeypatch, start_source) -> None:
     session = MagicMock()
     session.config = _DEFAULT_TUI_CONFIG
     session.work_items = []
@@ -223,38 +238,78 @@ def test_dashboard_preserves_blocker_reported_during_start() -> None:
     session.autodispatch_sessions.return_value = []
     app = WorkdashApp(session=session)
     started = {"id": "session-1", "scope": "owner/repo#ISSUE-42"}
-    finished = {
-        **started,
-        "status": "finished",
-        "current_item": None,
-        "iteration": 1,
-        "outcome": "blocked by other/repo#4",
-    }
+    running = _started_session(started["id"], started["scope"])
+    other = _started_session("other-session", "owner/other")
+    poll_progress = app._poll_autodispatch_progress
+    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
+    completion = AutodispatchCompletion(
+        started["id"], started["scope"], 1, outcome="blocked by other/repo#4"
+    )
 
     async def exercise() -> None:
-        async with app.run_test():
+        async with app.run_test() as pilot:
             starting = asyncio.Event()
             release = asyncio.Event()
+            acknowledgement = started
 
             async def start_with_busy_screen(**kwargs):
                 starting.set()
                 await release.wait()
-                return started
+                return acknowledgement
 
             app._run_with_busy_screen = start_with_busy_screen
             task = asyncio.create_task(app._start_dashboard_dispatch(MagicMock(), "claude"))
-            await starting.wait()
-            session.autodispatch_sessions.return_value = [finished]
-            await app._poll_autodispatch_progress()
-            assert (
-                "blocked by other/repo#4" in app.query_one("#status-footer", Static).render().plain
-            )
-            release.set()
-            await task
-            await app._poll_autodispatch_progress()
-            assert (
-                "blocked by other/repo#4" in app.query_one("#status-footer", Static).render().plain
-            )
+            captured = asyncio.Event()
+            release_poll = threading.Event()
+            loop = asyncio.get_running_loop()
+
+            def blocked_panes():
+                loop.call_soon_threadsafe(captured.set)
+                assert release_poll.wait(5)
+                return []
+
+            session.autoclose.blocked_panes.side_effect = blocked_panes
+            stale = _started_session("stale-session", "owner/stale")
+            snapshot = [running, stale]
+            if start_source == "cli":
+                snapshot.append(other)
+            session.autodispatch_sessions.return_value = snapshot
+            poll = asyncio.create_task(poll_progress())
+            footer = app.query_one("#status-footer", Static)
+            try:
+                await asyncio.wait_for(starting.wait(), 5)
+                await asyncio.wait_for(captured.wait(), 5)
+                session.autodispatch_completed_callback(completion)
+                await pilot.pause()
+                assert "blocked by other/repo#4" in footer.render().plain
+                # An older poll still saw the completed session running.
+                release_poll.set()
+                await asyncio.wait_for(poll, 5)
+                if start_source == "dashboard":
+                    release.set()
+                    await asyncio.wait_for(task, 5)
+                    acknowledgement = other
+                    await app._start_dashboard_dispatch(MagicMock(), "claude")
+                else:
+                    progress = app.query_one("#autodispatch-progress", Static)
+                    assert "owner/other" in progress.render().plain
+                # The queued CLI start is stale if the worker has already finished.
+                session.autodispatch_completed_callback(
+                    AutodispatchCompletion(stale["id"], stale["scope"], 2)
+                )
+                assert "blocked by other/repo#4" in footer.render().plain
+            finally:
+                release_poll.set()
+                release.set()
+                await asyncio.wait_for(asyncio.gather(task, poll), 5)
+            assert "blocked by other/repo#4" in footer.render().plain
+            # No additional progress polls run after the start has been discovered.
+            async with asyncio.timeout(3):
+                while (
+                    footer.render().plain != "Started autodispatch for owner/other: other-session."
+                ):
+                    assert "stale-session" not in footer.render().plain
+                    await pilot.pause(0.02)
 
     asyncio.run(exercise())
 
@@ -677,7 +732,7 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
 
         return "/tmp/analyses/analysis.md"
 
-    def launch_callback(item: WorkItem, tool: str = "codex") -> None:
+    def launch_callback(item: WorkItem, tool: str = "codex", autostart: bool = False) -> None:
         launch_calls.append((item.item_type, item.number, tool))
 
     def edit_callback(item: WorkItem, editor: str = "code") -> dict[str, object]:
@@ -714,12 +769,10 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
             await pilot.press("1")
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
-            await pilot.press("c")
-            await pilot.press("2")
+            await pilot.press("c", "2", "n")
 
             # Press "c" to open CodeDialog, then "3" to choose pi
-            await pilot.press("c")
-            await pilot.press("3")
+            await pilot.press("c", "3", "n")
 
             # Press "e" to open EditDialog, then "1" to choose the code editor
             await pilot.press("e")
@@ -955,7 +1008,7 @@ def test_workdash_app_footer_shows_success_status_for_actions(
         open_callback=lambda _: None,
         refresh_callback=lambda: [work_item],
         analyze_callback=analyze_callback,
-        launch_callback=lambda _, __tool="codex": {"status": "launched"},
+        launch_callback=lambda _, __tool="codex", __autostart=False: {"status": "launched"},
         edit_callback=lambda _, __editor="code": {"status": "launched"},
         analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
         code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
@@ -982,13 +1035,11 @@ def test_workdash_app_footer_shows_success_status_for_actions(
             assert footer.render().plain == "Analyzed pr owner/repo#22 with claude."
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
-            await pilot.press("c")
-            await pilot.press("2")
+            await pilot.press("c", "2", "n")
             assert footer.render().plain == "Launched codex for pr owner/repo#22."
 
             # Press "c" to open CodeDialog, then "3" to choose pi
-            await pilot.press("c")
-            await pilot.press("3")
+            await pilot.press("c", "3", "n")
             assert footer.render().plain == "Launched pi for pr owner/repo#22."
 
             # Press "e" to open EditDialog, then "1" to choose the code editor
@@ -1274,7 +1325,7 @@ def test_code_dialog_shows_every_choice_without_scrolling() -> None:
     app = WorkdashApp(
         work_items=[work_item],
         code_choices=config.tui_code_choices(),
-        launch_callback=lambda item, tool: {"status": "launched"},
+        launch_callback=lambda item, tool, autostart=False: {"status": "launched"},
         now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
     )
 
@@ -1530,7 +1581,7 @@ def test_agent_names_with_markup_characters_are_shown_literally() -> None:
         work_items=[work_item],
         code_choices=config.tui_code_choices(),
         worktree_callback=lambda item: "/tmp/worktree",
-        launch_callback=lambda item, tool: {"status": "launched"},
+        launch_callback=lambda item, tool, autostart=False: {"status": "launched"},
         now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
     )
 
@@ -1540,7 +1591,7 @@ def test_agent_names_with_markup_characters_are_shown_literally() -> None:
             assert isinstance(app.screen, CodeDialog)
             lines = [str(line.render()) for line in app.screen.query(".code-line")]
             assert "(1) a[/b]" in lines
-            await pilot.press("1")
+            await pilot.press("1", "n")
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 "Launched a[/b] for pr owner/repo#22.",
@@ -1575,7 +1626,7 @@ def test_workdash_app_uses_only_configured_tui_agent_choices(
             analyze_calls.append((item, tool)) or "/tmp/analysis.md"
         ),
         worktree_callback=lambda item: worktree_attempts.append(item) or "/tmp/worktree",
-        launch_callback=lambda item, tool="codex": (
+        launch_callback=lambda item, tool="codex", autostart=False: (
             launch_calls.append((item, tool)) or {"status": "launched"}
         ),
         analyze_choices=WorkdashConfig(
@@ -1731,7 +1782,9 @@ def test_workdash_app_footer_shows_error_status_for_action_failures() -> None:
     def failing_refresh_callback() -> list[WorkItem]:
         raise RuntimeError("gh refresh failed")
 
-    def failing_launch_callback(_: WorkItem, __tool: str = "codex") -> None:
+    def failing_launch_callback(
+        _: WorkItem, __tool: str = "codex", __autostart: bool = False
+    ) -> None:
         raise RuntimeError("codex launch failed")
 
     def failing_terminal_callback(_: WorkItem) -> None:
@@ -1761,8 +1814,7 @@ def test_workdash_app_footer_shows_error_status_for_action_failures() -> None:
             assert _listed_titles(app) == [work_item.title]
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
-            await pilot.press("c")
-            await pilot.press("2")
+            await pilot.press("c", "2", "n")
             await _wait_for_footer(footer, "Launch failed: codex launch failed", pilot)
             _assert_no_modal_screens(app)
 
@@ -1797,7 +1849,11 @@ def test_terminal_failure_reports_details_and_clears_progress(
     else:
         session.git.create_worktree.side_effect = lambda _main, path, *_: path.mkdir()
 
-    def fail_launch(command, *, timeout, **_kwargs):
+    def fail_launch(command, *, timeout=None, **_kwargs):
+        if "list-panes" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
+        if "new-tab" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="2\n", stderr="")
         assert "new-pane" in command
         if failure == "worktree":
             pytest.fail("Zellij must not launch a terminal after worktree preparation fails")
@@ -1858,7 +1914,7 @@ def test_terminal_opens_when_zellij_cannot_list_existing_panes(monkeypatch, tmp_
 
     asyncio.run(exercise())
     list_panes.assert_called_once_with("workdash")
-    launch.assert_called_once_with(str(worktree), zellij_session="workdash")
+    launch.assert_called_once_with(str(worktree), zellij_session="workdash", group="repo")
 
 
 @pytest.mark.parametrize(
@@ -1882,18 +1938,29 @@ def test_code_menu_lists_numbered_agents_in_configuration_order_before_actions(
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **k: worktree)
     panes = [{"id": 7, "title": "code_wt", "pane_cwd": str(worktree)}] if agent_running else []
     monkeypatch.setattr(launcher_module.zellij, "load_zellij_panes", lambda _: panes)
-    app = WorkdashApp(session=session, code_choices=session.config.tui_code_choices())
+    focus = MagicMock()
+    app = WorkdashApp(
+        session=session,
+        code_choices=session.config.tui_code_choices(),
+        focus_callback=focus,
+    )
 
     async def exercise():
         async with app.run_test() as pilot:
-            await pilot.press("c")
-            assert isinstance(app.screen, CodeDialog)
             panes_at_menu = [
                 (pane["pane_id"], pane["state"], pane["item"]) for pane in session.info()["panes"]
             ]
             assert panes_at_menu == (
                 [("terminal_7", "running", format_work_item_id(item))] if agent_running else []
             )
+            await pilot.press("c")
+            if agent_running:
+                # A live agent pane for the selected item is focused, no dialog.
+                footer = app.query_one("#status-footer", Static)
+                await _wait_for_footer(footer, "Focused pane terminal_7.", pilot)
+                assert not isinstance(app.screen, CodeDialog)
+                return
+            assert isinstance(app.screen, CodeDialog)
             options = [str(line.render()) for line in app.screen.query(".code-line")][1:]
             assert options == [
                 *(f"({index}) {name}" for index, name in enumerate(agent_names, 1)),
@@ -1903,6 +1970,10 @@ def test_code_menu_lists_numbered_agents_in_configuration_order_before_actions(
             ]
 
     asyncio.run(exercise())
+    if agent_running:
+        focus.assert_called_once_with("terminal_7")
+    else:
+        focus.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1937,8 +2008,8 @@ def test_code_selection_handles_launch_failures_and_late_claims(
     app = WorkdashApp(
         session=session,
         code_choices=session.config.tui_code_choices(),
-        launch_callback=lambda item, agent: session.code(
-            target=format_work_item_id(item), agent=agent
+        launch_callback=lambda item, agent, autostart=False: session.code(
+            target=format_work_item_id(item), agent=agent, autostart=autostart
         ),
         focus_callback=focus,
     )
@@ -1950,7 +2021,7 @@ def test_code_selection_handles_launch_failures_and_late_claims(
             assert isinstance(app.screen, CodeDialog)
             if outcome == "late agent":
                 panes.append({"id": 9, "title": "code_wt", "pane_cwd": str(worktree)})
-            await pilot.press("1")
+            await pilot.press("1", "n")
             await _wait_for_footer(footer, status, pilot)
             _assert_no_modal_screens(app)
 
@@ -1992,7 +2063,7 @@ def test_workdash_app_code_reports_a_failed_focus_of_the_running_agent_pane() ->
         async with app.run_test() as pilot:
             footer = app.query_one("#status-footer", Static)
 
-            await pilot.press("c", "1")
+            await pilot.press("c", "1", "n")
             await _wait_for_footer(footer, "Failed to focus pane: pane is gone", pilot)
             _assert_no_modal_screens(app)
             launch_callback.assert_called_once()
@@ -2000,6 +2071,147 @@ def test_workdash_app_code_reports_a_failed_focus_of_the_running_agent_pane() ->
             await pilot.press("q")
 
     asyncio.run(run_smoke())
+
+
+def test_code_action_asks_autostart_and_passes_the_answer_to_the_launch() -> None:
+    work_item = WorkItem(
+        kind=WorkItemKind.TRACKED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=22,
+        title="Implement renderer",
+        created_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/pull/22",
+    )
+    launch_calls: list[tuple[str, bool]] = []
+    app = WorkdashApp(
+        work_items=[work_item],
+        launch_callback=lambda item, tool, autostart: (
+            launch_calls.append((tool, autostart)) or {"status": "launched"}
+        ),
+        code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
+        now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            footer = app.query_one("#status-footer", Static)
+
+            # "y" at the autostart prompt launches with autostart enabled.
+            await pilot.press("c", "1", "y")
+            await _wait_for_footer(footer, "Launched claude for pr owner/repo#22.", pilot)
+            assert launch_calls == [("claude", True)]
+
+            # "n" launches exactly as before, without autostart.
+            await pilot.press("c", "2", "n")
+            await _wait_for_footer(footer, "Launched codex for pr owner/repo#22.", pilot)
+            assert launch_calls == [("claude", True), ("codex", False)]
+
+            # Esc backs out of the autostart prompt without launching.
+            await pilot.press("c", "1")
+            assert isinstance(app.screen, YesNoDialog)
+            await pilot.press("escape")
+            _assert_no_modal_screens(app)
+            assert launch_calls == [("claude", True), ("codex", False)]
+
+            await pilot.press("q")
+
+    asyncio.run(run_smoke())
+
+
+def test_code_action_focuses_a_live_agent_pane_instead_of_opening_the_dialog() -> None:
+    item = WorkItem(
+        kind=WorkItemKind.TRACKED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=22,
+        title="Implement renderer",
+        created_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/pull/22",
+    )
+    session = _dashboard_session()
+    session.work_items = [item]
+    session.info = MagicMock(
+        return_value={
+            "panes": [
+                {
+                    "kind": "agent",
+                    "item": format_work_item_id(item),
+                    "pane_id": "terminal_7",
+                    "title": "code_owner_repo_22",
+                }
+            ]
+        }
+    )
+    focus = MagicMock()
+    launch_callback = MagicMock()
+    app = WorkdashApp(
+        work_items=[item],
+        session=session,
+        launch_callback=launch_callback,
+        code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
+        focus_callback=focus,
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            footer = app.query_one("#status-footer", Static)
+            await pilot.press("c")
+            await _wait_for_footer(footer, "Focused pane terminal_7.", pilot)
+            assert not isinstance(app.screen, CodeDialog)
+            await pilot.press("q")
+
+    asyncio.run(run_smoke())
+    focus.assert_called_once_with("terminal_7")
+    launch_callback.assert_not_called()
+
+
+def test_code_action_opens_the_dialog_when_the_live_pane_belongs_to_another_item() -> None:
+    item = WorkItem(
+        kind=WorkItemKind.TRACKED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=22,
+        title="Implement renderer",
+        created_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/pull/22",
+    )
+    session = _dashboard_session()
+    session.work_items = [item]
+    session.info = MagicMock(
+        return_value={
+            "panes": [
+                {
+                    "kind": "agent",
+                    "item": "owner/repo#23",
+                    "pane_id": "terminal_8",
+                    "title": "code_owner_repo_23",
+                }
+            ]
+        }
+    )
+    focus = MagicMock()
+    app = WorkdashApp(
+        work_items=[item],
+        session=session,
+        launch_callback=MagicMock(),
+        code_choices=_DEFAULT_TUI_CONFIG.tui_code_choices(),
+        focus_callback=focus,
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("c")
+            await pilot.pause()
+            assert isinstance(app.screen, CodeDialog)
+            await pilot.press("escape")
+            await pilot.press("q")
+
+    asyncio.run(run_smoke())
+    focus.assert_not_called()
 
 
 def test_workdash_app_include_recomputes_suggestion_marker(monkeypatch, tmp_path) -> None:
@@ -3332,7 +3544,10 @@ def test_autodispatch_refresh_preserves_search_selection_and_viewport() -> None:
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
             app._pending_autodispatch.add("owner/repo#ISSUE-1")
             await app._refresh_autodispatch_items()
-            await pilot.pause()
+            for _ in range(100):
+                await pilot.pause(0.01)
+                if table._get_row_region(table.cursor_row).y - table.scroll_y < table.size.height:
+                    break
             assert app._selected_item() == selected
             assert table._get_row_region(table.cursor_row).y - table.scroll_y < table.size.height
 

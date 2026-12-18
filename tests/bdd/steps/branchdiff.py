@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
+from textual.widgets import TextArea
 
 import workdash.branchdiff as branchdiff_module
 import workdash.launcher as launcher
@@ -684,7 +686,9 @@ def _wide_changed_line(scenario_state):
 @when("I press k, press j, and then click the second file")
 def _navigate_diff_files(scenario_state, monkeypatch, tmp_path):
     async def navigate(app, pilot):
-        assert "new renderer" in _screen_text(app)
+        opening = _screen_text(app)
+        assert "new renderer" in opening
+        scenario_state["navigation_footer"] = opening.splitlines()[-1]
         await pilot.press("k")
         second = _screen_text(app)
         await pilot.press("j")
@@ -692,7 +696,7 @@ def _navigate_diff_files(scenario_state, monkeypatch, tmp_path):
         await pilot.click("#file-list", offset=(2, 2))
         scenario_state["navigation_screens"] = (second, first, _screen_text(app))
 
-    _review_diff(scenario_state["diffs"], monkeypatch, tmp_path, (100, 20), navigate)
+    _review_diff(scenario_state["diffs"], monkeypatch, tmp_path, (130, 20), navigate)
 
 
 @when("I press Right to read farther along the line and Left to return")
@@ -718,6 +722,18 @@ def _see_each_file_diff(scenario_state):
         strict=True,
     ):
         assert current in screen and other not in screen
+
+
+@then(
+    "the footer shows Scroll, then j/k Prev/Next file, then Copy, then i/e/d Insert/Edit/Delete line"
+)
+def _see_file_navigation_hint(scenario_state):
+    footer = scenario_state["navigation_footer"]
+    assert re.search(
+        r"↑↓←→\s*/space Scroll diff\s+j/k Prev/Next file\s+\^c Copy selected text"
+        r"\s+i/e/d Insert/Edit/Delete line\s+r Refresh\s+q Close",
+        footer,
+    ), footer
 
 
 @then("I see the end of the changed line before returning to its beginning")
@@ -1096,3 +1112,273 @@ def _release_only_pr(scenario_state, tmp_path, monkeypatch):
             }
         },
     )
+
+
+@given("the diff viewer is open on a changed file")
+def _note_diff(scenario_state, tmp_path):
+    repo = _create_git_repo(tmp_path)
+    path = repo / "README.md"
+    path.write_text("first\n  changed\n  kept\nlast\n")
+    scenario_state.update(note_repo=repo, note_file=path)
+
+
+@given("the diff viewer is open on a changed file with an indented line farther down")
+def _long_indented_diff(scenario_state, tmp_path):
+    _note_diff(scenario_state, tmp_path)
+    lines = ["start of file\n", *(f"  changed {i}\n" for i in range(1, 80))]
+    scenario_state["note_lines"] = lines
+    scenario_state["note_file"].write_text("".join(lines))
+
+
+@when(parsers.re(r"I press Space then Down to select the indented line and press (?P<key>[ie])"))
+def _open_note_editor(scenario_state, request, key):
+    runner = asyncio.Runner()
+    viewer = AsyncExitStack()
+    request.addfinalizer(runner.close)
+    request.addfinalizer(lambda: runner.run(viewer.aclose()))
+
+    async def open_editor():
+        app = branchdiff_module.BranchDiffApp(["README.md"], scenario_state["note_repo"], "main")
+        pilot = await viewer.enter_async_context(app.run_test(size=(100, 25)))
+        await pilot.press("space", "down")
+        screen = _screen_text(app)
+        assert "start of file" not in screen
+        row, line = _selected_diff_row(screen)
+        await pilot.press(key)
+        return pilot, row, line
+
+    pilot, row, line = runner.run(open_editor())
+    scenario_state.update(note_runner=runner, note_pilot=pilot, target_row=row, target_line=line)
+
+
+@then("the editor opens blank with the cursor at the start of the first line")
+def _blank_note_editor(scenario_state):
+    editor = scenario_state["note_pilot"].app.screen.query_one("#insert-editor", TextArea)
+    assert editor.text == ""
+    assert editor.cursor_location == (0, 0)
+
+
+@when("I type a first line, press Shift+Enter, indent a second line, and press Enter")
+def _write_note(scenario_state, monkeypatch):
+    async def write():
+        pilot = scenario_state["note_pilot"]
+        await pilot.press(*"first note", "shift+enter", "space", "space", *"second")
+        return await _first_edited_frame(pilot, scenario_state["note_lines"], monkeypatch, "enter")
+
+    scenario_state["note_screen"] = scenario_state["note_runner"].run(write())
+
+
+@when("I press i, start writing, and press Escape")
+def _cancel_note(scenario_state):
+    async def run():
+        app = branchdiff_module.BranchDiffApp(["README.md"], scenario_state["note_repo"], "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press("i")
+            assert app.screen.query_one("#insert-editor", TextArea)
+            await pilot.press("x")
+            assert app.screen.query_one("#insert-editor", TextArea).text == "x"
+            await pilot.press("escape")
+            assert not app.screen.query("#insert-editor")
+
+    asyncio.run(run())
+
+
+@then(
+    "both lines are inserted above the target with its indentation and the second line's extra indentation is preserved"
+)
+def _note_inserted(scenario_state):
+    lines = scenario_state["note_lines"].copy()
+    target = scenario_state["target_line"] - 1
+    lines[target:target] = ["  first note\n", "    second\n"]
+    assert scenario_state["note_file"].read_text() == "".join(lines)
+
+
+@then(
+    "the first inserted line is selected at the target's previous screen row without a jump to the top"
+)
+def _first_note_selected(scenario_state):
+    screen = scenario_state["note_screen"]
+    assert "start of file" not in screen, screen
+    assert _selected_diff_row(screen) == (
+        scenario_state["target_row"],
+        scenario_state["target_line"],
+    )
+    assert "first note" in screen.splitlines()[scenario_state["target_row"]]
+
+
+@then("the editor opens with the selected line's text flush left")
+def _prefilled_editor(scenario_state):
+    editor = scenario_state["note_pilot"].app.screen.query_one("#insert-editor", TextArea)
+    assert editor.text == f"changed {scenario_state['target_line'] - 1}"
+
+
+@when("I append to the text, press Shift+Enter, type a second line, and press Enter")
+def _replace_note_line(scenario_state, monkeypatch):
+    async def write():
+        pilot = scenario_state["note_pilot"]
+        await pilot.press("end", *" updated", "shift+enter", *"second")
+        return await _first_edited_frame(pilot, scenario_state["note_lines"], monkeypatch, "enter")
+
+    scenario_state["note_screen"] = scenario_state["note_runner"].run(write())
+
+
+@then("the new text replaces the selected line and inherits its indentation")
+def _line_replaced(scenario_state):
+    lines = scenario_state["note_lines"].copy()
+    target = scenario_state["target_line"] - 1
+    lines[target : target + 1] = [f"  changed {target} updated\n", "  second\n"]
+    assert scenario_state["note_file"].read_text() == "".join(lines)
+
+
+@then(
+    "the first replacement line is selected at the target's previous screen row without a jump to the top"
+)
+def _replacement_selected(scenario_state):
+    screen = scenario_state["note_screen"]
+    row = scenario_state["target_row"]
+    assert "start of file" not in screen, screen
+    assert _selected_diff_row(screen) == (row, scenario_state["target_line"])
+    assert "updated" in screen.splitlines()[row]
+
+
+@when("I change the text and press Escape")
+def _cancel_line_edit(scenario_state):
+    pilot = scenario_state["note_pilot"]
+    assert pilot.app.screen.query_one("#insert-editor", TextArea)
+    scenario_state["note_runner"].run(pilot.press("x", "escape"))
+
+
+@then("the editor closes and the selected line remains unchanged")
+def _line_edit_cancelled(scenario_state):
+    assert not scenario_state["note_pilot"].app.screen.query("#insert-editor")
+    assert scenario_state["note_file"].read_text() == "".join(scenario_state["note_lines"])
+
+
+@when("I clear the text and press Enter")
+def _blank_line(scenario_state):
+    scenario_state["note_runner"].run(
+        scenario_state["note_pilot"].press("f7", "backspace", "enter")
+    )
+
+
+@then("the selected line is blank and the following line has not moved")
+def _line_blanked(scenario_state):
+    lines = scenario_state["note_lines"].copy()
+    lines[scenario_state["target_line"] - 1] = "\n"
+    assert scenario_state["note_file"].read_text() == "".join(lines)
+
+
+@when("I press Space then Down to select the indented line and press d")
+def _delete_note_line(scenario_state, monkeypatch):
+    async def run():
+        app = branchdiff_module.BranchDiffApp(["README.md"], scenario_state["note_repo"], "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press("space", "down")
+            screen = _screen_text(app)
+            assert "start of file" not in screen
+            row, line = _selected_diff_row(screen)
+            scenario_state.update(target_row=row, target_line=line)
+            scenario_state["note_screen"] = await _first_edited_frame(
+                pilot, scenario_state["note_lines"], monkeypatch, "d"
+            )
+
+    asyncio.run(run())
+
+
+@then(
+    "that line is removed from the file and its successor is selected at the same screen row without a jump to the top"
+)
+def _note_line_deleted(scenario_state):
+    lines = scenario_state["note_lines"].copy()
+    row, line = scenario_state["target_row"], scenario_state["target_line"]
+    del lines[line - 1]
+    assert scenario_state["note_file"].read_text() == "".join(lines)
+    screen = scenario_state["note_screen"]
+    assert "start of file" not in screen, screen
+    assert _selected_diff_row(screen) == (row, line)
+    assert lines[line - 1].strip() in screen.splitlines()[row]
+
+
+async def _first_edited_frame(pilot, original_lines, monkeypatch, key):
+    app = pilot.app
+    original = "".join(original_lines)
+    display = app._display
+    frame = None
+
+    def capture_paint(screen, update):
+        nonlocal frame
+        if frame is None and update is not None and not app._batch_count:
+            diff = next(iter(screen.query(branchdiff_module.WorkdashDiffView)), None)
+            if diff is not None and diff in screen._compositor and diff.code_modified != original:
+                frame = _screen_text(app)
+        display(screen, update)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "_display", capture_paint)
+        await pilot.press(key)
+    assert frame is not None, "The edited diff was not painted"
+    return frame
+
+
+@then("the editor closes and the file remains unchanged")
+def _note_cancelled(scenario_state):
+    assert scenario_state["note_file"].read_text() == "first\n  changed\n  kept\nlast\n"
+
+
+@given("the diff viewer is open on a file with many changed lines")
+def _long_diff(scenario_state, tmp_path):
+    _note_diff(scenario_state, tmp_path)
+    scenario_state["note_file"].write_text("".join(f"changed {i}\n" for i in range(80)))
+
+
+@when("I press Space from the grouped Scroll hint")
+def _page_down(scenario_state, request):
+    runner = asyncio.Runner()
+    viewer = AsyncExitStack()
+    request.addfinalizer(runner.close)
+    request.addfinalizer(lambda: runner.run(viewer.aclose()))
+
+    async def page():
+        app = branchdiff_module.BranchDiffApp(["README.md"], scenario_state["note_repo"], "main")
+        pilot = await viewer.enter_async_context(app.run_test(size=(100, 25)))
+        await pilot.press("down", "down", "down")
+        before = _screen_text(app)
+        await pilot.press("space")
+        return pilot, before, _screen_text(app)
+
+    pilot, before, after = runner.run(page())
+    scenario_state.update(
+        note_runner=runner, note_pilot=pilot, before_page=before, after_page=after
+    )
+
+
+@then("the diff shows later changes with a working-tree line selected near the previous screen row")
+def _see_paged_selection(scenario_state):
+    before, after = scenario_state["before_page"], scenario_state["after_page"]
+    old_row, old_line = _selected_diff_row(before)
+    row, line = _selected_diff_row(after)
+    assert line > old_line + 10
+    assert abs(row - old_row) <= 1
+    footer = after.splitlines()[-1]
+    assert re.search(r"↑↓←→\s*/space Scroll", footer), footer
+    scenario_state["paged_line"] = line
+
+
+@when("I press Down and then d")
+def _delete_paged_line(scenario_state):
+    scenario_state["note_runner"].run(scenario_state["note_pilot"].press("down", "d"))
+
+
+@then("the next working-tree line on that page is removed from the file")
+def _see_paged_line_deleted(scenario_state):
+    deleted = scenario_state["paged_line"]
+    assert scenario_state["note_file"].read_text().splitlines() == [
+        f"changed {i}" for i in range(80) if i != deleted
+    ]
+
+
+def _selected_diff_row(screen):
+    for row, text in enumerate(screen.splitlines()):
+        if match := re.search(r"▶\s*(\d+)", text):
+            return row, int(match[1])
+    pytest.fail(f"No selected line on screen:\n{screen}", pytrace=False)

@@ -22,6 +22,7 @@ from bdd.steps.autodispatch import autodispatch_state as autodispatch_state
 from bdd.steps.autodispatch import blocked_session, wait_for
 from conftest import stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA, check_run, comment, install_fake_github, thread, todo_body
+from workdash.autodispatch import AutodispatchCompletion
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import (
     WorkdashControlClient,
@@ -1024,8 +1025,12 @@ def test_tui_reports_the_failure_of_the_session_the_user_started():
         "launch_reason": None,
         "iteration": 1,
     }
-    session.start_autodispatch_for_item.return_value = running
-    session.autodispatch_sessions.return_value = [running]
+
+    def start(*args, **kwargs):
+        session.autodispatch_sessions.return_value = [running]
+        return running
+
+    session.start_autodispatch_for_item.side_effect = start
     app = WorkdashApp(session=session)
 
     async def exercise():
@@ -1038,26 +1043,28 @@ def test_tui_reports_the_failure_of_the_session_the_user_started():
             # Another action replaces the footer before the session fails.
             await pilot.press("r")
             assert footer.render().plain == "Refresh skipped."
-            session.autodispatch_sessions.return_value = [
-                {**running, "status": "failed", "error": "\x1b[31mGitHub\x1b[0m\nunavailable"}
-            ]
-            for _ in range(100):
-                await pilot.pause(0.02)
-                if "GitHub unavailable" in footer.render().plain:
-                    break
+            session.autodispatch_completed_callback(
+                AutodispatchCompletion(
+                    "session-1",
+                    running["scope"],
+                    1,
+                    error="\x1b[31mGitHub\x1b[0m\nunavailable",
+                )
+            )
+            await pilot.pause()
             assert footer.render().plain == "Dispatch failed: GitHub unavailable (owner/repo#42)"
 
     asyncio.run(exercise())
 
 
 @pytest.mark.parametrize(
-    ("status", "error", "expected"),
+    ("error", "expected"),
     [
-        ("finished", None, "no work available to dispatch"),
-        ("failed", "GitHub unavailable", "failed: GitHub unavailable"),
+        (None, "no work available to dispatch"),
+        ("GitHub unavailable", "failed: GitHub unavailable"),
     ],
 )
-def test_dispatch_outcome_is_visible_on_narrow_screen(status, error, expected):
+def test_dispatch_outcome_is_visible_on_narrow_screen(error, expected):
     session = _tui_session(_visible_task())
     scope = "owner/" + "long-repository-name" * 4
     session.start_autodispatch_for_item.return_value = {"id": "a", "scope": scope}
@@ -1078,10 +1085,9 @@ def test_dispatch_outcome_is_visible_on_narrow_screen(status, error, expected):
     async def exercise():
         async with app.run_test(size=(45, 24)) as pilot:
             await pilot.press("d", "1", "n")
-            session.autodispatch_sessions.return_value = [
-                {**running, "status": status, "error": error}
-            ]
-            app._update_autodispatch_progress()
+            session.autodispatch_completed_callback(
+                AutodispatchCompletion("a", scope, 1, error=error)
+            )
             await pilot.pause()
             footer = app.query_one("#status-footer", Static)
             displayed = app.screen._compositor.render_strips()[footer.region.y].text
@@ -1090,49 +1096,69 @@ def test_dispatch_outcome_is_visible_on_narrow_screen(status, error, expected):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("finish_together", [False, True])
-def test_tui_reports_overlapping_dispatch_outcomes(finish_together):
-    session = _tui_session(_visible_task())
-    session.start_autodispatch_for_item.side_effect = [
-        {"id": "a", "scope": "owner/a"},
-        {"id": "b", "scope": "owner/b"},
-    ]
-    running = {
-        "status": "running",
-        "scope": "owner/a",
-        "current_item": None,
-        "elapsed_seconds": 1,
-        "selected_group": None,
-        "stage": "checking",
-        "launch_reason": None,
-        "iteration": 1,
-    }
-    a = {**running, "id": "a"}
-    b = {**running, "id": "b", "scope": "owner/b"}
-    session.autodispatch_sessions.return_value = [a, b]
+def test_tui_reports_overlapping_dispatch_outcomes(monkeypatch):
+    first, second = _issue_item(41), _issue_item(42)
+    session = WorkdashSession(
+        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        backend=MagicMock(),
+        work_items=[first, second],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    release_failure, release_empty = threading.Event(), threading.Event()
+
+    def dispatch(*, scope, **kwargs):
+        if scope == "owner/repo#ISSUE-41":
+            assert release_failure.wait(5)
+            raise RuntimeError("GitHub unavailable")
+        assert release_empty.wait(5)
+        return {"status": "no_ready_task"}
+
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
+    monkeypatch.setattr(session, "dispatch_once", dispatch)
+    stub_session_dispatch(monkeypatch, session)
     app = WorkdashApp(session=session)
+    poll_progress = app._poll_autodispatch_progress
+    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
 
     async def exercise():
         async with app.run_test() as pilot:
             footer = app.query_one("#status-footer", Static)
-            await pilot.press("d", "1", "n")
-            await pilot.press("d", "1", "n")
-            assert session.start_autodispatch_for_item.call_count == 2
-            a = {**running, "id": "a", "status": "finished"}
-            failed_b = {**b, "status": "failed", "error": "GitHub unavailable"}
-            session.autodispatch_sessions.return_value = [a, failed_b if finish_together else b]
-            app._update_autodispatch_progress()
-            assert footer.render().plain == "Dispatch: no work available to dispatch. (owner/a)"
-            session.autodispatch_sessions.return_value = [a, failed_b]
-            app._update_autodispatch_progress()
-            assert footer.render().plain == "Dispatch failed: GitHub unavailable (owner/b)"
-            for _ in range(3):
-                app._update_autodispatch_progress()
+            session.start_autodispatch_for_item(first)
+            session.start_autodispatch_for_item(second)
+            assert [entry["status"] for entry in session.autodispatch_sessions()] == [
+                "running",
+                "running",
+            ]
+            # Both workers must publish before the UI processes either notice.
+            for release, entry in zip(
+                (release_failure, release_empty), session._autodispatch.values()
+            ):
+                release.set()
+                entry.thread.join(timeout=3)
+                assert not entry.thread.is_alive()
+            for notice in (
+                "Dispatch failed: GitHub unavailable (owner/repo#41)",
+                "Dispatch: no work available to dispatch. (owner/repo#42)",
+            ):
+                deadline = time.monotonic() + 4
+                while footer.render().plain != notice:
+                    assert time.monotonic() < deadline, footer.render().plain
+                    await pilot.pause(0.02)
+            app._update_status("Other status")
+            await poll_progress()
             progress = app.query_one("#autodispatch-progress", Static).render().plain
-            assert "No work available to dispatch: owner/a" in progress
-            assert "Failed: GitHub unavailable (owner/b)" in progress
+            assert "No work available to dispatch: owner/repo#42" in progress
+            assert "Failed: GitHub unavailable (owner/repo#41)" in progress
+            assert footer.render().plain == "Other status"
 
-    asyncio.run(exercise())
+    try:
+        asyncio.run(exercise())
+    finally:
+        release_failure.set()
+        release_empty.set()
+        for entry in session._autodispatch.values():
+            entry.thread.join(timeout=5)
 
 
 def test_tui_does_not_reannounce_the_session_it_started():
@@ -1155,11 +1181,9 @@ def test_tui_does_not_reannounce_the_session_it_started():
             assert (
                 footer.render().plain == "Started autodispatch for owner/repo#ISSUE-42: session-1."
             )
-            # The poll must not treat the session the dashboard started as a new one.
-            await pilot.pause(1.2)
-            assert (
-                footer.render().plain == "Started autodispatch for owner/repo#ISSUE-42: session-1."
-            )
+            app._update_status("Other status")
+            await app._poll_autodispatch_progress()
+            assert footer.render().plain == "Other status"
 
     asyncio.run(exercise())
 
@@ -1280,9 +1304,11 @@ def test_tui_long_failure_shows_scope_and_reason_at_80_columns(scope):
     async def exercise():
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("d", "1", "n")
-            session.autodispatch_sessions.return_value = [
-                {**running, "status": "failed", "error": "GitHub unavailable " * 20}
-            ]
+            failed = {**running, "status": "failed", "error": "GitHub unavailable " * 20}
+            session.autodispatch_sessions.return_value = [failed]
+            session.autodispatch_completed_callback(
+                AutodispatchCompletion("a", scope, 1, error=failed["error"])
+            )
             app._update_autodispatch_progress()
             await pilot.pause()
             rows = [strip.text for strip in app.screen._compositor.render_strips()]
@@ -1342,10 +1368,10 @@ def test_tui_narrow_failure_footer_keeps_the_issue_number():
     async def exercise():
         async with app.run_test(size=(40, 24)) as pilot:
             await pilot.press("d", "1", "n")
-            session.autodispatch_sessions.return_value = [
-                {**running, "status": "failed", "error": "GitHub unavailable " * 20}
-            ]
-            app._update_autodispatch_progress()
+            session.autodispatch_completed_callback(
+                AutodispatchCompletion("a", "owner/repo#42", 1, error="GitHub unavailable " * 20)
+            )
+            await pilot.pause()
             footer = app.query_one("#status-footer", Static).render().plain
             assert "#42" in footer
             assert cell_len(footer) <= 40
@@ -1404,13 +1430,11 @@ def test_tui_progress_keeps_a_failed_error_on_one_plain_line():
         # Wide enough that the row is not clipped by the screen, so the assertion below
         # proves the truncation rather than the terminal width.
         async with app.run_test(size=(200, 24)):
-            rows = [strip.text for strip in app.screen._compositor.render_strips()]
-            [progress] = [row for row in rows if "Failed: first line" in row]
-            assert ("first line second line " + "x" * 200)[
-                : _MAX_PROGRESS_ERROR_WIDTH - 1
-            ] + "…" in progress
-            assert "\x1b" not in progress
-            assert sum("second line" in row for row in rows) == 1
+            region = app.query_one("#autodispatch-progress", Static).region
+            [progress] = app.screen._compositor.render_strips()[region.y : region.bottom]
+            truncated = ("first line second line " + "x" * 200)[: _MAX_PROGRESS_ERROR_WIDTH - 1]
+            assert f"Failed: {truncated}…" in progress.text
+            assert "\x1b" not in progress.text
 
     asyncio.run(exercise())
 
@@ -2897,14 +2921,18 @@ def test_tui_failure_reason_remains_visible_after_another_outcome():
 
     async def exercise():
         async with app.run_test(size=(40, 12)) as pilot:
-            app._dispatch_session_ids.add("empty")
+            session.autodispatch_completed_callback(
+                AutodispatchCompletion("empty", "owner/other", 1)
+            )
             session.autodispatch_sessions.return_value = [
                 failure,
                 {"id": "empty", "status": "finished", "scope": "owner/other", "iteration": 1},
             ]
             app._update_autodispatch_progress()
-            await pilot.pause()
-            assert "no work" in app.query_one("#status-footer", Static).render().plain
+            footer = app.query_one("#status-footer", Static)
+            async with asyncio.timeout(3):
+                while "no work" not in footer.render().plain:
+                    await pilot.pause(0.02)
             rows = [strip.text for strip in app.screen._compositor.render_strips()]
             assert any("Failed" in row and "GitHub unavailable" in row for row in rows)
 

@@ -11,6 +11,7 @@ from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from textual.widgets import Static
@@ -178,25 +179,29 @@ def test_running_ready_descendant_is_not_reported_as_missing(scenario_state, mon
     scenario_state["panes"].append(
         {"id": 42, "title": "code_other_repo_4", "pane_cwd": str(worktree)}
     )
+    close_pane = Mock()
+    monkeypatch.setattr("workdash.launcher.zellij.close_zellij_pane", close_pane)
     assert [work.item.number for work in session._ready("other/repo#3", True, panes=[]).items] == [
         4
     ]
     app = WorkdashApp(session=session)
+    # The footer should receive the worker result without a progress poll.
+    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
 
     async def exercise():
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("d", "1", "n")
             footer = app.query_one("#status-footer", Static)
-            for _ in range(100):
+            deadline = time.monotonic() + 5
+            while "no work available to dispatch" not in footer.render().plain:
+                assert time.monotonic() < deadline, footer.render().plain
                 await pilot.pause(0.02)
-                if "no work available to dispatch" in footer.render().plain:
-                    break
-            assert "no work available to dispatch" in footer.render().plain
             assert session.autodispatch_sessions()[0]["status"] == "finished"
             assert not scenario_state.get("agent_launches")
-            assert scenario_state["panes"][0]["id"] == 42
+            assert [pane["id"] for pane in scenario_state["panes"]] == [42]
 
     asyncio.run(exercise())
+    close_pane.assert_not_called()
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")
@@ -517,47 +522,50 @@ def test_blocker_lookup_failure_is_reported(scenario_state, monkeypatch, capsys,
 
 @pytest.mark.usefixtures("dashboard_dispatch")
 @pytest.mark.parametrize("seen_running", [False, True])
-def test_cli_session_blocker_reaches_dashboard_status_once(scenario_state, seen_running):
+def test_cli_session_blocker_reaches_dashboard_status_once(
+    scenario_state, monkeypatch, seen_running
+):
     session = scenario_state["dashboard_session"]
     github = scenario_state["github"]
     github.add_issue("other/repo#4")
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4",)
     app = WorkdashApp(session=session)
+    # Only the explicit polls below should observe the session.
+    poll_progress = app._poll_autodispatch_progress
+    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
+    entered = threading.Event()
+    release = threading.Event()
+    if seen_running:
+        dispatch = session._dispatch_once
+
+        def pause_dispatch(**kwargs):
+            entered.set()
+            assert release.wait(5)
+            return dispatch(**kwargs)
+
+        monkeypatch.setattr(session, "_dispatch_once", pause_dispatch)
 
     async def exercise():
         async with app.run_test() as pilot:
+            footer = app.query_one("#status-footer", Static)
+            started = session.start_autodispatch(scope="other/repo#3")
             if seen_running:
-                # Hold the initial lookup until the dashboard observes the new session.
-                import threading
-                from unittest.mock import patch
-
-                ready = threading.Event()
-                original = session.dispatch_once
-                with patch.object(
-                    session,
-                    "dispatch_once",
-                    side_effect=lambda **kw: (ready.wait(2), original(**kw))[1],
-                ):
-                    session.start_autodispatch(scope="other/repo#3")
-                    await app._poll_autodispatch_progress()
-                    ready.set()
-                    for _ in range(100):
-                        if session.autodispatch_sessions()[0]["status"] == "finished":
-                            break
-                        await pilot.pause(0.02)
-            else:
-                session.start_autodispatch(scope="other/repo#3")
-                for _ in range(100):
-                    if session.autodispatch_sessions()[0]["status"] == "finished":
-                        break
-                    await pilot.pause(0.02)
-            await app._poll_autodispatch_progress()
-            assert (
-                "blocked by other/repo#4" in app.query_one("#status-footer", Static).render().plain
-            )
+                try:
+                    assert await asyncio.to_thread(entered.wait, 2), "Worker did not enter gate"
+                    await poll_progress()
+                    assert footer.render().plain == (
+                        f"Started autodispatch for other/repo#3: {started['id']}."
+                    )
+                finally:
+                    release.set()
+            deadline = time.monotonic() + 5
+            while "blocked by other/repo#4" not in footer.render().plain:
+                assert time.monotonic() < deadline, footer.render().plain
+                await pilot.pause(0.02)
+            assert session.autodispatch_sessions()[0]["status"] == "finished"
             app._update_status("Other status")
-            await app._poll_autodispatch_progress()
-            assert app.query_one("#status-footer", Static).render().plain == "Other status"
+            await poll_progress()
+            assert footer.render().plain == "Other status"
 
     asyncio.run(exercise())
 
@@ -579,7 +587,9 @@ def test_no_ready_issue_with_only_closed_blocker(scenario_state):
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")
-def test_cli_issue_readiness_failure_exits_nonzero(scenario_state, monkeypatch, capsys):
+def test_cli_issue_readiness_failure_exits_nonzero_and_updates_footer(
+    scenario_state, monkeypatch, capfd
+):
     from unittest.mock import MagicMock
 
     from workdash.control_http import make_control_app
@@ -597,8 +607,20 @@ def test_cli_issue_readiness_failure_exits_nonzero(scenario_state, monkeypatch, 
         return _request_api(app, endpoint, payload)
 
     monkeypatch.setattr(WorkdashControlClient, "request", request)
-    assert main(["autodispatch", "other/repo#3"]) == 1
-    assert "readiness unavailable" in capsys.readouterr().err
+    dashboard = WorkdashApp(session=session)
+    monkeypatch.setattr(dashboard, "_poll_autodispatch_progress", lambda: None)
+
+    async def exercise():
+        async with dashboard.run_test() as pilot:
+            assert await asyncio.to_thread(main, ["autodispatch", "other/repo#3"]) == 1
+            assert "readiness unavailable" in capfd.readouterr().err
+            footer = dashboard.query_one("#status-footer", Static)
+            expected = "Dispatch failed: readiness unavailable (other/repo#3)"
+            async with asyncio.timeout(2):
+                while footer.render().plain != expected:
+                    await pilot.pause(0.02)
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")

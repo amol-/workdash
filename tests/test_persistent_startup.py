@@ -60,9 +60,13 @@ def test_existing_session_restarts_dashboard_in_its_tab(
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(sys, "argv", ["workdash"])
 
+    pane_reads = 0
+
     def load_panes(session):
+        nonlocal pane_reads
+        pane_reads += 1
         assert session == SESSION
-        if exited:
+        if exited and pane_reads == 1:
             assert calls[-1][-3:] == ["attach", "-b", session]
             assert "-f" not in calls[-1]
         return [
@@ -93,9 +97,11 @@ def test_existing_session_restarts_dashboard_in_its_tab(
     monkeypatch.setattr(launcher.os, "execvp", attach)
     with pytest.raises(SystemExit):
         launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"])
-    assert not any(
-        {"rename-pane", "close-pane", "terminal_5"}.intersection(command) for command in calls
-    )
+    # The identity probe reported no dashboard, so the stale "workdash tui" pane in the
+    # dashboard tab is closed; the plugin pane and the work tab are left alone.
+    closes = [command for command in calls if "close-pane" in command]
+    assert closes == [["/zellij", "--session", SESSION, "action", "close-pane", "-p", "terminal_4"]]
+    assert not any("rename-pane" in command or "terminal_5" in command for command in calls)
     launch = next(command for command in calls if "new-pane" in command)
     assert launch[1:3] == ["--session", SESSION]
     assert launch[launch.index("--tab-id") + 1] == "3"

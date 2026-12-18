@@ -35,11 +35,16 @@ Feature: Control autodispatch from the dashboard
     Then an autodispatch session launches that linked issue
 
   @id:F-AUTODISPATCH-S007
-  Scenario: Start a session for a linked issue that is not ready
+  Scenario Outline: Start a session for a linked issue that is not ready
     Given an authored pull request linked to an issue that is not ready
-    When the user presses d and chooses an autodispatch agent
+    When the user <starts autodispatch>
     Then an autodispatch session starts for the linked issue
     And the dashboard reports that no work is available to dispatch
+
+    Examples:
+      | starts autodispatch                               |
+      | presses d and chooses an autodispatch agent       |
+      | runs `workdash autodispatch other/repo#ISSUE-3`   |
 
   @id:F-AUTODISPATCH-S027
   Scenario: Report when an issue has no ready work because of a dependency
