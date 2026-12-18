@@ -3266,9 +3266,9 @@ def test_terminal_rejects_a_blank_group_before_looking_up_item(monkeypatch, tmp_
 def test_terminal_api_forwards_group_and_rejects_invalid_group():
     session = MagicMock()
     session.terminal.return_value = {"status": "launched"}
-    app = control_module._make_turbogears_app(session)
+    app = control_http.make_control_app(session)
     for group, status in [("epic", 200), ("", 400), ([], 400)]:
-        request = Request.blank(
+        request = _local_control_request(
             "/api/v0/terminal",
             method="POST",
             content_type="application/json",
@@ -7702,11 +7702,10 @@ def test_static_controller_refuses_path_traversal(tmp_path, monkeypatch):
     app = control_http.make_control_app(session)
 
     def get(path):
-        request = _local_control_request(path)
-        return request.get_response(app)
+        return Request.blank(path, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
 
     base = "/api/items/owner/repo%23ISSUE-1/files/"
-    assert get(base + ".workdash/review.md").status_int == 200
+    assert get(base + ".workdash/review.md").body == b"real review"
     for path in (
         ".workdash/../secret",
         ".workdash/%2e%2e/secret",
@@ -7779,12 +7778,38 @@ def test_unknown_routes_return_the_404_envelope():
     response = call("/api/items")
     assert response.status_int == 404
     assert response.json["error"]["code"] == "not_found"
-    # Without the version header the same unknown API routes are refused first.
-    request = Request.blank("/api/v0/no-such-endpoint", method="POST")
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
-    response = request.get_response(app)
-    assert response.status_int == 403
-    assert response.json["error"]["code"] == "version_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "status"),
+    [("pane/content", 200), ("pane/unknown", 404), ("unknown", 404), ("", 404)],
+)
+def test_cli_subtree_checks_version_before_actions_and_misses(endpoint, status):
+    session = MagicMock()
+    session.pane_content.return_value = "pane output"
+    app = control_http.make_control_app(session, server_version="test")
+    path = f"/api/v0/{endpoint}"
+    for headers in ({}, {"X-Workdash": "wrong"}):
+        response = Request.blank(
+            path, method="POST", headers=headers, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+        assert response.status_int == 403
+        assert response.json["error"]["code"] == "version_mismatch"
+    session.pane_content.assert_not_called()
+
+    response = Request.blank(
+        path,
+        method="POST",
+        headers={"X-Workdash": "test"},
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+        body=b'{"pane_id": "terminal_1"}',
+        content_type="application/json",
+    ).get_response(app)
+    assert response.status_int == status
+    if status == 200:
+        assert response.json == {"ok": True, "result": "pane output"}
+    else:
+        assert response.json["error"]["code"] == "not_found"
 
 
 def test_unrouted_paths_still_require_the_version_header():
@@ -7797,8 +7822,6 @@ def test_unrouted_paths_still_require_the_version_header():
         request.environ["REMOTE_ADDR"] = "127.0.0.1"
         return request.get_response(app)
 
-    # Dispatcher-raised 404s never reach a controller's before_call hooks, so
-    # the version check must fire for them too: no header means 403 first.
     for path, method in (
         ("/", "GET"),
         ("/nonexistent", "GET"),
@@ -7849,7 +7872,7 @@ def test_static_controller_rejects_trailing_slash_on_artifacts(tmp_path, monkeyp
     worktree = tmp_path / "checkout"
     artifacts = worktree / ".workdash"
     artifacts.mkdir(parents=True)
-    (artifacts / "review.md").write_text("real review")
+    (artifacts / "files").write_text("an artifact named files")
     session = WorkdashSession(
         config=WorkdashConfig(),
         backend=MagicMock(),
@@ -7869,10 +7892,9 @@ def test_static_controller_rejects_trailing_slash_on_artifacts(tmp_path, monkeyp
         return request.get_response(app)
 
     base = "/api/items/owner/repo%23ISSUE-1/files"
-    # The bare listing keeps its trailing slash; artifact paths do not.
-    assert get(f"{base}/").status_int == 200
-    assert get(f"{base}/.workdash/review.md").status_int == 200
-    for path in (f"{base}/.workdash/review.md/", f"{base}/.workdash/"):
+    assert get(f"{base}/").json == {"ok": True, "result": {"entries": ["files"]}}
+    assert get(f"{base}/.workdash/files").body == b"an artifact named files"
+    for path in (f"{base}/.workdash/files/", f"{base}//.workdash/files", f"{base}//"):
         response = get(path)
         assert response.status_int == 404, path
         assert response.json == {

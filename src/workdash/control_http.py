@@ -21,9 +21,8 @@ from pathlib import Path
 from tg import MinimalApplicationConfigurator, TGController, expose, request, response
 from tg import config as tg_config
 from tg.appwrappers.base import ApplicationWrapper
-from tg.decorators import before_call
 from webob import Response
-from webob.exc import HTTPException, status_map
+from webob.exc import HTTPException, HTTPNotFound, status_map
 
 from . import launcher
 from .birdview import DEFAULT_TOP, FORMATS
@@ -147,52 +146,23 @@ class ErrorEnvelopeWrapper(ApplicationWrapper):
         except WorkdashControlError as error:
             return envelope_response(error.status, error.code, str(error))
         except HTTPException as error:
-            return self._error_response(error)
+            result = error
         if isinstance(result, HTTPException):
-            return self._error_response(result)
+            return envelope_response(*error_parts(result))
         return result
 
-    def _error_response(self, error: HTTPException) -> Response:
-        # Dispatcher-raised errors (unknown routes) never reach a
-        # controller's before_call hooks, so the X-Workdash version check
-        # runs here too when dispatch resolved no action.
-        state = getattr(request, "dispatch_state", None)
-        if getattr(state, "action", None) is None:
-            try:
-                require_client_version((), {})
-            except HTTPException as version_error:
-                return envelope_response(*error_parts(version_error))
-        return envelope_response(*error_parts(error))
 
-
-def require_client_version(remainder, params):
-    """Enforce the X-Workdash header on routed requests.
-
-    Routes that browsers fetch with a plain GET are marked @browser_read,
-    so the exemption is declared where the route is declared.
-    """
+def require_client_version():
     expected = tg_config["workdash.server_version"]
-    state = getattr(request, "dispatch_state", None)
-    action = getattr(state, "action", None)
-    # The dispatcher drops empty segments when resolving the action, so a
-    # non-canonical path like //analysis still resolves to a browser-read
-    # action; only canonical paths get the exemption.
-    canonical = "" not in request.path_info.rstrip("/").split("/")[1:]
-    if request.method == "GET" and canonical and getattr(action, "_browser_read", False):
-        return
     client_version = request.headers.get("X-Workdash")
     if client_version != expected:
         raise abort(403, "version_mismatch", _version_mismatch_message(client_version, expected))
 
 
-def browser_read(func):
-    """Mark a route as readable by browsers without the X-Workdash header."""
-    func._browser_read = True
-    return func
-
-
-def require_get_method():
-    """Everything under /api/items is read-only; other methods get the 405 envelope."""
+def require_get_method(*, browser_read=False):
+    # Dispatch may skip empty path segments. Exempt only canonical browser reads.
+    if not browser_read or request.method != "GET" or "//" in request.path_info.rstrip("/"):
+        require_client_version()
     if request.method != "GET":
         raise abort(405, "method_not_allowed", "Only GET is supported.")
 
@@ -201,7 +171,6 @@ def json_action(func):
     """Expose a POST JSON endpoint: method check, JSON decode, ok/error envelope."""
 
     @expose("json")
-    @before_call(require_client_version)
     def action(self, *args, **kwargs):
         if args:
             raise abort(404, "not_found", "Unknown Workdash API endpoint.")
@@ -238,6 +207,9 @@ class V0Controller(TGController):
     def __init__(self, workdash_session: WorkdashSession) -> None:
         self._session = workdash_session
         self.pane = PaneController(workdash_session)
+
+    def _visit(self, *remainder, **params):
+        require_client_version()
 
     @json_action
     def list(self, payload):
@@ -313,7 +285,10 @@ class V0Controller(TGController):
 
     @json_action
     def terminal(self, payload):
-        return self._session.terminal(target=_required_text(payload, "target"))
+        return self._session.terminal(
+            target=_required_text(payload, "target"),
+            **({"group": _required_text(payload, "group")} if "group" in payload else {}),
+        )
 
     @json_action
     def ready(self, payload):
@@ -380,8 +355,7 @@ class V0Controller(TGController):
     def show_config(self, payload):
         return self._session.show_config()
 
-    @expose("json")
-    @before_call(require_client_version)
+    @expose()
     def _default(self, *path):
         raise abort(404, "not_found", "Unknown Workdash API endpoint.")
 
@@ -394,26 +368,19 @@ class AnalysisController(TGController):
         self._item_id = item_id
 
     @expose(content_type="text/markdown")
-    @browser_read
-    @before_call(require_client_version)
-    def index(self):
+    def _default(self, *path):
+        if path:
+            require_get_method()
+            raise abort(404, "not_found", "Unknown endpoint.")
         return self._serve(html=False)
 
     @expose(content_type="text/html")
-    @browser_read
-    @before_call(require_client_version)
     def html(self):
         return self._serve(html=True)
 
-    @expose()
-    @before_call(require_client_version)
-    def _default(self, *path):
-        require_get_method()
-        raise abort(404, "not_found", "Unknown endpoint.")
-
     def _serve(self, *, html: bool) -> bytes:
+        require_get_method(browser_read=True)
         try:
-            require_get_method()
             analysis = self._session.load_cached_analysis(self._item_id)
             if analysis is None:
                 raise abort(404, "not_found", "No cached analysis for this item.")
@@ -432,22 +399,21 @@ class ArtifactController(TGController):
         self._item_id = item_id
 
     @expose()
-    @browser_read
-    @before_call(require_client_version)
-    def _default(self, *path):
+    def _default(self, *parts):
+        require_get_method(browser_read=True)
+        # Dispatch drops empty segments; only the listing accepts a trailing slash.
+        raw_path = request.path_info
+        if "//" in raw_path or (
+            parts
+            and (
+                raw_path.endswith("/")
+                or parts[0] != ".workdash"
+                or any(p in (".", "..", "") for p in parts)
+            )
+        ):
+            raise abort(404, "not_found", "Artifact not found.")
         try:
-            require_get_method()
             item = self._session.require_item(self._item_id)
-            parts = tuple(path)
-            listing = not parts
-            # The dispatcher strips trailing empty segments, so a trailing
-            # slash on an artifact path is detected on the raw path instead.
-            if request.path_info.endswith("/") and not request.path_info.endswith("/files/"):
-                raise abort(404, "not_found", "Artifact not found.")
-            if not listing and (
-                parts[0] != ".workdash" or any(p in (".", "..", "") for p in parts)
-            ):
-                raise abort(404, "not_found", "Artifact not found.")
             with ExitStack() as stack:
                 selected = self._session.pin_item_worktree(item, stack)
                 if selected is None:
@@ -458,7 +424,7 @@ class ArtifactController(TGController):
                 fd = os.open(".workdash", flags, dir_fd=fd)
                 stack.callback(os.close, fd)
                 root = worktree / ".workdash"
-                if listing:
+                if not parts:
                     entries = []
                     for name in os.listdir(fd):
                         try:
@@ -539,15 +505,6 @@ class ItemController(TGController):
         self.files = ArtifactController(workdash_session, item_id)
 
     @expose()
-    @before_call(require_client_version)
-    def _default(self, *path):
-        require_get_method()
-        raise abort(404, "not_found", "Unknown endpoint.")
-
-
-class UnknownEndpointController(TGController):
-    @expose()
-    @before_call(require_client_version)
     def _default(self, *path):
         require_get_method()
         raise abort(404, "not_found", "Unknown endpoint.")
@@ -569,7 +526,8 @@ class ItemsController(TGController):
                 ItemController(self._session, item_id),
                 tuple(args[2:]),
             )
-        return UnknownEndpointController(), args
+        require_get_method()
+        raise abort(404, "not_found", "Unknown endpoint.")
 
 
 class ApiController(TGController):
@@ -581,6 +539,11 @@ class ApiController(TGController):
 class RootController(TGController):
     def __init__(self, workdash_session: WorkdashSession) -> None:
         self.api = ApiController(workdash_session)
+
+    @expose()
+    def _default(self, *path):
+        require_client_version()
+        raise HTTPNotFound()
 
 
 def _handle_json_request(request, response, action) -> dict[str, object]:
