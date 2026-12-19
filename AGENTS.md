@@ -51,6 +51,10 @@ each variant more than once before concluding.
 
 - After every test run or video or website generator run, confirm it left no owned processes running, including Zellij processes. Avoid killing the terminal running the command: doing so prevents proper teardown.
 
+## TurboGears HTTP API
+
+- Rely on the "gearbox tg2docs" command to have access to turbogears documentation and prefer documented best-practices
+
 ## Quick reminders
 
 - Feature files describe only the user experience and externally observable behavior, never how the software works internally.
