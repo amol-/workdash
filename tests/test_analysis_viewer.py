@@ -21,7 +21,7 @@ from webob import Request
 
 from workdash import launcher, view
 from workdash.config import WorkdashConfig, WorkdashConfigValidationError
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
 
 
 @pytest.fixture(autouse=True)

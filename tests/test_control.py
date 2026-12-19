@@ -18,7 +18,9 @@ from unittest.mock import MagicMock, call
 import pytest
 from webob import Request
 
-import workdash.control as control_module
+import workdash.control.client as client_module
+import workdash.control.httpserver.app as app_module
+import workdash.control.session as control_module
 import workdash.launcher as launcher_module
 import workdash.repo_worktree as repo_worktree
 from conftest import stub_session_dispatch
@@ -37,15 +39,15 @@ from gh_work_state_fake import (
     todo_body,
 )
 from pane_launch_fake import install_pane_launch
-from workdash import control_http
 from workdash.analysis_cache import AnalysisCache
 from workdash.backend import IncludeResult, WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import (
+from workdash.control.client import probe_dashboard_session
+from workdash.control.httpserver.app import make_control_app
+from workdash.control.session import (
     WorkdashControlError,
     WorkdashSession,
     format_work_item_id,
-    probe_dashboard_session,
 )
 from workdash.editors import EditorConfig
 from workdash.git import GitHelper
@@ -110,7 +112,7 @@ def test_list_api_reads_cached_items_and_refreshes_shared_state(monkeypatch) -> 
             [format_work_item_id(item) for item in session.work_items]
         ),
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def list_items(*, refresh: bool):
         response = _local_control_request(
@@ -687,7 +689,7 @@ def test_todo_api_validates_input_and_captures_the_issue(
         body=json.dumps({"text": "Short title", **fields}).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == expected_status
     payload = response.json
@@ -839,7 +841,7 @@ def _post_ready(session: WorkdashSession, payload: dict[str, object]):
         content_type="application/json",
         body=json.dumps(payload).encode(),
     )
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
     return response.status_int, json.loads(response.text)
 
 
@@ -2794,7 +2796,7 @@ def test_code_api_forwards_boolean_autostart_and_autoclose_defaulting_to_false(
         body=json.dumps({"target": "owner/repo#1", **body}).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == 200
     session.code.assert_called_once_with(
@@ -2812,7 +2814,7 @@ def test_code_api_ignores_a_decompose_key_in_the_payload() -> None:
         body=json.dumps({"target": "owner/repo#1", "decompose": True}).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == 200
     session.code.assert_called_once_with(
@@ -2830,7 +2832,7 @@ def test_dispatch_api_ignores_a_decompose_key_in_the_payload() -> None:
         body=json.dumps({"scope": "owner/repo", "decompose": True}).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == 200
     session.dispatch_once.assert_called_once_with(scope="owner/repo", agent=None)
@@ -2848,7 +2850,7 @@ def test_code_api_rejects_autoclose_without_autostart(monkeypatch, tmp_path) -> 
         ).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert (response.status_int, json.loads(response.text)["error"]["code"]) == (400, "bad_request")
     launch_agent.assert_not_called()
@@ -2865,7 +2867,7 @@ def test_code_api_rejects_a_non_boolean_flag(field, value) -> None:
         body=json.dumps({"target": "owner/repo#1", field: value}).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert (response.status_int, json.loads(response.text)["error"]["code"]) == (
         400,
@@ -2894,7 +2896,7 @@ def test_list_api_hides_repositories_without_restricting_explicit_targets(tmp_pa
         suggestion_markers={},
         zellij_session="workdash-main",
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     expected_item_ids = [format_work_item_id(item) for item in items]
     expected_markers = markers.copy()
 
@@ -2929,7 +2931,7 @@ def _post_item_action(session, action, target, **fields):
         content_type="application/json",
         body=json.dumps({"target": target, **fields}).encode(),
     )
-    return request.get_response(control_http.make_control_app(session))
+    return request.get_response(make_control_app(session))
 
 
 @pytest.mark.parametrize(
@@ -3267,7 +3269,7 @@ def test_terminal_rejects_a_blank_group_before_looking_up_item(monkeypatch, tmp_
 def test_terminal_api_forwards_group_and_rejects_invalid_group():
     session = MagicMock()
     session.terminal.return_value = {"status": "launched"}
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     for group, status in [("epic", 200), ("", 400), ([], 400)]:
         request = _local_control_request(
             "/api/v0/terminal",
@@ -3533,7 +3535,7 @@ def test_explicit_targets_are_checked_against_what_github_reports(
 
 def test_api_rejects_non_localhost_remote_addr() -> None:
     session = MagicMock()
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     response = Request.blank(
         "/api/v0/list",
         method="POST",
@@ -3561,10 +3563,10 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, t
         port = probe.getsockname()[1]
     monkeypatch.setattr(control_module, "SERVER_PORT", port)
     monkeypatch.setattr(
-        control_module.urllib.request,
+        client_module.urllib.request,
         "urlopen",
-        control_module.urllib.request.build_opener(
-            control_module.urllib.request.ProxyHandler({})
+        client_module.urllib.request.build_opener(
+            client_module.urllib.request.ProxyHandler({})
         ).open,
     )
     create_todo = MagicMock(side_effect=AssertionError("denied request executed a todo"))
@@ -3580,7 +3582,7 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, t
         zellij_session=None,
     )
     hosts = ("127.0.0.1", "127.0.0.2", "127.0.0.3")
-    server = control_module.WorkdashControlServer(
+    server = app_module.WorkdashControlServer(
         session,
         listeners=(
             (hosts[0], ("127.0.0.18",)),
@@ -3639,7 +3641,7 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, t
                 denied.close()
         # The real urllib client reaches both hostname and alternate-IP listeners.
         for host in ("localhost", hosts[1]):
-            result = control_module.WorkdashControlClient(host).request("list")
+            result = client_module.WorkdashControlClient(host).request("list")
             assert result["items"][0]["id"] == "owner/repo#ISSUE-1"
         create_todo.assert_not_called()
     finally:
@@ -3666,7 +3668,7 @@ def test_starting_the_server_starts_autoclose_and_stopping_it_ends_its_worker(mo
         suggestion_markers={},
         zellij_session="workdash-main",
     )
-    server = control_module.WorkdashControlServer(session)
+    server = app_module.WorkdashControlServer(session)
 
     server.start()
     worker = session.autoclose._worker
@@ -3709,12 +3711,12 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
     monkeypatch.setattr(session, "start_autodispatch", delayed_start)
     monkeypatch.setattr(session, "dispatch_once", dispatch)
     stub_session_dispatch(monkeypatch, session)
-    server = control_module.WorkdashControlServer(session)
+    server = app_module.WorkdashControlServer(session)
     server.start()
     results = []
     request = threading.Thread(
         target=lambda: results.append(
-            control_module.WorkdashControlClient().request("autodispatch", {"scope": "owner/repo"})
+            client_module.WorkdashControlClient().request("autodispatch", {"scope": "owner/repo"})
         )
     )
     request.start()
@@ -3740,20 +3742,20 @@ def test_listener_bind_failure_releases_all_earlier_sockets(monkeypatch) -> None
 
     failing_host = "127.0.0.3"
     bound = []
-    make_server = control_module.make_server
+    make_server = app_module.make_server
 
     def record_server(host, port, app, **kwargs):
         httpd = make_server(host, port, app, **kwargs)
         bound.append(httpd)
         return httpd
 
-    monkeypatch.setattr(control_module, "make_server", record_server)
+    monkeypatch.setattr(app_module, "make_server", record_server)
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.3", 0))
         occupied.listen()
         port = occupied.getsockname()[1]
         monkeypatch.setattr(control_module, "SERVER_PORT", port)
-        server = control_module.WorkdashControlServer(
+        server = app_module.WorkdashControlServer(
             MagicMock(),
             listeners=(
                 ("127.0.0.2", ("192.0.2.1",)),
@@ -3782,7 +3784,7 @@ def test_duplicate_extra_listener_fails_and_releases_sockets(monkeypatch) -> Non
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     monkeypatch.setattr(control_module, "SERVER_PORT", port)
-    server = control_module.WorkdashControlServer(
+    server = app_module.WorkdashControlServer(
         MagicMock(),
         listeners=(("127.0.0.2", ("192.0.2.1",)), ("127.0.0.2", ("192.0.2.2",))),
     )
@@ -3805,9 +3807,7 @@ def test_wildcard_listener_is_rejected_and_closed(monkeypatch) -> None:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     monkeypatch.setattr(control_module, "SERVER_PORT", port)
-    server = control_module.WorkdashControlServer(
-        MagicMock(), listeners=(("0.0.0.0", ("192.0.2.1",)),)
-    )
+    server = app_module.WorkdashControlServer(MagicMock(), listeners=(("0.0.0.0", ("192.0.2.1",)),))
     with pytest.raises(RuntimeError, match="Cannot bind Workdash server"):
         server.start()
     with socket.socket() as replacement:
@@ -3821,9 +3821,9 @@ def test_client_names_selected_host_for_invalid_responses(monkeypatch, body) -> 
     response.__enter__.return_value.read.return_value = body
     response.__enter__.return_value.geturl.return_value = "http://dashboard.lan:8765/api/v0/list"
     urlopen = MagicMock(return_value=response)
-    monkeypatch.setattr(control_module.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(client_module.urllib.request, "urlopen", urlopen)
     with pytest.raises(control_module.WorkdashControlError, match="dashboard.lan:8765") as error:
-        control_module.WorkdashControlClient("dashboard.lan").request("list", {"refresh": True})
+        client_module.WorkdashControlClient("dashboard.lan").request("list", {"refresh": True})
     assert error.value.code == "invalid_response"
     request = urlopen.call_args.args[0]
     assert request.get_header("X-workdash") == version("workdash")
@@ -3842,18 +3842,18 @@ def test_client_refuses_a_reply_redirected_away_from_the_selected_host(monkeypat
         return nullcontext(reply)
 
     monkeypatch.setattr(
-        control_module.urllib.request,
+        client_module.urllib.request,
         "build_opener",
         lambda *args, **kwargs: SimpleNamespace(open=open_reply),
     )
     with pytest.raises(control_module.WorkdashControlError, match="redirected") as error:
-        control_module.WorkdashControlClient("127.0.0.1").request("list")
+        client_module.WorkdashControlClient("127.0.0.1").request("list")
     assert error.value.code == "invalid_response"
     assert requested == ["http://127.0.0.1:8765/api/v0/list"]
 
     # The same reply is accepted once it answers the URL that was asked for.
     reply.geturl.return_value = requested[0]
-    assert control_module.WorkdashControlClient("127.0.0.1").request("list") == {"items": []}
+    assert client_module.WorkdashControlClient("127.0.0.1").request("list") == {"items": []}
 
 
 @pytest.mark.parametrize(
@@ -3877,7 +3877,7 @@ def test_client_reports_a_reply_cut_short(monkeypatch, status) -> None:
         return reply
 
     monkeypatch.setattr(
-        control_module.urllib.request,
+        client_module.urllib.request,
         "build_opener",
         lambda *args, **kwargs: SimpleNamespace(open=open_url),
     )
@@ -3885,7 +3885,7 @@ def test_client_reports_a_reply_cut_short(monkeypatch, status) -> None:
         control_module.WorkdashControlError,
         match="127.0.0.1:8765 returned an incomplete or invalid",
     ) as error:
-        control_module.WorkdashControlClient("127.0.0.1").request("show_config")
+        client_module.WorkdashControlClient("127.0.0.1").request("show_config")
     assert error.value.code == "invalid_response"
 
 
@@ -3900,11 +3900,11 @@ def test_client_preserves_api_errors_and_names_selected_host(monkeypatch) -> Non
         {},
         io.BytesIO(b'{"ok":false,"error":{"code":"forbidden","message":"Denied"}}'),
     )
-    monkeypatch.setattr(control_module.urllib.request, "urlopen", MagicMock(side_effect=failure))
+    monkeypatch.setattr(client_module.urllib.request, "urlopen", MagicMock(side_effect=failure))
     with pytest.raises(
         control_module.WorkdashControlError, match="dashboard.lan:8765.*Denied"
     ) as error:
-        control_module.WorkdashControlClient("dashboard.lan").request("list")
+        client_module.WorkdashControlClient("dashboard.lan").request("list")
     assert error.value.status == 403
     assert error.value.code == "forbidden"
     assert error.value.__cause__ is failure
@@ -3912,9 +3912,9 @@ def test_client_preserves_api_errors_and_names_selected_host(monkeypatch) -> Non
 
 def test_client_names_selected_host_when_unreachable(monkeypatch) -> None:
     failure = ConnectionRefusedError("connection refused")
-    monkeypatch.setattr(control_module.urllib.request, "urlopen", MagicMock(side_effect=failure))
+    monkeypatch.setattr(client_module.urllib.request, "urlopen", MagicMock(side_effect=failure))
     with pytest.raises(control_module.WorkdashControlError, match="dashboard.lan:8765") as error:
-        control_module.WorkdashControlClient("dashboard.lan").request("list")
+        client_module.WorkdashControlClient("dashboard.lan").request("list")
     assert error.value.status == 503
     assert error.value.code == "server_unreachable"
     assert error.value.__cause__ is failure
@@ -3935,8 +3935,8 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
         suggestion_markers={},
         zellij_session="project",
     )
-    server = control_module.WorkdashControlServer(session)
-    real_build_opener = control_module.urllib.request.build_opener
+    server = app_module.WorkdashControlServer(session)
+    real_build_opener = client_module.urllib.request.build_opener
     opened = []
 
     def spy_build_opener(*args, **kwargs):
@@ -3950,7 +3950,7 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
         opener.open = open_spy
         return opener
 
-    monkeypatch.setattr(control_module.urllib.request, "build_opener", spy_build_opener)
+    monkeypatch.setattr(client_module.urllib.request, "build_opener", spy_build_opener)
     server.start()
     try:
         with session._lock:
@@ -4004,7 +4004,7 @@ def test_show_config_api_reports_session_agents_and_default_server(monkeypatch):
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     request = _local_control_request(
         "/api/v0/show-config",
         method="POST",
@@ -4060,7 +4060,7 @@ def test_control_server_checks_loopback_alias_sources(monkeypatch):
         zellij_session=None,
     )
     listeners = ((host, ("127.0.0.2",)),)
-    server = control_module.WorkdashControlServer(session, listeners=listeners)
+    server = app_module.WorkdashControlServer(session, listeners=listeners)
     server.start()
     try:
         for source, status in sources:
@@ -4106,7 +4106,7 @@ def test_two_control_servers_route_cli_by_address(monkeypatch, capsys):
                 suggestion_markers={},
                 zellij_session=None,
             )
-            server = control_module.WorkdashControlServer(session)
+            server = app_module.WorkdashControlServer(session)
             server.start()
             servers.append(server)
         assert cli.main(["list", "--json"]) == 0
@@ -4135,7 +4135,7 @@ def test_explicit_host_only_client_uses_default_port(monkeypatch, capsys):
         suggestion_markers={},
         zellij_session=None,
     )
-    server = control_module.WorkdashControlServer(session)
+    server = app_module.WorkdashControlServer(session)
     server.start()
     real_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     requested = []
@@ -4160,7 +4160,7 @@ def test_explicit_host_only_client_uses_default_port(monkeypatch, capsys):
     # A loopback address bypasses the environment proxy, so the client opens the
     # request through a proxy-free opener rather than urlopen.
     monkeypatch.setattr(
-        control_module.urllib.request,
+        client_module.urllib.request,
         "build_opener",
         lambda *args, **kwargs: SimpleNamespace(open=redirect),
     )
@@ -4197,10 +4197,10 @@ def test_local_non_loopback_primary_accepts_default_client(monkeypatch, host_onl
         suggestion_markers={},
         zellij_session=None,
     )
-    server = control_module.WorkdashControlServer(session)
+    server = app_module.WorkdashControlServer(session)
     server.start()
     try:
-        result = control_module.WorkdashControlClient().request("list")
+        result = client_module.WorkdashControlClient().request("list")
         assert result["items"][0]["title"] == "Local network"
     finally:
         server.stop()
@@ -4230,7 +4230,7 @@ def test_selected_primary_accepts_itself_but_not_an_unlisted_peer(monkeypatch):
         suggestion_markers={},
         zellij_session=None,
     )
-    server = control_module.WorkdashControlServer(session)
+    server = app_module.WorkdashControlServer(session)
     server.start()
     try:
         for peer, status in ((host, 200), (unlisted, 403)):
@@ -4262,7 +4262,7 @@ def test_wildcard_primary_is_rejected_without_opening_listeners(monkeypatch):
         probe.bind(("0.0.0.0", 0))
         port = probe.getsockname()[1]
     monkeypatch.setenv("WORKDASH_HOST", f"0.0.0.0:{port}")
-    server = control_module.WorkdashControlServer(
+    server = app_module.WorkdashControlServer(
         MagicMock(), listeners=(("127.0.0.2", ("192.0.2.1",)),)
     )
     with pytest.raises(RuntimeError, match="Wildcard listener binds"):
@@ -4284,7 +4284,7 @@ def test_grouped_code_preserves_existing_claim_and_reports_actual_tab(monkeypatc
 def test_code_api_forwards_group_and_rejects_invalid_group():
     session = MagicMock()
     session.code.return_value = {"status": "launched"}
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     for group, status in [("epic", 200), ("", 400), ([], 400)]:
         request = _local_control_request(
             "/api/v0/code",
@@ -4301,7 +4301,7 @@ def test_code_api_forwards_group_and_rejects_invalid_group():
 def test_review_api_forwards_group_and_rejects_invalid_group():
     session = MagicMock()
     session.review.return_value = {"status": "started"}
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     for group, status in [("epic", 200), ("", 400), ([], 400)]:
         request = _local_control_request(
             "/api/v0/review",
@@ -4398,7 +4398,7 @@ def test_compressed_item_file_response(
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     path = f"/api/items/owner/repo%23ISSUE-1/files/.workdash/{filename}"
     response = Request.blank(path, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
     assert response.status_int == 200
@@ -4458,7 +4458,7 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree_path),
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def get(path, method="GET", peer="127.0.0.1", header=version("workdash")):
         headers = {"X-Workdash": header} if header is not None else {}
@@ -4574,7 +4574,7 @@ def test_item_files_reject_symlink_substitution(tmp_path, monkeypatch, component
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     original_open = control_module.os.open
     original_read = Path.read_bytes
@@ -4671,7 +4671,7 @@ def test_item_files_reject_worktree_symlink_substitution(tmp_path, monkeypatch, 
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
     monkeypatch.setattr(control_module.os, "open", open_with_replacement)
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     request = _local_control_request(
         f"/api/items/owner/repo%23ISSUE-1/files/{suffix}",
     )
@@ -4712,7 +4712,7 @@ def test_item_files_listing_validates_pinned_entries_after_replacement(tmp_path,
         return original_listdir(fd)
 
     monkeypatch.setattr(control_module.os, "listdir", list_with_replacement)
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     request = _local_control_request("/api/items/owner/repo%23ISSUE-1/files/")
     response = request.get_response(app)
     assert (worktree / ".workdash-old").is_dir()
@@ -4753,7 +4753,7 @@ def test_item_files_listing_rejects_directory_substitution(tmp_path, monkeypatch
         return original_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(control_module.os, "open", open_with_replacement)
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     request = _local_control_request("/api/items/owner/repo%23ISSUE-1/files/")
     response = request.get_response(app)
     assert replaced
@@ -4778,7 +4778,7 @@ def test_item_files_list_and_read_from_issue_worktree(tmp_path):
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     base = "/api/items/owner/repo%23ISSUE-1/files/"
     listing = Request.blank(base, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
     assert listing.status_int == 200
@@ -4837,7 +4837,7 @@ def test_item_files_resolve_shared_pr_and_targeted_todo_worktrees(
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     for item_id, expected in (("owner/repo%23PR-2", "shared"), ("owner/repo%23ISSUE-WT3", "todo")):
         request = _local_control_request(
             f"/api/items/{item_id}/files/.workdash/artifact.txt",
@@ -4892,7 +4892,7 @@ def test_item_files_reject_worktree_replacement_after_resolution(tmp_path, monke
         return result
 
     monkeypatch.setattr(control_module, "existing_worktree_path", replace_after_resolution)
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     request = _local_control_request(
         f"/api/items/owner/repo%23ISSUE-1/files/{suffix}",
     )
@@ -4944,7 +4944,7 @@ def test_item_files_pins_worktree_before_git_validation(tmp_path, monkeypatch):
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     request = _local_control_request(
         "/api/items/owner/repo%23ISSUE-1/files/.workdash/artifact.txt",
     )
@@ -5247,7 +5247,7 @@ def test_dispatch_revalidates_and_retries_claimed_candidate(monkeypatch, tmp_pat
         content_type="application/json",
         body=json.dumps({"scope": "owner/repo", "agent": "pi"}).encode(),
     )
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
     result = json.loads(response.text)["result"]
     assert response.status_int == 200
     assert result["issue_id"] == "owner/repo#ISSUE-2"
@@ -5296,7 +5296,7 @@ def test_dispatch_racing_callers_launch_distinct_issues(monkeypatch, tmp_path):
         return result
 
     monkeypatch.setattr(session, "_ready", synchronize_selection)
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def dispatch_request():
         request = _local_control_request(
@@ -5470,7 +5470,7 @@ def test_remote_dispatch_cli_through_http(monkeypatch, tmp_path, capsys):
         return pane
 
     launch.side_effect = start_in_group
-    server = control_module.WorkdashControlServer(session)
+    server = app_module.WorkdashControlServer(session)
     server.start()
     host = f"127.0.0.1:{port}"
     monkeypatch.setenv("WORKDASH_HOST", "invalid default address")
@@ -5492,7 +5492,7 @@ def test_remote_dispatch_cli_through_http(monkeypatch, tmp_path, capsys):
         )
         assert "Agent 'missing' is not configured" in capsys.readouterr().err
         with pytest.raises(WorkdashControlError) as error:
-            control_module.WorkdashControlClient(host).request(
+            client_module.WorkdashControlClient(host).request(
                 "dispatch", {"scope": "owner/repo", "agent": "missing"}
             )
         assert error.value.code == "unknown_agent"
@@ -5529,7 +5529,7 @@ def test_remote_dispatch_cli_through_http(monkeypatch, tmp_path, capsys):
     assert cli.main(["dispatch", "owner/repo", "--host", host, "--json"]) == 1
     assert "No Workdash server is reachable" in capsys.readouterr().err
     with pytest.raises(WorkdashControlError) as error:
-        control_module.WorkdashControlClient(host).request("dispatch", {"scope": "owner/repo"})
+        client_module.WorkdashControlClient(host).request("dispatch", {"scope": "owner/repo"})
     assert error.value.code == "server_unreachable"
 
 
@@ -7451,7 +7451,7 @@ def test_control_boundary_requires_header_except_analysis_documents():
     session.show_config.return_value = {"ok": "yes"}
     session.list_items.return_value = {"items": []}
     session.load_cached_analysis.return_value = "![diagram](https://example.com/image.png)"
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def call(path, method="GET", headers=None, peer="127.0.0.1"):
         req = Request.blank(path, method=method, headers=headers or {})
@@ -7528,7 +7528,7 @@ def test_analysis_links_serve_cached_documents_without_a_version_header(tmp_path
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     path = "/api/items/owner/repo%23ISSUE-1/analysis"
     peer = {"REMOTE_ADDR": "127.0.0.1"}
     if not cached:
@@ -7567,7 +7567,7 @@ def test_analysis_links_serve_cached_documents_without_a_version_header(tmp_path
 def test_control_boundary_allows_trailing_slash_analysis_documents():
     session = MagicMock()
     session.load_cached_analysis.return_value = "# Analysis"
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def call(path, method="GET"):
         req = Request.blank(path, method=method)
@@ -7604,7 +7604,7 @@ def test_browser_read_exemption_requires_a_canonical_path(tmp_path, monkeypatch)
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def call(path):
         request = Request.blank(path)
@@ -7639,9 +7639,7 @@ def test_control_errors_are_reported_and_logged(path, method, session_action, ca
     getattr(session, session_action).side_effect = WorkdashControlError(
         "backend_failed", "Cannot read dashboard data."
     )
-    response = _local_control_request(path, method=method).get_response(
-        control_http.make_control_app(session)
-    )
+    response = _local_control_request(path, method=method).get_response(make_control_app(session))
     assert response.status_int == 500
     assert response.json == {
         "ok": False,
@@ -7654,7 +7652,7 @@ def test_cli_dispatch_does_not_parse_form_parameters(monkeypatch):
     parse_form = MagicMock(side_effect=Request.POST.fget)
     monkeypatch.setattr(Request, "POST", property(parse_form))
     session = MagicMock()
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     response = _local_control_request(
         "/api/v0/list",
@@ -7672,7 +7670,7 @@ def test_cli_dispatch_does_not_parse_form_parameters(monkeypatch):
 def test_request_and_action_decoding_errors_are_reported_as_invalid_json():
     session = MagicMock()
     session.list_items.side_effect = json.JSONDecodeError("Invalid backend JSON", "{", 1)
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     response = _local_control_request(
         "/api/v0/list", method="POST", body=b"{", content_type="application/json"
@@ -7699,7 +7697,7 @@ def test_request_and_action_decoding_errors_are_reported_as_invalid_json():
 def test_analysis_serve_converts_backend_errors_into_the_404_envelope(failure):
     session = MagicMock()
     session.load_cached_analysis.side_effect = failure
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def call(path):
         request = Request.blank(path)
@@ -7734,7 +7732,7 @@ def test_static_controller_serves_artifact_names_with_literal_percent(tmp_path, 
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def get(path):
         request = _local_control_request(path)
@@ -7758,13 +7756,14 @@ def test_control_imports_server_and_webdav_only_when_needed():
             dedent("""
                 import sys
 
-                from workdash.control import WorkdashControlClient, WorkdashSession
+                from workdash.control.client import WorkdashControlClient
+                from workdash.control.session import WorkdashSession
 
                 assert "tg" not in sys.modules, "Client import loaded TurboGears"
 
                 from webob import Request
                 from workdash.config import WorkdashConfig
-                from workdash.control_http import make_control_app
+                from workdash.control.httpserver.app import make_control_app
 
                 session = WorkdashSession(
                     config=WorkdashConfig(),
@@ -7774,7 +7773,7 @@ def test_control_imports_server_and_webdav_only_when_needed():
                     zellij_session=None,
                 )
                 app = make_control_app(session, server_version="test")
-                assert "workdash.webdav" not in sys.modules, "App setup loaded WebDAV"
+                assert "workdash.control.httpserver.webdav" not in sys.modules, "App setup loaded WebDAV"
 
                 response = Request.blank(
                     "/api/v0/list",
@@ -7784,7 +7783,7 @@ def test_control_imports_server_and_webdav_only_when_needed():
                 ).get_response(app)
                 assert response.status_int == 200
                 assert response.json["result"]["items"] == []
-                assert "workdash.webdav" not in sys.modules, "CLI request loaded WebDAV"
+                assert "workdash.control.httpserver.webdav" not in sys.modules, "CLI request loaded WebDAV"
 
                 for method, headers, peer, code in (
                     ("PROPFIND", {}, "198.51.100.10", "forbidden"),
@@ -7796,7 +7795,7 @@ def test_control_imports_server_and_webdav_only_when_needed():
                     ).get_response(app)
                     assert response.status_int == 403
                     assert response.json["error"]["code"] == code
-                    assert "workdash.webdav" not in sys.modules, f"Rejected {method} loaded WebDAV"
+                    assert "workdash.control.httpserver.webdav" not in sys.modules, f"Rejected {method} loaded WebDAV"
                 """),
         ],
         capture_output=True,
@@ -7808,7 +7807,7 @@ def test_control_imports_server_and_webdav_only_when_needed():
 
 def test_unknown_item_routes_return_the_404_envelope():
     session = MagicMock()
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def call(path):
         return _local_control_request(path).get_response(app)
@@ -7831,7 +7830,7 @@ def test_unknown_item_routes_return_the_404_envelope():
 def test_cli_subtree_checks_version_before_actions_and_misses(endpoint, status):
     session = MagicMock()
     session.pane_content.return_value = "pane output"
-    app = control_http.make_control_app(session, server_version="test")
+    app = make_control_app(session, server_version="test")
     path = f"/api/v0/{endpoint}"
     for headers in ({}, {"X-Workdash": "wrong"}):
         response = Request.blank(
@@ -7871,7 +7870,7 @@ def test_cli_subtree_checks_version_before_rejecting_malformed_query(
     client_version, status, error_code
 ):
     session = MagicMock()
-    app = control_http.make_control_app(session, server_version="test")
+    app = make_control_app(session, server_version="test")
 
     response = Request.blank(
         "/api/v0/list?refresh=%FF",
@@ -7887,7 +7886,7 @@ def test_cli_subtree_checks_version_before_rejecting_malformed_query(
 
 def test_unrouted_paths_still_require_the_version_header():
     session = MagicMock()
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def call(path, method, header=True):
         headers = {"X-Workdash": version("workdash")} if header else {}
@@ -7911,7 +7910,7 @@ def test_unrouted_paths_still_require_the_version_header():
 
 def test_items_routes_reject_non_get_methods():
     session = MagicMock()
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def call(path, method, header=version("workdash")):
         headers = {"X-Workdash": header} if header is not None else {}
@@ -7958,7 +7957,7 @@ def test_static_controller_rejects_trailing_slash_on_artifacts(tmp_path, monkeyp
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
 
     def get(path):
         request = _local_control_request(path)
@@ -8310,7 +8309,7 @@ def test_close_todo_api_closes_correct_issue_and_notifies(reference, monkeypatch
         content_type="application/json",
         body=json.dumps({"item": reference}).encode(),
     )
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
     assert response.status_int == 200
     result = json.loads(response.text)["result"]
     assert result == {
@@ -8362,7 +8361,7 @@ def test_close_todo_api_rejects_wrong_repository_and_preserves_state_on_failure(
         zellij_session=None,
         items_changed_callback=notifications,
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     for reference, status in [("other/repo#ISSUE-10", 400), ("10", 500), (12, 400)]:
         response = _local_control_request(
             "/api/v0/todo_close",
@@ -8404,7 +8403,7 @@ def test_close_todo_rejects_mismatched_target_without_closing():
         method="POST",
         content_type="application/json",
         body=json.dumps({"item": "wrong/repo#ISSUE-WT10"}).encode(),
-    ).get_response(control_http.make_control_app(session))
+    ).get_response(make_control_app(session))
     assert response.status_int == 404
     github.close_todo.assert_not_called()
     assert session.work_items == [item]
@@ -8578,7 +8577,7 @@ def test_close_targeted_todo_included_independently_by_url(reference, closes, mo
         method="POST",
         content_type="application/json",
         body=json.dumps({"item": reference}).encode(),
-    ).get_response(control_http.make_control_app(session))
+    ).get_response(make_control_app(session))
     assert response.status_int == (200 if closes else 404)
     if closes:
         assert json.loads(response.text)["result"]["item_id"] == reference
@@ -8656,7 +8655,7 @@ def test_close_todo_api_updates_tui_table():
     )
     app = WorkdashApp(session=session)
     session.items_changed_callback = lambda: app.call_from_thread(app.refresh_from_session)
-    api = control_http.make_control_app(session)
+    api = make_control_app(session)
 
     async def exercise():
         async with app.run_test() as pilot:
@@ -8701,7 +8700,7 @@ def test_dispatch_api_does_not_expose_blocked_scope_metadata(monkeypatch, tmp_pa
         content_type="application/json",
         body=json.dumps({"scope": "owner/repo#1"}).encode(),
     )
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
     assert response.status_int == 200
     assert json.loads(response.text)["result"] == {
         "status": "no_ready_task",
@@ -8760,7 +8759,7 @@ def test_info_api_filters_unrelated_panes_unless_all_requested(monkeypatch, tmp_
         suggestion_markers={},
         zellij_session="project",
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     for payload in ({}, {"panes": "work"}, {"panes": "all"}):
         request = _local_control_request(
             "/api/v0/info",
@@ -8883,7 +8882,7 @@ def test_pane_api_calls_zellij_and_reports_result(
         method="POST",
         content_type="application/json",
         body=json.dumps({"pane_id": "terminal_23", **payload}).encode(),
-    ).get_response(control_http.make_control_app(session))
+    ).get_response(make_control_app(session))
     assert response.status_int == 200
     assert response.json == {"ok": True, "result": {"pane_id": "terminal_23", **result}}
     action.assert_called_once_with("project", "terminal_23", *args, **options)
@@ -8910,7 +8909,7 @@ def test_pane_api_reports_zellij_failure(monkeypatch, endpoint, zellij_action):
         method="POST",
         content_type="application/json",
         body=b'{"pane_id":"terminal_404"}',
-    ).get_response(control_http.make_control_app(session))
+    ).get_response(make_control_app(session))
     assert response.status_int == 500
     assert response.json == {
         "ok": False,
@@ -8927,9 +8926,9 @@ def test_info_without_panes_identifies_dashboard_without_listing(monkeypatch):
         suggestion_markers={},
         zellij_session="project",
     )
-    control_module.WorkdashControlServer(session, listeners=(("127.0.0.3", ("127.0.0.1",)),))
+    app_module.WorkdashControlServer(session, listeners=(("127.0.0.3", ("127.0.0.1",)),))
     monkeypatch.setattr(control_module, "_pane_info_payload", MagicMock(side_effect=AssertionError))
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     request = _local_control_request(
         "/api/v0/info",
         method="POST",
@@ -8956,6 +8955,7 @@ def test_running_server_refuses_cli_after_installed_version_changes(monkeypatch,
     monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
     installed = ["1.0.0"]
     monkeypatch.setattr(control_module, "version", lambda _name: installed[0])
+    monkeypatch.setattr(client_module, "version", lambda _name: installed[0])
     backend = MagicMock()
     backend.load_items.return_value = ([], {})
     session = WorkdashSession(
@@ -8965,11 +8965,11 @@ def test_running_server_refuses_cli_after_installed_version_changes(monkeypatch,
         suggestion_markers={},
         zellij_session="project",
     )
-    server = control_module.WorkdashControlServer(session)
+    server = app_module.WorkdashControlServer(session)
     server.start()
     try:
         assert (
-            control_module.WorkdashControlClient().request("info", {"panes": "none"})["version"]
+            client_module.WorkdashControlClient().request("info", {"panes": "none"})["version"]
             == "1.0.0"
         )
         assert workdash_module.main(["list", "--refresh"]) == 0
@@ -8991,7 +8991,7 @@ def test_running_server_refuses_cli_after_installed_version_changes(monkeypatch,
 @pytest.mark.parametrize("header", [None, "different"])
 def test_version_mismatch_reports_both_versions_and_restart(header):
     session = MagicMock()
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     headers = {"X-Workdash": header} if header is not None else {}
     request = Request.blank("/api/v0/info", method="POST", headers=headers, body=b"{}")
     request.environ["REMOTE_ADDR"] = "127.0.0.1"
@@ -9013,7 +9013,7 @@ def test_info_rejects_invalid_panes():
         suggestion_markers={},
         zellij_session="project",
     )
-    app = control_http.make_control_app(session)
+    app = make_control_app(session)
     request = _local_control_request(
         "/api/v0/info",
         method="POST",
@@ -9054,7 +9054,7 @@ def test_create_api_creates_a_root_issue_and_reports_it(monkeypatch):
         ).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == 200
     assert response.json == {
@@ -9104,7 +9104,7 @@ def test_create_api_links_a_cross_repository_parent_as_a_native_sub_issue(monkey
         ).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == 200
     result = response.json["result"]
@@ -9141,7 +9141,7 @@ def test_create_api_resolves_the_todo_alias_and_keeps_todo_conventions(monkeypat
         ).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == 200
     result = response.json["result"]
@@ -9210,7 +9210,7 @@ def test_create_api_rejects_invalid_input_without_creating_an_issue(
         body=json.dumps(payload).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == 400
     assert response.json["ok"] is False
@@ -9245,7 +9245,7 @@ def test_create_api_rejects_a_pull_request_parent_without_creating_an_issue(monk
         ).encode(),
     )
 
-    response = request.get_response(control_http.make_control_app(session))
+    response = request.get_response(make_control_app(session))
 
     assert response.status_int == 400
     assert response.json["error"]["code"] == "invalid_parent"
@@ -9259,7 +9259,7 @@ def _post_block(session, payload):
         method="POST",
         content_type="application/json",
         body=json.dumps(payload).encode(),
-    ).get_response(control_http.make_control_app(session))
+    ).get_response(make_control_app(session))
 
 
 def test_block_api_targets_backing_todo_and_checks_exact_edge_on_all_pages(monkeypatch, tmp_path):

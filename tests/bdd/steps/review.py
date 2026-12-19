@@ -13,10 +13,11 @@ from pytest_bdd import given, then, when
 from textual.widgets import Static
 
 import workdash.agent_execution as agent_execution
-import workdash.control as control
+import workdash.control.client as client_module
+import workdash.control.session as control
 import workdash.workdash as cli
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import format_work_item_id
+from workdash.control.session import format_work_item_id
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui import BusyScreen, CodeDialog, ReviewDialog
 
@@ -113,7 +114,7 @@ def start_review(review_state, monkeypatch, capsys):
         assert endpoint == "review"
         return review_state["session"].review(**payload, background=True)
 
-    monkeypatch.setattr(control.WorkdashControlClient, "request", request)
+    monkeypatch.setattr(client_module.WorkdashControlClient, "request", request)
     assert cli.main(["review", "owner/repo#PR-2"]) == 0
     review_state["output"] = capsys.readouterr().out
     assert review_state["pane_ready"].wait(5), "review pane did not open"

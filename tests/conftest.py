@@ -86,7 +86,9 @@ def _teardown_shared_zellij_server(socket_dir):
 def _server_log_in_tmp_path(tmp_path, monkeypatch):
     """Keep server starts in tests away from the developer's own diagnostic log."""
 
-    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", tmp_path / "workdash.log")
+    monkeypatch.setattr(
+        "workdash.control.httpserver.app.SERVER_LOG_PATH", tmp_path / "workdash.log"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -125,7 +127,9 @@ def _dashboard_records_in_tmp_path(tmp_path, monkeypatch):
 def _no_answering_dashboard(monkeypatch):
     """Keep dashboard startup from probing a dashboard that may run on this machine."""
 
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address, **_kwargs: None)
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address, **_kwargs: None
+    )
 
 
 @pytest.fixture
@@ -303,7 +307,7 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
 
 def stub_session_dispatch(monkeypatch, session):
     """Keep session lifecycle tests at the dispatch boundary."""
-    from workdash.control import WorkdashSession
+    from workdash.control.session import WorkdashSession
 
     original = session._dispatch_once
 

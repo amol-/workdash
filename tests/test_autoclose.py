@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import workdash.autoclose as autoclose_module
-import workdash.control as control_module
+import workdash.control.session as control_module
 from conftest import stub_session_dispatch
 from gh_work_state_fake import (
     AFTER_PUSH,
@@ -27,7 +27,7 @@ from gh_work_state_fake import (
     thread,
 )
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import WorkdashSession
+from workdash.control.session import WorkdashSession
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 

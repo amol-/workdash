@@ -24,12 +24,12 @@ from conftest import stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA, check_run, comment, install_fake_github, thread, todo_body
 from workdash.autodispatch import AutodispatchCompletion
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import (
-    WorkdashControlClient,
+from workdash.control.client import WorkdashControlClient
+from workdash.control.httpserver.app import make_control_app
+from workdash.control.session import (
     WorkdashControlError,
     WorkdashSession,
 )
-from workdash.control_http import make_control_app
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui import _MAX_PROGRESS_ERROR_WIDTH, WorkdashApp
@@ -216,9 +216,11 @@ def test_api_starts_reports_and_stops_session_without_closing_pane(monkeypatch):
     stub_session_dispatch(monkeypatch, session)
     panes = [{"id": 1, "title": "code_test", "exited": False}]
     monkeypatch.setattr("workdash.autodispatch.launcher.zellij.load_zellij_panes", lambda _: panes)
-    monkeypatch.setattr("workdash.control.launcher.zellij.load_zellij_panes", lambda _: panes)
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.load_zellij_panes", lambda _: panes
+    )
     close_pane = MagicMock()
-    monkeypatch.setattr("workdash.control.launcher.zellij.close_zellij_pane", close_pane)
+    monkeypatch.setattr("workdash.control.session.launcher.zellij.close_zellij_pane", close_pane)
     app = make_control_app(session)
 
     def request(endpoint, payload):
@@ -306,9 +308,9 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
             cwd=str(repo),
         )
 
-    monkeypatch.setattr("workdash.control.existing_worktree_path", worktree)
-    monkeypatch.setattr("workdash.control.ensure_worktree", worktree)
-    monkeypatch.setattr("workdash.control.get_merge_base", lambda _, **kwargs: None)
+    monkeypatch.setattr("workdash.control.session.existing_worktree_path", worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", worktree)
+    monkeypatch.setattr("workdash.control.session.get_merge_base", lambda _, **kwargs: None)
     from workdash.github_client import GitHubClient
 
     github_client = GitHubClient()
@@ -331,7 +333,7 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
             polls.put(None)
         return list(panes)
 
-    monkeypatch.setattr("workdash.control.launcher.zellij.load_zellij_panes", load_panes)
+    monkeypatch.setattr("workdash.control.session.launcher.zellij.load_zellij_panes", load_panes)
     monkeypatch.setattr("workdash.agent_execution.executor.launch", launch)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
     session = WorkdashSession(
@@ -442,10 +444,12 @@ def test_autodispatch_briefs_the_launched_agent_to_decompose_the_dispatched_issu
             cwd=str(repo),
         )
 
-    monkeypatch.setattr("workdash.control.existing_worktree_path", worktree)
-    monkeypatch.setattr("workdash.control.ensure_worktree", worktree)
-    monkeypatch.setattr("workdash.control.get_merge_base", lambda _, **kwargs: None)
-    monkeypatch.setattr("workdash.control.launcher.zellij.load_zellij_panes", lambda _: list(panes))
+    monkeypatch.setattr("workdash.control.session.existing_worktree_path", worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", worktree)
+    monkeypatch.setattr("workdash.control.session.get_merge_base", lambda _, **kwargs: None)
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.load_zellij_panes", lambda _: list(panes)
+    )
     monkeypatch.setattr("workdash.agent_execution.executor.launch", launch)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
     session = WorkdashSession(
@@ -567,9 +571,9 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
     monkeypatch.setattr(client, "fetch_launch_context", lambda _: {})
     monkeypatch.setattr(client, "fetch_worktree_head", fetch_head)
     worktree = str(tmp_path / "owner_repo_1")
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *a, **k: worktree)
-    monkeypatch.setattr("workdash.control.ensure_worktree", lambda *a, **k: worktree)
-    monkeypatch.setattr("workdash.control.get_merge_base", lambda *a, **k: None)
+    monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
     panes = []
     prompts = []
 
@@ -1938,7 +1942,9 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
         "state": "OPEN" if item.number == 51 or selected_open else "CLOSED"
     }
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
-    monkeypatch.setattr("workdash.control.ensure_worktree", lambda *args, **kwargs: str(tmp_path))
+    monkeypatch.setattr(
+        "workdash.control.session.ensure_worktree", lambda *args, **kwargs: str(tmp_path)
+    )
     monkeypatch.setattr("workdash.agent_execution.executor", MagicMock(run_in_pane=reviewer))
     monkeypatch.setattr("workdash.launcher.zellij", MagicMock(load_zellij_panes=lambda _: []))
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.001)
@@ -2002,7 +2008,9 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
         (item for item in items if item.repo == repo and item.number == number), None
     )
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
-    monkeypatch.setattr("workdash.control.ensure_worktree", lambda *args, **kwargs: str(tmp_path))
+    monkeypatch.setattr(
+        "workdash.control.session.ensure_worktree", lambda *args, **kwargs: str(tmp_path)
+    )
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(
         [
@@ -2380,11 +2388,13 @@ def test_explicit_issue_does_not_dispatch_if_pane_close_is_unconfirmed(monkeypat
     monkeypatch.setattr(
         session, "_ready", MagicMock(return_value=ScopedReadyWork([ReadyWork(item=item)]))
     )
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *a, **kw: str(tmp_path))
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *a, **kw: str(tmp_path)
+    )
     pane = {"id": 7, "title": f"code_{tmp_path.name}", "exited": False}
     monkeypatch.setattr(session, "_live_panes", lambda: [pane])
-    monkeypatch.setattr("workdash.control._LAUNCH_VISIBILITY_CHECKS", 1)
-    monkeypatch.setattr("workdash.control._LAUNCH_VISIBILITY_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr("workdash.control.session._LAUNCH_VISIBILITY_CHECKS", 1)
+    monkeypatch.setattr("workdash.control.session._LAUNCH_VISIBILITY_INTERVAL_SECONDS", 0)
     close = MagicMock()
     monkeypatch.setattr("workdash.launcher.zellij.close_zellij_pane", close)
     dispatch = MagicMock()
@@ -2447,7 +2457,7 @@ def test_autodispatch_closes_pull_request_worktree_pane_before_dispatch(monkeypa
     issue_worktree.mkdir()
     pull_request_worktree.mkdir()
     monkeypatch.setattr(
-        "workdash.control.existing_worktree_path",
+        "workdash.control.session.existing_worktree_path",
         lambda _workdir, claim, **kwargs: (
             issue_worktree if claim.number == 1 else pull_request_worktree
         ),
@@ -2500,7 +2510,9 @@ def test_prepare_autodispatch_leaves_panes_open_without_an_exact_ready_issue(
             [] if target == "owner/repo#ISSUE-2" else [ReadyWork(item=_issue_item(2))]
         ),
     )
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *a, **kw: str(tmp_path))
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *a, **kw: str(tmp_path)
+    )
     monkeypatch.setattr(
         session, "_live_panes", lambda: [{"id": 7, "title": f"code_{tmp_path.name}"}]
     )
@@ -2522,13 +2534,13 @@ def test_rate_limited_launch_read_does_not_hold_the_session_lock(monkeypatch, tm
         suggestion_markers={},
         zellij_session="workdash",
     )
-    monkeypatch.setattr("workdash.control.ensure_worktree", lambda *a, **kw: str(tmp_path))
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *a, **kw: None)
-    monkeypatch.setattr("workdash.control.get_merge_base", lambda *a, **kw: None)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **kw: str(tmp_path))
+    monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **kw: None)
+    monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **kw: None)
     monkeypatch.setattr(
-        "workdash.control.autostart_briefing", lambda item, **kw: (item, "briefing", None)
+        "workdash.control.session.autostart_briefing", lambda item, **kw: (item, "briefing", None)
     )
-    monkeypatch.setattr("workdash.control.launcher.zellij.load_zellij_panes", lambda _: [])
+    monkeypatch.setattr("workdash.control.session.launcher.zellij.load_zellij_panes", lambda _: [])
     monkeypatch.setattr("workdash.github_client._RATE_LIMIT_RETRY_DELAY_SECONDS", 0.01)
     reading = threading.Event()
 
@@ -2629,12 +2641,12 @@ def test_starting_a_running_scope_replaces_it(monkeypatch):
 
 
 def test_server_start_reports_an_unusable_log_path(monkeypatch, tmp_path):
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
 
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory")
-    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", blocker / "workdash.log")
-    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", blocker / "workdash.log")
+    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     with pytest.raises(RuntimeError, match="workdash.log"):
         WorkdashControlServer(MagicMock()).start()
 
@@ -2642,11 +2654,11 @@ def test_server_start_reports_an_unusable_log_path(monkeypatch, tmp_path):
 def test_started_server_logs_to_the_server_log_path_until_it_stops(monkeypatch, tmp_path):
     import logging
 
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
 
     log = tmp_path / "workdash.log"
-    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
+    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     server = WorkdashControlServer(MagicMock())
     server.start()
     handler = server._log_handler
@@ -2662,16 +2674,18 @@ def test_started_server_logs_to_the_server_log_path_until_it_stops(monkeypatch, 
 def test_failed_second_server_preserves_running_server_log(monkeypatch, tmp_path):
     import logging
 
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
 
     log = tmp_path / "workdash.log"
-    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
+    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     first = WorkdashControlServer(MagicMock())
     first.start()
     try:
         port = first._httpds[0].server_address[1]
-        monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", port))
+        monkeypatch.setattr(
+            "workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", port)
+        )
         logging.getLogger("workdash.autodispatch").info("first server event")
         with pytest.raises(RuntimeError, match="Cannot bind"):
             WorkdashControlServer(MagicMock()).start()
@@ -2685,12 +2699,12 @@ def test_failed_second_server_preserves_running_server_log(monkeypatch, tmp_path
 def test_server_log_keeps_earlier_runs(monkeypatch, tmp_path):
     import logging
 
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
 
     log = tmp_path / "workdash.log"
     log.write_text("earlier run\n")
-    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
+    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     server = WorkdashControlServer(MagicMock())
     server.start()
     try:
@@ -2704,11 +2718,11 @@ def test_server_log_keeps_earlier_runs(monkeypatch, tmp_path):
 def test_server_log_records_autoclose_decisions(monkeypatch, tmp_path):
     import logging
 
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
 
     log = tmp_path / "workdash.log"
-    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
+    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     autoclose = logging.getLogger("workdash.autoclose")
     level = autoclose.level
     server = WorkdashControlServer(MagicMock())
@@ -2723,10 +2737,10 @@ def test_server_log_records_autoclose_decisions(monkeypatch, tmp_path):
 
 
 def test_server_log_records_background_dispatch_failure_without_raw_details(monkeypatch, tmp_path):
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
 
     log = tmp_path / "workdash.log"
-    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     session = WorkdashSession(
         config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
         backend=MagicMock(),
@@ -2762,11 +2776,11 @@ def test_server_log_records_background_dispatch_failure_without_raw_details(monk
 def test_server_log_records_request_failures(monkeypatch, tmp_path):
     import logging
 
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
 
     log = tmp_path / "workdash.log"
-    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
+    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     session = WorkdashSession(
         config=WorkdashConfig(),
         backend=MagicMock(),
@@ -3421,9 +3435,9 @@ def test_automerge_redispatches_real_ready_work(monkeypatch, tmp_path, problem):
     monkeypatch.setattr(client, "fetch_launch_context", lambda _: {})
     monkeypatch.setattr(client, "fetch_worktree_head", lambda _: ("branch", "owner/repo"))
     worktree = str(tmp_path / "owner_repo_1")
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *a, **k: worktree)
-    monkeypatch.setattr("workdash.control.ensure_worktree", lambda *a, **k: worktree)
-    monkeypatch.setattr("workdash.control.get_merge_base", lambda *a, **k: None)
+    monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
     panes, prompts = [], []
 
     def launch(repo, prompt, **kwargs):
@@ -3521,9 +3535,9 @@ def test_review_feedback_redispatches_real_ready_work(monkeypatch, tmp_path):
     monkeypatch.setattr(client, "fetch_launch_context", lambda _: {})
     monkeypatch.setattr(client, "fetch_worktree_head", lambda _: ("branch", "owner/repo"))
     worktree = str(tmp_path / "owner_repo_1")
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *a, **k: worktree)
-    monkeypatch.setattr("workdash.control.ensure_worktree", lambda *a, **k: worktree)
-    monkeypatch.setattr("workdash.control.get_merge_base", lambda *a, **k: None)
+    monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
     panes, prompts = [], []
 
     def launch(repo, prompt, **kwargs):
@@ -4329,7 +4343,7 @@ def test_repository_start_does_not_wait_for_initial_check(autodispatch_state, mo
 def test_issue_start_request_does_not_block_control_server(autodispatch_state, monkeypatch):
     from webob import Request
 
-    from workdash.control_http import make_control_app
+    from workdash.control.httpserver.app import make_control_app
 
     session = autodispatch_state["session"]
     entered = threading.Event()
@@ -5025,14 +5039,14 @@ def test_autodispatch_scope_pr_no_ready_task_still_scans_descendant_prs(monkeypa
 
 def test_branch_lookup_failure_reaches_server_log(monkeypatch, tmp_path):
     from gh_work_state_fake import install_fake_github
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
     from workdash.github_client import GitHubClient
 
     github = install_fake_github(monkeypatch)
     github.ruleset_checks[("owner/repo", "main")] = "unreadable"
     log = tmp_path / "workdash.log"
-    monkeypatch.setattr("workdash.control.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
+    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     server = WorkdashControlServer(MagicMock())
     server.start()
     try:
@@ -5434,9 +5448,9 @@ def test_resume_pr_respects_automerge_for_all_scopes(
     monkeypatch.setattr(session, "_live_panes", lambda: [])
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
     monkeypatch.setattr(session, "_launch_coding_pane", pane)
-    monkeypatch.setattr("workdash.control.ensure_worktree", checkout)
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *a, **k: None)
-    monkeypatch.setattr("workdash.control.get_merge_base", lambda *a, **k: None)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", checkout)
+    monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: None)
+    monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
     monkeypatch.setattr(
         session.backend.github_client, "fetch_worktree_head", lambda item: ("issue-1", item.repo)
     )

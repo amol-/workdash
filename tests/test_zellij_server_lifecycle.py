@@ -691,7 +691,8 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
 def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
     import socket
 
-    from workdash.control import WorkdashControlClient, WorkdashControlError
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
 
     zellij = shutil.which("zellij")
     script = tmp_path / "workdash"

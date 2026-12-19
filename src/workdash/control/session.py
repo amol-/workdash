@@ -1,10 +1,8 @@
-"""Local server-backed control surface for Workdash."""
+"""Domain session state and actions for the Workdash control surface."""
 
 from __future__ import annotations
 
 import base64
-import http.client
-import json
 import logging
 import os
 import re
@@ -12,9 +10,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
@@ -22,24 +17,22 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
-from ipaddress import IPv4Address, ip_address
+from ipaddress import IPv4Address
 from pathlib import Path
-from socketserver import BaseServer
 from typing import cast
 from uuid import uuid4
-from wsgiref.simple_server import make_server
 
-from . import agent_execution, launcher
-from .analysis_cache import AnalysisCache
-from .autoclose import AutocloseSupervisor
-from .autodispatch import AutodispatchCompletion, _AutodispatchSession, _ResumedPullRequestTarget
-from .backend import IncludeResult, SuggestionMarkers, WorkdashBackend, compute_suggestion_markers
-from .birdview import birdview
-from .config import WorkdashConfig
-from .editors import BRANCHDIFF_EDITOR
-from .git import GitHelper, is_repository_name, is_todo_target
-from .github_client import parse_github_item_url
-from .launcher import (
+from .. import agent_execution, launcher
+from ..analysis_cache import AnalysisCache
+from ..autoclose import AutocloseSupervisor
+from ..autodispatch import AutodispatchCompletion, _AutodispatchSession, _ResumedPullRequestTarget
+from ..backend import IncludeResult, SuggestionMarkers, WorkdashBackend, compute_suggestion_markers
+from ..birdview import birdview
+from ..config import WorkdashConfig
+from ..editors import BRANCHDIFF_EDITOR
+from ..git import GitHelper, is_repository_name, is_todo_target
+from ..github_client import parse_github_item_url
+from ..launcher import (
     ZellijPaneLaunch,
     _zellij_pane_name_for_work_action,
     is_live_zellij_pane,
@@ -47,8 +40,8 @@ from .launcher import (
     launch_terminal_context,
     prepare_launch_agent_prompt,
 )
-from .log_diagnostics import safe_error
-from .models import (
+from ..log_diagnostics import safe_error
+from ..models import (
     REVIEW_KINDS,
     WorkItem,
     WorkItemKind,
@@ -56,9 +49,9 @@ from .models import (
     display_repo,
     format_type_label,
 )
-from .prompt_templates import render_prompt
-from .repo_resolver import dashboard_items, validate_repository_selectors
-from .repo_worktree import (
+from ..prompt_templates import render_prompt
+from ..repo_resolver import dashboard_items, validate_repository_selectors
+from ..repo_worktree import (
     PullRequestCheckout,
     analysis_worktree,
     ensure_worktree,
@@ -70,24 +63,16 @@ from .repo_worktree import (
     worktree_branch,
     worktree_path,
 )
-from .review import review_pull_request
-from .work_instruction import NOTHING_TO_DO, autostart_briefing
-from .work_state import IssueWorkState, PullRequestWorkState, ReadyWork, ScopedReadyWork
+from ..review import review_pull_request
+from ..work_instruction import NOTHING_TO_DO, autostart_briefing
+from ..work_state import IssueWorkState, PullRequestWorkState, ReadyWork, ScopedReadyWork
 
 logger = logging.getLogger(__name__)
 
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8765
 SERVER_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
-# Every successful server start appends to this diagnostic log.
-SERVER_LOG_PATH = Path.home() / ".config" / "workdash" / "workdash.log"
-# These loggers explain background supervision, so the server records them at INFO.
-_LOGGED_LOGGERS = (
-    "workdash.autodispatch",
-    "workdash.control",
-    "workdash.autoclose",
-    "workdash.github_client",
-)
+
 # `owner/repo#42`, a Workdash item ID such as `owner/repo#CHECK-42`, or a
 # targeted todo ID such as `owner/repo#ISSUE-WT42`.
 _ITEM_REFERENCE_RE = re.compile(
@@ -103,11 +88,6 @@ _LAUNCH_VISIBILITY_INTERVAL_SECONDS = 0.5
 # An unconfirmed launch may still have started an agent, so the worktree refuses
 # new launches for this long unless its pane shows up first.
 _UNCONFIRMED_LAUNCH_TTL_SECONDS = 60.0
-# A dashboard answers its info request quickly, and a probe runs before every
-# dashboard start, so it retries once and never waits long.
-_DASHBOARD_PROBE_ATTEMPTS = 2
-_DASHBOARD_PROBE_RETRY_SECONDS = 0.5
-_DASHBOARD_PROBE_TIMEOUT_SECONDS = 2.0
 
 
 def parse_item_target(target: str) -> tuple[str, int, WorkItemType | None, bool] | None:
@@ -2336,275 +2316,6 @@ class WorkdashSession:
         launcher.zellij.focus_zellij_pane(self.zellij_session, pane_id)
 
 
-class WorkdashControlServer:
-    """Background HTTP listeners for a server-backed Workdash session."""
-
-    def __init__(
-        self, session: WorkdashSession, *, listeners: Sequence[tuple[str, Sequence[str]]] = ()
-    ) -> None:
-        self._session = session
-        self._listeners = listeners
-        host, port = server_address()
-        self._session.addresses = [
-            f"{address}:{port}"
-            for address in dict.fromkeys([host, *(address for address, _ in listeners)])
-        ]
-        self._httpds: list[BaseServer] = []
-        self._threads: list[threading.Thread] = []
-        self._log_handler: logging.Handler | None = None
-        self._log_levels: dict[str, int] = {}
-
-    def start(self) -> None:
-        """Bind every listener before serving the shared JSON API."""
-
-        from .control_http import make_control_app
-
-        primary_host, port = server_address()
-        accepted_ips = {
-            "127.0.0.1",
-            primary_host,
-            *(ip for _host, ips in self._listeners for ip in ips),
-        }
-        host = primary_host
-        try:
-            app = make_control_app(
-                self._session, accepted_ips, server_version=self._session.version
-            )
-            for host in [
-                primary_host,
-                *(host for host, _ips in self._listeners if host != primary_host),
-            ]:
-                httpd = make_server(host, port, app)
-                self._httpds.append(httpd)
-                if ip_address(httpd.server_address[0]).is_unspecified:
-                    raise OSError("Wildcard listener binds are not allowed")
-        except OSError as error:
-            self.stop()
-            raise RuntimeError(
-                f"Cannot bind Workdash server at {host}:{port}: {error}. "
-                "Check for another Workdash server or change WORKDASH_HOST."
-            ) from error
-        log_path = SERVER_LOG_PATH
-        try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
-            self._log_handler.setFormatter(
-                logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-            )
-            for name in _LOGGED_LOGGERS:
-                logged = logging.getLogger(name)
-                self._log_levels[name] = logged.level
-                logged.setLevel(logging.INFO)
-                logged.addHandler(self._log_handler)
-        except OSError as error:
-            self.stop()
-            raise RuntimeError(
-                f"Cannot write the Workdash server log at {log_path}: {error}. "
-                "Check that the directory is writable."
-            ) from error
-        for httpd in self._httpds:
-            thread = threading.Thread(
-                target=httpd.serve_forever,
-                name="workdash-control-server",
-                daemon=True,
-            )
-            thread.start()
-            self._threads.append(thread)
-        self._session.autoclose.start()
-
-    def stop(self) -> None:
-        self._session.autoclose.stop()
-        for httpd in self._httpds[: len(self._threads)]:
-            httpd.shutdown()
-        self._session.stop_autodispatch_sessions()
-        if self._log_handler is not None:
-            for name in _LOGGED_LOGGERS:
-                logged = logging.getLogger(name)
-                logged.removeHandler(self._log_handler)
-                logged.setLevel(self._log_levels.get(name, logging.NOTSET))
-            self._log_levels.clear()
-            self._log_handler.close()
-            self._log_handler = None
-        for httpd in self._httpds:
-            httpd.server_close()
-        for thread in self._threads:
-            thread.join()
-        self._httpds.clear()
-        self._threads.clear()
-
-
-class WorkdashControlClient:
-    """HTTP client used by thin CLI commands."""
-
-    def __init__(self, host: str | None = None) -> None:
-        selected_host, port = server_address(host)
-        self._address = f"{selected_host}:{port}"
-
-    def request(
-        self,
-        endpoint: str,
-        payload: dict[str, object] | None = None,
-        *,
-        timeout: float | None = None,
-    ) -> dict[str, object]:
-        return _dashboard_api_result(self._address, endpoint, payload, timeout=timeout)
-
-    def dashboard_session(self, *, timeout: float | None = None) -> str:
-        """Ask the dashboard at this address which Zellij session it serves."""
-        session = self.request("info", {"panes": "none"}, timeout=timeout).get("session")
-        if not isinstance(session, str) or not session:
-            raise WorkdashControlError(
-                "invalid_response",
-                f"Workdash server at {self._address} did not report a Zellij session.",
-            )
-        return session
-
-    def start_autodispatch(
-        self,
-        scope: str,
-        *,
-        agent: str | None = None,
-        group: str | None = None,
-        automerge: bool = False,
-    ) -> dict[str, object] | None:
-        """Start a session and await an issue's first check, or None if it disappears."""
-        payload: dict[str, object] = {"scope": scope, "agent": agent}
-        if group is not None:
-            payload["group"] = group
-        if automerge:
-            payload["automerge"] = True
-
-        result = self.request("autodispatch", payload)
-        if result.pop("issue_scope", False):
-            session_id = result["id"]
-            while not result["initial_check_complete"]:
-                time.sleep(0.1)
-                result = self.request("autodispatch_status", {"id": session_id})["session"]
-                if result is None:
-                    return None
-        return result
-
-
-def probe_dashboard_session(address: str) -> str | None:
-    """Ask the server at ``address`` which Zellij session its dashboard serves.
-
-    ``None`` means nothing listens at that address. An answer that is not a Workdash
-    dashboard, or no answer at all, raises ``WorkdashControlError`` so callers never
-    mistake an inconclusive probe for a missing dashboard.
-
-    :param str address: ``HOST:PORT`` to ask.
-    """
-
-    client = WorkdashControlClient(address)
-    for attempt in range(1, _DASHBOARD_PROBE_ATTEMPTS + 1):
-        try:
-            return client.dashboard_session(timeout=_DASHBOARD_PROBE_TIMEOUT_SECONDS)
-        except WorkdashControlError as error:
-            if error.code == "server_unreachable":
-                return None
-            if error.code == "version_mismatch":
-                raise
-            if attempt == _DASHBOARD_PROBE_ATTEMPTS:
-                raise
-            time.sleep(_DASHBOARD_PROBE_RETRY_SECONDS)
-
-
-def _is_loopback_address(address: str) -> bool:
-    """Return whether a ``HOST:PORT`` address names the local machine."""
-    host = address.rsplit(":", 1)[0]
-    if host in ("localhost", "::1"):
-        return True
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def _dashboard_api_result(
-    address: str,
-    endpoint: str,
-    payload: dict[str, object] | None = None,
-    *,
-    timeout: float | None = None,
-) -> dict[str, object]:
-    """POST to a dashboard endpoint and return its envelope result.
-
-    Transport, HTTP, and envelope failures become ``WorkdashControlError``, so no
-    caller mistakes another server for a dashboard. Workdash is designed for
-    localhost, LAN, or Tailscale use only — never through an internet proxy — so
-    a request to a loopback address bypasses any environment proxy. A redirect
-    is always an error: the dashboard API never redirects.
-    """
-
-    request = urllib.request.Request(
-        f"http://{address}/api/v0/{endpoint}",
-        data=json.dumps(payload or {}).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "X-Workdash": version("workdash"),
-        },
-        method="POST",
-    )
-    open_url = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-        if _is_loopback_address(address)
-        else urllib.request.urlopen
-    )
-    # A reply cut short is translated outermost, so it also covers an error reply that
-    # is cut short while its own body is read.
-    try:
-        try:
-            with open_url(request, timeout=timeout) as response:
-                if response.geturl() != request.full_url:
-                    raise WorkdashControlError(
-                        "invalid_response", "Workdash server redirected the request."
-                    )
-                raw = response.read().decode("utf-8")
-        except urllib.error.HTTPError as error:
-            with error:
-                api_error = _client_error_from_body(error)
-            raise WorkdashControlError(
-                api_error.code,
-                f"Workdash server at {address}: {api_error}",
-                status=api_error.status,
-            ) from error
-    except http.client.HTTPException as error:
-        raise WorkdashControlError(
-            "invalid_response",
-            f"Workdash server at {address} returned an incomplete or invalid HTTP reply.",
-        ) from error
-    except OSError as error:
-        if isinstance(getattr(error, "reason", error), ConnectionRefusedError):
-            raise WorkdashControlError(
-                "server_unreachable",
-                f"No Workdash server is reachable at {address}. Start one with `workdash`.",
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-            ) from error
-        # Anything short of a refusal may still be a dashboard that is slow to answer.
-        raise WorkdashControlError(
-            "server_unresponsive",
-            f"The server at {address} did not answer.",
-            status=HTTPStatus.SERVICE_UNAVAILABLE,
-        ) from error
-    try:
-        envelope = json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise WorkdashControlError(
-            "invalid_response", f"Workdash server at {address} returned invalid JSON: {error.msg}"
-        ) from error
-    if not isinstance(envelope, dict) or envelope.get("ok") is not True:
-        raise WorkdashControlError(
-            "invalid_response", f"Workdash server at {address} returned an invalid response."
-        )
-    result = envelope.get("result")
-    if not isinstance(result, dict):
-        raise WorkdashControlError(
-            "invalid_response", f"Workdash server at {address} result was not an object."
-        )
-    return result
-
-
 def format_work_item_id(item: WorkItem) -> str:
     """Return the copy/paste identifier accepted by work-item commands."""
 
@@ -2768,22 +2479,6 @@ def _pane_info_payload(
                 )
             )
     return {"session": session, "panes": panes}
-
-
-def _client_error_from_body(error: urllib.error.HTTPError) -> WorkdashControlError:
-    raw = error.read().decode("utf-8", errors="replace")
-    try:
-        envelope = json.loads(raw)
-        api_error = envelope.get("error") if isinstance(envelope, dict) else None
-        if isinstance(api_error, dict):
-            return WorkdashControlError(
-                str(api_error.get("code") or "server_error"),
-                str(api_error.get("message") or error.reason),
-                status=error.code,
-            )
-    except json.JSONDecodeError:
-        pass
-    return WorkdashControlError("server_error", raw or str(error.reason), status=error.code)
 
 
 def _validate_group(group: str | None) -> None:

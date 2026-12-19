@@ -19,7 +19,7 @@ from webob import Request
 
 from conftest import stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA
-from workdash.control import WorkdashControlClient
+from workdash.control.client import WorkdashControlClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.tui import WorkdashApp
 
@@ -173,7 +173,7 @@ def test_running_ready_descendant_is_not_reported_as_missing(scenario_state, mon
     worktree = tmp_path / "other_repo_4"
     worktree.mkdir()
     monkeypatch.setattr(
-        "workdash.control.existing_worktree_path",
+        "workdash.control.session.existing_worktree_path",
         lambda workdir, item, **kwargs: str(worktree) if item.number == 4 else None,
     )
     scenario_state["panes"].append(
@@ -359,7 +359,7 @@ def test_autodispatch_scopes_authored_pr_to_lowest_linked_issue(scenario_state, 
 def test_cli_start_json_reports_cross_repository_blocker_without_zellij(
     scenario_state, monkeypatch, capsys
 ):
-    from workdash.control_http import make_control_app
+    from workdash.control.httpserver.app import make_control_app
     from workdash.workdash import main
 
     github = scenario_state["github"]
@@ -389,7 +389,7 @@ def test_cli_start_json_reports_cross_repository_blocker_without_zellij(
 def test_blocker_is_reported_by_cli_and_info(scenario_state, capsys, monkeypatch):
     from unittest.mock import MagicMock
 
-    from workdash.control_http import make_control_app
+    from workdash.control.httpserver.app import make_control_app
     from workdash.workdash import WorkdashCommands, _print_pane_info
 
     session = scenario_state["dashboard_session"]
@@ -491,7 +491,7 @@ def test_blockers_clear_after_readiness(scenario_state, monkeypatch):
 @pytest.mark.usefixtures("dashboard_dispatch")
 @pytest.mark.parametrize("json_output", [False, True])
 def test_blocker_lookup_failure_is_reported(scenario_state, monkeypatch, capsys, json_output):
-    from workdash.control_http import make_control_app
+    from workdash.control.httpserver.app import make_control_app
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
@@ -592,7 +592,7 @@ def test_cli_issue_readiness_failure_exits_nonzero_and_updates_footer(
 ):
     from unittest.mock import MagicMock
 
-    from workdash.control_http import make_control_app
+    from workdash.control.httpserver.app import make_control_app
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
@@ -627,7 +627,7 @@ def test_cli_issue_readiness_failure_exits_nonzero_and_updates_footer(
 def test_cli_repository_scope_does_not_poll(scenario_state, monkeypatch, capsys):
     import threading
 
-    from workdash.control_http import make_control_app
+    from workdash.control.httpserver.app import make_control_app
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
@@ -657,7 +657,7 @@ def test_cli_repository_scope_does_not_poll(scenario_state, monkeypatch, capsys)
 def test_cli_stops_failed_session_successfully(scenario_state, monkeypatch, capsys, json_output):
     from unittest.mock import MagicMock
 
-    from workdash.control_http import make_control_app
+    from workdash.control.httpserver.app import make_control_app
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]

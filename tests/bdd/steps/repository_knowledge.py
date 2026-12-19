@@ -10,7 +10,7 @@ from wsgiref.simple_server import make_server
 import pytest
 from pytest_bdd import given, then, when
 
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
 from workdash.launcher import build_launch_agent_prompt
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 

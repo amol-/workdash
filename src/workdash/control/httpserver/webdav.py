@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
-from .analysis_cache import sanitize_cache_filename_component
+from ...analysis_cache import sanitize_cache_filename_component
 
 
 def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):

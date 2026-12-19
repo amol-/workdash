@@ -22,10 +22,9 @@ from .config import (
     install_dependencies,
     load_config,
 )
-from .control import (
-    WorkdashControlClient,
+from .control.client import WorkdashControlClient
+from .control.session import (
     WorkdashControlError,
-    WorkdashControlServer,
     WorkdashSession,
     format_short_item_label,
     format_work_item_id,
@@ -740,6 +739,9 @@ class WorkdashCommands:
                     raise
 
         session.items_changed_callback = refresh_tui_from_session
+        # The server module loads TurboGears, so it arrives only when a server starts.
+        from .control.httpserver.app import WorkdashControlServer
+
         control_server = WorkdashControlServer(session, listeners=config.listener_addresses())
         try:
             control_server.start()

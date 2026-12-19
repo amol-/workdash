@@ -18,7 +18,7 @@ from gh_work_state_fake import (
     status_context,
     thread,
 )
-from workdash.control import format_work_item_id
+from workdash.control.session import format_work_item_id
 from workdash.github_client import _PULL_REQUESTS_PER_QUERY, GitHubClient
 from workdash.models import WorkItemKind
 

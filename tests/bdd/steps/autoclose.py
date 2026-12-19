@@ -18,7 +18,7 @@ from pytest_bdd import given, parsers, then, when
 from textual.widgets import Static
 
 import workdash.autoclose as autoclose_module
-import workdash.control as control_module
+import workdash.control.session as control_module
 import workdash.workdash as workdash_module
 from gh_work_state_fake import AFTER_PUSH, HEAD_SHA, check_run, review
 from workdash.models import WorkItem

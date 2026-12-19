@@ -12,7 +12,7 @@ from wsgiref.simple_server import make_server
 
 import pytest
 
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
 
 
 def test_joplin_syncs_analysis_and_notes(tmp_path):

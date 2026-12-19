@@ -21,12 +21,12 @@ import pytest
 from pytest_bdd import given, then
 from textual.screen import ModalScreen
 
-import workdash.control as control_module
+import workdash.control.session as control_module
 import workdash.github_client as github_client_module
 from pane_launch_fake import install_pane_launch
 from workdash.backend import compute_suggestion_markers
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import WorkdashSession, format_work_item_id
+from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.editors import EditorConfig
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
@@ -236,7 +236,7 @@ def _system_running_inside_zellij(monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_server_backed_workdash_session(
     scenario_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import workdash.control as control_module
+    import workdash.control.client as control_module
 
     scenario_state.pop("api_session", None)
 

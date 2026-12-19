@@ -12,7 +12,7 @@ import pytest
 from pytest_bdd import given, parsers, then, when
 from textual.widgets import Static
 
-from workdash.control import WorkdashSession, format_work_item_id
+from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.launcher import find_zellij_pane, is_live_zellij_pane, launch_terminal_context, zellij
 from zellij_pane_launch import mark_pane_started, pane_launch
 

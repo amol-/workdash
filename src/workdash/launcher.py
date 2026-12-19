@@ -351,7 +351,7 @@ def dashboard_is_running(session: str, *, attach_only: bool = False) -> bool:
     """
 
     # The control API speaks to this module, so the address and probe arrive late.
-    from .control import server_address
+    from .control.session import server_address
 
     records = DashboardRecords()
     record = records.load(session)
@@ -376,7 +376,8 @@ def dashboard_is_running(session: str, *, attach_only: bool = False) -> bool:
 def _dashboard_session_at(address: str) -> str | None:
     """Return the Zellij session of the dashboard serving ``address``, if any."""
 
-    from .control import WorkdashControlError, probe_dashboard_session
+    from .control.client import probe_dashboard_session
+    from .control.session import WorkdashControlError
 
     try:
         return probe_dashboard_session(address)
@@ -974,7 +975,7 @@ class Zellij:
         zellij = _resolve_zellij_binary()
 
         # The control API speaks to this module, so the address arrives late.
-        from .control import server_address, session_name_for_address
+        from .control.session import server_address, session_name_for_address
 
         original_args = list(argv) if argv is not None else sys.argv[1:]
         # The resolved address reaches the dashboard through WORKDASH_HOST, so the
@@ -1160,7 +1161,7 @@ class Zellij:
                 f"Failed to list Zellij sessions: {details or error.returncode}"
             ) from error
 
-        from .control import is_workdash_session_name
+        from .control.session import is_workdash_session_name
 
         sessions = []
         for line in completed.stdout.splitlines():

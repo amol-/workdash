@@ -8,7 +8,7 @@ import pytest
 
 from workdash import launcher
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import WorkdashControlError
+from workdash.control.session import WorkdashControlError
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
 from zellij_pane_launch import mark_pane_started, pane_launch
 
@@ -19,7 +19,7 @@ SESSION = "workdash-9432"
 @pytest.fixture
 def no_dashboard_at_address(monkeypatch):
     monkeypatch.setenv("WORKDASH_HOST", ADDRESS)
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
 
 def test_exited_session_recovery_failure_does_not_create_a_new_session(
@@ -130,7 +130,7 @@ def test_recorded_dashboard_for_the_derived_session_attaches_without_starting_an
         lambda session: [{"id": 2, "title": "workdash tui", "pane_command": "/bin/sh"}],
     )
     monkeypatch.setattr(
-        "workdash.control.probe_dashboard_session",
+        "workdash.control.client.probe_dashboard_session",
         lambda address: SESSION if address == ADDRESS else None,
     )
 
@@ -171,7 +171,7 @@ def test_dashboard_serving_the_derived_session_at_the_start_address_is_attached(
         "execvp",
         lambda file, command: calls.append((file, command)) or (_ for _ in ()).throw(SystemExit()),
     )
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: SESSION)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: SESSION)
     with pytest.raises(SystemExit):
         launcher.zellij.exec_zellij_wrapped_workdash(
             ["--refresh"],
@@ -196,7 +196,7 @@ def test_a_dashboard_serving_a_foreign_session_is_not_attached(
         return subprocess.CompletedProcess(command, 0, output, "")
 
     monkeypatch.setattr(launcher.subprocess, "run", run)
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: "other")
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: "other")
 
     def fake_execvp(file, command):
         execs.append((file, command))
@@ -231,7 +231,7 @@ def test_an_address_that_does_not_answer_starts_nothing_and_keeps_the_record(
             "server_unresponsive", f"The server at {address} did not answer."
         )
 
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", probe)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", probe)
     with pytest.raises(RuntimeError, match="Cannot tell whether a Workdash dashboard is running"):
         launcher.zellij.exec_zellij_wrapped_workdash([])
 
@@ -409,7 +409,7 @@ def test_host_flag_is_not_forwarded_to_the_dashboard_pane(monkeypatch, startup_c
     # derives the session from that address and strips --host from the inner command.
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9777")
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
     monkeypatch.setattr(
         launcher.subprocess,
         "run",

@@ -22,7 +22,7 @@ from textual.widgets import DataTable, Input, Static
 from .autodispatch import AutodispatchCompletion
 from .backend import IncludeResult, compute_suggestion_markers
 from .config import WorkdashAgentChoice
-from .control import format_short_item_label, format_work_item_id
+from .control.session import format_short_item_label, format_work_item_id
 from .editors import BRANCHDIFF_EDITOR, EditorChoice
 from .launcher import (
     ANSI_ESCAPE_RE,
@@ -53,7 +53,7 @@ _MIN_FAILURE_REASON_WIDTH = 20
 _TYPE_CODES = {"ISSUE": "IS", "PR": "PR", "REVIEW": "RV", "CHECK": "VR"}
 
 if TYPE_CHECKING:
-    from .control import WorkdashSession
+    from .control.session import WorkdashSession
 
 
 def _to_utc(dt: datetime) -> datetime:

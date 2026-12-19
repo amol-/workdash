@@ -6,7 +6,7 @@ from xml.etree import ElementTree
 import pytest
 from webob import Request
 
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
 
 
 def test_joplin_can_read_analyses_without_access_to_control_state(tmp_path):
@@ -931,7 +931,7 @@ def test_joplin_downloads_listed_notes_and_analyses_without_rediscovery(tmp_path
     import hashlib
     from unittest.mock import patch
 
-    from workdash import webdav
+    from workdash.control.httpserver import webdav
 
     notes = tmp_path / "notes/owner/repo"
     notes.mkdir(parents=True)

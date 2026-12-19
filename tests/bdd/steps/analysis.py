@@ -7,7 +7,7 @@ from pathlib import Path
 
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig
-from workdash.control import format_work_item_id
+from workdash.control.session import format_work_item_id
 from workdash.models import WorkItem
 
 from .common import _configure_agents, install_pane

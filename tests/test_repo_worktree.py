@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
 from workdash.editors import EditorConfig
 from workdash.git import GitHelper
 from workdash.github_client import GitHubClient, todo_target_from_body
@@ -1790,8 +1790,9 @@ def test_same_repo_pr_head_casing_does_not_configure_fork_upstream(
 def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatch, tmp_path):
     from webob import Request
 
-    from workdash import control, launcher
+    from workdash import launcher
     from workdash.config import AgentConfig, WorkdashConfig
+    from workdash.control import session as control
 
     class FakeGit:
         def __init__(self):

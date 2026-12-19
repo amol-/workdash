@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from workdash.analyzer import Analyzer
-from workdash.control import format_work_item_id
+from workdash.control.session import format_work_item_id
 from workdash.launcher import build_launch_agent_prompt
 from workdash.models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType
 from workdash.review import build_review_prompt

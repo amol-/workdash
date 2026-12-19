@@ -24,7 +24,8 @@ from view_fake import (
 )
 from workdash import view
 from workdash.config import WorkdashConfig
-from workdash.control import WorkdashControlClient, WorkdashControlError
+from workdash.control.client import WorkdashControlClient
+from workdash.control.session import WorkdashControlError
 from workdash.workdash import main
 
 

@@ -9,7 +9,7 @@ from webob import Request
 
 from workdash import launcher
 from workdash.autodispatch import _AutodispatchSession
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.workdash import main
 
@@ -69,7 +69,7 @@ def server(scenario_state, work_items, tmp_path, monkeypatch):
         assert response.status_int == 200, response.text
         return AppReply(response.body, request.full_url)
 
-    monkeypatch.setattr("workdash.control.urllib.request.urlopen", urlopen)
+    monkeypatch.setattr("workdash.control.client.urllib.request.urlopen", urlopen)
 
 
 @when("the user requests a birdview from that server")

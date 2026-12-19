@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 import pytest
 from webob import Request
 
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
 
 
 @pytest.mark.parametrize(
