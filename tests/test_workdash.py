@@ -22,7 +22,7 @@ from unittest.mock import MagicMock
 from urllib.error import HTTPError
 
 import pytest
-from textual.widgets import DataTable, Static
+from textual.widgets import DataTable, Input, Static, TextArea
 
 import workdash.backend as backend_module
 import workdash.config as config_module
@@ -141,6 +141,39 @@ def test_main_loads_initial_table_without_a_zellij_binary(
 
     assert workdash_module.main([]) == 0
     assert titles == [item.title]
+
+
+def test_main_todo_wiring_passes_multiline_body_to_session(monkeypatch):
+    todo = MagicMock(return_value={"item_id": "testuser/todos#1"})
+    body = "First line\n- second line\n\nLast line"
+
+    def run_dashboard(app, *, mouse):
+        async def submit():
+            async with app.run_test() as pilot:
+                await pilot.press("t", "w")
+                app.screen.query_one("#todo-text", Input).value = "Remember"
+                app.screen.query_one("#todo-body", TextArea).load_text(body)
+                app.screen.query_one("#todo-target", Input).value = "owner/repo"
+                await pilot.press("ctrl+s")
+                async with asyncio.timeout(3):
+                    while not todo.called:
+                        await pilot.pause(0.01)
+
+        asyncio.run(submit())
+
+    monkeypatch.setattr(github_client_module.shutil, "which", lambda cmd: "/usr/bin/gh")
+    monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
+    monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
+    monkeypatch.setattr(
+        workdash_module.WorkdashBackend, "load_items", lambda self, **kwargs: ([_issue()], {})
+    )
+    monkeypatch.setattr(workdash_module.WorkdashSession, "todo", todo)
+    monkeypatch.setattr(workdash_module.WorkdashApp, "run", run_dashboard)
+    monkeypatch.setenv("ZELLIJ", "0")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-test")
+
+    assert workdash_module.main([]) == 0
+    todo.assert_called_once_with(text="Remember", target="owner/repo", body=body)
 
 
 def test_main_bare_interactive_uses_own_zellij_session_from_environment(

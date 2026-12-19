@@ -14,7 +14,7 @@ pytest.importorskip("textual")
 
 from rich.text import Text
 from textual.screen import ModalScreen
-from textual.widgets import DataTable, Input, Static
+from textual.widgets import DataTable, Input, Static, TextArea
 from webob import Request
 
 import workdash.control as control_module
@@ -2389,6 +2389,47 @@ def test_workdash_app_include_duplicate_url_surfaces_persist_failure() -> None:
     asyncio.run(run_smoke())
 
 
+def test_todo_body_newline_submit_and_empty_body() -> None:
+    callback = MagicMock(return_value={"item_id": "owner/todos#1"})
+    app = WorkdashApp(work_items=_search_work_items(), todo_callback=callback)
+
+    async def run() -> None:
+        async with app.run_test(size=(60, 16)) as pilot:
+            await pilot.press("t", "w")
+            app.screen.query_one("#todo-text", Input).value = "Remember"
+            await pilot.press("tab")
+            body = app.screen.query_one("#todo-body", TextArea)
+            assert app.focused is body
+            await pilot.press("a", "enter", "b")
+            assert body.text == "a\nb"
+            assert not callback.called
+            await pilot.press("tab")
+            assert app.focused.id == "todo-target"
+            shell = app.screen.query_one("#todo-shell")
+            hint = list(shell.query(Static))[-1]
+            assert shell.region.y >= 0
+            assert hint.region.bottom <= shell.region.bottom
+            await pilot.press("shift+tab")
+            assert app.focused is body
+            await pilot.press("ctrl+s")
+            async with asyncio.timeout(3):
+                while callback.call_count < 1:
+                    await pilot.pause(0.01)
+            callback.assert_called_with("Remember", None, "a\nb")
+            await pilot.press("t", "w")
+            app.screen.query_one("#todo-text", Input).value = "Title only"
+            await pilot.press("enter")
+            async with asyncio.timeout(3):
+                while callback.call_count < 2:
+                    await pilot.pause(0.01)
+            callback.assert_called_with("Title only", None, None)
+            await pilot.press("t", "w", "tab", "escape")
+            assert app.screen.id == "_default"
+            assert callback.call_count == 2
+
+    asyncio.run(run())
+
+
 def test_workdash_app_capture_todo_reports_the_failure_and_keeps_the_app_alive() -> None:
     """A gh failure while capturing must reach the footer instead of tearing down the TUI."""
 
@@ -2404,7 +2445,9 @@ def test_workdash_app_capture_todo_reports_the_failure_and_keeps_the_app_alive()
         url="https://github.com/owner/repo/pull/22",
     )
 
-    def failing_todo_callback(_text: str, _target: str | None) -> dict[str, object]:
+    def failing_todo_callback(
+        _text: str, _target: str | None, _body: str | None
+    ) -> dict[str, object]:
         raise RuntimeError("Failed to create the todo issue in testuser/todos: HTTP 401")
 
     app = WorkdashApp(
@@ -2416,7 +2459,7 @@ def test_workdash_app_capture_todo_reports_the_failure_and_keeps_the_app_alive()
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
             await pilot.pause()
-            await app._perform_todo("Fix the flaky test", "")
+            await app._perform_todo("Fix the flaky test", "", None)
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 "Todo failed: Failed to create the todo issue in testuser/todos: HTTP 401",
@@ -2725,7 +2768,7 @@ def test_workdash_app_capture_todo_preserves_the_search_filter() -> None:
     session = MagicMock(work_items=work_items, suggestion_markers={})
     session.busy_message.return_value = None
 
-    def capture_todo(text, _target):
+    def capture_todo(text, _target, _body):
         session.work_items = [
             *work_items,
             replace(work_items[0], repo="owner/todos", number=7, title=text),
@@ -2745,7 +2788,7 @@ def test_workdash_app_capture_todo_preserves_the_search_filter() -> None:
             assert _listed_titles(app) == ["Fix the parser"]
 
             # Refreshing after capture keeps the active search.
-            await app._perform_todo("Write the changelog", "")
+            await app._perform_todo("Write the changelog", "", None)
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 "Captured todo issue owner/todos#7.",
