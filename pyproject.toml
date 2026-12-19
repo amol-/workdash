@@ -60,7 +60,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-workdash = ["prompts/*.txt"]
+workdash = ["prompts/*.txt", "skills/workdash-control/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["site"]

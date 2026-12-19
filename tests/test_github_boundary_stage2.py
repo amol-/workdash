@@ -1,8 +1,15 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
+import pytest
+
 from workdash import repo_worktree
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
 def test_worktree_uses_supplied_client_for_github_clone(tmp_path, monkeypatch):
@@ -41,7 +48,7 @@ def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):
     monkeypatch.setattr(
         app.WorkdashCommands,
         "preload_config",
-        lambda self: setattr(self, "_config", WorkdashConfig()) or True,
+        lambda self: setattr(self, "_config", WorkdashConfig()) or self._config,
     )
     monkeypatch.setattr(app, "_should_wrap_interactive_start", lambda options: False)
     seen = []
@@ -74,10 +81,9 @@ def test_configure_bootstraps_binaries_using_supplied_github_client(tmp_path, mo
     client.download_release.return_value = archive.getvalue()
     monkeypatch.setattr(config.platform, "system", lambda: "Linux")
     monkeypatch.setattr(config.platform, "machine", lambda: "x86_64")
-    inputs = iter(["", "", "", "", "", "octocat", "", ""])
     config.configure(
         tmp_path / "config.json",
-        input_fn=lambda _: next(inputs),
+        input_fn=lambda prompt: "octocat" if prompt == "GitHub username: " else "",
         which_fn=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("xdg-open", "claude") else None,
         github_client=client,
     )

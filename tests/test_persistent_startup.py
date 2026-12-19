@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from workdash import launcher
+from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import WorkdashControlError
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
 from zellij_pane_launch import mark_pane_started, pane_launch
@@ -96,7 +97,7 @@ def test_existing_session_restarts_dashboard_in_its_tab(
     monkeypatch.setattr(launcher.subprocess, "run", run)
     monkeypatch.setattr(launcher.os, "execvp", attach)
     with pytest.raises(SystemExit):
-        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"])
+        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: WorkdashConfig())
     # The identity probe reported no dashboard, so the stale "workdash tui" pane in the
     # dashboard tab is closed; the plugin pane and the work tab are left alone.
     closes = [command for command in calls if "close-pane" in command]
@@ -203,7 +204,7 @@ def test_a_dashboard_serving_a_foreign_session_is_not_attached(
 
     monkeypatch.setattr(launcher.os, "execvp", fake_execvp)
     with pytest.raises(SystemExit):
-        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"])
+        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: WorkdashConfig())
     # The normal start flow ran: the dashboard tab/pane was created, then we attached.
     assert any("new-pane" in command and "--refresh" in command for command in calls)
     assert execs == [("/zellij", ["/zellij", "attach", SESSION])]
@@ -272,7 +273,7 @@ def test_a_pane_named_like_a_dashboard_does_not_count_as_a_running_one(
     monkeypatch.setattr(launcher.subprocess, "run", run)
     monkeypatch.setattr(launcher.os, "execvp", lambda *args: (_ for _ in ()).throw(SystemExit()))
     with pytest.raises(SystemExit):
-        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"])
+        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: WorkdashConfig())
 
     launch = next(command for command in calls if "new-pane" in command)
     assert "--refresh" in launch
@@ -296,7 +297,7 @@ def test_missing_dashboard_tab_is_created_with_new_options(monkeypatch, no_dashb
     monkeypatch.setattr(launcher.subprocess, "run", run)
     monkeypatch.setattr(launcher.os, "execvp", lambda *args: (_ for _ in ()).throw(SystemExit()))
     with pytest.raises(SystemExit):
-        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"])
+        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: WorkdashConfig())
     assert any("new-tab" in command and "dashboard" in command for command in calls)
     assert not any("close-tab" in command or "close-pane" in command for command in calls)
     launch = next(command for command in calls if "new-pane" in command)
@@ -321,7 +322,7 @@ def test_existing_plugin_only_dashboard_tab_is_reused(monkeypatch, no_dashboard_
     monkeypatch.setattr(launcher.subprocess, "run", run)
     monkeypatch.setattr(launcher.os, "execvp", lambda *args: (_ for _ in ()).throw(SystemExit()))
     with pytest.raises(SystemExit):
-        launcher.zellij.exec_zellij_wrapped_workdash([])
+        launcher.zellij.exec_zellij_wrapped_workdash([], lambda: WorkdashConfig())
     assert not any("new-tab" in command for command in calls)
     launch = next(command for command in calls if "new-pane" in command)
     assert launch[launch.index("--tab-id") + 1] == "3"
@@ -361,11 +362,27 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(
     with pytest.raises(
         RuntimeError, match="Failed to start dashboard in Zellij: the pane never ran"
     ):
-        launcher.zellij.exec_zellij_wrapped_workdash([])
+        launcher.zellij.exec_zellij_wrapped_workdash([], lambda: WorkdashConfig())
     assert any("new-pane" in command for command in calls)
 
 
-def test_start_sets_workdash_host_for_the_zellij_session(monkeypatch, no_dashboard_at_address):
+@pytest.fixture
+def startup_config(tmp_path):
+    return WorkdashConfig(
+        github_username="test",
+        open_command="open",
+        analysis_viewer={"command": "view", "format": "markdown", "needs_pane": True},
+        agents={"agent": AgentConfig(launch="agent")},
+        conversational_agent="agent",
+        repositories=("test/repo",),
+        workdir=str(tmp_path),
+        todo_repository="test/todos",
+    )
+
+
+def test_start_sets_workdash_host_for_the_zellij_session(
+    monkeypatch, no_dashboard_at_address, startup_config
+):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(
         launcher.subprocess,
@@ -380,14 +397,14 @@ def test_start_sets_workdash_host_for_the_zellij_session(monkeypatch, no_dashboa
 
     monkeypatch.setattr(launcher.os, "execvp", fake_execvp)
     with pytest.raises(SystemExit):
-        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"])
+        launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
     assert os.environ["WORKDASH_HOST"] == ADDRESS
     with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
         layout = layout_file.read()
     assert f'session_name "{SESSION}"' in layout
 
 
-def test_host_flag_is_not_forwarded_to_the_dashboard_pane(monkeypatch):
+def test_host_flag_is_not_forwarded_to_the_dashboard_pane(monkeypatch, startup_config):
     # _parse_args rewrites a plain-start --host into WORKDASH_HOST; the launcher then
     # derives the session from that address and strips --host from the inner command.
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
@@ -407,7 +424,9 @@ def test_host_flag_is_not_forwarded_to_the_dashboard_pane(monkeypatch):
 
     monkeypatch.setattr(launcher.os, "execvp", fake_execvp)
     with pytest.raises(SystemExit):
-        launcher.zellij.exec_zellij_wrapped_workdash(["--host", "127.0.0.1:9777", "--refresh"])
+        launcher.zellij.exec_zellij_wrapped_workdash(
+            ["--host", "127.0.0.1:9777", "--refresh"], lambda: startup_config
+        )
     assert os.environ["WORKDASH_HOST"] == "127.0.0.1:9777"
     with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
         layout = layout_file.read()

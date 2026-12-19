@@ -59,9 +59,11 @@ Feature: Configure Workdash from the command line
       | Agents for analyze | aider --yes |
       | Agent name         | aider       |
       | Agents for analyze | Enter       |
+      | Agents for code    | aider       |
+      | Agent name         | aider       |
       | Agents for code    | Enter       |
     Then the wizard explains that an agent is required
-    And the wizard saves `aider` as an analysis agent without a launch command
+    And the wizard saves `aider` for analysis and coding
 
   @id:F-SETUP-CONFIGURE-S011
   Scenario: Replace an unavailable URL opener
@@ -186,3 +188,16 @@ Feature: Configure Workdash from the command line
     When the user runs `workdash --dependencies`
     Then Workdash reports usable local installations of Zellij and GitHub CLI
     And Workdash exits without prompting or saving a configuration
+
+  @id:F-SETUP-CONFIGURE-S039
+  Scenario: Choose the conversational agent
+    Given the user has configured multiple agents with launch commands
+    When the user runs `workdash --configure` and chooses a conversational agent by number
+    Then the chosen agent is saved for conversation
+    And the work directory provides the Workdash control skill
+
+  @id:F-SETUP-CONFIGURE-S040
+  Scenario: Require configuration after an upgrade
+    Given the user's configuration has no conversational agent
+    When the user starts Workdash
+    Then Workdash asks the user to run `workdash --configure`

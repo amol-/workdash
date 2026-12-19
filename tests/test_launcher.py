@@ -13,6 +13,7 @@ import pytest
 
 import workdash.launcher as launcher_module
 from workdash.agent_execution import executor
+from workdash.config import AgentConfig, WorkdashConfig
 from workdash.launcher import (
     build_launch_agent_prompt,
     launch_branchdiff_context,
@@ -1165,8 +1166,54 @@ def test_launch_agent_context_requires_active_zellij_session(
         executor.launch("/tmp/repo", "review this change", agent_command_tokens=["codex"])
 
 
+def test_launch_agent_sets_leading_assignments_in_the_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output = tmp_path / "output.json"
+    agent = tmp_path / "agent"
+    agent.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(output)!r}, 'w').write(json.dumps([os.environ['API_KEY'], sys.argv[1:]]))\n"
+    )
+    agent.chmod(0o755)
+    launched: list[list[str]] = []
+    monkeypatch.setattr(
+        launcher_module.zellij,
+        "launch_pane",
+        lambda repo_path, command, **kwargs: launched.append(command),
+    )
+    monkeypatch.setenv("SHELL", "/bin/sh")
+
+    executor.launch(
+        str(tmp_path),
+        "do it",
+        agent_command_tokens=["API_KEY=hello world", str(agent)],
+    )
+
+    subprocess.run(["/bin/sh", "-c", launched[0][2]], check=True)
+    key, args = json.loads(output.read_text())
+    assert key == "hello world"
+    assert args == ["do it"]
+
+
+@pytest.fixture
+def startup_config(tmp_path):
+    return WorkdashConfig(
+        github_username="test",
+        open_command="open",
+        analysis_viewer={"command": "view", "format": "markdown", "needs_pane": True},
+        agents={"agent": AgentConfig(launch="agent")},
+        conversational_agent="agent",
+        repositories=("test/repo",),
+        workdir=str(tmp_path),
+        todo_repository="test/todos",
+    )
+
+
 def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
     monkeypatch: pytest.MonkeyPatch,
+    startup_config,
 ) -> None:
     exec_calls: list[tuple[str, list[str]]] = []
     monkeypatch.setattr(
@@ -1190,7 +1237,7 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
     monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"])
+        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
 
     assert launcher_module.os.environ["WORKDASH_HOST"] == "127.0.0.1:8765"
     assert exec_calls == [
@@ -1225,7 +1272,7 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
         < layout.index(
             'pane name="workdash tui" command="/usr/local/bin/workdash" size="75%" close_on_exit=true'
         )
-        < layout.index('pane size="25%"')
+        < layout.index('pane name="workdash agent" size="25%"')
     )
     assert 'args "--persistent-pane" "--refresh"' in layout
     assert "kill-session" not in layout
@@ -1235,6 +1282,7 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
 
 def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
     monkeypatch: pytest.MonkeyPatch,
+    startup_config,
 ) -> None:
     exec_calls: list[tuple[str, list[str]]] = []
     monkeypatch.setattr(
@@ -1262,7 +1310,7 @@ def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
     monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"])
+        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
 
     with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
         layout = layout_file.read()
@@ -1274,6 +1322,7 @@ def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
 
 def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
     monkeypatch: pytest.MonkeyPatch,
+    startup_config,
 ) -> None:
     exec_calls: list[tuple[str, list[str]]] = []
     monkeypatch.setattr(
@@ -1301,7 +1350,7 @@ def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
     monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"])
+        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
 
     with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
         layout = layout_file.read()
@@ -1311,6 +1360,7 @@ def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
 
 def test_exec_zellij_wrapped_workdash_reports_exec_failure(
     monkeypatch: pytest.MonkeyPatch,
+    startup_config,
 ) -> None:
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr(
@@ -1328,7 +1378,7 @@ def test_exec_zellij_wrapped_workdash_reports_exec_failure(
     )
 
     with pytest.raises(RuntimeError, match="failed to start zellij: permission denied"):
-        launcher_module.zellij.exec_zellij_wrapped_workdash([])
+        launcher_module.zellij.exec_zellij_wrapped_workdash([], lambda: startup_config)
 
 
 def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
@@ -1388,7 +1438,7 @@ def _existing_session_start(
 
     monkeypatch.setattr(launcher_module.os, "execvp", fake_execvp)
     with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash([])
+        launcher_module.zellij.exec_zellij_wrapped_workdash([], lambda: WorkdashConfig())
     assert exec_calls == [["/usr/bin/zellij", "attach", "workdash-8765"]]
     assert len(launched) == 1 and launched[0]["name"] == "workdash tui"
     return commands, launched

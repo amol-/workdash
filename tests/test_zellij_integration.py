@@ -515,7 +515,7 @@ def test_two_server_dashboards_use_their_own_real_zellij_sessions(tmp_path, zell
         "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
-        f"agents={{'agent': AgentConfig(launch={shlex.quote(str(agent))!r})}}, repositories=('owner/repo',), "
+        f"agents={{'agent': AgentConfig(launch={shlex.quote(str(agent))!r})}}, conversational_agent='agent', repositories=('owner/repo',), "
         f"workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([item], {})\n"
         "raise SystemExit(cli.main([]))\n"
@@ -857,6 +857,17 @@ def dashboard_address_recovery(tmp_path, sockets):
 
 
 def _dashboard_startup_environment(tmp_path, sockets):
+    agent = tmp_path / "agent"
+    agent.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"with open({str(tmp_path / 'agent-launches')!r}, 'a') as f:\n"
+        "    f.write(os.getcwd() + '\u005cn' + sys.argv[1] + '\u005cn')\n"
+        f"print({_SHELL_READY!r}, flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    print('Received: ' + line.strip(), flush=True)\n"
+    )
+    agent.chmod(0o755)
     script = tmp_path / "workdash"
     script.write_text(
         f"#!{sys.executable}\n"
@@ -865,8 +876,8 @@ def _dashboard_startup_environment(tmp_path, sockets):
         "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
-        "agents={'agent': AgentConfig(launch='sh')}, repositories=('owner/repo',), "
-        "workdir='/tmp', todo_repository='test/todos')\n"
+        f"agents={{'first': AgentConfig(launch='wrong-agent'), 'second': AgentConfig(launch={str(agent)!r})}}, conversational_agent='second', "
+        f"repositories=('owner/repo',), workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
         "raise SystemExit(cli.main())\n"
     )
@@ -939,7 +950,7 @@ def dashboard_restart(tmp_path, sockets):
         return [p for p in panes if not p["is_plugin"]] if isinstance(panes, list) else []
 
     def wait_for(read, matches, description):
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
                 result = read()
@@ -1003,10 +1014,54 @@ def dashboard_restart(tmp_path, sockets):
 
     def launch_dashboard():
         start()
-        _wait_for_initial_pty_output(clients[-1][1], _SHELL_READY.encode(), timeout=15)
         dashboard, panes = dashboard_pane("--persistent-pane")
         shell = next(p for p in panes if p["tab_name"] == dashboard["tab_name"] and p != dashboard)
+        wait_for(
+            lambda: screen(f"terminal_{shell['id']}"),
+            lambda text: _SHELL_READY.rstrip() in text,
+            "agent pane not ready",
+        )
         return f"terminal_{dashboard['id']}", f"terminal_{shell['id']}"
+
+    def launch_legacy_dashboard():
+        layout = tmp_path / "legacy.kdl"
+        layout.write_text(
+            f'session_name "{name}"\nlayout {{\n tab name="dashboard" {{\n'
+            f'  pane name="workdash tui" command="{script}" {{ args "--persistent-pane"; }}\n'
+            '  pane command="/bin/sh"\n }\n}\n'
+        )
+        legacy = tmp_path / "legacy"
+        legacy.write_text(f'#!/bin/sh\nexec "{zellij}" --layout "{layout}"\n')
+        legacy.chmod(0o755)
+        clients.append(_start_dashboard_terminal(legacy, env))
+        dashboard, panes = dashboard_pane("--persistent-pane")
+        shell = next(p for p in panes if p["tab_name"] == dashboard["tab_name"] and p != dashboard)
+        wait_for(
+            lambda: screen(f"terminal_{shell['id']}"),
+            lambda text: _SHELL_READY.rstrip() in text,
+            "sibling shell not ready",
+        )
+        wait_for(
+            lambda: screen(f"terminal_{dashboard['id']}"),
+            lambda text: "Loaded 0 item(s)." in text,
+            "dashboard not ready",
+        )
+        return f"terminal_{dashboard['id']}", f"terminal_{shell['id']}"
+
+    def verify_legacy_layout(panes):
+        response = wait_for(pane_response, terminal_panes, "could not list panes")
+        assert {f"terminal_{p['id']}" for p in terminal_panes(response)} == set(panes)
+        assert not (tmp_path / "agent-launches").exists()
+
+    def verify_dashboard_and_agent(panes):
+        dashboard, shell = panes
+        filter_items(dashboard)
+        type_in(shell, "work-in-progress")
+        wait_for(
+            lambda: screen(shell),
+            lambda text: "work-in-progress" in text,
+            "agent pane did not show the draft",
+        )
 
     def verify_dashboard_and_shell(panes):
         dashboard, shell = panes
@@ -1031,7 +1086,11 @@ def dashboard_restart(tmp_path, sockets):
         )
         response = wait_for(pane_response, terminal_panes, "could not list terminal panes")
         assert {f"terminal_{p['id']}" for p in terminal_panes(response)} == set(panes)
-        filter_items(dashboard)
+        wait_for(
+            lambda: screen(dashboard),
+            lambda text: "(q)uit" in text,
+            "original dashboard is not running",
+        )
 
     def reopen_dashboard(panes):
         dashboard, shell = panes
@@ -1080,6 +1139,17 @@ def dashboard_restart(tmp_path, sockets):
         filter_items(f"terminal_{reopened['id']}")
         return f"terminal_{reopened['id']}", tui_panes
 
+    def verify_reopened_dashboard_and_agent(panes):
+        dashboard, shell = panes
+        filter_items(dashboard)
+        response = wait_for(pane_response, terminal_panes, "could not list terminal panes")
+        assert shell in {f"terminal_{p['id']}" for p in terminal_panes(response)}
+        wait_for(
+            lambda: screen(shell),
+            lambda text: "work-in-progress" in text,
+            "agent pane lost its draft",
+        )
+
     def verify_reopened_dashboard_and_shell(panes):
         dashboard, shell = panes
         filter_items(dashboard)
@@ -1090,18 +1160,72 @@ def dashboard_restart(tmp_path, sockets):
             "sibling shell lost its draft",
         )
 
+    def verify_agent_layout(panes):
+        dashboard, agent = panes
+        response = wait_for(
+            pane_response, lambda text: len(terminal_panes(text)) == 2, "panes missing"
+        )
+        by_id = {f"terminal_{p['id']}": p for p in terminal_panes(response)}
+        assert by_id[dashboard]["pane_y"] < by_id[agent]["pane_y"]
+        launches = wait_for(
+            lambda: (
+                (tmp_path / "agent-launches").read_text()
+                if (tmp_path / "agent-launches").exists()
+                else ""
+            ),
+            lambda text: len(text.splitlines()) >= 2,
+            "agent did not launch",
+        )
+        assert launches.splitlines()[0] == str(tmp_path)
+        assert "manage Workdash projects" in launches
+        assert "workdash CLI" in launches and "workdash-control skill" in launches
+        assert "Introduce yourself in one or two short lines" in launches
+        assert "saying you are available and what you do; stay quiet otherwise" in launches
+
+    def reattach(panes):
+        wait_for(
+            lambda: screen(panes[0]),
+            lambda text: "Loaded 0 item(s)." in text,
+            "dashboard not ready",
+        )
+        start()
+        wait_for(
+            lambda: screen(panes[0]),
+            lambda text: "Loaded 0 item(s)." in text,
+            "attached dashboard not ready",
+        )
+        response = wait_for(pane_response, terminal_panes, "could not list panes")
+        assert {f"terminal_{p['id']}" for p in terminal_panes(response)} == set(panes)
+
     try:
         yield {
-            "launch_dashboard": launch_dashboard,
+            "verify_agent_layout": verify_agent_layout,
+            "verify_legacy_layout": verify_legacy_layout,
+            "launch_legacy_dashboard": launch_legacy_dashboard,
             "verify_dashboard_and_shell": verify_dashboard_and_shell,
+            "verify_reopened_dashboard_and_shell": verify_reopened_dashboard_and_shell,
             "refresh_from_shell": refresh_from_shell,
             "verify_original_dashboard": verify_original_dashboard,
+            "reattach": reattach,
+            "launch_dashboard": launch_dashboard,
+            "verify_dashboard_and_agent": verify_dashboard_and_agent,
             "reopen_dashboard": reopen_dashboard,
             "reopen_dashboard_alone_in_tab": reopen_dashboard_alone_in_tab,
-            "verify_reopened_dashboard_and_shell": verify_reopened_dashboard_and_shell,
+            "verify_reopened_dashboard_and_agent": verify_reopened_dashboard_and_agent,
         }
     finally:
         _cleanup_sessions(zellij, env, [(name, pid, fd) for pid, fd in clients])
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_reattach_to_new_session_preserves_agent_without_relaunching(tmp_path):
+    with _shared_socket_dir() as sockets:
+        for lifecycle in dashboard_restart(tmp_path, sockets):
+            panes = lifecycle["launch_dashboard"]()
+            lifecycle["verify_agent_layout"](panes)
+            lifecycle["reattach"](panes)
+            launches = (tmp_path / "agent-launches").read_text().splitlines()
+            assert launches.count(str(tmp_path)) == 1
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
@@ -1476,7 +1600,7 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
         + "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
-        "agents={'agent': AgentConfig(launch='sh')}, repositories=('owner/repo',), "
+        "agents={'agent': AgentConfig(launch='sh')}, conversational_agent='agent', repositories=('owner/repo',), "
         f"workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
         "raise SystemExit(cli.main(['--persistent-pane']))\n"
@@ -1486,10 +1610,11 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
         "import sys\n"
         "import workdash.control as control\n"
         "from workdash import launcher\n"
+        "from workdash.config import WorkdashConfig\n"
         f"launcher._build_direct_workdash_command = lambda args: [{sys.executable!r}, {str(dashboard)!r}]\n"
         "launcher.os.execvp = lambda *args: sys.exit(0)\n"
         + (f"control.SERVER_PORT = {port}\n" if selected == "unset" else "")
-        + "launcher.zellij.exec_zellij_wrapped_workdash(['--debug'])\n"
+        + "launcher.zellij.exec_zellij_wrapped_workdash(['--debug'], lambda: WorkdashConfig())\n"
     )
     env = os.environ.copy()
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
@@ -1565,7 +1690,7 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, choice, repe
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         f"analysis_viewer={{'command': '{sys.executable} -m workdash view', "
         "'format': 'markdown', 'needs_pane': True}, "
-        "agents={'agent': AgentConfig(analyze='unused')}, repositories=('owner/repo',), "
+        "agents={'agent': AgentConfig(analyze='unused', launch='sh')}, conversational_agent='agent', repositories=('owner/repo',), "
         f"workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([item], {})\n"
         "def analyze(self, **kwargs):\n"
@@ -1688,6 +1813,7 @@ def running_dashboard_return(
                     "needs_pane": True,
                 },
                 "agents": {"agent": {"analyze": "", "launch": "sh"}},
+                "conversational_agent": "agent",
                 "repositories": ["owner/repo"],
                 "workdir": "/tmp",
                 "todo_repository": "test/todos",

@@ -34,6 +34,11 @@ from workdash.config import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
 def test_load_config_returns_empty_when_file_missing(tmp_path):
     config_path = tmp_path / "workdash.json"
 
@@ -126,6 +131,7 @@ def test_save_config_round_trips_max_items(tmp_path):
 @pytest.mark.parametrize("bad_value", [0, -3, "100", 1.5, True])
 def test_require_valid_rejects_invalid_max_items(bad_value):
     config = WorkdashConfig(
+        conversational_agent="codex",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={
@@ -187,6 +193,7 @@ def test_save_config_creates_parent_dirs_and_writes_json(tmp_path):
     written = json.loads(config_path.read_text(encoding="utf-8"))
     assert list(written["agents"]) == ["codex", "claude", "pi"]
     assert written == {
+        "conversational_agent": "",
         "github_username": "octocat",
         "open": "xdg-open",
         "open_needs_pane": False,
@@ -315,6 +322,7 @@ def test_create_only_save_warns_but_succeeds_if_staged_cleanup_fails(tmp_path, m
 
 def test_validate_config_returns_empty_for_complete_config():
     config = WorkdashConfig(
+        conversational_agent="codex",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={
@@ -338,6 +346,7 @@ def test_validate_config_returns_empty_for_complete_config():
 
 def test_require_valid_accepts_partial_agent_config():
     config = WorkdashConfig(
+        conversational_agent="claude",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={
@@ -347,6 +356,7 @@ def test_require_valid_accepts_partial_agent_config():
         },
         agents={
             "codex": AgentConfig(analyze="codex exec"),
+            "claude": AgentConfig(launch="claude"),
         },
         repositories=("owner/repo",),
         workdir="~/src",
@@ -356,11 +366,11 @@ def test_require_valid_accepts_partial_agent_config():
     assert validate_config(config) == []
     assert config.require_valid() is config
     assert config.configured_analyze_agents() == ["codex"]
-    assert config.configured_code_agents() == []
+    assert config.configured_code_agents() == ["claude"]
     assert config.tui_analyze_choices() == [
         WorkdashAgentChoice("1", "codex", "Analyze with codex", "codex")
     ]
-    assert config.tui_code_choices() == []
+    assert config.tui_code_choices() == [WorkdashAgentChoice("1", "claude", "claude", "claude")]
 
 
 def test_agents_without_a_command_are_omitted_from_that_capability():
@@ -431,6 +441,7 @@ def test_analyze_agent_command_tokens_rejects_unsupported_agent_without_codex_fa
 
 def test_require_valid_rejects_malformed_command_strings():
     config = WorkdashConfig(
+        conversational_agent="codex",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={
@@ -535,6 +546,7 @@ def test_validate_config_returns_all_missing_fields():
         "workdir",
         "todo_repository",
         "agents",
+        "conversational_agent",
     ]
 
     assert validate_config(WorkdashConfig()) == expected_missing
@@ -548,6 +560,7 @@ def test_require_valid_rejects_a_todo_repository_that_is_not_owner_slash_repo():
     """A hand-edited todo repository must fail at the config edge, not later in gh."""
 
     config = WorkdashConfig(
+        conversational_agent="claude",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={
@@ -587,7 +600,7 @@ def test_an_agent_without_any_command_does_not_count_as_an_agent():
         todo_repository="octocat/todos",
     )
 
-    assert validate_config(config) == ["agents"]
+    assert validate_config(config) == ["agents", "conversational_agent"]
     with pytest.raises(WorkdashConfigValidationError, match="missing configuration fields: agents"):
         config.require_valid()
 
@@ -595,6 +608,7 @@ def test_an_agent_without_any_command_does_not_count_as_an_agent():
 @pytest.mark.parametrize("name", ["cached", "vscode"])
 def test_require_valid_rejects_reserved_agent_names(name: str):
     config = WorkdashConfig(
+        conversational_agent="pi",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={
@@ -632,6 +646,7 @@ def test_validate_config_returns_subset_of_missing_fields():
         "repositories",
         "workdir",
         "todo_repository",
+        "conversational_agent",
     ]
 
 
@@ -643,7 +658,7 @@ def _scripted_input(*answers: str):
 
     def input_fn(prompt: str) -> str:
         prompts.append(prompt)
-        if prompt.startswith("Analysis viewer ["):
+        if prompt.startswith(("Analysis viewer [", "Conversational agent [")):
             return ""
         return next(remaining)
 
@@ -666,6 +681,47 @@ def shell_with_programs(tmp_path, monkeypatch):
     monkeypatch.setenv("SHELL", "/bin/sh")
     monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.delenv("ENV", raising=False)  # an interactive shell would source it
+
+
+@pytest.mark.parametrize("broken", [False, True], ids=["stale", "broken"])
+def test_configure_replaces_stale_skill_symlink(tmp_path, broken):
+    workdir = tmp_path / "work"
+    skill = workdir / ".agents/skills/workdash-control"
+    skill.parent.mkdir(parents=True)
+    old_target = tmp_path / "old-skill"
+    if not broken:
+        old_target.mkdir()
+        (old_target / "SKILL.md").write_text("obsolete")
+    skill.symlink_to(old_target, target_is_directory=True)
+    config_path = tmp_path / "config.json"
+    input_fn, _ = _scripted_input("", "", "", "", "octocat", str(workdir), "")
+
+    configured = configure(
+        config_path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "pi", "xdg-open")
+    )
+
+    assert skill.is_symlink()
+    assert skill.resolve() != old_target
+    assert "workdash-control" in (skill / "SKILL.md").read_text()
+    assert load_config(config_path).require_valid() == configured
+
+
+def test_configure_preserves_existing_skill_directory_and_reports_how_to_fix(tmp_path):
+    workdir = tmp_path / "work"
+    skill = workdir / ".agents/skills/workdash-control"
+    skill.mkdir(parents=True)
+    (skill / "user-file").write_text("keep me")
+    config_path = tmp_path / "config.json"
+    input_fn, _ = _scripted_input("", "", "", "", "octocat", str(workdir), "")
+
+    with pytest.raises(RuntimeError, match="workdash-control.*move or remove") as error:
+        configure(
+            config_path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "pi", "xdg-open")
+        )
+
+    assert str(skill) in str(error.value)
+    assert (skill / "user-file").read_text() == "keep me"
+    assert not config_path.exists()
 
 
 def test_configure_fresh_adds_detected_agents_in_order_and_asks_username(tmp_path, capsys):
@@ -767,7 +823,10 @@ def test_configure_reprompts_for_an_invalid_open_command(tmp_path):
     inputs = iter(["term-copy", ""])
     config = configure(
         config_path,
-        input_fn=lambda prompt: (prompts.append(prompt), next(inputs))[1],
+        input_fn=lambda prompt: (
+            prompts.append(prompt),
+            "" if prompt.startswith("Conversational agent [") else next(inputs),
+        )[1],
         which_fn=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("zellij", "gh", "term-copy") else None,
     )
 
@@ -776,6 +835,7 @@ def test_configure_reprompts_for_an_invalid_open_command(tmp_path):
     assert prompts == [
         "Open command (required): ",
         "Does the viewer require its own terminal window? [y/N] ",
+        "Conversational agent [1]: ",
     ]
 
 
@@ -827,12 +887,16 @@ def test_configure_repairs_viewer_executable_and_preserves_other_settings(
 
     configured = configure(
         config_path,
-        input_fn=lambda prompt: (prompts.append(prompt), next(inputs))[1],
+        input_fn=lambda prompt: (
+            prompts.append(prompt),
+            "" if prompt.startswith("Conversational agent [") else next(inputs),
+        )[1],
         which_fn=which,
     )
     expected = json.loads(config_path.read_text())
     assert expected == {
         **raw,
+        "conversational_agent": "claude",
         "open": command,
         "open_needs_pane": pane_choice if isinstance(pane_choice, bool) else True,
     }
@@ -900,7 +964,7 @@ def test_configure_accepts_commands_that_are_shell_aliases_or_functions(
     shell_startup.write_text("myagent() { :; }\nalias myalias=my-agent\n", encoding="utf-8")
     monkeypatch.setenv("ENV", str(shell_startup))
     input_fn, _ = _scripted_input(
-        "", "", "myagent -p", "fn", "myalias -p", "al", "", "", "octocat", "", ""
+        "", "", "myagent -p", "fn", "myalias -p", "al", "", "myagent", "fn", "", "octocat", "", ""
     )
 
     config = configure(
@@ -910,7 +974,7 @@ def test_configure_accepts_commands_that_are_shell_aliases_or_functions(
     )
 
     assert config.agents == {
-        "fn": AgentConfig(analyze="myagent -p"),
+        "fn": AgentConfig(analyze="myagent -p", launch="myagent"),
         "al": AgentConfig(analyze="myalias -p"),
     }
     assert "was not found" not in capsys.readouterr().out
@@ -946,7 +1010,9 @@ def test_configure_asks_again_for_names_that_are_empty_reserved_or_taken(
         "mine",  # already has an analyze command in this section
         "other",
         "",  # no more analyze agents
-        "",  # no code agents
+        "my-agent",
+        "mine",
+        "",  # no more code agents
         "octocat",
         "",
         "",
@@ -957,7 +1023,7 @@ def test_configure_asks_again_for_names_that_are_empty_reserved_or_taken(
     )
 
     assert config.agents == {
-        "mine": AgentConfig(analyze="my-agent -p"),
+        "mine": AgentConfig(analyze="my-agent -p", launch="my-agent"),
         "other": AgentConfig(analyze="my-agent -x"),
     }
     output = capsys.readouterr().out
@@ -977,6 +1043,8 @@ def test_configure_requires_an_agent_before_saving(tmp_path, capsys, shell_with_
         "my-agent -p",
         "mine",
         "",
+        "my-agent",
+        "mine",
         "",
         "octocat",
         "",
@@ -995,7 +1063,9 @@ def test_configure_requires_an_agent_before_saving(tmp_path, capsys, shell_with_
         "No supported agent found on PATH (looked for claude, codex, pi, vibe)"
     ) < output.index("At least one agent is required")
     assert sum(prompt.startswith("Agents for analyze") for prompt in prompts) == 3
-    assert load_config(config_path).agents == {"mine": AgentConfig(analyze="my-agent -p")}
+    assert load_config(config_path).agents == {
+        "mine": AgentConfig(analyze="my-agent -p", launch="my-agent")
+    }
 
 
 @pytest.mark.parametrize("detected", [(), ("claude", "codex", "pi")], ids=["manual", "detected"])
@@ -1128,7 +1198,11 @@ def test_configure_fills_only_missing_fields(tmp_path, stored_username, selector
 
     config = configure(
         config_path,
-        input_fn=lambda prompt: "" if prompt.startswith("Analysis viewer [") else next(inputs),
+        input_fn=lambda prompt: (
+            ""
+            if prompt.startswith(("Analysis viewer [", "Conversational agent ["))
+            else next(inputs)
+        ),
         which_fn=lambda cmd: (
             f"/opt/homebrew/bin/{cmd}" if cmd in ("zellij", "gh", "existing-open") else None
         ),
@@ -1220,9 +1294,10 @@ def test_configure_restores_the_analysis_viewer_without_changing_other_settings(
         which_fn=_on_path("zellij", "gh", "existing-open", "claude"),
     )
 
-    assert prompts == ["Analysis viewer [workdash view]: "]
+    assert prompts == ["Analysis viewer [workdash view]: ", "Conversational agent [1]: "]
     assert json.loads(config_path.read_text()) == {
         **settings,
+        "conversational_agent": "claude",
         "analysis_viewer": {"command": "workdash view", "format": "markdown", "needs_pane": True},
         "editors": {},
         "max_items": 100,
@@ -1259,6 +1334,8 @@ def test_configure_refuses_the_removed_viewer_typed_again(tmp_path, removed):
 
     def input_fn(prompt: str) -> str:
         prompts.append(prompt)
+        if prompt.startswith("Conversational agent"):
+            return ""
         assert prompt.startswith("Analysis viewer"), prompt
         return next(answers)
 
@@ -1268,7 +1345,11 @@ def test_configure_refuses_the_removed_viewer_typed_again(tmp_path, removed):
         which_fn=_on_path("zellij", "gh", "existing-open", "claude"),
     )
 
-    assert prompts == ["Analysis viewer [workdash view]: ", "Analysis viewer command (required): "]
+    assert prompts == [
+        "Analysis viewer [workdash view]: ",
+        "Analysis viewer command (required): ",
+        "Conversational agent [1]: ",
+    ]
     assert config.analysis_viewer == {
         "command": "workdash view",
         "format": "markdown",
@@ -1282,6 +1363,7 @@ def test_configure_refuses_the_removed_viewer_typed_again(tmp_path, removed):
 )
 def test_analysis_viewer_accepts_a_command_that_is_not_the_removed_viewer(command):
     config = WorkdashConfig(
+        conversational_agent="claude",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={"command": command, "format": "markdown", "needs_pane": True},
@@ -1296,6 +1378,7 @@ def test_analysis_viewer_accepts_a_command_that_is_not_the_removed_viewer(comman
 
 def test_removed_markdown_viewer_configuration_is_invalid():
     config = WorkdashConfig(
+        conversational_agent="claude",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={"command": "workdash mdview", "format": "markdown", "needs_pane": True},
@@ -1315,6 +1398,7 @@ def test_removed_markdown_viewer_configuration_is_invalid():
 
 def test_malformed_analysis_viewer_configuration_keeps_the_generic_message():
     config = WorkdashConfig(
+        conversational_agent="claude",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={"command": "workdash view", "format": "pdf", "needs_pane": True},
@@ -1373,6 +1457,7 @@ def test_configure_reprompts_for_a_malformed_todo_repository(tmp_path):
 
     assert prompts == [
         "Does the viewer require its own terminal window? [y/N] ",
+        "Conversational agent [1]: ",
         "Todo repository [octocat/todos]: ",
     ]
     assert config.todo_repository == "octocat/todos"
@@ -1426,7 +1511,11 @@ def test_configure_preserves_existing_repositories(tmp_path):
 
     config = configure(
         config_path,
-        input_fn=lambda prompt: (_ for _ in ()).throw(AssertionError("should not prompt")),
+        input_fn=lambda prompt: (
+            ""
+            if prompt.startswith("Conversational agent [")
+            else (_ for _ in ()).throw(AssertionError("should not prompt"))
+        ),
         which_fn=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("zellij", "gh", "xdg-open") else None,
     )
 
@@ -1445,7 +1534,7 @@ def test_configure_preserves_existing_repositories(tmp_path):
     ],
     ids=["absent", "mixed-list", "null", "object"],
 )
-def test_configure_round_trips_excluded_repositories_without_prompting(tmp_path, exclusions):
+def test_configure_preserves_excluded_repositories(tmp_path, exclusions):
     path = tmp_path / "config.json"
     path.write_text(
         json.dumps(
@@ -1458,7 +1547,8 @@ def test_configure_round_trips_excluded_repositories_without_prompting(tmp_path,
                     "format": "markdown",
                     "needs_pane": True,
                 },
-                "agents": {"claude": {"analyze": "claude -p"}},
+                "agents": {"claude": {"analyze": "claude -p", "launch": "claude"}},
+                "conversational_agent": "claude",
                 "repositories": ["team/*"],
                 "workdir": "~/src",
                 "todo_repository": "octocat/todos",
@@ -1471,12 +1561,128 @@ def test_configure_round_trips_excluded_repositories_without_prompting(tmp_path,
 
     config = configure(
         path,
-        input_fn=lambda prompt: pytest.fail(f"Unexpected prompt: {prompt}"),
+        input_fn=lambda prompt: (
+            ""
+            if prompt.startswith("Conversational agent [")
+            else pytest.fail(f"Unexpected prompt: {prompt}")
+        ),
         which_fn=_on_path("zellij", "gh", "xdg-open"),
     )
 
     assert json.loads(path.read_text())["excluded_repositories"] == expected
     assert load_config(path).require_valid() == config
+
+
+def test_configure_keeps_conversational_agent_without_prompting_when_valid(tmp_path):
+    path = tmp_path / "config.json"
+    save_config(
+        WorkdashConfig(
+            github_username="octocat",
+            open_command="xdg-open",
+            analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
+            agents={"claude": AgentConfig(launch="claude"), "aider": AgentConfig(launch="aider")},
+            conversational_agent="aider",
+            repositories=("octocat/*",),
+            workdir=str(tmp_path),
+            todo_repository="octocat/todos",
+        ),
+        path,
+    )
+
+    configure(
+        path,
+        input_fn=lambda prompt: pytest.fail(f"Unexpected prompt: {prompt}"),
+        which_fn=_on_path("zellij", "gh", "xdg-open"),
+    )
+
+    assert load_config(path).require_valid().conversational_agent == "aider"
+
+
+def test_configure_reprompts_for_invalid_conversational_agent_number(tmp_path, capsys):
+    path = tmp_path / "config.json"
+    save_config(
+        WorkdashConfig(
+            github_username="octocat",
+            open_command="xdg-open",
+            analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
+            agents={"claude": AgentConfig(launch="claude"), "aider": AgentConfig(launch="aider")},
+            repositories=("octocat/*",),
+            workdir=str(tmp_path),
+            todo_repository="octocat/todos",
+        ),
+        path,
+    )
+    answers = iter(["3", "2"])
+    prompts = []
+
+    def input_fn(prompt):
+        prompts.append(prompt)
+        assert prompt.startswith("Conversational agent [")
+        return next(answers)
+
+    configure(path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open"))
+
+    assert prompts == ["Conversational agent [1]: "] * 2
+    assert "Choose an agent by number." in capsys.readouterr().out
+    assert load_config(path).require_valid().conversational_agent == "aider"
+
+
+def test_configure_reprompts_for_non_ascii_conversational_agent_number(tmp_path, capsys):
+    path = tmp_path / "config.json"
+    save_config(
+        WorkdashConfig(
+            github_username="octocat",
+            open_command="xdg-open",
+            analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
+            agents={"claude": AgentConfig(launch="claude"), "aider": AgentConfig(launch="aider")},
+            repositories=("octocat/*",),
+            workdir=str(tmp_path),
+            todo_repository="octocat/todos",
+        ),
+        path,
+    )
+    answers = iter(["²", "2"])
+    prompts = []
+
+    def input_fn(prompt):
+        prompts.append(prompt)
+        assert prompt.startswith("Conversational agent [")
+        return next(answers)
+
+    configure(path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open"))
+
+    assert prompts == ["Conversational agent [1]: "] * 2
+    assert "Choose an agent by number." in capsys.readouterr().out
+    assert load_config(path).require_valid().conversational_agent == "aider"
+
+
+def test_configure_errors_when_no_launch_agent_is_added(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "github_username": "octocat",
+                "open": "xdg-open",
+                "analysis_viewer": {
+                    "command": "workdash view",
+                    "format": "markdown",
+                    "needs_pane": True,
+                },
+                "agents": {"aider": {"analyze": "aider --yes"}},
+                "repositories": ["specific/repo"],
+                "workdir": "~/src",
+                "todo_repository": "octocat/todos",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="No agent with a launch command"):
+        configure(
+            config_path,
+            input_fn=lambda prompt: "",
+            which_fn=_on_path("zellij", "gh", "xdg-open"),
+        )
 
 
 def test_configure_tells_where_to_edit_agents_even_when_agents_are_configured(tmp_path, capsys):
@@ -1508,7 +1714,11 @@ def test_configure_tells_where_to_edit_agents_even_when_agents_are_configured(tm
     before = load_config(config_path)
     configure(
         config_path,
-        input_fn=lambda prompt: (_ for _ in ()).throw(AssertionError("should not prompt")),
+        input_fn=lambda prompt: (
+            ""
+            if prompt.startswith("Conversational agent [")
+            else (_ for _ in ()).throw(AssertionError("should not prompt"))
+        ),
         which_fn=_on_path("zellij", "gh", "xdg-open", "codex"),
     )
 
@@ -1544,7 +1754,11 @@ def test_configure_installs_zellij_when_not_on_path(tmp_path, capsys):
 
     configure(
         config_path,
-        input_fn=lambda prompt: "" if prompt.startswith("Analysis viewer [") else next(inputs),
+        input_fn=lambda prompt: (
+            ""
+            if prompt.startswith(("Analysis viewer [", "Conversational agent ["))
+            else next(inputs)
+        ),
         which_fn=lambda cmd: (
             f"/usr/bin/{cmd}" if cmd in ("gh", "claude", "codex", "xdg-open") else None
         ),
@@ -1591,8 +1805,10 @@ def test_configure_redownloads_zellij_when_no_global_binary_exists(tmp_path):
 
     config = configure(
         config_path,
-        input_fn=lambda prompt: (_ for _ in ()).throw(
-            AssertionError(f"Unexpected prompt {prompt}")
+        input_fn=lambda prompt: (
+            ""
+            if prompt.startswith("Conversational agent [")
+            else (_ for _ in ()).throw(AssertionError(f"Unexpected prompt {prompt}"))
         ),
         which_fn=lambda cmd: "/usr/bin/xdg-open" if cmd == "xdg-open" else None,
         install_zellij_fn=fake_install,
@@ -1623,7 +1839,11 @@ def test_configure_installs_gh_when_not_on_path(tmp_path, capsys):
 
     configure(
         config_path,
-        input_fn=lambda prompt: "" if prompt.startswith("Analysis viewer [") else next(inputs),
+        input_fn=lambda prompt: (
+            ""
+            if prompt.startswith(("Analysis viewer [", "Conversational agent ["))
+            else next(inputs)
+        ),
         which_fn=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("zellij", "xdg-open", "claude") else None,
         install_gh_fn=fake_install,
     )
@@ -1668,8 +1888,10 @@ def test_configure_redownloads_gh_when_no_global_binary_exists(tmp_path):
 
     config = configure(
         config_path,
-        input_fn=lambda prompt: (_ for _ in ()).throw(
-            AssertionError(f"Unexpected prompt {prompt}")
+        input_fn=lambda prompt: (
+            ""
+            if prompt.startswith("Conversational agent [")
+            else (_ for _ in ()).throw(AssertionError(f"Unexpected prompt {prompt}"))
         ),
         which_fn=lambda cmd: "/usr/bin/xdg-open" if cmd == "xdg-open" else None,
         install_zellij_fn=lambda: "/new/local/zellij",
@@ -2210,6 +2432,7 @@ def test_require_valid_rejects_reserved_editor_names(name: str):
     from workdash.editors import EditorConfig
 
     config = WorkdashConfig(
+        conversational_agent="claude",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
@@ -2228,6 +2451,7 @@ def test_require_valid_rejects_malformed_editor_entries():
     from workdash.editors import EditorConfig
 
     config = WorkdashConfig(
+        conversational_agent="claude",
         github_username="octocat",
         open_command="xdg-open",
         analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},

@@ -50,6 +50,11 @@ def _existing_config_path(monkeypatch, tmp_path):
     monkeypatch.setattr(workdash_module, "CONFIG_PATH", config_path)
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
 _VALID_CONFIG = WorkdashConfig(
     github_username="testuser",
     open_command="xdg-open",
@@ -59,6 +64,7 @@ _VALID_CONFIG = WorkdashConfig(
         "claude": AgentConfig(analyze="claude -p", launch="claude"),
         "pi": AgentConfig(launch="pi --no-tips"),
     },
+    conversational_agent="codex",
     repositories=("owner/*",),
     workdir="~/wrk",
     todo_repository="testuser/todos",
@@ -365,7 +371,8 @@ def test_main_passes_configured_agent_choices_and_separate_viewers_to_tui(
         open_command='term-copy --label "two words"',
         open_needs_pane=needs_pane,
         analysis_viewer={"command": "analysis-viewer", "format": "html", "needs_pane": needs_pane},
-        agents={"codex": AgentConfig(analyze="codex exec")},
+        agents={"codex": AgentConfig(analyze="codex exec", launch="codex")},
+        conversational_agent="codex",
         repositories=("owner/*",),
         workdir="~/wrk",
         todo_repository="testuser/todos",
@@ -1242,14 +1249,19 @@ def test_first_run_replaces_private_gh_without_a_system_install(
         gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         return str(gh)
 
-    answers = iter(["/bin/sh", "", "", "", "", "octocat", "", ""])
     monkeypatch.setattr(
         workdash_module,
         "configure",
         lambda **kwargs: config_module.configure(
             config_path,
             **kwargs,
-            input_fn=lambda prompt: next(answers),
+            input_fn=lambda prompt: (
+                "/bin/sh"
+                if prompt.startswith("Open command")
+                else "octocat"
+                if prompt == "GitHub username: "
+                else ""
+            ),
             install_zellij_fn=lambda: str(private_bin / "zellij"),
             install_gh_fn=install_gh,
         ),
@@ -1313,18 +1325,26 @@ def test_main_reports_a_dangling_config_symlink_without_running_the_wizard(
 
 
 @pytest.mark.parametrize(
-    ("config", "missing"),
+    ("config", "expected_fields"),
     [
-        (WorkdashConfig(), ("github_username", "repositories", "workdir")),
-        (replace(_VALID_CONFIG, agents={}), ("agents",)),
+        (
+            WorkdashConfig(),
+            "github_username, open, analysis_viewer, repositories, workdir, "
+            "todo_repository, agents, conversational_agent",
+        ),
+        (
+            replace(_VALID_CONFIG, agents={}, conversational_agent=""),
+            "agents, conversational_agent",
+        ),
+        (replace(_VALID_CONFIG, conversational_agent=""), "conversational_agent"),
     ],
-    ids=["incomplete", "no-agents"],
+    ids=["incomplete", "no-agents", "upgrade-missing-conversational-agent"],
 )
 def test_main_exits_with_error_when_config_incomplete(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     config: WorkdashConfig,
-    missing: tuple[str, ...],
+    expected_fields: str,
 ) -> None:
     monkeypatch.setattr(github_client_module.shutil, "which", lambda cmd: "/usr/bin/gh")
     _auth_status_succeeds(monkeypatch)
@@ -1339,9 +1359,7 @@ def test_main_exits_with_error_when_config_incomplete(
     fields = next(
         line.removeprefix(prefix) for line in error.splitlines() if line.startswith(prefix)
     )
-    assert set(missing) <= set(fields.split(", "))
-    if missing == ("agents",):
-        assert fields == "agents"
+    assert fields == expected_fields
     assert "--configure" in error
 
 

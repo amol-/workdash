@@ -22,7 +22,7 @@ import markdown
 import nh3
 
 from .agent_context import render_github_context
-from .config import LOCAL_BIN_PATH
+from .config import LOCAL_BIN_PATH, WorkdashConfig
 from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
@@ -422,7 +422,23 @@ def _quote_kdl_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _write_zellij_startup_layout(workdash_command: Sequence[str], *, session_name: str) -> str:
+def build_agent_command_line(command_tokens: Sequence[str], prompt: str) -> str:
+    """Shell line running an agent; leading NAME=value tokens become environment assignments."""
+    assignments: list[str] = []
+    rest = list(command_tokens)
+    while rest and re.match(r"[A-Za-z_]\w*=", rest[0]):
+        name, value = rest.pop(0).split("=", 1)
+        assignments.append(f"{name}={shlex.quote(value)}")
+    return " ".join([*assignments, shlex.join([*rest, prompt])])
+
+
+def _write_zellij_startup_layout(
+    workdash_command: Sequence[str],
+    *,
+    session_name: str,
+    agent_command: Sequence[str],
+    workdir: str,
+) -> str:
     if not workdash_command:
         raise ValueError("Workdash command must not be empty.")
     if not session_name:
@@ -430,6 +446,12 @@ def _write_zellij_startup_layout(workdash_command: Sequence[str], *, session_nam
 
     command = _quote_kdl_string(workdash_command[0])
     args = " ".join(_quote_kdl_string(argument) for argument in workdash_command[1:])
+    # Strip the template's trailing newline: KDL strings cannot hold raw newlines.
+    prompt = render_prompt(
+        "conversational_agent.txt",
+        skill_path=Path(workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md",
+    ).strip()
+    agent = build_agent_command_line(agent_command, prompt)
     layout = (
         f"session_name {_quote_kdl_string(session_name)}\n"
         'on_force_close "detach"\n'
@@ -452,7 +474,9 @@ def _write_zellij_startup_layout(workdash_command: Sequence[str], *, session_nam
         f'            pane name="workdash tui" command={command} size="75%" close_on_exit=true {{\n'
         f"                args {args}\n"
         "            }\n"
-        '            pane size="25%"\n'
+        f'            pane name="workdash agent" size="25%" cwd={_quote_kdl_string(str(Path(workdir).expanduser()))} command={_quote_kdl_string(os.environ.get("SHELL", "/bin/sh"))} {{\n'
+        f'                args "-ic" {_quote_kdl_string(agent)}\n'
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -938,11 +962,15 @@ class Zellij:
     @staticmethod
     def exec_zellij_wrapped_workdash(
         argv: Sequence[str] | None,
-        preflight: Callable[[], bool] = lambda: True,
+        preflight: Callable[[], WorkdashConfig | None] = lambda: None,
         *,
         attach_only: bool = False,
     ) -> None:
-        """Attach to a live dashboard, or start one unless setup is still needed."""
+        """Attach to a live dashboard, or start one unless setup is still needed.
+
+        preflight runs the caller's startup checks and returns the validated
+        config, or None to abort the start; attach-only callers never run it.
+        """
         zellij = _resolve_zellij_binary()
 
         # The control API speaks to this module, so the address arrives late.
@@ -1021,7 +1049,7 @@ class Zellij:
                     raise RuntimeError(
                         f"Failed to recover Zellij session: {details or error.returncode}"
                     ) from error
-            if not preflight():
+            if preflight() is None:
                 return
             panes = Zellij.load_zellij_panes(session_name)
             prefix = [zellij, "--session", session_name, "action"]
@@ -1078,9 +1106,15 @@ class Zellij:
                 ) from error
             command = [zellij, "attach", session_name]
         else:
-            if not preflight():
+            config = preflight()
+            if config is None:
                 return
-            layout_path = _write_zellij_startup_layout(workdash_command, session_name=session_name)
+            layout_path = _write_zellij_startup_layout(
+                workdash_command,
+                session_name=session_name,
+                agent_command=config.code_agent_launch_command_tokens(config.conversational_agent),
+                workdir=config.workdir,
+            )
             command = [zellij, "--layout", layout_path]
         # The Zellij server and every pane inherit the resolved address, which is how
         # panes find the dashboard they belong to.
