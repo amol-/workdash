@@ -734,7 +734,6 @@ def _move_selection_over_every_row(scenario_state):
         for _ in range(table.row_count):
             seen.append((str(table.get_row_at(table.cursor_row)[0]), footer.render().plain))
             await pilot.press("down")
-            await pilot.pause()
         scenario_state["row_hints"] = seen
 
     run_app(work_items=session.work_items, session=session, interactions=interactions)

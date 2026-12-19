@@ -1,4 +1,4 @@
-@feature:F-TODO-CLOSE
+@feature:F-TUI-TODO-CLOSE
 Feature: Close a todo
   Close a captured issue when there is no more work to do on it, from the
   dashboard or the CLI.
