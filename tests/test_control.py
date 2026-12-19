@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
 from pathlib import Path
+from textwrap import dedent
 from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -4485,7 +4486,7 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
         assert response.body == b"real review"
     assert get(base + ".workdash/alias").text == "real review"
     assert get(base + ".workdash/nested-alias/relative-alias").text == "real review"
-    assert get(base).json["result"]["entries"] == [
+    assert get(base, header=None).json["result"]["entries"] == [
         "alias",
         "alias.md",
         "chain",
@@ -4507,7 +4508,15 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
     ):
         response = get(base + path)
         assert response.status_int in (403, 404), path
-        assert response.json["ok"] is False
+        assert response.json["ok"] is False, path
+
+    for path in (".workdash/../secret", ".workdash/..%252fsecret"):
+        response = get(base + path, header=None)
+        assert response.status_int == 404, path
+        assert response.json == {
+            "ok": False,
+            "error": {"code": "not_found", "message": "Artifact not found."},
+        }, path
     assert get(base, method="POST").status_int == 405
     assert get(base, peer="192.0.2.7").status_int == 403
     session.backend.github_client.fetch_item.return_value = None
@@ -7460,8 +7469,10 @@ def test_control_boundary_requires_header_except_analysis_documents():
     for path, method in (
         (control, "POST"),
         (list_api, "POST"),
-        (artifact, "POST"),
         (analysis, "POST"),
+        (analysis + "/extra", "GET"),
+        (artifact + ".workdash/review.md", "POST"),
+        ("/api/items/owner/repo%23ISSUE-1/unknown", "GET"),
         (short_item, "GET"),
     ):
         assert call(path, method).status_int == 403
@@ -7575,50 +7586,6 @@ def test_control_boundary_allows_trailing_slash_analysis_documents():
         assert call(path, method).status_int == 403, path
 
 
-def test_browser_read_routes_skip_the_version_header_other_routes_require_it(tmp_path, monkeypatch):
-    worktree = tmp_path / "checkout"
-    artifacts = worktree / ".workdash"
-    artifacts.mkdir(parents=True)
-    (artifacts / "review.md").write_text("real review")
-    session = WorkdashSession(
-        config=WorkdashConfig(),
-        backend=MagicMock(),
-        work_items=[_work_item(number=1, title="one")],
-        suggestion_markers={},
-        zellij_session=None,
-    )
-    session.backend.analysis_cache.load_analysis.return_value = "# Analysis"
-    monkeypatch.setattr(
-        control_module,
-        "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
-    )
-    app = control_http.make_control_app(session)
-
-    def call(path, method="GET", header=None):
-        headers = {"X-Workdash": header} if header is not None else {}
-        request = Request.blank(path, method=method, headers=headers)
-        request.environ["REMOTE_ADDR"] = "127.0.0.1"
-        return request.get_response(app)
-
-    item = "/api/items/owner/repo%23ISSUE-1"
-    # Browser reads: plain GET without the version header.
-    assert call(f"{item}/analysis").status_int == 200
-    assert call(f"{item}/analysis/html").status_int == 200
-    assert call(f"{item}/files/.workdash/review.md").status_int == 200
-    assert call(f"{item}/files/").status_int == 200
-    # Every other route still requires the matching version header.
-    for path, method in (
-        ("/api/v0/list", "POST"),
-        (f"{item}/analysis/extra", "GET"),
-        (f"{item}/files/.workdash/review.md", "POST"),
-        (f"{item}/unknown", "GET"),
-    ):
-        assert call(path, method).status_int == 403, path
-        assert call(path, method, header="wrong").status_int == 403, path
-        assert call(path, method, header=version("workdash")).status_int != 403, path
-
-
 def test_browser_read_exemption_requires_a_canonical_path(tmp_path, monkeypatch):
     worktree = tmp_path / "checkout"
     artifacts = worktree / ".workdash"
@@ -7660,6 +7627,74 @@ def test_browser_read_exemption_requires_a_canonical_path(tmp_path, monkeypatch)
         assert response.json["error"]["code"] == "version_mismatch", path
 
 
+@pytest.mark.parametrize(
+    ("path", "method", "session_action"),
+    [
+        ("/api/v0/list", "POST", "list_items"),
+        ("/api/items/owner/repo%23ISSUE-1/analysis", "GET", "load_cached_analysis"),
+    ],
+)
+def test_control_errors_are_reported_and_logged(path, method, session_action, caplog):
+    session = MagicMock()
+    getattr(session, session_action).side_effect = WorkdashControlError(
+        "backend_failed", "Cannot read dashboard data."
+    )
+    response = _local_control_request(path, method=method).get_response(
+        control_http.make_control_app(session)
+    )
+    assert response.status_int == 500
+    assert response.json == {
+        "ok": False,
+        "error": {"code": "backend_failed", "message": "Cannot read dashboard data."},
+    }
+    assert "Control request failed (backend_failed):" in caplog.text
+
+
+def test_cli_dispatch_does_not_parse_form_parameters(monkeypatch):
+    parse_form = MagicMock(side_effect=Request.POST.fget)
+    monkeypatch.setattr(Request, "POST", property(parse_form))
+    session = MagicMock()
+    app = control_http.make_control_app(session)
+
+    response = _local_control_request(
+        "/api/v0/list",
+        method="POST",
+        body=b"refresh=true",
+        content_type="application/x-www-form-urlencoded",
+    ).get_response(app)
+
+    assert response.status_int == 400
+    assert response.json["error"]["code"] == "invalid_json"
+    session.list_items.assert_not_called()
+    parse_form.assert_not_called()
+
+
+def test_request_and_action_decoding_errors_are_reported_as_invalid_json():
+    session = MagicMock()
+    session.list_items.side_effect = json.JSONDecodeError("Invalid backend JSON", "{", 1)
+    app = control_http.make_control_app(session)
+
+    response = _local_control_request(
+        "/api/v0/list", method="POST", body=b"{", content_type="application/json"
+    ).get_response(app)
+    assert response.status_int == 400
+    assert response.json["error"]["code"] == "invalid_json"
+    session.list_items.assert_not_called()
+
+    response = _local_control_request(
+        "/api/v0/list", method="POST", body=b"{}", content_type="application/json"
+    ).get_response(app)
+    assert response.status_int == 400
+    assert response.json == {
+        "ok": False,
+        "error": {
+            "code": "invalid_json",
+            "message": "Request body is not valid JSON: Invalid backend JSON: line 1 column 2 (char 1)",
+        },
+    }
+    session.list_items.assert_called_once_with(refresh=False)
+
+
 @pytest.mark.parametrize("failure", [OSError("disk gone"), RuntimeError("boom")])
 def test_analysis_serve_converts_backend_errors_into_the_404_envelope(failure):
     session = MagicMock()
@@ -7679,45 +7714,6 @@ def test_analysis_serve_converts_backend_errors_into_the_404_envelope(failure):
             "ok": False,
             "error": {"code": "not_found", "message": "Artifact not found."},
         }
-
-
-def test_static_controller_refuses_path_traversal(tmp_path, monkeypatch):
-    worktree = tmp_path / "checkout"
-    artifacts = worktree / ".workdash"
-    artifacts.mkdir(parents=True)
-    (artifacts / "review.md").write_text("real review")
-    (worktree / "secret").write_text("secret")
-    session = WorkdashSession(
-        config=WorkdashConfig(),
-        backend=MagicMock(),
-        work_items=[_work_item(number=1, title="one")],
-        suggestion_markers={},
-        zellij_session=None,
-    )
-    monkeypatch.setattr(
-        control_module,
-        "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
-    )
-    app = control_http.make_control_app(session)
-
-    def get(path):
-        return Request.blank(path, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
-
-    base = "/api/items/owner/repo%23ISSUE-1/files/"
-    assert get(base + ".workdash/review.md").body == b"real review"
-    for path in (
-        ".workdash/../secret",
-        ".workdash/%2e%2e/secret",
-        ".workdash/..%2fsecret",
-        ".workdash/..%252fsecret",
-        "../secret",
-        "/etc/passwd",
-    ):
-        response = get(base + path)
-        assert response.status_int in (403, 404), path
-        assert response.json["ok"] is False, path
-        assert "secret" not in response.text, path
 
 
 def test_static_controller_serves_artifact_names_with_literal_percent(tmp_path, monkeypatch):
@@ -7754,21 +7750,69 @@ def test_static_controller_serves_artifact_names_with_literal_percent(tmp_path, 
     assert response.body == b"plain space"
 
 
-def test_unknown_routes_return_the_404_envelope():
+def test_control_imports_server_and_webdav_only_when_needed():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+                import sys
+
+                from workdash.control import WorkdashControlClient, WorkdashSession
+
+                assert "tg" not in sys.modules, "Client import loaded TurboGears"
+
+                from webob import Request
+                from workdash.config import WorkdashConfig
+                from workdash.control_http import make_control_app
+
+                session = WorkdashSession(
+                    config=WorkdashConfig(),
+                    backend=None,
+                    work_items=[],
+                    suggestion_markers={},
+                    zellij_session=None,
+                )
+                app = make_control_app(session, server_version="test")
+                assert "workdash.webdav" not in sys.modules, "App setup loaded WebDAV"
+
+                response = Request.blank(
+                    "/api/v0/list",
+                    method="POST",
+                    headers={"X-Workdash": "test"},
+                    environ={"REMOTE_ADDR": "127.0.0.1"},
+                ).get_response(app)
+                assert response.status_int == 200
+                assert response.json["result"]["items"] == []
+                assert "workdash.webdav" not in sys.modules, "CLI request loaded WebDAV"
+
+                for method, headers, peer, code in (
+                    ("PROPFIND", {}, "198.51.100.10", "forbidden"),
+                    ("OPTIONS", {"Origin": "https://example.com"}, "127.0.0.1", "forbidden"),
+                    ("PROPFIND", {"Origin": "https://example.com"}, "127.0.0.1", "version_mismatch"),
+                ):
+                    response = Request.blank(
+                        "/webdav/", method=method, headers=headers, environ={"REMOTE_ADDR": peer}
+                    ).get_response(app)
+                    assert response.status_int == 403
+                    assert response.json["error"]["code"] == code
+                    assert "workdash.webdav" not in sys.modules, f"Rejected {method} loaded WebDAV"
+                """),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_unknown_item_routes_return_the_404_envelope():
     session = MagicMock()
     app = control_http.make_control_app(session)
 
-    def call(path, method="GET"):
-        request = Request.blank(path, method=method, headers={"X-Workdash": version("workdash")})
-        request.environ["REMOTE_ADDR"] = "127.0.0.1"
-        return request.get_response(app)
+    def call(path):
+        return _local_control_request(path).get_response(app)
 
-    response = call("/api/v0/no-such-endpoint", method="POST")
-    assert response.status_int == 404
-    assert response.json == {
-        "ok": False,
-        "error": {"code": "not_found", "message": "Unknown Workdash API endpoint."},
-    }
     response = call("/api/items/owner/repo%23ISSUE-1/no-such-endpoint")
     assert response.status_int == 404
     assert response.json == {
@@ -7809,7 +7853,36 @@ def test_cli_subtree_checks_version_before_actions_and_misses(endpoint, status):
     if status == 200:
         assert response.json == {"ok": True, "result": "pane output"}
     else:
-        assert response.json["error"]["code"] == "not_found"
+        assert response.json == {
+            "ok": False,
+            "error": {"code": "not_found", "message": "Unknown Workdash API endpoint."},
+        }
+
+
+@pytest.mark.parametrize(
+    ("client_version", "status", "error_code"),
+    [
+        (None, 403, "version_mismatch"),
+        ("wrong", 403, "version_mismatch"),
+        ("test", 400, "bad_request"),
+    ],
+)
+def test_cli_subtree_checks_version_before_rejecting_malformed_query(
+    client_version, status, error_code
+):
+    session = MagicMock()
+    app = control_http.make_control_app(session, server_version="test")
+
+    response = Request.blank(
+        "/api/v0/list?refresh=%FF",
+        method="POST",
+        headers={} if client_version is None else {"X-Workdash": client_version},
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+    ).get_response(app)
+
+    session.list_items.assert_not_called()
+    assert response.status_int == status
+    assert response.json["error"]["code"] == error_code
 
 
 def test_unrouted_paths_still_require_the_version_header():
