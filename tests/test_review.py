@@ -10,11 +10,13 @@ from unittest.mock import MagicMock
 import pytest
 
 import workdash.agent_execution as agent_execution
-import workdash.control as control
+import workdash.control.client as client_module
+import workdash.control.httpserver.app as app_module
+import workdash.control.session as control
 import workdash.github_client as github_client
 from pane_launch_fake import install_pane_launch
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 
@@ -375,7 +377,7 @@ def test_review_checkout_preserves_reviewer_work(setup_review, monkeypatch, capl
         return {"status": "reviewed"}
 
     monkeypatch.setattr(control, "review_pull_request", review)
-    caplog.set_level("INFO", logger=control.__name__)
+    caplog.set_level("INFO", logger=control.logger.name)
     if change in ("clean", "ignored", "artifact", "pytest_cache"):
         assert session.review(target="owner/repo#PR-2")["head_sha"] == head
         assert checkout is not None
@@ -1340,7 +1342,7 @@ def test_real_server_cli_returns_while_agent_is_blocked(setup_review, monkeypatc
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
-    server = control.WorkdashControlServer(session)
+    server = app_module.WorkdashControlServer(session)
     server.start()
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1359,7 +1361,7 @@ def test_real_server_cli_returns_while_agent_is_blocked(setup_review, monkeypatc
                 "agent": "agent",
                 "document_path": str(document),
             }
-            client = control.WorkdashControlClient()
+            client = client_module.WorkdashControlClient()
             listed = pool.submit(client.request, "list", {}).result(timeout=2)
             assert {item["id"] for item in listed["items"]} == {
                 "owner/repo#ISSUE-1",

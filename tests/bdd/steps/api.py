@@ -13,9 +13,9 @@ import pytest
 from pytest_bdd import given, parsers, then, when
 from webob import Request
 
-import workdash.control as control_module
-from workdash.control import format_work_item_id
-from workdash.control_http import make_control_app
+import workdash.control.session as control_module
+from workdash.control.httpserver.app import make_control_app
+from workdash.control.session import format_work_item_id
 from workdash.models import WorkItem, WorkItemType, worktree_item_number
 from workdash.repo_worktree import worktree_path
 
@@ -60,9 +60,9 @@ def _install_fake_ensure_worktree(
         todo = item.todo_target is not None
         return str(worktree_path(workdir, repo, worktree_item_number(item), todo=todo))
 
-    monkeypatch.setattr("workdash.control.ensure_worktree", ensure_worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", ensure_worktree)
     monkeypatch.setattr(
-        "workdash.control.analysis_worktree",
+        "workdash.control.session.analysis_worktree",
         lambda *args, **kwargs: nullcontext(ensure_worktree(*args, **kwargs)),
     )
 
@@ -74,16 +74,18 @@ def _install_code_fakes(scenario_state: dict[str, Any], monkeypatch: pytest.Monk
         lambda self, item: ("pr-branch", item.repo),
     )
     monkeypatch.setattr(
-        "workdash.control.GitHelper",
+        "workdash.control.session.GitHelper",
         lambda: SimpleNamespace(
             branch_tracks_repository=lambda *_: True, find_worktree_for_branch=lambda *_: None
         ),
     )
     if "api_session" in scenario_state:
         scenario_state["api_session"].git = control_module.GitHelper()
-    monkeypatch.setattr("workdash.control.get_merge_base", lambda _path, **kwargs: None)
+    monkeypatch.setattr("workdash.control.session.get_merge_base", lambda _path, **kwargs: None)
 
-    monkeypatch.setattr("workdash.control.prepare_launch_agent_prompt", lambda *_a, **_kw: "PROMPT")
+    monkeypatch.setattr(
+        "workdash.control.session.prepare_launch_agent_prompt", lambda *_a, **_kw: "PROMPT"
+    )
     install_zellij_agent_fakes(scenario_state, monkeypatch)
 
 
@@ -152,7 +154,7 @@ def _client_requests_terminal(
             cwd=repo_path,
         )
 
-    monkeypatch.setattr("workdash.control.launch_terminal_context", fake_launch_terminal)
+    monkeypatch.setattr("workdash.control.session.launch_terminal_context", fake_launch_terminal)
     _call_api(scenario_state, work_items, tmp_path, "terminal", {"target": item_id})
 
 
@@ -200,7 +202,7 @@ def _worktree_already_exists(
     path.mkdir(parents=True, exist_ok=True)
     scenario_state["existing_worktree"] = str(path)
     monkeypatch.setattr(
-        "workdash.control.existing_worktree_path",
+        "workdash.control.session.existing_worktree_path",
         lambda _workdir, item, **kwargs: path if format_work_item_id(item) == item_id else None,
     )
 

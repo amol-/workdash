@@ -21,7 +21,8 @@ from view_fake import fake_gh_view_run
 from workdash import dashboard_record, launcher, view, workdash
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import (
+from workdash.control.httpserver import app as control_app
+from workdash.control.session import (
     WorkdashSession,
     format_work_item_id,
     show_config_payload,
@@ -191,7 +192,7 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
     monkeypatch.setattr(
         workdash.WorkdashCommands, "_load_config_and_backend", lambda _: (config, backend)
     )
-    monkeypatch.setattr(workdash, "WorkdashControlServer", MagicMock())
+    monkeypatch.setattr(control_app, "WorkdashControlServer", MagicMock())
     monkeypatch.setattr(dashboard_record, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-main")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8766")

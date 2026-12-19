@@ -29,7 +29,7 @@ from gh_todo_fake import (
 from gh_work_state_fake import install_fake_github, todo_body
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig
-from workdash.control import format_work_item_id
+from workdash.control.session import format_work_item_id
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
@@ -344,7 +344,7 @@ def _target_not_prepared(scenario_state):
 @when("the user runs `workdash list` to find the todo's ID")
 def _find_todo_id(scenario_state, monkeypatch, capsys):
     import workdash.workdash as workdash_module
-    from workdash import control
+    from workdash.control import session as control
 
     session = scenario_state["api_session"]
     workdir = Path(session.config.workdir)
@@ -433,7 +433,7 @@ def _original_todo_url(url, target, scenario_state):
 @when("the user launches a coding session for that item")
 @when('the user presses "c" and chooses a coding agent')
 def _choose_todo_coding_agent(scenario_state, monkeypatch):
-    from workdash import control
+    from workdash.control import session as control
 
     session = scenario_state["api_session"]
     _install_fake_git(scenario_state, monkeypatch, workdir=Path(session.config.workdir))

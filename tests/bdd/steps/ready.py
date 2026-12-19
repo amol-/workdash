@@ -108,7 +108,7 @@ def _ready_session(
 
 @given("no Workdash server is running")
 def _no_workdash_server(scenario_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    import workdash.control as control_module
+    import workdash.control.client as control_module
 
     scenario_state["no_server"] = True
 

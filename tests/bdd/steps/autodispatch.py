@@ -20,13 +20,14 @@ from pytest_bdd import given, parsers, then, when
 from textual.widgets import DataTable, Static
 from webob import Request
 
-import workdash.control as control_module
+import workdash.control.client as client_module
+import workdash.control.session as control_module
 import workdash.launcher as launcher_module
 from conftest import stub_session_dispatch
 from gh_work_state_fake import AFTER_PUSH, check_run, install_fake_github, review
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import WorkdashSession
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
+from workdash.control.session import WorkdashSession
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.workdash import main
@@ -345,7 +346,7 @@ def _install_cli(monkeypatch, session):
         assert response.status_int == 200, response.text
         return json.loads(response.body)["result"]
 
-    monkeypatch.setattr(control_module.WorkdashControlClient, "request", request)
+    monkeypatch.setattr(client_module.WorkdashControlClient, "request", request)
 
 
 @given("an autodispatch session has failed")

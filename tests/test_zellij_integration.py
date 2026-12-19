@@ -474,7 +474,8 @@ def test_two_server_dashboards_use_their_own_real_zellij_sessions(tmp_path, zell
     import socket
     import sys
 
-    from workdash.control import WorkdashControlClient, WorkdashControlError
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
 
     zellij = shutil.which("zellij")
     pane_result = tmp_path / "pane-result.json"
@@ -498,7 +499,8 @@ def test_two_server_dashboards_use_their_own_real_zellij_sessions(tmp_path, zell
         "from datetime import UTC, datetime\n"
         "from pathlib import Path\n"
         "import workdash.workdash as cli\n"
-        "import workdash.control as control\n"
+        "import workdash.control.httpserver.app as app\n"
+        "import workdash.control.session as control\n"
         "from workdash.config import WorkdashConfig, AgentConfig\n"
         "from workdash.models import WorkItem, WorkItemKind, WorkItemType\n"
         f"os.environ['SHELL'] = {str(pane_shell)!r}\n"
@@ -507,7 +509,7 @@ def test_two_server_dashboards_use_their_own_real_zellij_sessions(tmp_path, zell
         "created_at=datetime.now(UTC), updated_at=datetime.now(UTC), url='https://example.com/1')\n"
         f"control.ensure_worktree = lambda *_args, **_kwargs: {str(tmp_path)!r}\n"
         "control.get_merge_base = lambda *_args, **_kwargs: None\n"
-        f"control.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
+        f"app.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
         "from workdash.github_client import GitHubClient\n"
         "GitHubClient.linked_authored_open_pull_request_context = lambda *_args, **_kwargs: None\n"
         "GitHubClient.fetch_launch_context = lambda *_args, **_kwargs: {}\n"
@@ -1370,7 +1372,9 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
 
     from workdash.backend import WorkdashBackend
     from workdash.config import AgentConfig, WorkdashConfig
-    from workdash.control import WorkdashControlClient, WorkdashControlServer, WorkdashSession
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.httpserver.app import WorkdashControlServer
+    from workdash.control.session import WorkdashSession
     from workdash.models import WorkItem, WorkItemKind, WorkItemType
     from workdash.workdash import main
 
@@ -1500,7 +1504,8 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
             cache_root=tmp_path / "cache", github_client=github, config=config
         )
         monkeypatch.setattr(
-            "workdash.control.analysis_worktree", lambda *a, **kw: nullcontext(str(tmp_path))
+            "workdash.control.session.analysis_worktree",
+            lambda *a, **kw: nullcontext(str(tmp_path)),
         )
         item.analysis = None
         session = WorkdashSession(
@@ -1575,7 +1580,8 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
 def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected, repeat):
     import socket
 
-    from workdash.control import WorkdashControlClient, WorkdashControlError
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
 
     zellij = shutil.which("zellij")
     sockets = _shared_socket_dir()
@@ -1592,10 +1598,11 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
         "import os\n"
         "from pathlib import Path\n"
         "import workdash.workdash as cli\n"
-        "import workdash.control as control\n"
+        "import workdash.control.httpserver.app as app\n"
+        "import workdash.control.session as control\n"
         "from workdash.config import WorkdashConfig, AgentConfig\n"
         f"Path({str(received)!r}).write_text(os.environ.get('WORKDASH_HOST', '<unset>'))\n"
-        f"control.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
+        f"app.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
         + (f"control.SERVER_PORT = {port}\n" if selected == "unset" else "")
         + "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
@@ -1608,7 +1615,7 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
     wrapper = tmp_path / "wrapper.py"
     wrapper.write_text(
         "import sys\n"
-        "import workdash.control as control\n"
+        "import workdash.control.session as control\n"
         "from workdash import launcher\n"
         "from workdash.config import WorkdashConfig\n"
         f"launcher._build_direct_workdash_command = lambda args: [{sys.executable!r}, {str(dashboard)!r}]\n"
@@ -1679,7 +1686,8 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, choice, repe
         "import os\n"
         f"Path({str(tmp_path / 'host')!r}).write_text(os.environ['WORKDASH_HOST'])\n"
         "import workdash.workdash as cli\n"
-        "import workdash.control as control\n"
+        "import workdash.control.httpserver.app as app\n"
+        "import workdash.control.session as control\n"
         "from workdash.config import WorkdashConfig, AgentConfig\n"
         "from workdash.models import WorkItem, WorkItemKind, WorkItemType\n"
         "now = datetime.now(UTC)\n"
@@ -1697,7 +1705,7 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, choice, repe
         f"    Path({str(tmp_path / 'choice')!r}).write_text(str(kwargs['prefer_cache']))\n"
         f"    return {{'path': {str(document)!r}}}\n"
         "control.WorkdashSession.analyze = analyze\n"
-        f"control.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
+        f"app.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
         "raise SystemExit(cli.main([]))\n"
     )
     shell = tmp_path / "shell"

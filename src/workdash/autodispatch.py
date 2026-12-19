@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Literal
 
-    from .control import WorkdashSession
+    from .control.session import WorkdashSession
     from .models import WorkItem
     from .work_state import IssueWorkState, PullRequestWorkState
 
@@ -145,7 +145,7 @@ class _AutodispatchSession:
         ready work skips issues with open descendants or blockers.
         """
 
-        from .control import _ITEM_REFERENCE_RE
+        from .control.session import _ITEM_REFERENCE_RE
 
         with contextlib.suppress(RuntimeError):
             match = _ITEM_REFERENCE_RE.match(str(result["item_id"]))
@@ -168,7 +168,7 @@ class _AutodispatchSession:
         return False
 
     def run(self) -> None:
-        from .control import format_work_item_id
+        from .control.session import format_work_item_id
 
         self._diagnostic_stage = "configuration"
         try:
@@ -592,7 +592,7 @@ class _AutodispatchSession:
                 return "done"
             if resumed:
                 if self._merge_revealed_dependencies(resumed):
-                    from .control import format_work_item_id
+                    from .control.session import format_work_item_id
 
                     self._deferred_issue = format_work_item_id(resumed.target.issue)
                     return "redispatch"
@@ -761,7 +761,7 @@ class _AutodispatchSession:
         *,
         pending_pr: WorkItem | None = None,
     ) -> _ResumedPullRequest | None:
-        from .control import _default_group, format_work_item_id
+        from .control.session import _default_group, format_work_item_id
 
         if (
             not issue

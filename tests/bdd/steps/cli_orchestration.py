@@ -42,7 +42,7 @@ def _run_workdash(
     *,
     real_worktree: bool = False,
 ) -> None:
-    import workdash.control as control_module
+    import workdash.control.session as control_module
     import workdash.workdash as workdash_module
 
     workdir = scenario_state.get("workdir", "/tmp/workdash-bdd")

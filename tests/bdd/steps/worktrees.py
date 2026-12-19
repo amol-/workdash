@@ -16,7 +16,7 @@ from textual.widgets import Static
 
 from gh_work_state_fake import AFTER_PUSH, comment, install_fake_github, thread
 from workdash.backend import WorkdashBackend
-from workdash.control import WorkdashSession, format_work_item_id
+from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.tui.app import CodeDialog
 from workdash.tui.dialogs import YesNoDialog

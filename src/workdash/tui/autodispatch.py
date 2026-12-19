@@ -17,13 +17,13 @@ from textual.widgets import Static
 
 from ..autodispatch import AutodispatchCompletion
 from ..config import WorkdashAgentChoice
-from ..control import format_short_item_label
+from ..control.session import format_short_item_label
 from ..launcher import ANSI_ESCAPE_RE
 from ..models import WorkItemKind, WorkItemType
 from .dialogs import ReviewDialog, YesNoDialog
 
 if TYPE_CHECKING:
-    from ..control import WorkdashSession
+    from ..control.session import WorkdashSession
     from ..models import WorkItem
 
 

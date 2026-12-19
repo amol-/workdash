@@ -13,9 +13,9 @@ import pytest
 from pytest_bdd import given, parsers, then, when
 from textual.widgets import Static
 
-import workdash.control as control_module
+import workdash.control.session as control_module
 from workdash.backend import WorkdashBackend
-from workdash.control import WorkdashSession, format_work_item_id
+from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.editors import EditorConfig
 from workdash.tui.app import EditDialog
 

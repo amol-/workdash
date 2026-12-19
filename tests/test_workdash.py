@@ -26,13 +26,17 @@ from textual.widgets import DataTable, Static
 
 import workdash.backend as backend_module
 import workdash.config as config_module
-import workdash.control as control_module
+import workdash.control.client as client_module
+import workdash.control.httpserver.app as app_module
+import workdash.control.session as control_module
 import workdash.github_client as github_client_module
 import workdash.workdash as workdash_module
 from view_fake import ISSUE_URL, fake_gh_view_run
 from workdash.backend import compute_suggestion_markers
 from workdash.config import AgentConfig, WorkdashConfig, load_config, save_config
-from workdash.control import WorkdashSession, probe_dashboard_session
+from workdash.control.client import probe_dashboard_session
+from workdash.control.httpserver.app import WorkdashControlServer
+from workdash.control.session import WorkdashSession
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.workdash import _print_work_items, _print_work_items_result
 from zellij_pane_launch import mark_pane_started, pane_launch
@@ -40,7 +44,7 @@ from zellij_pane_launch import mark_pane_started, pane_launch
 
 @pytest.fixture(autouse=True)
 def _fake_dashboard_server(monkeypatch):
-    monkeypatch.setattr(workdash_module, "WorkdashControlServer", MagicMock())
+    monkeypatch.setattr(app_module, "WorkdashControlServer", MagicMock())
 
 
 @pytest.fixture(autouse=True)
@@ -263,7 +267,7 @@ def test_main_server_refresh_before_tui_run_updates_session_and_repaints_when_ru
     )
     monkeypatch.setattr(workdash_module, "load_config", lambda: load_config(config_path))
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
-    monkeypatch.setattr(workdash_module, "WorkdashControlServer", FakeControlServer)
+    monkeypatch.setattr(app_module, "WorkdashControlServer", FakeControlServer)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
     monkeypatch.setattr(
         workdash_module.launcher.zellij, "list_workdash_sessions", lambda: ["workdash-main"]
@@ -342,7 +346,7 @@ def test_main_server_refresh_callback_reraises_unrelated_runtime_errors(
     _auth_status_succeeds(monkeypatch)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
-    monkeypatch.setattr(workdash_module, "WorkdashControlServer", FakeControlServer)
+    monkeypatch.setattr(app_module, "WorkdashControlServer", FakeControlServer)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
     monkeypatch.setattr(
         workdash_module.launcher.zellij, "list_workdash_sessions", lambda: ["workdash-main"]
@@ -2681,7 +2685,7 @@ def test_main_attaches_to_running_dashboard_without_usable_config(
         config_path.unlink()
 
     probe = MagicMock(return_value="workdash-9999")
-    monkeypatch.setattr(control_module, "probe_dashboard_session", probe)
+    monkeypatch.setattr(client_module, "probe_dashboard_session", probe)
     wizard = MagicMock()
     auth = MagicMock()
     monkeypatch.setattr(workdash_module, "configure", wizard)
@@ -2747,7 +2751,7 @@ def test_main_refuses_to_start_at_an_unusable_dashboard_address(
 ):
     _, execvp = startup_zellij
     address = "127.0.0.1:9999"
-    monkeypatch.setattr(control_module, "probe_dashboard_session", probe_dashboard_session)
+    monkeypatch.setattr(client_module, "probe_dashboard_session", probe_dashboard_session)
     if address_state == "indeterminate":
         status, code, message = 404, "not_found", "No such endpoint."
     else:
@@ -2764,7 +2768,7 @@ def test_main_refuses_to_start_at_an_unusable_dashboard_address(
 
     # The address is loopback, so the client bypasses the proxy opener.
     monkeypatch.setattr(
-        control_module.urllib.request,
+        client_module.urllib.request,
         "build_opener",
         lambda *args, **kwargs: SimpleNamespace(open=open_info),
     )
@@ -2787,7 +2791,7 @@ def test_main_does_not_attach_to_a_dashboard_serving_a_foreign_session(
 ):
     sessions, execvp = startup_zellij
     sessions.return_value = ""
-    monkeypatch.setattr(control_module, "probe_dashboard_session", lambda address: "other")
+    monkeypatch.setattr(client_module, "probe_dashboard_session", lambda address: "other")
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
 
@@ -2827,7 +2831,7 @@ def test_main_runs_first_time_setup_when_it_cannot_attach(
     elif local_session == "exited":
         sessions.return_value = "workdash-9999 [Created now] (EXITED - attach to resurrect)\n"
     probe = MagicMock(return_value=served_session)
-    monkeypatch.setattr(control_module, "probe_dashboard_session", probe)
+    monkeypatch.setattr(client_module, "probe_dashboard_session", probe)
 
     def configure(*, github_client, create_only):
         assert create_only
@@ -3242,7 +3246,7 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
                 assert dashboard["work_items"] is session.work_items
                 assert dashboard["suggestion_markers"] is session.suggestion_markers
                 assert session.suggestion_markers == markers[index]
-                client = control_module.WorkdashControlClient(address)
+                client = client_module.WorkdashControlClient(address)
                 assert client.request("info", {"panes": "none"})["session"] == name
                 assert [row["title"] for row in client.request("list")["items"]] == [
                     items[index][0].title
@@ -3266,9 +3270,7 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
         load_items=lambda **kwargs: next(loads), toggle_pin=lambda item: False
     )
     monkeypatch.setattr(workdash_module, "WorkdashBackend", lambda **kwargs: backend)
-    monkeypatch.setattr(
-        workdash_module, "WorkdashControlServer", control_module.WorkdashControlServer
-    )
+    monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     monkeypatch.setattr(workdash_module, "WorkdashApp", Dashboard)
 
     assert workdash_module.main([]) == 0
@@ -3289,10 +3291,8 @@ def test_startup_reports_an_occupied_server_address_before_running_tui(monkeypat
     monkeypatch.setattr(workdash_module, "WorkdashBackend", lambda **kwargs: backend)
     app = MagicMock()
     monkeypatch.setattr(workdash_module, "WorkdashApp", app)
-    monkeypatch.setattr(
-        workdash_module, "WorkdashControlServer", control_module.WorkdashControlServer
-    )
-    monkeypatch.setattr(control_module, "make_server", bind_occupied)
+    monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
+    monkeypatch.setattr(app_module, "make_server", bind_occupied)
 
     assert workdash_module.main([]) != 0
     error = capsys.readouterr().err
@@ -3463,9 +3463,7 @@ def test_interactive_records_the_serving_dashboard_for_its_session(monkeypatch, 
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
     monkeypatch.setattr(control_module, "SERVER_PORT", port)
-    monkeypatch.setattr(
-        workdash_module, "WorkdashControlServer", control_module.WorkdashControlServer
-    )
+    monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda session: [])
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
@@ -3485,7 +3483,7 @@ def test_interactive_records_the_serving_dashboard_for_its_session(monkeypatch, 
 
         def run(self, *, mouse) -> None:
             recorded.append(DashboardRecords().load("project"))
-            assert control_module.WorkdashControlClient().request("info")["session"] == "project"
+            assert client_module.WorkdashControlClient().request("info")["session"] == "project"
             if failing:
                 raise RuntimeError("dashboard crashed")
 
@@ -3512,9 +3510,7 @@ def test_a_failed_record_write_stops_the_dashboard_server(monkeypatch, tmp_path)
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
     monkeypatch.setattr(control_module, "SERVER_PORT", port)
-    monkeypatch.setattr(
-        workdash_module, "WorkdashControlServer", control_module.WorkdashControlServer
-    )
+    monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     unwritable = tmp_path / "record-file"
     unwritable.write_text("")
     monkeypatch.setattr("workdash.dashboard_record.SESSIONS_DIR", unwritable / "sessions")
@@ -3581,10 +3577,8 @@ def test_the_next_start_probes_the_address_and_attaches_to_the_derived_session(
     session = f"workdash-{port}"
     monkeypatch.setattr(control_module, "SERVER_PORT", port)
     # The suite stubs the probe; this test asks the dashboard it started.
-    monkeypatch.setattr(control_module, "probe_dashboard_session", probe_dashboard_session)
-    monkeypatch.setattr(
-        workdash_module, "WorkdashControlServer", control_module.WorkdashControlServer
-    )
+    monkeypatch.setattr(client_module, "probe_dashboard_session", probe_dashboard_session)
+    monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     launched = workdash_module.launcher
     monkeypatch.setattr(launched.zellij, "load_zellij_panes", lambda pane_session: [])
     monkeypatch.setattr(launched, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
@@ -3650,7 +3644,7 @@ def test_main_inside_zellij_leaves_a_running_dashboard_alone(
     monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
     probe = MagicMock(return_value="project")
-    monkeypatch.setattr(control_module, "probe_dashboard_session", probe)
+    monkeypatch.setattr(client_module, "probe_dashboard_session", probe)
     monkeypatch.setattr(
         workdash_module.launcher.zellij,
         "name_dashboard_pane",

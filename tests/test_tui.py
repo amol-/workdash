@@ -17,7 +17,7 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Input, Static
 from webob import Request
 
-import workdash.control as control_module
+import workdash.control.session as control_module
 import workdash.launcher as launcher_module
 import workdash.tui.app as tui_module
 from bdd.steps.common import wait_for_ui
@@ -25,8 +25,8 @@ from conftest import stub_session_dispatch
 from workdash.autodispatch import AutodispatchCompletion
 from workdash.backend import IncludeResult
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import WorkdashSession, format_work_item_id
-from workdash.control_http import make_control_app
+from workdash.control.httpserver.app import make_control_app
+from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.editors import EditorConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui.app import (
@@ -128,7 +128,7 @@ def test_dashboard_suggested_pr_title_prefix_fits_after_resize() -> None:
 
 
 def test_dashboard_todo_type_and_search() -> None:
-    from workdash.control import format_work_item_id
+    from workdash.control.session import format_work_item_id
 
     now = datetime.now(UTC)
     base = WorkItem(

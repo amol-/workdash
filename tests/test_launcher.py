@@ -1234,7 +1234,7 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
     monkeypatch.setattr(launcher_module.sys, "argv", ["/usr/local/bin/workdash"])
     monkeypatch.setenv("SHELL", "/opt/homebrew/bin/nu")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
         launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
@@ -1307,7 +1307,7 @@ def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
     )
     monkeypatch.setattr(launcher_module.sys, "executable", "/usr/bin/python3.12")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
         launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
@@ -1347,7 +1347,7 @@ def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
     monkeypatch.setattr(launcher_module.sys, "executable", "/usr/bin/python3.12")
     monkeypatch.setenv("SHELL", "/bin/bash")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
         launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
@@ -1422,7 +1422,7 @@ def _existing_session_start(
         shutil, "which", lambda command: "/usr/bin/zellij" if command == "zellij" else None
     )
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr("workdash.control.probe_dashboard_session", lambda address: None)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
     monkeypatch.setattr(launcher_module, "_read_zellij_panes", fake_read)
     launched = []
 
@@ -2591,7 +2591,7 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
     monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
     monkeypatch.setattr(
-        "workdash.control.probe_dashboard_session",
+        "workdash.control.client.probe_dashboard_session",
         lambda address: session if address == "127.0.0.1:9999" else None,
     )
     monkeypatch.setattr(launcher_module.time, "sleep", lambda _: None)

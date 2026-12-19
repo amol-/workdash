@@ -24,7 +24,7 @@ from textual.widgets import DataTable, Input, Static
 from conftest import stub_session_dispatch
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import WorkdashSession
+from workdash.control.session import WorkdashSession
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
@@ -704,7 +704,7 @@ def _list_work_items(
 def _dashboard_on_custom_address(scenario_state, work_items, tmp_path, monkeypatch, request):
     import socket
 
-    from workdash.control import WorkdashControlServer
+    from workdash.control.httpserver.app import WorkdashControlServer
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))

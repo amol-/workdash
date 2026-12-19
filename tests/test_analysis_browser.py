@@ -13,7 +13,8 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from workdash import control, control_http, launcher
+from workdash import launcher
+from workdash.control.httpserver import app as control_app
 
 
 @pytest.mark.browser
@@ -48,9 +49,9 @@ def test_analysis_images_and_control_security_in_browser(tmp_path, monkeypatch):
     thread.start()
     session = MagicMock(version=version("workdash"))
     session.show_config.return_value = {"ok": True}
-    monkeypatch.setattr(control, "server_address", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr(control_app, "server_address", lambda: ("127.0.0.1", 0))
     requests = []
-    make_app = control_http.make_control_app
+    make_app = control_app.make_control_app
 
     def observe(*args, **kwargs):
         app = make_app(*args, **kwargs)
@@ -64,7 +65,7 @@ def test_analysis_images_and_control_security_in_browser(tmp_path, monkeypatch):
 
         return observed
 
-    monkeypatch.setattr(control_http, "make_control_app", observe)
+    monkeypatch.setattr(control_app, "make_control_app", observe)
     worktree = tmp_path / "checkout"
     artifacts = worktree / ".workdash"
     artifacts.mkdir(parents=True)
@@ -83,7 +84,7 @@ def test_analysis_images_and_control_security_in_browser(tmp_path, monkeypatch):
         return worktree, fd
 
     session.pin_item_worktree.side_effect = pin_worktree
-    server = control.WorkdashControlServer(session)
+    server = control_app.WorkdashControlServer(session)
     try:
         server.start()
         base = f"http://127.0.0.1:{server._httpds[0].server_port}"

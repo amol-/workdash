@@ -31,7 +31,8 @@ from view_fake import (
 )
 from workdash import github_client, launcher, view
 from workdash.config import WorkdashConfig
-from workdash.control import WorkdashControlClient, WorkdashControlError, WorkdashSession
+from workdash.control.client import WorkdashControlClient
+from workdash.control.session import WorkdashControlError, WorkdashSession
 from workdash.git import GitHelper
 from workdash.workdash import main
 

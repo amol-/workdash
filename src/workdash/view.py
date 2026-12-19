@@ -35,8 +35,8 @@ from textual.widgets import Footer, MarkdownViewer, OptionList, Static
 
 from . import launcher
 from .config import load_config
-from .control import (
-    WorkdashControlClient,
+from .control.client import WorkdashControlClient
+from .control.session import (
     WorkdashControlError,
     format_item_kind_hint,
     format_targeted_todo_id,

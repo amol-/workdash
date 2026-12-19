@@ -8,7 +8,7 @@ import pytest
 
 from bdd.steps.common import make_valid_config, make_work_item
 from workdash.backend import WorkdashBackend
-from workdash.control import WorkdashSession
+from workdash.control.session import WorkdashSession
 from workdash.models import WorkItemKind, WorkItemType
 
 
@@ -46,13 +46,15 @@ def test_snapshot_reports_loaded_work_without_fetching(monkeypatch, tmp_path):
         ],
     )
     monkeypatch.setattr(
-        "workdash.control.launcher.zellij.list_workdash_panes",
+        "workdash.control.session.launcher.zellij.list_workdash_panes",
         lambda _: [
             {"id": 3, "title": "code_one", "exited": False},
             {"id": 4, "title": "code_two", "exited": False},
         ],
     )
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *args, **kwargs: None
+    )
     monkeypatch.setattr(
         "workdash.launcher.zellij.dump_zellij_pane",
         MagicMock(side_effect=AssertionError("pane read")),
@@ -96,8 +98,12 @@ def test_pending_review_request_in_snapshot(monkeypatch, tmp_path, decision, com
         suggestion_markers={},
         zellij_session="test",
     )
-    monkeypatch.setattr("workdash.control.launcher.zellij.list_workdash_panes", lambda _: [])
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
+    )
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *args, **kwargs: None
+    )
     assert (
         session.birdview(top=5, format="json")["open_pull_requests"]["items"][0]["review_requested"]
         is True
@@ -125,8 +131,12 @@ def test_pull_requests_match_visible_dashboard(monkeypatch, tmp_path):
         suggestion_markers={},
         zellij_session="test",
     )
-    monkeypatch.setattr("workdash.control.launcher.zellij.list_workdash_panes", lambda _: [])
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
+    )
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *args, **kwargs: None
+    )
     result = session.birdview(top=5, format="json")
     assert [item["id"] for item in result["open_pull_requests"]["items"]] == ["owner/repo#PR-1"]
     assert session.backend.github_client.mock_calls == []
@@ -148,8 +158,12 @@ def test_telegram_omits_whole_entries(monkeypatch, tmp_path):
         suggestion_markers={},
         zellij_session="test",
     )
-    monkeypatch.setattr("workdash.control.launcher.zellij.list_workdash_panes", lambda _: [])
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
+    )
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *args, **kwargs: None
+    )
     text = session.birdview(top=20, format="telegram")["text"]
     assert len(text) < 4096
     assert "… and " in text
@@ -174,7 +188,9 @@ def test_autodispatch_links_unloaded_references(monkeypatch, tmp_path, format, s
             {"status": "running", "scope": "all work"},
         ],
     )
-    monkeypatch.setattr("workdash.control.launcher.zellij.list_workdash_panes", lambda _: [])
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
+    )
     text = session.birdview(top=5, format=format)["text"]
     label = scope.replace("#", r"\#").replace("-", r"\-") if format == "telegram" else scope
     current = "owner/repo#ISSUE-100"
@@ -209,10 +225,11 @@ def test_shared_checkout_agent_shows_known_items_and_blocked_status(monkeypatch,
         lambda: [{"status": "blocked", "scope": issue.url, "pane_id": "terminal_3"}],
     )
     monkeypatch.setattr(
-        "workdash.control.existing_worktree_path", lambda *args, **kwargs: tmp_path / "shared"
+        "workdash.control.session.existing_worktree_path",
+        lambda *args, **kwargs: tmp_path / "shared",
     )
     monkeypatch.setattr(
-        "workdash.control.launcher.zellij.list_workdash_panes",
+        "workdash.control.session.launcher.zellij.list_workdash_panes",
         lambda _: [{"id": 4, "title": "code_shared", "exited": False}],
     )
     normal_pane = session.info()["panes"][0]
@@ -246,11 +263,11 @@ def test_same_pane_title_in_different_checkouts_stays_unknown(monkeypatch, tmp_p
     )
     monkeypatch.setattr(session, "autodispatch_sessions", lambda: [])
     monkeypatch.setattr(
-        "workdash.control.existing_worktree_path",
+        "workdash.control.session.existing_worktree_path",
         lambda _, item, **kwargs: tmp_path / str(item.number) / "shared",
     )
     monkeypatch.setattr(
-        "workdash.control.launcher.zellij.list_workdash_panes",
+        "workdash.control.session.launcher.zellij.list_workdash_panes",
         lambda _: [{"id": 4, "title": "code_shared", "exited": False}],
     )
     pane = session.birdview(top=5, format="json")["running_agents"]["items"][0]
@@ -265,7 +282,7 @@ def test_cli_top_and_format_parity(monkeypatch, tmp_path, capsys):
 
     from webob import Request
 
-    from workdash.control_http import make_control_app
+    from workdash.control.httpserver.app import make_control_app
     from workdash.workdash import main
 
     items = [
@@ -285,8 +302,12 @@ def test_cli_top_and_format_parity(monkeypatch, tmp_path, capsys):
         suggestion_markers={},
         zellij_session="test",
     )
-    monkeypatch.setattr("workdash.control.launcher.zellij.list_workdash_panes", lambda _: [])
-    monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
+    )
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *args, **kwargs: None
+    )
     app = make_control_app(session)
 
     class AppReply(BytesIO):
@@ -307,7 +328,7 @@ def test_cli_top_and_format_parity(monkeypatch, tmp_path, capsys):
 
     # The default address is loopback, so the client bypasses the proxy opener.
     monkeypatch.setattr(
-        "workdash.control.urllib.request.build_opener",
+        "workdash.control.client.urllib.request.build_opener",
         lambda *args, **kwargs: SimpleNamespace(open=open_via_app),
     )
     assert main(["birdview", "--top", "2", "--format", "json"]) == 0

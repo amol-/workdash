@@ -9,7 +9,7 @@ FORMATS = ("telegram", "markdown", "json")
 
 
 def birdview(session, *, top: int, format: str) -> dict:
-    from .control import WorkdashControlError, format_work_item_id
+    from .control.session import WorkdashControlError, format_work_item_id
 
     info = session.info(include_shared_items=True)
     visible = session.list_items()["items"]
