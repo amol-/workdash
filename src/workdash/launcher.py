@@ -22,7 +22,7 @@ import markdown
 import nh3
 
 from .agent_context import render_github_context
-from .config import LOCAL_BIN_PATH, load_config
+from .config import LOCAL_BIN_PATH, WorkdashConfig
 from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
@@ -422,6 +422,16 @@ def _quote_kdl_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def build_agent_command_line(command_tokens: Sequence[str], prompt: str) -> str:
+    """Shell line running an agent; leading NAME=value tokens become environment assignments."""
+    assignments: list[str] = []
+    rest = list(command_tokens)
+    while rest and re.match(r"[A-Za-z_]\w*=", rest[0]):
+        name, value = rest.pop(0).split("=", 1)
+        assignments.append(f"{name}={shlex.quote(value)}")
+    return " ".join([*assignments, shlex.join([*rest, prompt])])
+
+
 def _write_zellij_startup_layout(
     workdash_command: Sequence[str],
     *,
@@ -441,13 +451,7 @@ def _write_zellij_startup_layout(
         "conversational_agent.txt",
         skill_path=Path(workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md",
     ).strip()
-    assignments = []
-    for token in agent_command:
-        if not re.match(r"[A-Za-z_]\w*=", token):
-            break
-        name, value = token.split("=", 1)
-        assignments.append(f"{name}={shlex.quote(value)}")
-    agent = " ".join([*assignments, shlex.join([*agent_command[len(assignments) :], prompt])])
+    agent = build_agent_command_line(agent_command, prompt)
     layout = (
         f"session_name {_quote_kdl_string(session_name)}\n"
         'on_force_close "detach"\n'
@@ -958,11 +962,15 @@ class Zellij:
     @staticmethod
     def exec_zellij_wrapped_workdash(
         argv: Sequence[str] | None,
-        preflight: Callable[[], bool] = lambda: True,
+        preflight: Callable[[], WorkdashConfig | None] = lambda: None,
         *,
         attach_only: bool = False,
     ) -> None:
-        """Attach to a live dashboard, or start one unless setup is still needed."""
+        """Attach to a live dashboard, or start one unless setup is still needed.
+
+        preflight runs the caller's startup checks and returns the validated
+        config, or None to abort the start; attach-only callers never run it.
+        """
         zellij = _resolve_zellij_binary()
 
         # The control API speaks to this module, so the address arrives late.
@@ -1041,7 +1049,7 @@ class Zellij:
                     raise RuntimeError(
                         f"Failed to recover Zellij session: {details or error.returncode}"
                     ) from error
-            if not preflight():
+            if preflight() is None:
                 return
             panes = Zellij.load_zellij_panes(session_name)
             prefix = [zellij, "--session", session_name, "action"]
@@ -1098,9 +1106,9 @@ class Zellij:
                 ) from error
             command = [zellij, "attach", session_name]
         else:
-            if not preflight():
+            config = preflight()
+            if config is None:
                 return
-            config = load_config().require_valid()
             layout_path = _write_zellij_startup_layout(
                 workdash_command,
                 session_name=session_name,

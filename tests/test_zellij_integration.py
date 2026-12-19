@@ -878,8 +878,6 @@ def _dashboard_startup_environment(tmp_path, sockets):
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
         f"agents={{'first': AgentConfig(launch='wrong-agent'), 'second': AgentConfig(launch={str(agent)!r})}}, conversational_agent='second', "
         f"repositories=('owner/repo',), workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
-        "import workdash.launcher as launcher\n"
-        "launcher.load_config = cli.load_config\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
         "raise SystemExit(cli.main())\n"
     )
@@ -1612,10 +1610,11 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
         "import sys\n"
         "import workdash.control as control\n"
         "from workdash import launcher\n"
+        "from workdash.config import WorkdashConfig\n"
         f"launcher._build_direct_workdash_command = lambda args: [{sys.executable!r}, {str(dashboard)!r}]\n"
         "launcher.os.execvp = lambda *args: sys.exit(0)\n"
         + (f"control.SERVER_PORT = {port}\n" if selected == "unset" else "")
-        + "launcher.zellij.exec_zellij_wrapped_workdash(['--debug'])\n"
+        + "launcher.zellij.exec_zellij_wrapped_workdash(['--debug'], lambda: WorkdashConfig())\n"
     )
     env = os.environ.copy()
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):

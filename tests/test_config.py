@@ -1627,6 +1627,35 @@ def test_configure_reprompts_for_invalid_conversational_agent_number(tmp_path, c
     assert load_config(path).require_valid().conversational_agent == "aider"
 
 
+def test_configure_reprompts_for_non_ascii_conversational_agent_number(tmp_path, capsys):
+    path = tmp_path / "config.json"
+    save_config(
+        WorkdashConfig(
+            github_username="octocat",
+            open_command="xdg-open",
+            analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
+            agents={"claude": AgentConfig(launch="claude"), "aider": AgentConfig(launch="aider")},
+            repositories=("octocat/*",),
+            workdir=str(tmp_path),
+            todo_repository="octocat/todos",
+        ),
+        path,
+    )
+    answers = iter(["²", "2"])
+    prompts = []
+
+    def input_fn(prompt):
+        prompts.append(prompt)
+        assert prompt.startswith("Conversational agent [")
+        return next(answers)
+
+    configure(path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open"))
+
+    assert prompts == ["Conversational agent [1]: "] * 2
+    assert "Choose an agent by number." in capsys.readouterr().out
+    assert load_config(path).require_valid().conversational_agent == "aider"
+
+
 def test_configure_errors_when_no_launch_agent_is_added(tmp_path):
     config_path = tmp_path / "config.json"
     config_path.write_text(

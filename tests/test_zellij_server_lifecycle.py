@@ -705,8 +705,6 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
         "agents={'agent': AgentConfig(launch='sh')}, conversational_agent='agent', "
         "repositories=('owner/repo',), "
         f"workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
-        "import workdash.launcher as launcher\n"
-        "launcher.load_config = cli.load_config\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
         "raise SystemExit(cli.main())\n"
     )

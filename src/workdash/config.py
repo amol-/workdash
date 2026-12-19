@@ -843,7 +843,7 @@ def configure(
             print(f"  {number}. {name}")
         while True:
             choice = input_fn("Conversational agent [1]: ").strip() or "1"
-            if choice.isdigit() and 1 <= int(choice) <= len(launch_agents):
+            if choice.isascii() and choice.isdigit() and 1 <= int(choice) <= len(launch_agents):
                 conversational_agent = launch_agents[int(choice) - 1]
                 break
             print("Choose an agent by number.")

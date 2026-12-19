@@ -1129,7 +1129,6 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
     load = MagicMock(wraps=partial(load_config, path))
     monkeypatch.setattr(workdash_module, "load_config", load)
-    monkeypatch.setattr(launcher, "load_config", partial(load_config, path))
     monkeypatch.setattr(
         workdash_module,
         "configure",
@@ -2791,7 +2790,6 @@ def test_main_does_not_attach_to_a_dashboard_serving_a_foreign_session(
     monkeypatch.setattr(control_module, "probe_dashboard_session", lambda address: "other")
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
-    monkeypatch.setattr(workdash_module.launcher, "load_config", lambda: _VALID_CONFIG)
 
     with pytest.raises(SystemExit):
         workdash_module.main([])

@@ -93,7 +93,6 @@ def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
         layout.unlink()
 
 
-@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
 def test_installed_distribution_configures_skill_link(tmp_path):
     import os
     import subprocess
@@ -106,11 +105,24 @@ def test_installed_distribution_configures_skill_link(tmp_path):
         shutil.copy(root / name, source / name)
     shutil.copytree(root / "src", source / "src")
     dist = tmp_path / "dist"
-    subprocess.run(["uv", "build", "--wheel", "--out-dir", str(dist), str(source)], check=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--wheel-dir",
+            str(dist),
+            str(source),
+        ],
+        check=True,
+    )
     installed = tmp_path / "installed"
     subprocess.run(
         [
-            "uv",
+            sys.executable,
+            "-m",
             "pip",
             "install",
             "--no-deps",
@@ -187,7 +199,6 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
     zellij.chmod(0o755)
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: str(zellij))
     monkeypatch.setattr(launcher, "_dashboard_session_at", lambda address: None)
-    monkeypatch.setattr(launcher, "load_config", lambda: load_config(path))
     monkeypatch.setenv("SHELL", "/bin/sh")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
 
@@ -210,7 +221,7 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
 
     monkeypatch.setattr(launcher.os, "execvp", launch_zellij)
     with pytest.raises(Launched):
-        launcher.Zellij.exec_zellij_wrapped_workdash([])
+        launcher.Zellij.exec_zellij_wrapped_workdash([], lambda: load_config(path).require_valid())
     recorded = json.loads(output.read_text())
     assert recorded["cwd"] == str(workdir)
     assert "conversational interface to Workdash" in recorded["prompt"]

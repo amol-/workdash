@@ -33,7 +33,11 @@ class AgentExecution:
         ):
             raise ValueError("Agent command tokens must be a non-empty list of non-empty strings.")
         user_shell = os.environ.get("SHELL", "/bin/sh")
-        agent_command = [user_shell, "-ic", shlex.join([*agent_command_tokens, prompt])]
+        agent_command = [
+            user_shell,
+            "-ic",
+            launcher.build_agent_command_line(agent_command_tokens, prompt),
+        ]
         return launcher.zellij.launch_pane(
             repo_path,
             agent_command,
@@ -103,7 +107,9 @@ class AgentExecution:
             # The braces keep the agent's status out of the pipeline's status, tee's.
             # The pane's stdin is a terminal that never sends EOF, so an agent that
             # reads stdin would hang; /dev/null makes it read EOF instead.
-            agent_command = shlex.join([user_shell, "-ic", shlex.join([*command_tokens, prompt])])
+            agent_command = shlex.join(
+                [user_shell, "-ic", launcher.build_agent_command_line(command_tokens, prompt)]
+            )
             shell_command = (
                 f"{{ {agent_command} < /dev/null"
                 f" 2> {shlex.quote(str(stderr_path))};"

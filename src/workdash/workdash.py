@@ -157,16 +157,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             # Attaching to a running dashboard does not need local configuration.
             config_access_error = f"Cannot inspect configuration at {CONFIG_PATH}: {error}"
 
-    def preflight() -> bool:
+    def preflight() -> WorkdashConfig | None:
         if config_access_error is not None:
             print(f"Error: {config_access_error}", file=sys.stderr, flush=True)
-            return False
+            return None
         commands._github_client = GitHubClient()
         inject_workdash_local_bin_into_path()
         gh_error = commands._github_client.check_authentication()
         if gh_error:
             print(f"Error: {gh_error}", file=sys.stderr, flush=True)
-            return False
+            return None
         return commands.preload_config()
 
     if _should_wrap_interactive_start(options):
@@ -181,7 +181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {message}", file=sys.stderr, flush=True)
             return 1
         return 1
-    elif not preflight():
+    elif preflight() is None:
         return 1
 
     if os.getenv("ZELLIJ") and not options.persistent_pane:
@@ -628,20 +628,20 @@ class WorkdashCommands:
             _print_show_config(result)
         return 0
 
-    def preload_config(self) -> bool:
+    def preload_config(self) -> WorkdashConfig | None:
         """Validate startup config before any Zellij wrapping."""
 
         if self._config is not None:
-            return True
+            return self._config
         try:
             self._config = load_config().require_valid()
         except WorkdashConfigValidationError as error:
             _print_config_validation_error(error)
-            return False
+            return None
         except RuntimeError as error:
             print(f"Error: {error}", file=sys.stderr, flush=True)
-            return False
-        return True
+            return None
+        return self._config
 
     def interactive(self) -> int:
         """Start the interactive dashboard and JSON server."""
@@ -770,7 +770,7 @@ class WorkdashCommands:
     def _load_config_and_backend(self) -> tuple[WorkdashConfig, WorkdashBackend] | None:
         if self._config is not None and self._backend is not None:
             return self._config, self._backend
-        if self._config is None and not self.preload_config():
+        if self._config is None and self.preload_config() is None:
             return None
         config = self._config
         assert config is not None

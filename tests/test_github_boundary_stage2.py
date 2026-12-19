@@ -48,7 +48,7 @@ def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):
     monkeypatch.setattr(
         app.WorkdashCommands,
         "preload_config",
-        lambda self: setattr(self, "_config", WorkdashConfig()) or True,
+        lambda self: setattr(self, "_config", WorkdashConfig()) or self._config,
     )
     monkeypatch.setattr(app, "_should_wrap_interactive_start", lambda options: False)
     seen = []
