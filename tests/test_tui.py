@@ -4486,6 +4486,56 @@ def test_include_closed_todo_is_pruned_on_refresh(tmp_path, duplicate: bool) -> 
     asyncio.run(run_test())
 
 
+def test_done_key_on_todo_row_reports_close_failure_and_keeps_the_row() -> None:
+    now = datetime.now(UTC)
+    item = WorkItem(
+        kind=WorkItemKind.TRACKED_ISSUE,
+        item_type=WorkItemType.ISSUE,
+        repo="owner/todos",
+        number=42,
+        title="Close me",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/todos/issues/42",
+    )
+    session = WorkdashSession(
+        config=replace(_DEFAULT_TUI_CONFIG, todo_repository="owner/todos"),
+        backend=MagicMock(),
+        work_items=[item],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    session.close_todo = MagicMock(side_effect=RuntimeError("API down"))
+    app = WorkdashApp(session=session)
+    notifications = []
+    app.notify = lambda message, **kwargs: notifications.append((message, kwargs.get("severity")))
+
+    async def run_test() -> None:
+        async with app.run_test() as pilot:
+            table = app.query_one("#work-items", DataTable)
+            status = app.query_one("#status-footer", Static)
+            table.move_cursor(row=0)
+            await pilot.pause()
+            await pilot.press("d")
+            for _ in range(50):
+                await pilot.pause(0.02)
+                if status.render().plain.startswith("Close failed: "):
+                    break
+            footer = status.render().plain
+            assert footer.startswith("Close failed: "), footer
+            assert "API down" in footer
+            session.close_todo.assert_called_once()
+            assert table.row_count == 1
+            assert "Close me" in str(table.get_row_at(0)[2])
+            assert any(
+                message.startswith("Close failed: ") and severity == "error"
+                for message, severity in notifications
+            )
+            _assert_no_modal_screens(app)
+
+    asyncio.run(run_test())
+
+
 def test_progress_command_hint_tracks_selection_and_focus():
     session = WorkdashSession(
         config=_DEFAULT_TUI_CONFIG,

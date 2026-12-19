@@ -743,10 +743,16 @@ def _move_selection_over_every_row(scenario_state):
 def _hint_follows_the_selected_row(scenario_state):
     seen = scenario_state["row_hints"]
     assert seen
+    todo_rows = 0
+    other_rows = 0
     for cell, hint in seen:
         if type_column_label(cell).startswith("TD "):
+            todo_rows += 1
             assert "(d)one" in hint, hint
             assert "(d)ispatch" not in hint, hint
         else:
+            other_rows += 1
             assert "(d)ispatch" in hint, hint
             assert "(d)one" not in hint, hint
+    assert todo_rows >= 1, f"no TD row was seen: {seen}"
+    assert other_rows >= 1, f"no non-TD row was seen: {seen}"
