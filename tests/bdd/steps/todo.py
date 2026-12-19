@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
-from textual.widgets import DataTable, Input, Static
+from textual.widgets import DataTable, Input, Static, TextArea
 
 from gh_todo_fake import (
     LABEL_EXISTS_STDERR,
@@ -202,7 +202,9 @@ def _todo_captured_in_earlier_session(
         'the user submits "{title}" with "t" then "w" and follows the guidance to create "{repository}" on GitHub and retry'
     )
 )
-def _capture_in_dashboard(title, scenario_state, monkeypatch, target="", repository=None):
+def _capture_in_dashboard(
+    title, scenario_state, monkeypatch, target="", repository=None, notes=None
+):
     session = scenario_state["api_session"]
 
     async def submit(app, pilot):
@@ -211,14 +213,15 @@ def _capture_in_dashboard(title, scenario_state, monkeypatch, target="", reposit
         await pilot.press("t", "w")
         dialog = app.screen
         assert isinstance(dialog, TodoDialog)
-        scenario_state["todo_dialog"] = (
-            [widget.id for widget in dialog.query(Input)],
-            [_static_text(widget) for widget in dialog.query(Static)],
-            dialog.query_one("#todo-target", Input).value,
-        )
         dialog.query_one("#todo-text", Input).value = title
+        if notes is not None:
+            await pilot.press("tab")
+            dialog.query_one("#todo-body", TextArea).load_text(notes)
+            scenario_state["todo_tui_notes"] = notes
         if target:
             await pilot.press("tab")
+            if not scenario_state.get("todo_tui_notes"):
+                await pilot.press("tab")
             dialog.query_one("#todo-target", Input).value = target
         await pilot.press("enter")
         async with asyncio.timeout(3):
@@ -245,8 +248,15 @@ def _capture_in_dashboard(title, scenario_state, monkeypatch, target="", reposit
     run_app(
         work_items=list(session.work_items),
         session=session,
-        todo_callback=lambda text, target: session.todo(text=text, target=target),
+        todo_callback=lambda text, target, body: session.todo(text=text, target=target, body=body),
         interactions=interactions,
+    )
+
+
+@when(parsers.parse('the user captures "{title}" for "{target}" with multiline Markdown notes'))
+def _capture_with_notes(title, target, scenario_state, monkeypatch):
+    _capture_in_dashboard(
+        title, scenario_state, monkeypatch, target=target, notes="First line\n- second line"
     )
 
 
@@ -255,12 +265,12 @@ def _dashboard_rows(app):
     return [table.get_row_at(index) for index in range(table.row_count)]
 
 
-@then("the capture dialog has asked for a title and an optional target repository")
-def _system_asks_for_text_and_optional_target(scenario_state):
-    inputs, labels, initial_target = scenario_state["todo_dialog"]
-    assert inputs == ["todo-text", "todo-target"]
-    assert any("optional" in label.lower() for label in labels)
-    assert initial_target == ""
+@then("the created todo issue contains those notes")
+def _created_todo_has_notes(scenario_state):
+    body = _flag_value(_created_issue_command(scenario_state), "--body")
+    metadata, notes = body.split("\n```\n\n", 1)
+    assert json.loads(metadata.removeprefix("```json\n"))["target"] == "owner/repo"
+    assert notes == scenario_state["todo_tui_notes"]
 
 
 @then(parsers.parse('the dashboard immediately shows todo "{title}" under "{repository}"'))

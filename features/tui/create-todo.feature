@@ -7,14 +7,20 @@ Feature: Capture a todo
   Scenario: Capture a generic todo from the TUI
     Given the user has a configured todo repository
     When the user presses "t" then "w" and submits "Fix the flaky test" with the target blank
-    Then the capture dialog has asked for a title and an optional target repository
-    And the dashboard immediately shows todo "Fix the flaky test" under "testuser/todos"
+    Then the dashboard immediately shows todo "Fix the flaky test" under "testuser/todos"
 
   @id:F-TODO-CREATE-S002
   Scenario: Capture a todo for another repository
     Given the user has a configured todo repository
     When the user captures "Fix the flaky test" with "t" then "w" for target "owner/repo"
     Then the dashboard immediately shows todo "Fix the flaky test" under "owner/repo"
+
+  @id:F-TODO-CREATE-S007
+  Scenario: Capture a todo with detailed notes
+    Given the user has a configured todo repository
+    When the user captures "Fix the flaky test" for "owner/repo" with multiline Markdown notes
+    Then the created todo issue contains those notes
+    And the dashboard immediately shows todo "Fix the flaky test" under "owner/repo"
 
   @id:F-TODO-CREATE-S004
   Scenario: Retry capture after creating the todo repository

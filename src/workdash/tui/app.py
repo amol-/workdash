@@ -15,7 +15,7 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import DataTable, Input, Static
+from textual.widgets import DataTable, Input, Static, TextArea
 
 from ..backend import IncludeResult, compute_suggestion_markers
 from ..config import WorkdashAgentChoice
@@ -412,41 +412,51 @@ class IncludeDialog(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class TodoDialog(ModalScreen[tuple[str, str] | None]):
+class TodoDialog(ModalScreen[tuple[str, str, str | None] | None]):
     """Modal dialog that accepts a todo text and an optional target repository."""
 
     DEFAULT_CSS = """
         #todo-shell {
             align: center middle;
             width: 70;
+            max-width: 100%;
             height: auto;
-            max-height: 13;
+            max-height: 100%;
             border: solid $accent;
             background: $surface;
             padding: 1 2;
+        }
+        #todo-body {
+            height: 6;
         }
         #todo-text, #todo-target {
             width: 100%;
         }
         """
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    BINDINGS = [("escape", "cancel", "Cancel"), ("ctrl+s", "submit", "Submit")]
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="todo-shell"):
             yield Static("What do you want to remember?")
             yield Input(placeholder="Fix the flaky test", id="todo-text")
+            yield Static("Body (optional, Markdown):")
+            yield TextArea(id="todo-body")
             yield Static("Target repository (optional):")
             yield Input(placeholder="owner/repo", id="todo-target")
-            yield Static("(Enter to confirm, Esc to cancel)")
+            yield Static("(Enter on title/target or Ctrl+S to confirm, Esc to cancel)")
 
     def on_mount(self) -> None:
         self.query_one("#todo-text", Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.action_submit()
+
+    def action_submit(self) -> None:
         self.dismiss(
             (
                 self.query_one("#todo-text", Input).value.strip(),
                 self.query_one("#todo-target", Input).value.strip(),
+                self.query_one("#todo-body", TextArea).text or None,
             )
         )
 
@@ -582,7 +592,7 @@ class WorkdashApp(App[None]):
         include_callback: (
             Callable[[str, set[tuple[WorkItemType, str, int]]], IncludeResult] | None
         ) = None,
-        todo_callback: Callable[[str, str | None], dict[str, object]] | None = None,
+        todo_callback: Callable[[str, str | None, str | None], dict[str, object]] | None = None,
         pin_callback: Callable[[WorkItem], bool] | None = None,
         session: WorkdashSession | None = None,
         now_utc: datetime | None = None,
@@ -1526,19 +1536,19 @@ class WorkdashApp(App[None]):
             return
         dialog = TodoDialog()
 
-        def _on_dialog_result(entry: tuple[str, str] | None) -> None:
+        def _on_dialog_result(entry: tuple[str, str, str | None] | None) -> None:
             if entry is not None:
-                self.run_after_dialog(lambda: self._perform_todo(entry[0], entry[1]))
+                self.run_after_dialog(lambda: self._perform_todo(entry[0], entry[1], entry[2]))
 
         await self.push_screen(dialog, callback=_on_dialog_result)
 
-    async def _perform_todo(self, text: str, target: str) -> None:
+    async def _perform_todo(self, text: str, target: str, body: str | None) -> None:
         """Capture a todo and fold the new item into the visible list."""
 
         try:
             result = await self.run_with_busy_screen(
                 message="Capturing todo...",
-                callback=lambda: self._todo_callback(text, target or None),
+                callback=lambda: self._todo_callback(text, target or None, body),
             )
         except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
             message = f"Todo failed: {error}"
