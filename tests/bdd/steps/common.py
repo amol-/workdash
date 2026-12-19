@@ -327,6 +327,7 @@ class FakeApiBackend:
         self.github_client = GitHubClient()
         self.included_items_store = IncludedItemsStore(tmp_path / "included.json")
         self.analysis_cache = SimpleNamespace(
+            root=tmp_path / "cache",
             build_analysis_path=lambda _item: tmp_path / "cached-analysis.md",
             load_analysis=lambda _item: None,
             load_analysis_date=lambda _item: None,

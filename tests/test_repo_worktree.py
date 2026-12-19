@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from workdash.control_http import make_control_app
 from workdash.editors import EditorConfig
 from workdash.git import GitHelper
 from workdash.github_client import GitHubClient, todo_target_from_body
@@ -1891,9 +1892,10 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
     artifacts = Path(path) / ".workdash"
     artifacts.mkdir()
     (artifacts / "PR_REVIEW.md").write_text("Review findings")
-    app = control._make_turbogears_app(session)
+    app = make_control_app(session)
     response = Request.blank(
-        "/api/items/owner/repo%23CHECK-42/files/.workdash/PR_REVIEW.md"
+        "/api/items/owner/repo%23CHECK-42/files/.workdash/PR_REVIEW.md",
+        environ={"REMOTE_ADDR": "127.0.0.1"},
     ).get_response(app)
     assert response.status_int == 200
     assert response.text == "Review findings"

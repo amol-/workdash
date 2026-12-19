@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 from dataclasses import replace
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -23,7 +24,8 @@ import workdash.launcher as launcher_module
 from conftest import stub_session_dispatch
 from gh_work_state_fake import AFTER_PUSH, check_run, install_fake_github, review
 from workdash.config import AgentConfig, WorkdashConfig
-from workdash.control import WorkdashSession, _make_turbogears_app
+from workdash.control import WorkdashSession
+from workdash.control_http import make_control_app
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.workdash import main
@@ -328,11 +330,13 @@ def issue_taken_over(scenario_state, capsys):
 
 
 def _install_cli(monkeypatch, session):
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
 
     def request(_client, endpoint, payload):
         response = Request.blank(
             f"/api/v0/{endpoint}",
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+            headers={"X-Workdash": version("workdash")},
             method="POST",
             content_type="application/json",
             body=json.dumps(payload).encode(),
@@ -739,7 +743,7 @@ def prepare_merge(autodispatch_state, monkeypatch):
         ),
     )
     stub_session_dispatch(monkeypatch, session)
-    session._require_item = MagicMock(
+    session.require_item = MagicMock(
         return_value=make_work_item(item_type=WorkItemType.PR, number=2)
     )
 

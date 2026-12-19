@@ -6,10 +6,8 @@ import base64
 import http.client
 import json
 import logging
-import mimetypes
 import os
 import re
-import stat
 import subprocess
 import tempfile
 import threading
@@ -17,16 +15,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
-from ipaddress import IPv4Address, ip_address, ip_network
+from ipaddress import IPv4Address, ip_address
 from pathlib import Path
 from socketserver import BaseServer
+from typing import cast
 from uuid import uuid4
 from wsgiref.simple_server import make_server
 
@@ -35,7 +34,7 @@ from .analysis_cache import AnalysisCache
 from .autoclose import AutocloseSupervisor
 from .autodispatch import AutodispatchCompletion, _AutodispatchSession, _ResumedPullRequestTarget
 from .backend import IncludeResult, SuggestionMarkers, WorkdashBackend, compute_suggestion_markers
-from .birdview import DEFAULT_TOP, FORMATS, birdview
+from .birdview import birdview
 from .config import WorkdashConfig
 from .editors import BRANCHDIFF_EDITOR
 from .git import GitHelper, is_repository_name, is_todo_target
@@ -420,7 +419,7 @@ class WorkdashSession:
             )
         with self._todo_lock:
             if targeted:
-                resolved = self._require_item(reference)
+                resolved = self.require_item(reference)
             else:
                 with self._lock:
                     resolved = next(
@@ -551,7 +550,7 @@ class WorkdashSession:
 
     def block_issue(self, *, issue: str, blocked_by: str) -> dict[str, object]:
         """Record an explicit GitHub prerequisite without changing the dashboard."""
-        blocked, blocker = self._require_item(issue), self._require_item(blocked_by)
+        blocked, blocker = self.require_item(issue), self.require_item(blocked_by)
         for item in (blocked, blocker):
             if item.item_type != WorkItemType.ISSUE:
                 raise WorkdashControlError(
@@ -591,7 +590,7 @@ class WorkdashSession:
         """Analyze an explicit target through the shared action path."""
 
         _validate_group(group)
-        item = self._require_item(target)
+        item = self.require_item(target)
         with self._lock:
             item = next(
                 (
@@ -653,6 +652,15 @@ class WorkdashSession:
                 "file_content": file_content,
             }
 
+    @property
+    def webdav_cache_root(self) -> Path:
+        """Root of the analysis cache projected over WebDAV."""
+        return self.backend.analysis_cache.root
+
+    def load_cached_analysis(self, target: str) -> str | None:
+        """Read an item's cached analysis without launching an agent."""
+        return self.backend.analysis_cache.load_analysis(self.require_item(target))
+
     def review(
         self,
         *,
@@ -690,12 +698,12 @@ class WorkdashSession:
         stop_event: threading.Event | None = None,
     ) -> dict[str, object]:
         _validate_group(group)
-        item = self._require_item(target) if isinstance(target, str) else target.pr
+        item = self.require_item(target) if isinstance(target, str) else target.pr
         if item.item_type == WorkItemType.ISSUE:
             linked = self.backend.github_client.linked_open_pull_request(item)
             if linked is None:
                 return {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
-            item = self._require_item(f"{linked[0]}#PR-{linked[1]}")
+            item = self.require_item(f"{linked[0]}#PR-{linked[1]}")
         key = (item.repo.lower(), item.number)
         with self._review_lock:
             active = self._active_reviews.get(key)
@@ -1013,7 +1021,7 @@ class WorkdashSession:
             )
         if isinstance(target, str):
             resumed = None
-            item = self._require_item(target)
+            item = self.require_item(target)
             target_label = target
         else:
             resumed = target
@@ -1177,7 +1185,7 @@ class WorkdashSession:
         Zellij session, a non-pane editor launches directly.
         """
 
-        item = self._require_item(target)
+        item = self.require_item(target)
         item_id = format_work_item_id(item)
         editors = self.config.configured_editors()
         if editor is not None and editor not in editors and editor != BRANCHDIFF_EDITOR:
@@ -1505,7 +1513,7 @@ class WorkdashSession:
         if not linked:
             return None
         repo, number = min(linked, key=lambda issue: (issue[0].lower(), issue[1]))
-        return self._require_item(f"{repo}#ISSUE-{number}")
+        return self.require_item(f"{repo}#ISSUE-{number}")
 
     def _claimed_launch(
         self,
@@ -1552,7 +1560,7 @@ class WorkdashSession:
         """Open a terminal for an explicit target."""
 
         _validate_group(group)
-        item = self._require_item(target)
+        item = self.require_item(target)
         with self._lock:
             item_id = format_work_item_id(item)
             repo_path = ensure_worktree(
@@ -1623,7 +1631,7 @@ class WorkdashSession:
                     f"{scope!r} names a pull request; ready takes an issue as its scope.",
                     status=HTTPStatus.BAD_REQUEST,
                 )
-            item = self._require_item(scope)
+            item = self.require_item(scope)
             repositories, issue = [], (item.repo, item.number)
         try:
             readiness = self.backend.github_client.find_ready_work(
@@ -1762,7 +1770,7 @@ class WorkdashSession:
 
         with self._blocking("Starting autodispatch..."):
             try:
-                item = self._require_item(scope)
+                item = self.require_item(scope)
             except WorkdashControlError:
                 if take_over:
                     return None
@@ -2179,26 +2187,14 @@ class WorkdashSession:
 
         return _analysis_http_url(item)
 
-    def _item_target(self, target: str) -> tuple[str, int, WorkItemType, bool]:
-        """Resolve a target to its repository, number, type, and whether it is a todo."""
-
-        reference = parse_item_target(target)
-        if reference is not None:
-            repo, number, item_type, targeted_todo = reference
-            return (
-                self.config.todo_repository if targeted_todo else repo,
-                number,
-                item_type or WorkItemType.ISSUE,
-                targeted_todo,
-            )
-        raise WorkdashControlError(
-            "invalid_target",
-            f"{target!r} is not a Workdash item ID, an owner/repo#NUMBER issue, "
-            "or a GitHub issue or pull request URL.",
-            status=HTTPStatus.BAD_REQUEST,
+    def pin_item_worktree(self, item: WorkItem, stack: ExitStack) -> tuple[Path, int] | None:
+        """Pin the item's existing checkout until the caller closes the stack."""
+        return cast(
+            "tuple[Path, int] | None",
+            existing_worktree_path(self.config.workdir, item, pinned=stack, git=self.git),
         )
 
-    def _require_item(self, target: str) -> WorkItem:
+    def require_item(self, target: str) -> WorkItem:
         """Resolve an explicit target, fetching it from GitHub when the dashboard lacks it.
 
         The fetched item never joins the dashboard: what the dashboard shows is a
@@ -2241,6 +2237,25 @@ class WorkdashSession:
                 status=HTTPStatus.BAD_REQUEST,
             )
         return item
+
+    def _item_target(self, target: str) -> tuple[str, int, WorkItemType, bool]:
+        """Resolve a target to its repository, number, type, and whether it is a todo."""
+
+        reference = parse_item_target(target)
+        if reference is not None:
+            repo, number, item_type, targeted_todo = reference
+            return (
+                self.config.todo_repository if targeted_todo else repo,
+                number,
+                item_type or WorkItemType.ISSUE,
+                targeted_todo,
+            )
+        raise WorkdashControlError(
+            "invalid_target",
+            f"{target!r} is not a Workdash item ID, an owner/repo#NUMBER issue, "
+            "or a GitHub issue or pull request URL.",
+            status=HTTPStatus.BAD_REQUEST,
+        )
 
     def _live_panes(self) -> list[dict[str, object]]:
         """Return the Zellij panes, failing closed when they cannot be read."""
@@ -2342,6 +2357,8 @@ class WorkdashControlServer:
     def start(self) -> None:
         """Bind every listener before serving the shared JSON API."""
 
+        from .control_http import make_control_app
+
         primary_host, port = server_address()
         accepted_ips = {
             "127.0.0.1",
@@ -2350,10 +2367,8 @@ class WorkdashControlServer:
         }
         host = primary_host
         try:
-            app = _source_and_header_guarded_wsgi_app(
-                _make_turbogears_app(self._session),
-                accepted_ips,
-                server_version=self._session.version,
+            app = make_control_app(
+                self._session, accepted_ips, server_version=self._session.version
             )
             for host in [
                 primary_host,
@@ -2755,547 +2770,6 @@ def _pane_info_payload(
     return {"session": session, "panes": panes}
 
 
-def _make_turbogears_app(session: WorkdashSession):
-    # TurboGears is imported only when the server starts so ordinary client commands
-    # can still report "server not running" without constructing the web app.
-    from tg import MinimalApplicationConfigurator, TGController, expose, request, response
-
-    class PaneController(TGController):
-        def __init__(self, workdash_session: WorkdashSession) -> None:
-            self._session = workdash_session
-
-        @expose("json")
-        def content(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.pane_content(
-                    pane_id=_required_text(payload, "pane_id"),
-                    full=bool(payload.get("full", False)),
-                ),
-            )
-
-        @expose("json")
-        def send(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.pane_send(
-                    pane_id=_required_text(payload, "pane_id"),
-                    data=_required_text(payload, "data"),
-                    raw=bool(payload.get("raw", False)),
-                ),
-            )
-
-        @expose("json")
-        def close(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.pane_close(
-                    pane_id=_required_text(payload, "pane_id"),
-                ),
-            )
-
-    class V0Controller(TGController):
-        def __init__(self, workdash_session: WorkdashSession) -> None:
-            self._session = workdash_session
-            self.pane = PaneController(workdash_session)
-
-        @expose("json")
-        def list(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.list_items(
-                    refresh=bool(payload.get("refresh", False))
-                ),
-            )
-
-        @expose("json")
-        def info(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.info(panes=payload.get("panes", "work")),
-            )
-
-        @expose("json")
-        def birdview(self):
-            def snapshot(payload):
-                top = payload.get("top", DEFAULT_TOP)
-                output_format = payload.get("format", "telegram")
-                if type(top) is not int or top < 1:
-                    raise WorkdashControlError(
-                        "bad_request", "top must be a positive integer.", status=400
-                    )
-                if output_format not in FORMATS:
-                    raise WorkdashControlError(
-                        "bad_request", "Invalid birdview format.", status=400
-                    )
-                return self._session.birdview(
-                    top=top,
-                    format=output_format,
-                )
-
-            return _handle_json_request(request, response, snapshot)
-
-        @expose("json")
-        def analyze(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._analyze(payload),
-            )
-
-        def _analyze(self, payload):
-            host = request.host
-            match = re.fullmatch(r"([A-Za-z0-9._-]+)(?::([0-9]{1,5}))?", host)
-            if (
-                not match
-                or len(match.group(1)) > 253
-                or any(
-                    not re.fullmatch(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?", label)
-                    for label in match.group(1).removesuffix(".").split(".")
-                )
-                or (match.group(2) and not 1 <= int(match.group(2)) <= 65535)
-            ):
-                raise WorkdashControlError("bad_request", "Invalid request host.", status=400)
-            result = self._session.analyze(
-                target=_required_text(payload, "target"),
-                agent=_optional_text(payload, "agent"),
-                **({"group": _required_text(payload, "group")} if "group" in payload else {}),
-            )
-            path = urllib.parse.urlsplit(result["url"]).path
-            result["url"] = f"http://{host}{path}"
-            result["markdown_url"] = result["url"]
-            result["html_url"] = result["url"] + "/html"
-            return result
-
-        @expose("json")
-        def review(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.review(
-                    target=_required_text(payload, "target"),
-                    agent=_optional_text(payload, "agent"),
-                    background=True,
-                    **({"group": _required_text(payload, "group")} if "group" in payload else {}),
-                ),
-            )
-
-        @expose("json")
-        def code(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.code(
-                    target=_required_text(payload, "target"),
-                    agent=_optional_text(payload, "agent"),
-                    autostart=_optional_bool(payload, "autostart"),
-                    **({"group": _required_text(payload, "group")} if "group" in payload else {}),
-                    autoclose=_optional_bool(payload, "autoclose"),
-                ),
-            )
-
-        @expose("json")
-        def edit(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.edit(
-                    target=_required_text(payload, "target"),
-                    editor=_optional_text(payload, "editor"),
-                ),
-            )
-
-        @expose("json")
-        def terminal(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.terminal(
-                    target=_required_text(payload, "target"),
-                    **({"group": _required_text(payload, "group")} if "group" in payload else {}),
-                ),
-            )
-
-        @expose("json")
-        def ready(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.ready(scope=_required_text(payload, "scope")),
-            )
-
-        @expose("json")
-        def dispatch(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: {
-                    key: value
-                    for key, value in self._session.dispatch_once(
-                        scope=_required_text(payload, "scope"),
-                        agent=_optional_text(payload, "agent"),
-                        **(
-                            {"group": _required_text(payload, "group")}
-                            if "group" in payload
-                            else {}
-                        ),
-                    ).items()
-                    if key != "blocked_issue"
-                },
-            )
-
-        @expose("json")
-        def autodispatch(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.start_autodispatch(
-                    scope=_required_text(payload, "scope"),
-                    **({"group": _required_text(payload, "group")} if "group" in payload else {}),
-                    agent=_optional_text(payload, "agent"),
-                    automerge=_optional_bool(payload, "automerge"),
-                ),
-            )
-
-        @expose("json")
-        def autodispatch_status(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.autodispatch_status(_required_text(payload, "id")),
-            )
-
-        @expose("json")
-        def autodispatch_stop(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.stop_autodispatch(_required_text(payload, "id")),
-            )
-
-        @expose("json")
-        def todo(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.todo(
-                    text=_required_text(payload, "text"),
-                    target=_optional_text(payload, "target"),
-                    body=_optional_text(payload, "body"),
-                ),
-            )
-
-        @expose("json")
-        def todo_close(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.close_todo(item=_required_text(payload, "item")),
-            )
-
-        @expose("json")
-        def create(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.create_issue(
-                    parent=_required_text(payload, "parent"),
-                    repo=_required_text(payload, "repo"),
-                    title=_required_text(payload, "title"),
-                    body=_required_text(payload, "body"),
-                ),
-            )
-
-        @expose("json")
-        def block(self):
-            return _handle_json_request(
-                request,
-                response,
-                lambda payload: self._session.block_issue(
-                    issue=_required_text(payload, "issue"),
-                    blocked_by=_required_text(payload, "blocked_by"),
-                ),
-            )
-
-        @expose("json")
-        def show_config(self):
-            return _handle_json_request(
-                request, response, lambda _payload: self._session.show_config()
-            )
-
-        @expose("json")
-        def _default(self, *path):
-            if path == ("show-config",):
-                return _handle_json_request(
-                    request, response, lambda _payload: self._session.show_config()
-                )
-            response.status_int = HTTPStatus.NOT_FOUND
-            return _error_envelope("not_found", "Unknown Workdash API endpoint.")
-
-    class ItemsController(TGController):
-        def __init__(self, workdash_session: WorkdashSession) -> None:
-            self._session = workdash_session
-
-        @expose()
-        def _default(self, *path):
-            try:
-                if request.method != "GET":
-                    raise WorkdashControlError(
-                        "method_not_allowed", "Only GET is supported.", status=405
-                    )
-                if (
-                    len(path) in (3, 4)
-                    and path[2] == "analysis"
-                    and (len(path) == 3 or path[3] == "html")
-                ):
-                    return self._serve_analysis(path)
-                if len(path) < 3 or path[2] != "files":
-                    raise WorkdashControlError("not_found", "Unknown endpoint.", status=404)
-                item = self._session._require_item(f"{path[0]}/{path[1]}")
-                parts = tuple(request.path_info.split("/")[6:])
-                listing = not parts or parts == ("",)
-                if not listing and (
-                    parts[0] != ".workdash" or any(p in (".", "..", "") for p in parts)
-                ):
-                    raise WorkdashControlError("not_found", "Artifact not found.", status=404)
-                with ExitStack() as stack:
-                    selected = existing_worktree_path(
-                        self._session.config.workdir, item, pinned=stack, git=self._session.git
-                    )
-                    if selected is None:
-                        raise WorkdashControlError("not_found", "Worktree not found.", status=404)
-                    worktree, fd = selected
-                    worktree = worktree.resolve(strict=True)
-                    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                    fd = os.open(".workdash", flags, dir_fd=fd)
-                    stack.callback(os.close, fd)
-                    root = worktree / ".workdash"
-                    if listing:
-                        entries = []
-                        for name in os.listdir(fd):
-                            try:
-                                with ExitStack() as entry_stack:
-                                    directories = [fd]
-                                    pending = [name]
-                                    links = 0
-                                    while pending:
-                                        part = pending.pop(0)
-                                        if part in ("", "."):
-                                            continue
-                                        if part == "..":
-                                            if len(directories) == 1:
-                                                raise ValueError("Symlink escapes artifact root")
-                                            directories.pop()
-                                            continue
-                                        info = os.stat(
-                                            part, dir_fd=directories[-1], follow_symlinks=False
-                                        )
-                                        if stat.S_ISLNK(info.st_mode):
-                                            links += 1
-                                            if links > 40:
-                                                raise ValueError("Too many symlinks")
-                                            target = os.readlink(part, dir_fd=directories[-1])
-                                            if os.path.isabs(target):
-                                                target = str(Path(target).relative_to(root))
-                                                directories = directories[:1]
-                                            pending = target.split("/") + pending
-                                        elif pending:
-                                            child = os.open(part, flags, dir_fd=directories[-1])
-                                            entry_stack.callback(os.close, child)
-                                            directories.append(child)
-                            except (OSError, ValueError):
-                                continue
-                            entries.append(name)
-                        entries.sort()
-                        response.content_type = "application/json"
-                        return json.dumps({"ok": True, "result": {"entries": entries}}).encode()
-                    if len(parts) < 2:
-                        raise WorkdashControlError("not_found", "Artifact not found.", status=404)
-                    # Resolve aliases first, then reopen only beneath the pinned root without links.
-                    resolved = (root.joinpath(*parts[1:])).resolve(strict=True).relative_to(root)
-                    if not resolved.parts:
-                        raise WorkdashControlError("not_found", "Artifact not found.", status=404)
-                    for part in resolved.parts[:-1]:
-                        fd = os.open(part, flags, dir_fd=fd)
-                        stack.callback(os.close, fd)
-                    fd = os.open(
-                        resolved.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
-                    )
-                    with os.fdopen(fd, "rb") as artifact:
-                        if not stat.S_ISREG(os.fstat(fd).st_mode):
-                            raise WorkdashControlError(
-                                "not_found", "Artifact not found.", status=404
-                            )
-                        content = artifact.read()
-                    content_type, encoding = mimetypes.guess_type(parts[-1])
-                    if encoding == "gzip" and content_type == "image/svg+xml":
-                        response.headers["Content-Encoding"] = encoding
-                    elif encoding == "bzip2":
-                        content_type = "application/x-bzip2"
-                    elif encoding:
-                        content_type = mimetypes.types_map.get(Path(parts[-1]).suffix.lower())
-                    response.content_type = content_type or "application/octet-stream"
-                    response.headers["Content-Security-Policy"] = (
-                        "sandbox; default-src 'none'; img-src http: https: data:; "
-                        "style-src 'unsafe-inline'"
-                    )
-                    response.headers["X-Content-Type-Options"] = "nosniff"
-                    return content
-            except WorkdashControlError as error:
-                response.status_int = error.status
-                response.content_type = "application/json"
-                return json.dumps(_error_envelope(error.code, str(error))).encode()
-            except (OSError, ValueError, RuntimeError):
-                response.status_int = HTTPStatus.NOT_FOUND
-                response.content_type = "application/json"
-                return json.dumps(_error_envelope("not_found", "Artifact not found.")).encode()
-
-        def _serve_analysis(self, path) -> bytes:
-            """Serve the cached analysis markdown of an item as text/markdown."""
-
-            item = self._session._require_item(f"{path[0]}/{path[1]}")
-            analysis = self._session.backend.analysis_cache.load_analysis(item)
-            if analysis is None:
-                raise WorkdashControlError(
-                    "not_found", "No cached analysis for this item.", status=404
-                )
-            if len(path) == 4:
-                response.content_type = "text/html; charset=utf-8"
-                return launcher.render_analysis_html(analysis).encode("utf-8")
-            response.content_type = "text/markdown; charset=utf-8"
-            return analysis.encode("utf-8")
-
-    class ApiController(TGController):
-        def __init__(self, workdash_session: WorkdashSession) -> None:
-            self.v0 = V0Controller(workdash_session)
-            self.items = ItemsController(workdash_session)
-
-    class RootController(TGController):
-        def __init__(self, workdash_session: WorkdashSession) -> None:
-            self.api = ApiController(workdash_session)
-
-    config = MinimalApplicationConfigurator()
-    config.update_blueprint({"root_controller": RootController(session)})
-    app = config.make_wsgi_app()
-
-    webdav_state = {}
-
-    def with_webdav(environ, start_response):
-        if environ.get("PATH_INFO", "").split("/")[1:2] == ["webdav"]:
-            from .webdav import serve_webdav
-
-            return serve_webdav(
-                environ, start_response, session.backend.analysis_cache.root, webdav_state
-            )
-        return app(environ, start_response)
-
-    return with_webdav
-
-
-def _handle_json_request(request, response, action) -> dict[str, object]:
-    if request.method != "POST":
-        response.status_int = HTTPStatus.METHOD_NOT_ALLOWED
-        return _error_envelope(
-            "method_not_allowed", "Workdash API endpoints accept POST JSON only."
-        )
-    try:
-        body = request.body or b"{}"
-        if isinstance(body, str):
-            body = body.encode("utf-8")
-        payload = json.loads(body.decode("utf-8") or "{}")
-        if not isinstance(payload, dict):
-            raise WorkdashControlError(
-                "invalid_json",
-                "Request JSON body must be an object.",
-                status=HTTPStatus.BAD_REQUEST,
-            )
-        return {"ok": True, "result": action(payload)}
-    except WorkdashControlError as error:
-        if error.status >= 500:
-            logger.error("Control request failed (%s): %s", error.code, safe_error(error))
-        response.status_int = error.status
-        return _error_envelope(error.code, str(error))
-    except RuntimeError as error:
-        logger.error("Control request failed: %s", safe_error(error))
-        response.status_int = HTTPStatus.INTERNAL_SERVER_ERROR
-        return _error_envelope("server_error", str(error))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        logger.warning("Invalid request JSON: %s", safe_error(error))
-        response.status_int = HTTPStatus.BAD_REQUEST
-        return _error_envelope("invalid_json", f"Request body is not valid JSON: {error}")
-    except Exception as error:
-        logger.error("Unexpected control request failure: %s", safe_error(error))
-        raise
-
-
-def _source_and_header_guarded_wsgi_app(
-    app, accepted_ips: Collection[str] = (), *, server_version: str | None = None
-):
-    """Wrap ``app`` so only accepted source IPs and X-Workdash requests reach it.
-
-    Read-only documents and artifacts skip the header check for browser viewing.
-    The header is not authentication: non-browser clients can send it.
-    """
-
-    if server_version is None:
-        server_version = version("workdash")
-    allowed: set[ip_network] = {ip_network("127.0.0.1"), ip_network("::1")}
-    for entry in accepted_ips:
-        with suppress(ValueError):
-            allowed.add(ip_network(entry, strict=False))
-
-    def guarded(environ, start_response):
-        def reject(message: str):
-            body = json.dumps(_error_envelope("forbidden", message)).encode("utf-8")
-            start_response(
-                "403 Forbidden",
-                [("Content-Type", "application/json"), ("Content-Length", str(len(body)))],
-            )
-            return [body]
-
-        try:
-            remote = ip_address(environ.get("REMOTE_ADDR", ""))
-            accepted = any(remote in net for net in allowed)
-        except ValueError:
-            accepted = False
-        if not accepted:
-            return reject("Workdash server does not accept this source IP.")
-        # Route shapes mirror ItemsController._default; keep both in sync.
-        # TurboGears serves these documents with or without a trailing slash.
-        path = environ.get("PATH_INFO", "").rstrip("/").split("/")
-        browser_read = (
-            environ.get("REQUEST_METHOD") == "GET"
-            and path[1:3] == ["api", "items"]
-            and (path[5:] in (["analysis"], ["analysis", "html"]) or path[5:6] == ["files"])
-        )
-        webdav = path[1:2] == ["webdav"]
-        if webdav and not environ.get("HTTP_ORIGIN"):
-            return app(environ, start_response)
-        if environ.get("REQUEST_METHOD") == "OPTIONS":
-            return reject("Cross-origin preflights are denied.")
-        client_version = environ.get("HTTP_X_WORKDASH")
-        if not browser_read and client_version != server_version:
-            body = json.dumps(
-                _error_envelope(
-                    "version_mismatch",
-                    f"Workdash client version {client_version!r} does not match dashboard version {server_version!r}; restart the dashboard.",
-                )
-            ).encode("utf-8")
-            start_response(
-                "403 Forbidden",
-                [("Content-Type", "application/json"), ("Content-Length", str(len(body)))],
-            )
-            return [body]
-        return app(environ, start_response)
-
-    return guarded
-
-
 def _client_error_from_body(error: urllib.error.HTTPError) -> WorkdashControlError:
     raw = error.read().decode("utf-8", errors="replace")
     try:
@@ -3312,34 +2786,6 @@ def _client_error_from_body(error: urllib.error.HTTPError) -> WorkdashControlErr
     return WorkdashControlError("server_error", raw or str(error.reason), status=error.code)
 
 
-def _error_envelope(code: str, message: str) -> dict[str, object]:
-    return {"ok": False, "error": {"code": code, "message": message}}
-
-
-def _required_text(payload: dict[str, object], field: str) -> str:
-    value = payload.get(field)
-    if not isinstance(value, str) or not value:
-        raise WorkdashControlError(
-            "bad_request",
-            f"Missing required string field {field!r}.",
-            status=HTTPStatus.BAD_REQUEST,
-        )
-    return value
-
-
-def _optional_text(payload: dict[str, object], field: str) -> str | None:
-    value = payload.get(field)
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value:
-        raise WorkdashControlError(
-            "bad_request",
-            f"Optional field {field!r} must be a non-empty string.",
-            status=HTTPStatus.BAD_REQUEST,
-        )
-    return value
-
-
 def _validate_group(group: str | None) -> None:
     if group is not None and (not isinstance(group, str) or not group.strip()):
         raise WorkdashControlError(
@@ -3351,19 +2797,6 @@ def _default_group(item: WorkItem) -> str:
     """The Zellij tab that groups the panes of the item's code repository."""
 
     return display_repo(item).rsplit("/", 1)[-1]
-
-
-def _optional_bool(payload: dict[str, object], field: str) -> bool:
-    value = payload.get(field)
-    if value is None:
-        return False
-    if not isinstance(value, bool):
-        raise WorkdashControlError(
-            "bad_request",
-            f"Optional field {field!r} must be a boolean.",
-            status=HTTPStatus.BAD_REQUEST,
-        )
-    return value
 
 
 def _is_workdash_work_pane(pane: dict[str, object]) -> bool:

@@ -8,6 +8,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from http import HTTPStatus
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -27,8 +28,8 @@ from workdash.control import (
     WorkdashControlClient,
     WorkdashControlError,
     WorkdashSession,
-    _make_turbogears_app,
 )
+from workdash.control_http import make_control_app
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui import _MAX_PROGRESS_ERROR_WIDTH, WorkdashApp
@@ -218,11 +219,13 @@ def test_api_starts_reports_and_stops_session_without_closing_pane(monkeypatch):
     monkeypatch.setattr("workdash.control.launcher.zellij.load_zellij_panes", lambda _: panes)
     close_pane = MagicMock()
     monkeypatch.setattr("workdash.control.launcher.zellij.close_zellij_pane", close_pane)
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
 
     def request(endpoint, payload):
         req = Request.blank(
             f"/api/v0/{endpoint}",
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+            headers={"X-Workdash": version("workdash")},
             method="POST",
             content_type="application/json",
             body=json.dumps(payload).encode(),
@@ -343,9 +346,11 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
         zellij_session="workdash",
     )
     monkeypatch.setattr(session, "review", MagicMock(return_value={"status": "nothing_to_review"}))
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
     request = Request.blank(
         "/api/v0/autodispatch",
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+        headers={"X-Workdash": version("workdash")},
         method="POST",
         content_type="application/json",
         body=json.dumps(
@@ -2773,9 +2778,11 @@ def test_server_log_records_request_failures(monkeypatch, tmp_path):
     server = WorkdashControlServer(session)
     server.start()
     try:
-        app = _make_turbogears_app(session)
+        app = make_control_app(session)
         response = Request.blank(
             "/api/v0/info",
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+            headers={"X-Workdash": version("workdash")},
             method="POST",
             content_type="application/json",
             body=b'{"secret token": }',
@@ -2785,13 +2792,23 @@ def test_server_log_records_request_failures(monkeypatch, tmp_path):
             side_effect=WorkdashControlError("github_error", "GitHub is unavailable", status=502)
         )
         response = Request.blank(
-            "/api/v0/info", method="POST", content_type="application/json", body=b"{}"
+            "/api/v0/info",
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+            headers={"X-Workdash": version("workdash")},
+            method="POST",
+            content_type="application/json",
+            body=b"{}",
         ).get_response(app)
         assert response.status_int == 502
         session.info = MagicMock(side_effect=ValueError("unexpected failure"))
         with pytest.raises(ValueError, match="unexpected failure"):
             Request.blank(
-                "/api/v0/info", method="POST", content_type="application/json", body=b"{}"
+                "/api/v0/info",
+                environ={"REMOTE_ADDR": "127.0.0.1"},
+                headers={"X-Workdash": version("workdash")},
+                method="POST",
+                content_type="application/json",
+                body=b"{}",
             ).get_response(app)
         text = log.read_text()
         assert "JSONDecodeError" in text and "Expecting value" in text
@@ -3071,7 +3088,7 @@ def merge_session(monkeypatch):
     session.dispatch_once = MagicMock()
     stub_session_dispatch(monkeypatch, session)
     session.review = MagicMock()
-    session._require_item = MagicMock()
+    session.require_item = MagicMock()
     session.completed_autodispatch_item = MagicMock()
     session.git = MagicMock()
     return session
@@ -3102,7 +3119,7 @@ def test_automerge_after_review(monkeypatch, merge_session, automerge, reviewed,
         if reviewed
         else {"status": "nothing_to_review"},
     ]
-    owner._require_item.return_value = MagicMock(repo="other/repo", number=2)
+    owner.require_item.return_value = MagicMock(repo="other/repo", number=2)
     owner.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
@@ -3123,7 +3140,7 @@ def test_automerge_after_review(monkeypatch, merge_session, automerge, reviewed,
     assert owner.review.call_args_list[1].kwargs["target"] == "owner/repo#ISSUE-1"
     owner.git.has_unpublished_work.assert_not_called()
     if automerge and reviewed:
-        owner._require_item.assert_called_once_with("other/repo#PR-2")
+        owner.require_item.assert_called_once_with("other/repo#PR-2")
         merge.assert_called_once_with("other/repo", 2, "head")
     else:
         merge.assert_not_called()
@@ -3357,7 +3374,7 @@ def test_stopping_during_merge_refreshes_after_it_finishes(monkeypatch, merge_se
         "item_id": "owner/repo#PR-2",
         "head_sha": "head",
     }
-    owner._require_item.return_value = MagicMock(repo="owner/repo", number=2)
+    owner.require_item.return_value = MagicMock(repo="owner/repo", number=2)
     owner.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
@@ -3600,7 +3617,7 @@ def test_automerge_rereviews_head_when_needed(monkeypatch, merge_session, change
         ci_status="passing",
     )
     github.work_pull_request.return_value = state
-    owner._require_item.return_value = MagicMock(repo="owner/repo", number=2)
+    owner.require_item.return_value = MagicMock(repo="owner/repo", number=2)
     entry = _AutodispatchSession(
         owner, "owner/repo", None, None, automerge=change != "enabled_during_review"
     )
@@ -3665,7 +3682,7 @@ def test_automerge_rechecks_readiness_after_review(
         "item_id": "owner/repo#PR-2",
         "head_sha": "head",
     }
-    owner._require_item.return_value = MagicMock(repo="owner/repo", number=2)
+    owner.require_item.return_value = MagicMock(repo="owner/repo", number=2)
     owner.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
@@ -4043,7 +4060,7 @@ def test_automerge_does_not_resume_after_disabled_observation(
             entry.automerge = False
             return MagicMock()
 
-        owner._require_item.side_effect = require_item
+        owner.require_item.side_effect = require_item
     else:
 
         def wait(timeout):
@@ -4312,7 +4329,7 @@ def test_repository_start_does_not_wait_for_initial_check(autodispatch_state, mo
 def test_issue_start_request_does_not_block_control_server(autodispatch_state, monkeypatch):
     from webob import Request
 
-    from workdash.control import _make_turbogears_app
+    from workdash.control_http import make_control_app
 
     session = autodispatch_state["session"]
     entered = threading.Event()
@@ -4326,11 +4343,13 @@ def test_issue_start_request_does_not_block_control_server(autodispatch_state, m
 
     monkeypatch.setattr(session, "dispatch_once", dispatch)
     stub_session_dispatch(monkeypatch, session)
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
 
     def start():
         response = Request.blank(
             "/api/v0/autodispatch",
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+            headers={"X-Workdash": version("workdash")},
             method="POST",
             content_type="application/json",
             body=json.dumps({"scope": "owner/repo#1", "wait_initial": True}).encode(),

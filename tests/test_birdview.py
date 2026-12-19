@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from bdd.steps.common import make_valid_config, make_work_item
+from workdash.backend import WorkdashBackend
 from workdash.control import WorkdashSession
 from workdash.models import WorkItemKind, WorkItemType
 
@@ -264,7 +265,7 @@ def test_cli_top_and_format_parity(monkeypatch, tmp_path, capsys):
 
     from webob import Request
 
-    from workdash.control import _make_turbogears_app, _source_and_header_guarded_wsgi_app
+    from workdash.control_http import make_control_app
     from workdash.workdash import main
 
     items = [
@@ -279,14 +280,14 @@ def test_cli_top_and_format_parity(monkeypatch, tmp_path, capsys):
     ]
     session = WorkdashSession(
         config=replace(make_valid_config(), workdir=str(tmp_path)),
-        backend=SimpleNamespace(github_client=MagicMock()),
+        backend=WorkdashBackend(cache_root=tmp_path, github_client=MagicMock()),
         work_items=items,
         suggestion_markers={},
         zellij_session="test",
     )
     monkeypatch.setattr("workdash.control.launcher.zellij.list_workdash_panes", lambda _: [])
     monkeypatch.setattr("workdash.control.existing_worktree_path", lambda *args, **kwargs: None)
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session))
+    app = make_control_app(session)
 
     class AppReply(BytesIO):
         def __init__(self, data, url):

@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
+from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -18,8 +19,9 @@ from textual.app import App
 from textual.widgets import Markdown, Static
 from webob import Request
 
-from workdash import control, launcher, view
+from workdash import launcher, view
 from workdash.config import WorkdashConfig, WorkdashConfigValidationError
+from workdash.control_http import make_control_app
 
 
 @pytest.fixture(autouse=True)
@@ -197,11 +199,13 @@ def test_direct_analysis_viewer_early_failure_is_reported(tmp_path, monkeypatch)
 def test_analysis_api_urls_follow_request_host_and_reject_bad_host():
     session = MagicMock()
     session.analyze.return_value = {"url": "http://127.0.0.1:8765/api/items/a/b%23ISSUE-1/analysis"}
-    app = control._make_turbogears_app(session)
+    app = make_control_app(session)
 
     def request(host):
         return Request.blank(
             "/api/v0/analyze",
+            environ={"REMOTE_ADDR": "127.0.0.1"},
+            headers={"X-Workdash": version("workdash")},
             method="POST",
             host=host,
             content_type="application/json",
@@ -218,21 +222,6 @@ def test_analysis_api_urls_follow_request_host_and_reject_bad_host():
     assert result["html_url"] == result["markdown_url"] + "/html"
     assert request("evil@host:99").status_int == 400
     assert request("-invalid.example:99").status_int == 400
-
-
-def test_analysis_endpoints_serve_markdown_and_rendered_html():
-    session = MagicMock()
-    session.backend.analysis_cache.load_analysis.return_value = "# Example\n\n**real content**"
-    app = control._make_turbogears_app(session)
-    md = Request.blank("/api/items/owner/repo%23ISSUE-1/analysis").get_response(app)
-    assert md.status_int == 200
-    assert md.content_type == "text/markdown"
-    assert "**real content**" in md.text
-    html = Request.blank("/api/items/owner/repo%23ISSUE-1/analysis/html").get_response(app)
-    assert html.status_int == 200
-    assert html.content_type == "text/html"
-    assert "<strong>real content</strong>" in html.text
-    assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in html.text
 
 
 def test_html_analysis_blocks_active_content_locally_and_over_http(tmp_path, monkeypatch):
@@ -255,12 +244,16 @@ def test_html_analysis_blocks_active_content_locally_and_over_http(tmp_path, mon
     local_html = path.with_suffix(".html").read_text()
 
     session = MagicMock()
-    session.backend.analysis_cache.load_analysis.return_value = markdown
-    app = control._make_turbogears_app(session)
-    raw = Request.blank("/api/items/owner/repo%23ISSUE-1/analysis").get_response(app)
+    session.load_cached_analysis.return_value = markdown
+    app = make_control_app(session)
+    raw = Request.blank(
+        "/api/items/owner/repo%23ISSUE-1/analysis", environ={"REMOTE_ADDR": "127.0.0.1"}
+    ).get_response(app)
     assert raw.text == markdown
     response = Request.blank(
-        "/api/items/owner/repo%23ISSUE-1/analysis/html", host="127.0.0.1:8765"
+        "/api/items/owner/repo%23ISSUE-1/analysis/html",
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+        host="127.0.0.1:8765",
     ).get_response(app)
     assert response.status_int == 200
 

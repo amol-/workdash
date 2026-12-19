@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
 from pathlib import Path
+from textwrap import dedent
 from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -36,6 +37,7 @@ from gh_work_state_fake import (
     todo_body,
 )
 from pane_launch_fake import install_pane_launch
+from workdash import control_http
 from workdash.analysis_cache import AnalysisCache
 from workdash.backend import IncludeResult, WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig
@@ -53,6 +55,15 @@ from workdash.models import WorkItem, WorkItemKind, WorkItemType, accepted_workt
 from workdash.prompt_templates import render_prompt
 from workdash.work_instruction import work_prompt_fields
 from zellij_pane_launch import mark_pane_started, pane_launch
+
+
+def _local_control_request(path, **kwargs):
+    return Request.blank(
+        path,
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+        headers={"X-Workdash": version("workdash")},
+        **kwargs,
+    )
 
 
 def _work_item(
@@ -99,10 +110,10 @@ def test_list_api_reads_cached_items_and_refreshes_shared_state(monkeypatch) -> 
             [format_work_item_id(item) for item in session.work_items]
         ),
     )
-    app = control_module._make_turbogears_app(session)
+    app = control_http.make_control_app(session)
 
     def list_items(*, refresh: bool):
-        response = Request.blank(
+        response = _local_control_request(
             "/api/v0/list",
             method="POST",
             content_type="application/json",
@@ -320,14 +331,14 @@ def test_analysis_survives_metadata_refresh_after_item_resolution(tmp_path, monk
         suggestion_markers={},
         zellij_session="test",
     )
-    require_item = session._require_item
+    require_item = session.require_item
 
     def resolve_then_refresh(target):
         resolved = require_item(target)
         session.refresh_autodispatch_item(target)
         return resolved
 
-    monkeypatch.setattr(session, "_require_item", resolve_then_refresh)
+    monkeypatch.setattr(session, "require_item", resolve_then_refresh)
     session.analyze(target="owner/repo#ISSUE-1")
 
     assert session.work_items[0].title == "Updated"
@@ -669,14 +680,14 @@ def test_todo_api_validates_input_and_captures_the_issue(
         suggestion_markers={},
         zellij_session=None,
     )
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/todo",
         method="POST",
         content_type="application/json",
         body=json.dumps({"text": "Short title", **fields}).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == expected_status
     payload = response.json
@@ -822,13 +833,13 @@ def _ready_session(tmp_path, *, repositories: tuple[str, ...] = ()) -> WorkdashS
 
 
 def _post_ready(session: WorkdashSession, payload: dict[str, object]):
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/ready",
         method="POST",
         content_type="application/json",
         body=json.dumps(payload).encode(),
     )
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
     return response.status_int, json.loads(response.text)
 
 
@@ -1313,7 +1324,7 @@ def test_ready_ids_resolve_to_the_same_items_code_acts_on(monkeypatch, tmp_path)
 
     assert [item["id"] for item in ready] == ["owner/repo#ISSUE-42", "owner/other#ISSUE-WT7"]
     for item in ready:
-        resolved = session._require_item(item["id"])
+        resolved = session.require_item(item["id"])
         assert (format_work_item_id(resolved), resolved.url) == (item["id"], item["url"])
 
 
@@ -2776,14 +2787,14 @@ def test_code_api_forwards_boolean_autostart_and_autoclose_defaulting_to_false(
 ) -> None:
     session = MagicMock()
     session.code.return_value = {"status": "launched"}
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/code",
         method="POST",
         content_type="application/json",
         body=json.dumps({"target": "owner/repo#1", **body}).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == 200
     session.code.assert_called_once_with(
@@ -2794,14 +2805,14 @@ def test_code_api_forwards_boolean_autostart_and_autoclose_defaulting_to_false(
 def test_code_api_ignores_a_decompose_key_in_the_payload() -> None:
     session = MagicMock()
     session.code.return_value = {"status": "launched"}
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/code",
         method="POST",
         content_type="application/json",
         body=json.dumps({"target": "owner/repo#1", "decompose": True}).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == 200
     session.code.assert_called_once_with(
@@ -2812,14 +2823,14 @@ def test_code_api_ignores_a_decompose_key_in_the_payload() -> None:
 def test_dispatch_api_ignores_a_decompose_key_in_the_payload() -> None:
     session = MagicMock()
     session.dispatch_once.return_value = {"status": "no_ready_task"}
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/dispatch",
         method="POST",
         content_type="application/json",
         body=json.dumps({"scope": "owner/repo", "decompose": True}).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == 200
     session.dispatch_once.assert_called_once_with(scope="owner/repo", agent=None)
@@ -2828,7 +2839,7 @@ def test_dispatch_api_ignores_a_decompose_key_in_the_payload() -> None:
 def test_code_api_rejects_autoclose_without_autostart(monkeypatch, tmp_path) -> None:
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
     session, _, _, launch_agent = _coding_session(monkeypatch, tmp_path, [])
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/code",
         method="POST",
         content_type="application/json",
@@ -2837,7 +2848,7 @@ def test_code_api_rejects_autoclose_without_autostart(monkeypatch, tmp_path) -> 
         ).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert (response.status_int, json.loads(response.text)["error"]["code"]) == (400, "bad_request")
     launch_agent.assert_not_called()
@@ -2847,14 +2858,14 @@ def test_code_api_rejects_autoclose_without_autostart(monkeypatch, tmp_path) -> 
 @pytest.mark.parametrize("field", ["autostart", "autoclose"])
 def test_code_api_rejects_a_non_boolean_flag(field, value) -> None:
     session = MagicMock()
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/code",
         method="POST",
         content_type="application/json",
         body=json.dumps({"target": "owner/repo#1", field: value}).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert (response.status_int, json.loads(response.text)["error"]["code"]) == (
         400,
@@ -2883,12 +2894,15 @@ def test_list_api_hides_repositories_without_restricting_explicit_targets(tmp_pa
         suggestion_markers={},
         zellij_session="workdash-main",
     )
-    app = control_module._make_turbogears_app(session)
+    app = control_http.make_control_app(session)
     expected_item_ids = [format_work_item_id(item) for item in items]
     expected_markers = markers.copy()
 
-    response = Request.blank(
-        "/api/v0/list", method="POST", content_type="application/json", body=b'{"refresh":true}'
+    response = _local_control_request(
+        "/api/v0/list",
+        method="POST",
+        content_type="application/json",
+        body=b'{"refresh":true}',
     ).get_response(app)
     assert response.status_int == 200
     listed = json.loads(response.text)["result"]["items"]
@@ -2896,7 +2910,7 @@ def test_list_api_hides_repositories_without_restricting_explicit_targets(tmp_pa
     assert [format_work_item_id(item) for item in session.work_items] == expected_item_ids
     assert session.suggestion_markers == expected_markers
 
-    response = Request.blank(
+    response = _local_control_request(
         "/api/v0/analyze",
         method="POST",
         content_type="application/json",
@@ -2909,13 +2923,13 @@ def test_list_api_hides_repositories_without_restricting_explicit_targets(tmp_pa
 
 
 def _post_item_action(session, action, target, **fields):
-    request = Request.blank(
+    request = _local_control_request(
         f"/api/v0/{action}",
         method="POST",
         content_type="application/json",
         body=json.dumps({"target": target, **fields}).encode(),
     )
-    return request.get_response(control_module._make_turbogears_app(session))
+    return request.get_response(control_http.make_control_app(session))
 
 
 @pytest.mark.parametrize(
@@ -2943,7 +2957,11 @@ def test_analyze_api_runs_the_configured_agent(monkeypatch, tmp_path, fields, ag
         config=WorkdashConfig(
             agents={name: AgentConfig(analyze=analyze_commands[name]) for name in agents}
         ),
-        backend=SimpleNamespace(analyze_item=analyze_item, github_client=MagicMock()),
+        backend=SimpleNamespace(
+            analyze_item=analyze_item,
+            github_client=MagicMock(),
+            analysis_cache=AnalysisCache(tmp_path),
+        ),
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
@@ -3249,9 +3267,9 @@ def test_terminal_rejects_a_blank_group_before_looking_up_item(monkeypatch, tmp_
 def test_terminal_api_forwards_group_and_rejects_invalid_group():
     session = MagicMock()
     session.terminal.return_value = {"status": "launched"}
-    app = control_module._make_turbogears_app(session)
+    app = control_http.make_control_app(session)
     for group, status in [("epic", 200), ("", 400), ([], 400)]:
-        request = Request.blank(
+        request = _local_control_request(
             "/api/v0/terminal",
             method="POST",
             content_type="application/json",
@@ -3514,22 +3532,18 @@ def test_explicit_targets_are_checked_against_what_github_reports(
 
 
 def test_api_rejects_non_localhost_remote_addr() -> None:
-    def unexpected_app(_environ, _start_response):
-        raise AssertionError("non-localhost request reached the API app")
+    session = MagicMock()
+    app = control_http.make_control_app(session)
+    response = Request.blank(
+        "/api/v0/list",
+        method="POST",
+        environ={"REMOTE_ADDR": "203.0.113.1"},
+        headers={"X-Forwarded-For": "127.0.0.1", "X-Workdash": version("workdash")},
+    ).get_response(app)
 
-    response: list[tuple[str, dict[str, str]]] = []
-
-    def start_response(status, headers, _exc_info=None):
-        response.append((status, dict(headers)))
-
-    body = b"".join(
-        control_module._source_and_header_guarded_wsgi_app(unexpected_app)(
-            {"REMOTE_ADDR": "203.0.113.1"}, start_response
-        )
-    )
-
-    assert response[0][0] == "403 Forbidden"
-    assert json.loads(body.decode("utf-8")) == {
+    assert response.status_int == 403
+    session.list_items.assert_not_called()
+    assert response.json == {
         "ok": False,
         "error": {
             "code": "forbidden",
@@ -3538,7 +3552,7 @@ def test_api_rejects_non_localhost_remote_addr() -> None:
     }
 
 
-def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch) -> None:
+def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, tmp_path) -> None:
     import socket
     from http.client import HTTPConnection
 
@@ -3557,7 +3571,10 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch) -
 
     session = WorkdashSession(
         config=WorkdashConfig(),
-        backend=SimpleNamespace(github_client=SimpleNamespace(create_todo=create_todo)),
+        backend=SimpleNamespace(
+            github_client=SimpleNamespace(create_todo=create_todo),
+            analysis_cache=AnalysisCache(tmp_path),
+        ),
         work_items=[_work_item(number=1, title="Shared item")],
         suggestion_markers={},
         zellij_session=None,
@@ -3987,14 +4004,10 @@ def test_show_config_api_reports_session_agents_and_default_server(monkeypatch):
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
-    request = Request.blank(
+    app = control_http.make_control_app(session)
+    request = _local_control_request(
         "/api/v0/show-config",
         method="POST",
-        headers={"X-Workdash": version("workdash")},
-        environ={"REMOTE_ADDR": "127.0.0.1"},
         content_type="application/json",
         body=b"{}",
     )
@@ -4271,9 +4284,9 @@ def test_grouped_code_preserves_existing_claim_and_reports_actual_tab(monkeypatc
 def test_code_api_forwards_group_and_rejects_invalid_group():
     session = MagicMock()
     session.code.return_value = {"status": "launched"}
-    app = control_module._make_turbogears_app(session)
+    app = control_http.make_control_app(session)
     for group, status in [("epic", 200), ("", 400), ([], 400)]:
-        request = Request.blank(
+        request = _local_control_request(
             "/api/v0/code",
             method="POST",
             content_type="application/json",
@@ -4288,9 +4301,9 @@ def test_code_api_forwards_group_and_rejects_invalid_group():
 def test_review_api_forwards_group_and_rejects_invalid_group():
     session = MagicMock()
     session.review.return_value = {"status": "started"}
-    app = control_module._make_turbogears_app(session)
+    app = control_http.make_control_app(session)
     for group, status in [("epic", 200), ("", 400), ([], 400)]:
-        request = Request.blank(
+        request = _local_control_request(
             "/api/v0/review",
             method="POST",
             content_type="application/json",
@@ -4385,19 +4398,9 @@ def test_compressed_item_file_response(
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    app = control_http.make_control_app(session)
     path = f"/api/items/owner/repo%23ISSUE-1/files/.workdash/{filename}"
-    request = Request.blank(path)
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
-    response = request.get_response(app)
-    request.environ["REMOTE_ADDR"] = "192.0.2.1"
-    assert request.get_response(app).status_int == 403
-    for method in ("POST", "OPTIONS"):
-        request = Request.blank(path, method=method)
-        request.environ["REMOTE_ADDR"] = "127.0.0.1"
-        assert request.get_response(app).status_int == 403
+    response = Request.blank(path, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
     assert response.status_int == 200
     assert response.content_type == content_type
     policy = {
@@ -4455,9 +4458,7 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree_path),
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    app = control_http.make_control_app(session)
 
     def get(path, method="GET", peer="127.0.0.1", header=version("workdash")):
         headers = {"X-Workdash": header} if header is not None else {}
@@ -4485,7 +4486,7 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
         assert response.body == b"real review"
     assert get(base + ".workdash/alias").text == "real review"
     assert get(base + ".workdash/nested-alias/relative-alias").text == "real review"
-    assert get(base).json["result"]["entries"] == [
+    assert get(base, header=None).json["result"]["entries"] == [
         "alias",
         "alias.md",
         "chain",
@@ -4507,7 +4508,15 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
     ):
         response = get(base + path)
         assert response.status_int in (403, 404), path
-        assert response.json["ok"] is False
+        assert response.json["ok"] is False, path
+
+    for path in (".workdash/../secret", ".workdash/..%252fsecret"):
+        response = get(base + path, header=None)
+        assert response.status_int == 404, path
+        assert response.json == {
+            "ok": False,
+            "error": {"code": "not_found", "message": "Artifact not found."},
+        }, path
     assert get(base, method="POST").status_int == 405
     assert get(base, peer="192.0.2.7").status_int == 403
     session.backend.github_client.fetch_item.return_value = None
@@ -4565,9 +4574,7 @@ def test_item_files_reject_symlink_substitution(tmp_path, monkeypatch, component
         "existing_worktree_path",
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    app = control_http.make_control_app(session)
 
     original_open = control_module.os.open
     original_read = Path.read_bytes
@@ -4623,11 +4630,9 @@ def test_item_files_reject_symlink_substitution(tmp_path, monkeypatch, component
         "listing": "",
         "alias-target": ".workdash/alias",
     }.get(component, ".workdash/nested/review.md")
-    request = Request.blank(
+    request = _local_control_request(
         f"/api/items/owner/repo%23ISSUE-1/files/{suffix}",
-        headers={"X-Workdash": version("workdash")},
     )
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
     response = request.get_response(app)
     assert replaced
     assert response.status_int == 404
@@ -4666,14 +4671,10 @@ def test_item_files_reject_worktree_symlink_substitution(tmp_path, monkeypatch, 
         lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
     )
     monkeypatch.setattr(control_module.os, "open", open_with_replacement)
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
-    request = Request.blank(
+    app = control_http.make_control_app(session)
+    request = _local_control_request(
         f"/api/items/owner/repo%23ISSUE-1/files/{suffix}",
-        headers={"X-Workdash": version("workdash")},
     )
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
     response = request.get_response(app)
     assert response.status_int in (200, 404)
     assert "secret" not in response.text
@@ -4711,14 +4712,10 @@ def test_item_files_listing_validates_pinned_entries_after_replacement(tmp_path,
         return original_listdir(fd)
 
     monkeypatch.setattr(control_module.os, "listdir", list_with_replacement)
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
-    request = Request.blank(
-        "/api/items/owner/repo%23ISSUE-1/files/", headers={"X-Workdash": version("workdash")}
-    )
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
+    app = control_http.make_control_app(session)
+    request = _local_control_request("/api/items/owner/repo%23ISSUE-1/files/")
     response = request.get_response(app)
+    assert (worktree / ".workdash-old").is_dir()
     assert response.status_int == 404 or response.json["result"]["entries"] == ["safe"]
 
 
@@ -4756,13 +4753,8 @@ def test_item_files_listing_rejects_directory_substitution(tmp_path, monkeypatch
         return original_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(control_module.os, "open", open_with_replacement)
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
-    request = Request.blank(
-        "/api/items/owner/repo%23ISSUE-1/files/", headers={"X-Workdash": version("workdash")}
-    )
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
+    app = control_http.make_control_app(session)
+    request = _local_control_request("/api/items/owner/repo%23ISSUE-1/files/")
     response = request.get_response(app)
     assert replaced
     assert "alias" not in response.json["result"]["entries"]
@@ -4786,9 +4778,7 @@ def test_item_files_list_and_read_from_issue_worktree(tmp_path):
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    app = control_http.make_control_app(session)
     base = "/api/items/owner/repo%23ISSUE-1/files/"
     listing = Request.blank(base, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
     assert listing.status_int == 200
@@ -4847,15 +4837,11 @@ def test_item_files_resolve_shared_pr_and_targeted_todo_worktrees(
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    app = control_http.make_control_app(session)
     for item_id, expected in (("owner/repo%23PR-2", "shared"), ("owner/repo%23ISSUE-WT3", "todo")):
-        request = Request.blank(
+        request = _local_control_request(
             f"/api/items/{item_id}/files/.workdash/artifact.txt",
-            headers={"X-Workdash": version("workdash")},
         )
-        request.environ["REMOTE_ADDR"] = "127.0.0.1"
         response = request.get_response(app)
         assert response.status_int == 200
         assert response.text == expected
@@ -4906,14 +4892,10 @@ def test_item_files_reject_worktree_replacement_after_resolution(tmp_path, monke
         return result
 
     monkeypatch.setattr(control_module, "existing_worktree_path", replace_after_resolution)
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
-    request = Request.blank(
+    app = control_http.make_control_app(session)
+    request = _local_control_request(
         f"/api/items/owner/repo%23ISSUE-1/files/{suffix}",
-        headers={"X-Workdash": version("workdash")},
     )
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
     response = request.get_response(app)
     assert response.status_int in (200, 404)
     assert "secret" not in response.text
@@ -4962,14 +4944,10 @@ def test_item_files_pins_worktree_before_git_validation(tmp_path, monkeypatch):
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
-    request = Request.blank(
+    app = control_http.make_control_app(session)
+    request = _local_control_request(
         "/api/items/owner/repo%23ISSUE-1/files/.workdash/artifact.txt",
-        headers={"X-Workdash": version("workdash")},
     )
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
     response = request.get_response(app)
     assert response.status_int in (200, 404)
     assert "secret" not in response.text
@@ -5263,13 +5241,13 @@ def test_dispatch_revalidates_and_retries_claimed_candidate(monkeypatch, tmp_pat
         }
 
     monkeypatch.setattr(session, "code", code)
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/dispatch",
         method="POST",
         content_type="application/json",
         body=json.dumps({"scope": "owner/repo", "agent": "pi"}).encode(),
     )
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
     result = json.loads(response.text)["result"]
     assert response.status_int == 200
     assert result["issue_id"] == "owner/repo#ISSUE-2"
@@ -5318,10 +5296,10 @@ def test_dispatch_racing_callers_launch_distinct_issues(monkeypatch, tmp_path):
         return result
 
     monkeypatch.setattr(session, "_ready", synchronize_selection)
-    app = control_module._make_turbogears_app(session)
+    app = control_http.make_control_app(session)
 
     def dispatch_request():
-        request = Request.blank(
+        request = _local_control_request(
             "/api/v0/dispatch",
             method="POST",
             content_type="application/json",
@@ -7472,12 +7450,8 @@ def test_control_boundary_requires_header_except_analysis_documents():
     session = MagicMock()
     session.show_config.return_value = {"ok": "yes"}
     session.list_items.return_value = {"items": []}
-    session.backend.analysis_cache.load_analysis.return_value = (
-        "![diagram](https://example.com/image.png)"
-    )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    session.load_cached_analysis.return_value = "![diagram](https://example.com/image.png)"
+    app = control_http.make_control_app(session)
 
     def call(path, method="GET", headers=None, peer="127.0.0.1"):
         req = Request.blank(path, method=method, headers=headers or {})
@@ -7495,8 +7469,10 @@ def test_control_boundary_requires_header_except_analysis_documents():
     for path, method in (
         (control, "POST"),
         (list_api, "POST"),
-        (artifact, "POST"),
         (analysis, "POST"),
+        (analysis + "/extra", "GET"),
+        (artifact + ".workdash/review.md", "POST"),
+        ("/api/items/owner/repo%23ISSUE-1/unknown", "GET"),
         (short_item, "GET"),
     ):
         assert call(path, method).status_int == 403
@@ -7528,18 +7504,20 @@ def test_control_boundary_requires_header_except_analysis_documents():
             "Origin": "https://evil.example",
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "x-workdash",
+            "X-Workdash": version("workdash"),
         },
     )
     assert preflight.status_int == 403
+    assert preflight.json["error"]["message"] == "Cross-origin preflights are denied."
     assert "Access-Control-Allow-Origin" not in preflight.headers
     assert "Access-Control-Allow-Headers" not in preflight.headers
 
 
 @pytest.mark.parametrize("cached", [True, False], ids=["cached", "missing"])
-def test_analysis_documents_serve_cached_content_without_header(tmp_path, cached):
+def test_analysis_links_serve_cached_documents_without_a_version_header(tmp_path, cached):
     item = _work_item(number=1, title="Work")
     cache = AnalysisCache(tmp_path / "analysis-cache")
-    markdown = "# Cached analysis\n\nRecommended next step.\n"
+    markdown = "# Cached analysis\n\nRecommended next step: **réviser**.\n"
     if cached:
         cache.save(item, markdown)
         item.analysis = cache.load_analysis(item)
@@ -7550,9 +7528,7 @@ def test_analysis_documents_serve_cached_content_without_header(tmp_path, cached
         suggestion_markers={},
         zellij_session=None,
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    app = control_http.make_control_app(session)
     path = "/api/items/owner/repo%23ISSUE-1/analysis"
     peer = {"REMOTE_ADDR": "127.0.0.1"}
     if not cached:
@@ -7577,20 +7553,21 @@ def test_analysis_documents_serve_cached_content_without_header(tmp_path, cached
     response = Request.blank(urls["markdown_url"], environ=peer).get_response(app)
     assert response.status_int == 200
     assert response.content_type == "text/markdown"
+    assert response.charset.lower() == "utf-8"
     assert response.body == markdown.encode()
     html = Request.blank(urls["html_url"], environ=peer).get_response(app)
     assert html.status_int == 200
     assert html.content_type == "text/html"
+    assert html.charset.lower() == "utf-8"
     assert "<h1>Cached analysis</h1>" in html.text
-    assert "<p>Recommended next step.</p>" in html.text
+    assert "<p>Recommended next step: <strong>réviser</strong>.</p>" in html.text
+    assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in html.text
 
 
 def test_control_boundary_allows_trailing_slash_analysis_documents():
     session = MagicMock()
-    session.backend.analysis_cache.load_analysis.return_value = "# Analysis"
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    session.load_cached_analysis.return_value = "# Analysis"
+    app = control_http.make_control_app(session)
 
     def call(path, method="GET"):
         req = Request.blank(path, method=method)
@@ -7607,6 +7584,396 @@ def test_control_boundary_allows_trailing_slash_analysis_documents():
         ("/api/v0/show-config/", "POST"),
     ):
         assert call(path, method).status_int == 403, path
+
+
+def test_browser_read_exemption_requires_a_canonical_path(tmp_path, monkeypatch):
+    worktree = tmp_path / "checkout"
+    artifacts = worktree / ".workdash"
+    artifacts.mkdir(parents=True)
+    (artifacts / "review.md").write_text("real review")
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="one")],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    session.backend.analysis_cache.load_analysis.return_value = "# Analysis"
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+    )
+    app = control_http.make_control_app(session)
+
+    def call(path):
+        request = Request.blank(path)
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    item = "/api/items/owner/repo%23ISSUE-1"
+    # The dispatcher drops empty segments when resolving the action, but the
+    # version exemption must not fire for non-canonical paths.
+    for path in (
+        f"{item}//analysis",
+        f"{item}/analysis//html",
+        f"{item}//files/",
+        f"{item}//files/.workdash/review.md",
+        f"{item}/files//.workdash/review.md",
+        "/api//items/owner/repo%23ISSUE-1/analysis",
+    ):
+        response = call(path)
+        assert response.status_int == 403, path
+        assert response.json["error"]["code"] == "version_mismatch", path
+
+
+@pytest.mark.parametrize(
+    ("path", "method", "session_action"),
+    [
+        ("/api/v0/list", "POST", "list_items"),
+        ("/api/items/owner/repo%23ISSUE-1/analysis", "GET", "load_cached_analysis"),
+    ],
+)
+def test_control_errors_are_reported_and_logged(path, method, session_action, caplog):
+    session = MagicMock()
+    getattr(session, session_action).side_effect = WorkdashControlError(
+        "backend_failed", "Cannot read dashboard data."
+    )
+    response = _local_control_request(path, method=method).get_response(
+        control_http.make_control_app(session)
+    )
+    assert response.status_int == 500
+    assert response.json == {
+        "ok": False,
+        "error": {"code": "backend_failed", "message": "Cannot read dashboard data."},
+    }
+    assert "Control request failed (backend_failed):" in caplog.text
+
+
+def test_cli_dispatch_does_not_parse_form_parameters(monkeypatch):
+    parse_form = MagicMock(side_effect=Request.POST.fget)
+    monkeypatch.setattr(Request, "POST", property(parse_form))
+    session = MagicMock()
+    app = control_http.make_control_app(session)
+
+    response = _local_control_request(
+        "/api/v0/list",
+        method="POST",
+        body=b"refresh=true",
+        content_type="application/x-www-form-urlencoded",
+    ).get_response(app)
+
+    assert response.status_int == 400
+    assert response.json["error"]["code"] == "invalid_json"
+    session.list_items.assert_not_called()
+    parse_form.assert_not_called()
+
+
+def test_request_and_action_decoding_errors_are_reported_as_invalid_json():
+    session = MagicMock()
+    session.list_items.side_effect = json.JSONDecodeError("Invalid backend JSON", "{", 1)
+    app = control_http.make_control_app(session)
+
+    response = _local_control_request(
+        "/api/v0/list", method="POST", body=b"{", content_type="application/json"
+    ).get_response(app)
+    assert response.status_int == 400
+    assert response.json["error"]["code"] == "invalid_json"
+    session.list_items.assert_not_called()
+
+    response = _local_control_request(
+        "/api/v0/list", method="POST", body=b"{}", content_type="application/json"
+    ).get_response(app)
+    assert response.status_int == 400
+    assert response.json == {
+        "ok": False,
+        "error": {
+            "code": "invalid_json",
+            "message": "Request body is not valid JSON: Invalid backend JSON: line 1 column 2 (char 1)",
+        },
+    }
+    session.list_items.assert_called_once_with(refresh=False)
+
+
+@pytest.mark.parametrize("failure", [OSError("disk gone"), RuntimeError("boom")])
+def test_analysis_serve_converts_backend_errors_into_the_404_envelope(failure):
+    session = MagicMock()
+    session.load_cached_analysis.side_effect = failure
+    app = control_http.make_control_app(session)
+
+    def call(path):
+        request = Request.blank(path)
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    item = "/api/items/owner/repo%23ISSUE-1"
+    for path in (f"{item}/analysis", f"{item}/analysis/html"):
+        response = call(path)
+        assert response.status_int == 404, path
+        assert response.json == {
+            "ok": False,
+            "error": {"code": "not_found", "message": "Artifact not found."},
+        }
+
+
+def test_static_controller_serves_artifact_names_with_literal_percent(tmp_path, monkeypatch):
+    worktree = tmp_path / "checkout"
+    artifacts = worktree / ".workdash"
+    artifacts.mkdir(parents=True)
+    (artifacts / "x%20y.txt").write_text("literal percent")
+    (artifacts / "x y.txt").write_text("plain space")
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="one")],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+    )
+    app = control_http.make_control_app(session)
+
+    def get(path):
+        request = _local_control_request(path)
+        return request.get_response(app)
+
+    base = "/api/items/owner/repo%23ISSUE-1/files/.workdash/"
+    # %2520 decodes once to the literal name "x%20y.txt", not to "x y.txt".
+    response = get(base + "x%2520y.txt")
+    assert response.status_int == 200
+    assert response.body == b"literal percent"
+    response = get(base + "x%20y.txt")
+    assert response.status_int == 200
+    assert response.body == b"plain space"
+
+
+def test_control_imports_server_and_webdav_only_when_needed():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+                import sys
+
+                from workdash.control import WorkdashControlClient, WorkdashSession
+
+                assert "tg" not in sys.modules, "Client import loaded TurboGears"
+
+                from webob import Request
+                from workdash.config import WorkdashConfig
+                from workdash.control_http import make_control_app
+
+                session = WorkdashSession(
+                    config=WorkdashConfig(),
+                    backend=None,
+                    work_items=[],
+                    suggestion_markers={},
+                    zellij_session=None,
+                )
+                app = make_control_app(session, server_version="test")
+                assert "workdash.webdav" not in sys.modules, "App setup loaded WebDAV"
+
+                response = Request.blank(
+                    "/api/v0/list",
+                    method="POST",
+                    headers={"X-Workdash": "test"},
+                    environ={"REMOTE_ADDR": "127.0.0.1"},
+                ).get_response(app)
+                assert response.status_int == 200
+                assert response.json["result"]["items"] == []
+                assert "workdash.webdav" not in sys.modules, "CLI request loaded WebDAV"
+
+                for method, headers, peer, code in (
+                    ("PROPFIND", {}, "198.51.100.10", "forbidden"),
+                    ("OPTIONS", {"Origin": "https://example.com"}, "127.0.0.1", "forbidden"),
+                    ("PROPFIND", {"Origin": "https://example.com"}, "127.0.0.1", "version_mismatch"),
+                ):
+                    response = Request.blank(
+                        "/webdav/", method=method, headers=headers, environ={"REMOTE_ADDR": peer}
+                    ).get_response(app)
+                    assert response.status_int == 403
+                    assert response.json["error"]["code"] == code
+                    assert "workdash.webdav" not in sys.modules, f"Rejected {method} loaded WebDAV"
+                """),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_unknown_item_routes_return_the_404_envelope():
+    session = MagicMock()
+    app = control_http.make_control_app(session)
+
+    def call(path):
+        return _local_control_request(path).get_response(app)
+
+    response = call("/api/items/owner/repo%23ISSUE-1/no-such-endpoint")
+    assert response.status_int == 404
+    assert response.json == {
+        "ok": False,
+        "error": {"code": "not_found", "message": "Unknown endpoint."},
+    }
+    response = call("/api/items")
+    assert response.status_int == 404
+    assert response.json["error"]["code"] == "not_found"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "status"),
+    [("pane/content", 200), ("pane/unknown", 404), ("unknown", 404), ("", 404)],
+)
+def test_cli_subtree_checks_version_before_actions_and_misses(endpoint, status):
+    session = MagicMock()
+    session.pane_content.return_value = "pane output"
+    app = control_http.make_control_app(session, server_version="test")
+    path = f"/api/v0/{endpoint}"
+    for headers in ({}, {"X-Workdash": "wrong"}):
+        response = Request.blank(
+            path, method="POST", headers=headers, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+        assert response.status_int == 403
+        assert response.json["error"]["code"] == "version_mismatch"
+    session.pane_content.assert_not_called()
+
+    response = Request.blank(
+        path,
+        method="POST",
+        headers={"X-Workdash": "test"},
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+        body=b'{"pane_id": "terminal_1"}',
+        content_type="application/json",
+    ).get_response(app)
+    assert response.status_int == status
+    if status == 200:
+        assert response.json == {"ok": True, "result": "pane output"}
+    else:
+        assert response.json == {
+            "ok": False,
+            "error": {"code": "not_found", "message": "Unknown Workdash API endpoint."},
+        }
+
+
+@pytest.mark.parametrize(
+    ("client_version", "status", "error_code"),
+    [
+        (None, 403, "version_mismatch"),
+        ("wrong", 403, "version_mismatch"),
+        ("test", 400, "bad_request"),
+    ],
+)
+def test_cli_subtree_checks_version_before_rejecting_malformed_query(
+    client_version, status, error_code
+):
+    session = MagicMock()
+    app = control_http.make_control_app(session, server_version="test")
+
+    response = Request.blank(
+        "/api/v0/list?refresh=%FF",
+        method="POST",
+        headers={} if client_version is None else {"X-Workdash": client_version},
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+    ).get_response(app)
+
+    session.list_items.assert_not_called()
+    assert response.status_int == status
+    assert response.json["error"]["code"] == error_code
+
+
+def test_unrouted_paths_still_require_the_version_header():
+    session = MagicMock()
+    app = control_http.make_control_app(session)
+
+    def call(path, method, header=True):
+        headers = {"X-Workdash": version("workdash")} if header else {}
+        request = Request.blank(path, method=method, headers=headers)
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    for path, method in (
+        ("/", "GET"),
+        ("/nonexistent", "GET"),
+        ("/api", "POST"),
+        ("/api/v0", "GET"),
+    ):
+        response = call(path, method, header=False)
+        assert response.status_int == 403, path
+        assert response.json["error"]["code"] == "version_mismatch", path
+        response = call(path, method, header=True)
+        assert response.status_int == 404, path
+        assert response.json["error"]["code"] == "not_found", path
+
+
+def test_items_routes_reject_non_get_methods():
+    session = MagicMock()
+    app = control_http.make_control_app(session)
+
+    def call(path, method, header=version("workdash")):
+        headers = {"X-Workdash": header} if header is not None else {}
+        request = Request.blank(path, method=method, headers=headers)
+        request.environ["REMOTE_ADDR"] = "127.0.0.1"
+        return request.get_response(app)
+
+    item = "/api/items/owner/repo%23ISSUE-1"
+    expected = {
+        "ok": False,
+        "error": {"code": "method_not_allowed", "message": "Only GET is supported."},
+    }
+    for path, method in (
+        (f"{item}/analysis", "POST"),
+        (f"{item}/analysis", "PUT"),
+        (f"{item}/analysis/html", "PUT"),
+        (f"{item}/analysis/extra", "POST"),
+        (f"{item}/files/.workdash/review.md", "POST"),
+        (f"{item}/files/", "POST"),
+        (f"{item}/unknown", "POST"),
+        ("/api/items", "POST"),
+    ):
+        response = call(path, method)
+        assert response.status_int == 405, path
+        assert response.json == expected, path
+        # Without the version header the version check still fires first.
+        assert call(path, method, header=None).status_int == 403, path
+
+
+def test_static_controller_rejects_trailing_slash_on_artifacts(tmp_path, monkeypatch):
+    worktree = tmp_path / "checkout"
+    artifacts = worktree / ".workdash"
+    artifacts.mkdir(parents=True)
+    (artifacts / "files").write_text("an artifact named files")
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="one")],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+    )
+    app = control_http.make_control_app(session)
+
+    def get(path):
+        request = _local_control_request(path)
+        return request.get_response(app)
+
+    base = "/api/items/owner/repo%23ISSUE-1/files"
+    assert get(f"{base}/").json == {"ok": True, "result": {"entries": ["files"]}}
+    assert get(f"{base}/.workdash/files").body == b"an artifact named files"
+    for path in (f"{base}/.workdash/files/", f"{base}//.workdash/files", f"{base}//"):
+        response = get(path)
+        assert response.status_int == 404, path
+        assert response.json == {
+            "ok": False,
+            "error": {"code": "not_found", "message": "Artifact not found."},
+        }, path
 
 
 def test_fresh_analysis_needs_a_session_before_preparing_worktree(tmp_path, monkeypatch):
@@ -7937,13 +8304,13 @@ def test_close_todo_api_closes_correct_issue_and_notifies(reference, monkeypatch
         items_changed_callback=lambda: notifications.append(list(session.work_items)),
     )
     assert [entry["suggested"] for entry in session.list_items()["items"]] == [True, False]
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/todo_close",
         method="POST",
         content_type="application/json",
         body=json.dumps({"item": reference}).encode(),
     )
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
     assert response.status_int == 200
     result = json.loads(response.text)["result"]
     assert result == {
@@ -7995,9 +8362,9 @@ def test_close_todo_api_rejects_wrong_repository_and_preserves_state_on_failure(
         zellij_session=None,
         items_changed_callback=notifications,
     )
-    app = control_module._make_turbogears_app(session)
+    app = control_http.make_control_app(session)
     for reference, status in [("other/repo#ISSUE-10", 400), ("10", 500), (12, 400)]:
-        response = Request.blank(
+        response = _local_control_request(
             "/api/v0/todo_close",
             method="POST",
             content_type="application/json",
@@ -8032,12 +8399,12 @@ def test_close_todo_rejects_mismatched_target_without_closing():
         suggestion_markers={},
         zellij_session=None,
     )
-    response = Request.blank(
+    response = _local_control_request(
         "/api/v0/todo_close",
         method="POST",
         content_type="application/json",
         body=json.dumps({"item": "wrong/repo#ISSUE-WT10"}).encode(),
-    ).get_response(control_module._make_turbogears_app(session))
+    ).get_response(control_http.make_control_app(session))
     assert response.status_int == 404
     github.close_todo.assert_not_called()
     assert session.work_items == [item]
@@ -8206,12 +8573,12 @@ def test_close_targeted_todo_included_independently_by_url(reference, closes, mo
         zellij_session=None,
     )
     session.include_item_by_url(url)
-    response = Request.blank(
+    response = _local_control_request(
         "/api/v0/todo_close",
         method="POST",
         content_type="application/json",
         body=json.dumps({"item": reference}).encode(),
-    ).get_response(control_module._make_turbogears_app(session))
+    ).get_response(control_http.make_control_app(session))
     assert response.status_int == (200 if closes else 404)
     if closes:
         assert json.loads(response.text)["result"]["item_id"] == reference
@@ -8289,7 +8656,7 @@ def test_close_todo_api_updates_tui_table():
     )
     app = WorkdashApp(session=session)
     session.items_changed_callback = lambda: app.call_from_thread(app.refresh_from_session)
-    api = control_module._make_turbogears_app(session)
+    api = control_http.make_control_app(session)
 
     async def exercise():
         async with app.run_test() as pilot:
@@ -8298,7 +8665,7 @@ def test_close_todo_api_updates_tui_table():
                 "Close this todo",
                 "Keep this item",
             }
-            request = Request.blank(
+            request = _local_control_request(
                 "/api/v0/todo_close",
                 method="POST",
                 content_type="application/json",
@@ -8328,13 +8695,13 @@ def test_dispatch_api_does_not_expose_blocked_scope_metadata(monkeypatch, tmp_pa
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda _: [])
     session = _ready_session(tmp_path)
     assert session.dispatch_once(scope="owner/repo#1")["blocked_issue"] == ("owner/repo", 1)
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/dispatch",
         method="POST",
         content_type="application/json",
         body=json.dumps({"scope": "owner/repo#1"}).encode(),
     )
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
     assert response.status_int == 200
     assert json.loads(response.text)["result"] == {
         "status": "no_ready_task",
@@ -8393,18 +8760,14 @@ def test_info_api_filters_unrelated_panes_unless_all_requested(monkeypatch, tmp_
         suggestion_markers={},
         zellij_session="project",
     )
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    app = control_http.make_control_app(session)
     for payload in ({}, {"panes": "work"}, {"panes": "all"}):
-        request = Request.blank(
+        request = _local_control_request(
             "/api/v0/info",
             method="POST",
             content_type="application/json",
-            headers={"X-Workdash": version("workdash")},
             body=json.dumps(payload).encode(),
         )
-        request.environ["REMOTE_ADDR"] = "127.0.0.1"
         response = request.get_response(app)
         assert response.status_int == 200
         assert response.json["result"]["session"] == "project"
@@ -8515,12 +8878,12 @@ def test_pane_api_calls_zellij_and_reports_result(
     )
     action = MagicMock(return_value=output)
     monkeypatch.setattr(launcher_module.zellij, zellij_action, action)
-    response = Request.blank(
+    response = _local_control_request(
         f"/api/v0/pane/{endpoint}",
         method="POST",
         content_type="application/json",
         body=json.dumps({"pane_id": "terminal_23", **payload}).encode(),
-    ).get_response(control_module._make_turbogears_app(session))
+    ).get_response(control_http.make_control_app(session))
     assert response.status_int == 200
     assert response.json == {"ok": True, "result": {"pane_id": "terminal_23", **result}}
     action.assert_called_once_with("project", "terminal_23", *args, **options)
@@ -8542,12 +8905,12 @@ def test_pane_api_reports_zellij_failure(monkeypatch, endpoint, zellij_action):
         zellij_action,
         MagicMock(side_effect=RuntimeError("Zellij rejected terminal_404")),
     )
-    response = Request.blank(
+    response = _local_control_request(
         f"/api/v0/pane/{endpoint}",
         method="POST",
         content_type="application/json",
         body=b'{"pane_id":"terminal_404"}',
-    ).get_response(control_module._make_turbogears_app(session))
+    ).get_response(control_http.make_control_app(session))
     assert response.status_int == 500
     assert response.json == {
         "ok": False,
@@ -8566,17 +8929,13 @@ def test_info_without_panes_identifies_dashboard_without_listing(monkeypatch):
     )
     control_module.WorkdashControlServer(session, listeners=(("127.0.0.3", ("127.0.0.1",)),))
     monkeypatch.setattr(control_module, "_pane_info_payload", MagicMock(side_effect=AssertionError))
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
-    request = Request.blank(
+    app = control_http.make_control_app(session)
+    request = _local_control_request(
         "/api/v0/info",
         method="POST",
         content_type="application/json",
-        headers={"X-Workdash": version("workdash")},
         body=b'{"panes":"none"}',
     )
-    request.environ["REMOTE_ADDR"] = "127.0.0.1"
     response = request.get_response(app)
     assert response.status_int == 200
     assert response.json["result"] == {
@@ -8632,9 +8991,7 @@ def test_running_server_refuses_cli_after_installed_version_changes(monkeypatch,
 @pytest.mark.parametrize("header", [None, "different"])
 def test_version_mismatch_reports_both_versions_and_restart(header):
     session = MagicMock()
-    app = control_module._source_and_header_guarded_wsgi_app(
-        control_module._make_turbogears_app(session)
-    )
+    app = control_http.make_control_app(session)
     headers = {"X-Workdash": header} if header is not None else {}
     request = Request.blank("/api/v0/info", method="POST", headers=headers, body=b"{}")
     request.environ["REMOTE_ADDR"] = "127.0.0.1"
@@ -8656,9 +9013,12 @@ def test_info_rejects_invalid_panes():
         suggestion_markers={},
         zellij_session="project",
     )
-    app = control_module._make_turbogears_app(session)
-    request = Request.blank(
-        "/api/v0/info", method="POST", content_type="application/json", body=b'{"panes":"invalid"}'
+    app = control_http.make_control_app(session)
+    request = _local_control_request(
+        "/api/v0/info",
+        method="POST",
+        content_type="application/json",
+        body=b'{"panes":"invalid"}',
     )
     response = request.get_response(app)
     assert response.status_int == 400
@@ -8680,7 +9040,7 @@ def test_create_api_creates_a_root_issue_and_reports_it(monkeypatch):
         suggestion_markers={},
         zellij_session=None,
     )
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/create",
         method="POST",
         content_type="application/json",
@@ -8694,7 +9054,7 @@ def test_create_api_creates_a_root_issue_and_reports_it(monkeypatch):
         ).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == 200
     assert response.json == {
@@ -8730,7 +9090,7 @@ def test_create_api_links_a_cross_repository_parent_as_a_native_sub_issue(monkey
         suggestion_markers={},
         zellij_session=None,
     )
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/create",
         method="POST",
         content_type="application/json",
@@ -8744,7 +9104,7 @@ def test_create_api_links_a_cross_repository_parent_as_a_native_sub_issue(monkey
         ).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == 200
     result = response.json["result"]
@@ -8767,7 +9127,7 @@ def test_create_api_resolves_the_todo_alias_and_keeps_todo_conventions(monkeypat
         suggestion_markers={},
         zellij_session=None,
     )
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/create",
         method="POST",
         content_type="application/json",
@@ -8781,7 +9141,7 @@ def test_create_api_resolves_the_todo_alias_and_keeps_todo_conventions(monkeypat
         ).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == 200
     result = response.json["result"]
@@ -8843,14 +9203,14 @@ def test_create_api_rejects_invalid_input_without_creating_an_issue(
         suggestion_markers={},
         zellij_session=None,
     )
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/create",
         method="POST",
         content_type="application/json",
         body=json.dumps(payload).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == 400
     assert response.json["ok"] is False
@@ -8876,7 +9236,7 @@ def test_create_api_rejects_a_pull_request_parent_without_creating_an_issue(monk
         suggestion_markers={},
         zellij_session=None,
     )
-    request = Request.blank(
+    request = _local_control_request(
         "/api/v0/create",
         method="POST",
         content_type="application/json",
@@ -8885,7 +9245,7 @@ def test_create_api_rejects_a_pull_request_parent_without_creating_an_issue(monk
         ).encode(),
     )
 
-    response = request.get_response(control_module._make_turbogears_app(session))
+    response = request.get_response(control_http.make_control_app(session))
 
     assert response.status_int == 400
     assert response.json["error"]["code"] == "invalid_parent"
@@ -8894,12 +9254,12 @@ def test_create_api_rejects_a_pull_request_parent_without_creating_an_issue(monk
 
 
 def _post_block(session, payload):
-    return Request.blank(
+    return _local_control_request(
         "/api/v0/block",
         method="POST",
         content_type="application/json",
         body=json.dumps(payload).encode(),
-    ).get_response(control_module._make_turbogears_app(session))
+    ).get_response(control_http.make_control_app(session))
 
 
 def test_block_api_targets_backing_todo_and_checks_exact_edge_on_all_pages(monkeypatch, tmp_path):

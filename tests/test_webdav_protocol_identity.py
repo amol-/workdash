@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 import pytest
 from webob import Request
 
-from workdash.control import _make_turbogears_app, _source_and_header_guarded_wsgi_app
+from workdash.control_http import make_control_app
 
 
 @pytest.mark.parametrize(
@@ -19,10 +19,8 @@ from workdash.control import _make_turbogears_app, _source_and_header_guarded_ws
     ],
 )
 def test_unsupported_sync_settings_are_rejected_without_persistence(tmp_path, field, value):
-    session = SimpleNamespace(
-        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
-    )
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    app = make_control_app(session, server_version="test")
 
     def request(method, body=None):
         return Request.blank(
@@ -46,9 +44,7 @@ def test_path_derived_note_id_survives_content_edit_and_restart(tmp_path):
     second = notes / "second.md"
     first.write_text("# Same\n\nOriginal")
     second.write_text("# Same\n\nOriginal")
-    session = SimpleNamespace(
-        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
-    )
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
 
     def projected_notes(app):
         def request(path, method="GET"):
@@ -64,7 +60,7 @@ def test_path_derived_note_id_survives_content_edit_and_restart(tmp_path):
             if node.text.endswith(".md") and "type_: 1" in request(node.text).text
         }
 
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    app = make_control_app(session, server_version="test")
     before = projected_notes(app)
     assert len(before) == 2
     first.write_text("# Changed\n\nEdited content")
@@ -73,9 +69,7 @@ def test_path_derived_note_id_survives_content_edit_and_restart(tmp_path):
     changed_path = next(path for path, content in after.items() if "Edited content" in content)
     assert "Original" in before[changed_path]
     assert sum("Original" in content for content in after.values()) == 1
-    restarted = _source_and_header_guarded_wsgi_app(
-        _make_turbogears_app(session), server_version="test"
-    )
+    restarted = make_control_app(session, server_version="test")
     assert projected_notes(restarted) == after
 
 
@@ -85,10 +79,8 @@ def test_client_note_identity_stays_with_original_when_copied(tmp_path):
 
     original_dir = tmp_path / "notes/owner/zrepo"
     original_dir.mkdir(parents=True)
-    session = SimpleNamespace(
-        backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
-    )
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    app = make_control_app(session, server_version="test")
 
     def request(path, method="GET", body=None):
         return Request.blank(
@@ -117,7 +109,7 @@ def test_client_note_identity_stays_with_original_when_copied(tmp_path):
     )
     assert "Edited" in original.read_text()
     assert "Original" in copy.read_text()
-    app = _source_and_header_guarded_wsgi_app(_make_turbogears_app(session), server_version="test")
+    app = make_control_app(session, server_version="test")
     copy_href = next(href for href in notes if note_id not in href)
     assert "Edited" in request(f"/webdav/{note_id}.md").text
     assert "Original" in request(copy_href).text
@@ -135,11 +127,7 @@ def test_legacy_note_copies_keep_path_identities(tmp_path):
     original = tmp_path / "notes/owner/zrepo" / ("b" * 32 + ".md")
     original.parent.mkdir(parents=True)
     original.write_text("original")
-    app = _make_turbogears_app(
-        SimpleNamespace(
-            backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
-        )
-    )
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
     original_id = hashlib.md5(
         f"notes:owner/zrepo:{original.name}".encode(), usedforsecurity=False
     ).hexdigest()
@@ -148,15 +136,38 @@ def test_legacy_note_copies_keep_path_identities(tmp_path):
     ).hexdigest()
     original_href = f"/webdav/{original_id}.md"
     copy_href = f"/webdav/{copy_id}.md"
-    assert Request.blank(original_href).get_response(app).status_int == 200
+    assert (
+        Request.blank(original_href, environ={"REMOTE_ADDR": "127.0.0.1"})
+        .get_response(app)
+        .status_int
+        == 200
+    )
     copy = tmp_path / "notes/owner/arepo" / original.name
     copy.parent.mkdir(parents=True)
     shutil.copyfile(original, copy)
-    assert Request.blank(original_href).get_response(app).status_int == 200
-    assert Request.blank(copy_href).get_response(app).status_int == 200
+    assert (
+        Request.blank(original_href, environ={"REMOTE_ADDR": "127.0.0.1"})
+        .get_response(app)
+        .status_int
+        == 200
+    )
+    assert (
+        Request.blank(copy_href, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app).status_int
+        == 200
+    )
     original.unlink()
-    assert Request.blank(original_href).get_response(app).status_int == 404
-    assert Request.blank(copy_href, method="DELETE").get_response(app).status_int == 204
+    assert (
+        Request.blank(original_href, environ={"REMOTE_ADDR": "127.0.0.1"})
+        .get_response(app)
+        .status_int
+        == 404
+    )
+    assert (
+        Request.blank(copy_href, environ={"REMOTE_ADDR": "127.0.0.1"}, method="DELETE")
+        .get_response(app)
+        .status_int
+        == 204
+    )
     assert not copy.exists()
 
 
@@ -167,12 +178,8 @@ def test_client_note_copy_to_another_category_can_be_edited_independently(tmp_pa
     memory = tmp_path / "memory/owner/repo"
     notes.mkdir(parents=True)
     memory.mkdir(parents=True)
-    app = _source_and_header_guarded_wsgi_app(
-        _make_turbogears_app(
-            SimpleNamespace(
-                backend=SimpleNamespace(analysis_cache=SimpleNamespace(root=tmp_path / "cache"))
-            )
-        ),
+    app = make_control_app(
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
         server_version="test",
     )
 

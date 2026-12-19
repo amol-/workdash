@@ -1,18 +1,21 @@
 """Dashboard feedback for real autodispatch sessions."""
 
 import asyncio
+import json
 import re
 import shutil
 import subprocess
 import threading
 import time
 from collections import Counter
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from textual.widgets import Static
+from webob import Request
 
 from conftest import stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA
@@ -22,6 +25,19 @@ from workdash.tui import WorkdashApp
 
 from .steps.autodispatch import dashboard_dispatch  # noqa: F401
 from .steps.common import make_work_item
+
+
+def _request_api(app, endpoint, payload):
+    response = Request.blank(
+        f"/api/v0/{endpoint}",
+        environ={"REMOTE_ADDR": "127.0.0.1"},
+        headers={"X-Workdash": version("workdash")},
+        method="POST",
+        content_type="application/json",
+        body=json.dumps(payload).encode(),
+    ).get_response(app)
+    assert response.status_int == 200
+    return response.json["result"]
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")
@@ -343,27 +359,16 @@ def test_autodispatch_scopes_authored_pr_to_lowest_linked_issue(scenario_state, 
 def test_cli_start_json_reports_cross_repository_blocker_without_zellij(
     scenario_state, monkeypatch, capsys
 ):
-    import json
-
-    from webob import Request
-
-    from workdash.control import _make_turbogears_app
+    from workdash.control_http import make_control_app
     from workdash.workdash import main
 
     github = scenario_state["github"]
     github.add_issue("another/repo#5")
     github.issues["other/repo#3"]["blocked_by"] = ("another/repo#5",)
-    app = _make_turbogears_app(scenario_state["dashboard_session"])
+    app = make_control_app(scenario_state["dashboard_session"])
 
     def request(_client, endpoint, payload):
-        response = Request.blank(
-            f"/api/v0/{endpoint}",
-            method="POST",
-            content_type="application/json",
-            body=json.dumps(payload).encode(),
-        ).get_response(app)
-        assert response.status_int == 200
-        return json.loads(response.body)["result"]
+        return _request_api(app, endpoint, payload)
 
     which = shutil.which
     monkeypatch.setattr(
@@ -382,12 +387,9 @@ def test_cli_start_json_reports_cross_repository_blocker_without_zellij(
 
 @pytest.mark.usefixtures("dashboard_dispatch")
 def test_blocker_is_reported_by_cli_and_info(scenario_state, capsys, monkeypatch):
-    import json
     from unittest.mock import MagicMock
 
-    from webob import Request
-
-    from workdash.control import _make_turbogears_app
+    from workdash.control_http import make_control_app
     from workdash.workdash import WorkdashCommands, _print_pane_info
 
     session = scenario_state["dashboard_session"]
@@ -407,17 +409,10 @@ def test_blocker_is_reported_by_cli_and_info(scenario_state, capsys, monkeypatch
     monkeypatch.setattr(
         session, "info", MagicMock(side_effect=RuntimeError("pane info unavailable"))
     )
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
 
     def request(_client, endpoint, payload):
-        response = Request.blank(
-            f"/api/v0/{endpoint}",
-            method="POST",
-            content_type="application/json",
-            body=json.dumps(payload).encode(),
-        ).get_response(app)
-        assert response.status_int == 200
-        return json.loads(response.body)["result"]
+        return _request_api(app, endpoint, payload)
 
     monkeypatch.setattr(WorkdashControlClient, "request", request)
     commands = WorkdashCommands()
@@ -496,11 +491,7 @@ def test_blockers_clear_after_readiness(scenario_state, monkeypatch):
 @pytest.mark.usefixtures("dashboard_dispatch")
 @pytest.mark.parametrize("json_output", [False, True])
 def test_blocker_lookup_failure_is_reported(scenario_state, monkeypatch, capsys, json_output):
-    import json
-
-    from webob import Request
-
-    from workdash.control import _make_turbogears_app
+    from workdash.control_http import make_control_app
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
@@ -512,17 +503,10 @@ def test_blocker_lookup_failure_is_reported(scenario_state, monkeypatch, capsys,
         raise RuntimeError("GitHub unavailable")
 
     monkeypatch.setattr(github, "_IssueBlockers", fail)
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
 
     def request(_client, endpoint, payload):
-        response = Request.blank(
-            f"/api/v0/{endpoint}",
-            method="POST",
-            content_type="application/json",
-            body=json.dumps(payload).encode(),
-        ).get_response(app)
-        assert response.status_int == 200
-        return json.loads(response.body)["result"]
+        return _request_api(app, endpoint, payload)
 
     monkeypatch.setattr(WorkdashControlClient, "request", request)
     args = ["autodispatch", "other/repo#3"] + (["--json"] if json_output else [])
@@ -606,12 +590,9 @@ def test_no_ready_issue_with_only_closed_blocker(scenario_state):
 def test_cli_issue_readiness_failure_exits_nonzero_and_updates_footer(
     scenario_state, monkeypatch, capfd
 ):
-    import json
     from unittest.mock import MagicMock
 
-    from webob import Request
-
-    from workdash.control import _make_turbogears_app
+    from workdash.control_http import make_control_app
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
@@ -620,17 +601,10 @@ def test_cli_issue_readiness_failure_exits_nonzero_and_updates_footer(
         session, "dispatch_once", MagicMock(side_effect=RuntimeError("readiness unavailable"))
     )
     stub_session_dispatch(monkeypatch, session)
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
 
     def request(_client, endpoint, payload):
-        response = Request.blank(
-            f"/api/v0/{endpoint}",
-            method="POST",
-            content_type="application/json",
-            body=json.dumps(payload).encode(),
-        ).get_response(app)
-        assert response.status_int == 200
-        return json.loads(response.body)["result"]
+        return _request_api(app, endpoint, payload)
 
     monkeypatch.setattr(WorkdashControlClient, "request", request)
     dashboard = WorkdashApp(session=session)
@@ -651,12 +625,9 @@ def test_cli_issue_readiness_failure_exits_nonzero_and_updates_footer(
 
 @pytest.mark.usefixtures("dashboard_dispatch")
 def test_cli_repository_scope_does_not_poll(scenario_state, monkeypatch, capsys):
-    import json
     import threading
 
-    from webob import Request
-
-    from workdash.control import _make_turbogears_app
+    from workdash.control_http import make_control_app
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
@@ -665,19 +636,12 @@ def test_cli_repository_scope_does_not_poll(scenario_state, monkeypatch, capsys)
         session, "dispatch_once", lambda **kwargs: (ready.wait(2), {"status": "no_ready_task"})[1]
     )
     stub_session_dispatch(monkeypatch, session)
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
     endpoints = []
 
     def request(_client, endpoint, payload):
         endpoints.append(endpoint)
-        response = Request.blank(
-            f"/api/v0/{endpoint}",
-            method="POST",
-            content_type="application/json",
-            body=json.dumps(payload).encode(),
-        ).get_response(app)
-        assert response.status_int == 200
-        return json.loads(response.body)["result"]
+        return _request_api(app, endpoint, payload)
 
     monkeypatch.setattr(WorkdashControlClient, "request", request)
     try:
@@ -691,12 +655,9 @@ def test_cli_repository_scope_does_not_poll(scenario_state, monkeypatch, capsys)
 @pytest.mark.usefixtures("dashboard_dispatch")
 @pytest.mark.parametrize("json_output", [False, True])
 def test_cli_stops_failed_session_successfully(scenario_state, monkeypatch, capsys, json_output):
-    import json
     from unittest.mock import MagicMock
 
-    from webob import Request
-
-    from workdash.control import _make_turbogears_app
+    from workdash.control_http import make_control_app
     from workdash.workdash import main
 
     session = scenario_state["dashboard_session"]
@@ -710,17 +671,10 @@ def test_cli_stops_failed_session_successfully(scenario_state, monkeypatch, caps
     while session.autodispatch_status(started["id"])["session"]["status"] != "failed":
         assert time.monotonic() < deadline
         time.sleep(0.01)
-    app = _make_turbogears_app(session)
+    app = make_control_app(session)
 
     def request(_client, endpoint, payload):
-        response = Request.blank(
-            f"/api/v0/{endpoint}",
-            method="POST",
-            content_type="application/json",
-            body=json.dumps(payload).encode(),
-        ).get_response(app)
-        assert response.status_int == 200
-        return json.loads(response.body)["result"]
+        return _request_api(app, endpoint, payload)
 
     monkeypatch.setattr(WorkdashControlClient, "request", request)
     args = ["autodispatch-stop", started["id"]] + (["--json"] if json_output else [])
