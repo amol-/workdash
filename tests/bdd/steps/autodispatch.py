@@ -2114,3 +2114,79 @@ def standalone_blocked_explanation(standalone_info_output):
     assert "without changing an existing pull request's base" in standalone_info_output
     assert "after resolving" in standalone_info_output.lower()
     assert "interact with the agent pane" in standalone_info_output.lower()
+
+
+# ----- F-AUTODISPATCH-S059 (TUI): restarting replaces the finished row -----
+
+
+@given("a finished autodispatch session is visible in dashboard progress")
+def finished_session_in_progress(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    session.start_autodispatch(scope="owner/repo#42")
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    autodispatch_state["old_session_id"] = session.autodispatch_sessions()[0]["id"]
+    session.start_autodispatch(scope="owner/other#7")
+    wait_for(lambda: len(session.autodispatch_sessions()) == 2)
+    autodispatch_state["other_session_id"] = next(
+        entry["id"]
+        for entry in session.autodispatch_sessions()
+        if entry["scope"] == "owner/other#7"
+    )
+
+
+@when("the user starts autodispatch again on the same target from the dashboard")
+def restart_dispatch_from_dashboard(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+
+    async def interact(app, pilot):
+        # Let the poll pick up the finished sessions.
+        await app.autodispatch_panel._poll_autodispatch_progress()
+        await pilot.pause()
+        autodispatch_state["progress_before"] = (
+            app.query_one("#autodispatch-progress", Static).render().plain
+        )
+        item = make_work_item(repo="owner/repo", number=42)
+        session.work_items = [item]
+        await app.autodispatch_panel._start_dashboard_dispatch(item, "pi")
+        await pilot.pause()
+        autodispatch_state["progress_after"] = (
+            app.query_one("#autodispatch-progress", Static).render().plain
+        )
+        autodispatch_state["sessions_after"] = [
+            entry["id"] for entry in session.autodispatch_sessions()
+        ]
+        autodispatch_state["new_session_id"] = next(
+            entry["id"]
+            for entry in session.autodispatch_sessions()
+            if entry["id"] != autodispatch_state["other_session_id"]
+        )
+
+    run_app(work_items=[], session=session, interactions=interact)
+
+
+@then("the progress list shows only the new session for that target")
+def only_new_session_for_target(autodispatch_state):
+    before = autodispatch_state["progress_before"]
+    after = autodispatch_state["progress_after"]
+    old_id = autodispatch_state["old_session_id"]
+    new_id = autodispatch_state["new_session_id"]
+    sessions_after = autodispatch_state["sessions_after"]
+    # The server replaced the old session with the new one.
+    assert old_id not in sessions_after
+    assert new_id in sessions_after
+    # The display no longer shows the old session's row (IDs are truncated in the UI).
+    assert old_id[:20] in before
+    assert old_id[:20] not in after
+
+
+@then("a finished session for a different target is still listed")
+def other_target_still_listed(autodispatch_state):
+    after = autodispatch_state["progress_after"]
+    assert autodispatch_state["other_session_id"][:20] in after

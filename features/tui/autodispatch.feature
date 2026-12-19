@@ -131,3 +131,10 @@ Feature: Control autodispatch from the dashboard
     When the user enables automerge in session progress
     And the repair finishes and its pull request is merged
     Then the session picks the pull request awaiting review next
+
+  @id:F-AUTODISPATCH-S059
+  Scenario: Restarting autodispatch replaces the finished row in dashboard progress
+    Given a finished autodispatch session is visible in dashboard progress
+    When the user starts autodispatch again on the same target from the dashboard
+    Then the progress list shows only the new session for that target
+    And a finished session for a different target is still listed
