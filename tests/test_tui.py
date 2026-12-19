@@ -379,6 +379,89 @@ def test_dashboard_dispatch_replaces_finished_row_for_same_target(monkeypatch) -
     asyncio.run(exercise())
 
 
+def test_dashboard_poll_cannot_restore_a_stale_session_list(monkeypatch) -> None:
+    """An in-flight poll must not overwrite the dispatch-start refresh with a stale snapshot."""
+    session = MagicMock()
+    session.config = _DEFAULT_TUI_CONFIG
+    session.work_items = []
+    session.suggestion_markers = {}
+    session.busy_message.return_value = None
+    finished = {
+        "id": "old-session",
+        "status": "finished",
+        "scope": "owner/repo#ISSUE-42",
+        "current_item": None,
+        "selected_group": None,
+        "stage": "checking",
+        "launch_reason": None,
+        "iteration": 1,
+        "elapsed_seconds": 5,
+        "error": None,
+        "outcome": "No work available to dispatch",
+        "automerge": False,
+        "dismissed": False,
+        "pane_id": None,
+    }
+    other_finished = {**finished, "id": "other-finished", "scope": "owner/other"}
+    running = _started_session("new-session", "owner/repo#ISSUE-42")
+    started = _started_session("new-session", "owner/repo#ISSUE-42")
+    # The server replaces the old session once the dispatch has started, so a
+    # fetch before that point sees the stale list and a fetch after sees the fresh one.
+    dispatch_started = threading.Event()
+
+    def autodispatch_sessions():
+        if dispatch_started.is_set():
+            return [running, other_finished]
+        return [finished, other_finished]
+
+    session.autodispatch_sessions.side_effect = autodispatch_sessions
+    session.take_completed_autodispatch_items.return_value = set()
+    app = WorkdashApp(session=session)
+    panel = app.autodispatch_panel
+    poll_progress = panel._poll_autodispatch_progress
+    monkeypatch.setattr(panel, "_poll_autodispatch_progress", lambda: None)
+
+    async def exercise() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            panel._autodispatch_sessions = [finished, other_finished]
+            panel._redraw()
+            await pilot.pause()
+            progress = app.query_one("#autodispatch-progress", Static)
+            assert "old-session" in progress.render().plain
+
+            captured = asyncio.Event()
+            release_poll = threading.Event()
+            loop = asyncio.get_running_loop()
+
+            def blocked_panes():
+                loop.call_soon_threadsafe(captured.set)
+                assert release_poll.wait(5)
+                return []
+
+            session.autoclose.blocked_panes.side_effect = blocked_panes
+            poll = asyncio.create_task(poll_progress())
+            await asyncio.wait_for(captured.wait(), 5)
+
+            async def start_with_busy_screen(**kwargs):
+                dispatch_started.set()
+                return started
+
+            app.run_with_busy_screen = start_with_busy_screen
+            # The dispatch-start refresh fetches the post-replacement list mid-poll.
+            await panel._start_dashboard_dispatch(MagicMock(), "claude")
+            assert "old-session" not in progress.render().plain
+
+            # The in-flight poll finishes; its snapshot must not resurrect the old row.
+            release_poll.set()
+            await asyncio.wait_for(poll, 5)
+            ids = {str(entry["id"]) for entry in panel._autodispatch_sessions}
+            assert ids == {"new-session", "other-finished"}
+            assert "old-session" not in progress.render().plain
+
+    asyncio.run(exercise())
+
+
 def test_dashboard_initial_layout_and_shortcuts() -> None:
     items = _search_work_items()
     items[0] = replace(items[0], title="Long title " * 15)

@@ -30,6 +30,7 @@ from workdash.control.httpserver.app import make_control_app
 from workdash.control.session import WorkdashSession
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
+from workdash.tui.autodispatch import AutodispatchPanel
 from workdash.workdash import main
 
 from .common import install_zellij_agent_fakes, make_work_item, run_app, wait_for_ui
@@ -2131,6 +2132,10 @@ def finished_session_in_progress(autodispatch_state, monkeypatch):
     autodispatch_state["old_session_id"] = session.autodispatch_sessions()[0]["id"]
     session.start_autodispatch(scope="owner/other#7")
     wait_for(lambda: len(session.autodispatch_sessions()) == 2)
+    # Both rows must render as finished (with their ids) before the dashboard opens.
+    wait_for(
+        lambda: all(entry["status"] == "finished" for entry in session.autodispatch_sessions())
+    )
     autodispatch_state["other_session_id"] = next(
         entry["id"]
         for entry in session.autodispatch_sessions()
@@ -2148,25 +2153,28 @@ def restart_dispatch_from_dashboard(autodispatch_state, monkeypatch):
     session.work_items = [item]
     old_id = autodispatch_state["old_session_id"]
     other_id = autodispatch_state["other_session_id"]
+    # Disable the live 1s poll so it cannot clear the stale row in place of the
+    # dispatch-start refresh under test; the saved original runs once to arrange
+    # the initial progress list.
+    original_poll = AutodispatchPanel._poll_autodispatch_progress
+    monkeypatch.setattr(AutodispatchPanel, "_poll_autodispatch_progress", lambda self: None)
 
     async def interact(app, pilot):
-        # Let the poll pick up the finished sessions.
-        await app.autodispatch_panel._poll_autodispatch_progress()
+        panel = app.autodispatch_panel
+        progress = app.query_one("#autodispatch-progress", Static)
+        # Arrange: one manual poll picks up the finished sessions.
+        await original_poll(panel)
         await pilot.pause()
-        autodispatch_state["progress_before"] = (
-            app.query_one("#autodispatch-progress", Static).render().plain
-        )
-# Drive the real key flow: d opens agent selection, 1 picks pi, n declines automerge.
+        autodispatch_state["progress_before"] = progress.render().plain
+        # Drive the real key flow: d opens agent selection, 1 picks pi, n declines automerge.
         await pilot.press("d", "1", "n")
-        # Wait for the server to replace the old session with the new one.
-        for _ in range(100):
+        # Wait on the rendered list with a deadline, not on server state: the refresh
+        # under test assigns the TUI's list after the server already replaced the session.
+        for _ in range(250):
             await pilot.pause(0.02)
-            ids = [entry["id"] for entry in session.autodispatch_sessions()]
-            if old_id not in ids and any(i not in {old_id, other_id} for i in ids):
+            if old_id[:20] not in progress.render().plain:
                 break
-        autodispatch_state["progress_after"] = (
-            app.query_one("#autodispatch-progress", Static).render().plain
-        )
+        autodispatch_state["progress_after"] = progress.render().plain
         autodispatch_state["sessions_after"] = [
             entry["id"] for entry in session.autodispatch_sessions()
         ]
