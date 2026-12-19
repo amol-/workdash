@@ -377,7 +377,7 @@ def test_review_checkout_preserves_reviewer_work(setup_review, monkeypatch, capl
         return {"status": "reviewed"}
 
     monkeypatch.setattr(control, "review_pull_request", review)
-    caplog.set_level("INFO", logger=control.__name__)
+    caplog.set_level("INFO", logger=control.logger.name)
     if change in ("clean", "ignored", "artifact", "pytest_cache"):
         assert session.review(target="owner/repo#PR-2")["head_sha"] == head
         assert checkout is not None
