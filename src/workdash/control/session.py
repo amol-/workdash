@@ -67,7 +67,7 @@ from ..review import review_pull_request
 from ..work_instruction import NOTHING_TO_DO, autostart_briefing
 from ..work_state import IssueWorkState, PullRequestWorkState, ReadyWork, ScopedReadyWork
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("workdash.control")
 
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8765

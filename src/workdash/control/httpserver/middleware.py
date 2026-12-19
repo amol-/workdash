@@ -131,12 +131,12 @@ def require_get_method(*, browser_read=False):
     # Dispatch may skip empty path segments. Exempt only canonical browser reads.
     if not browser_read or request.method != "GET" or "//" in request.path_info.rstrip("/"):
         require_client_version()
-    _validate_query()
+    validate_query()
     if request.method != "GET":
         raise HTTPMethodNotAllowed(detail="Only GET is supported.")
 
 
-def _validate_query():
+def validate_query():
     try:
         _ = request.GET
     except UnicodeDecodeError:

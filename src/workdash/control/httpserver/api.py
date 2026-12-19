@@ -13,7 +13,7 @@ from webob.exc import HTTPBadRequest, HTTPMethodNotAllowed, HTTPNotFound
 from ...birdview import DEFAULT_TOP, FORMATS
 from ...log_diagnostics import safe_error
 from ..session import WorkdashControlError, WorkdashSession
-from .middleware import _validate_query, require_client_version
+from .middleware import require_client_version, validate_query
 
 logger = logging.getLogger("workdash.control")
 
@@ -191,7 +191,7 @@ class V0Controller(TGController):
 
     def _visit(self, *remainder, **params):
         require_client_version()
-        _validate_query()
+        validate_query()
 
     @expose()
     def _default(self, *path):

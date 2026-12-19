@@ -21,8 +21,8 @@ from .middleware import (
     ErrorEnvelopeWrapper,
     RequestGuardWrapper,
     WebDAVRoute,
-    _validate_query,
     require_client_version,
+    validate_query,
 )
 
 # Every successful server start appends to this diagnostic log.
@@ -77,7 +77,7 @@ class RootController(TGController):
     @expose()
     def _default(self, *path):
         require_client_version()
-        _validate_query()
+        validate_query()
         raise HTTPNotFound()
 
 
