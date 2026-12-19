@@ -330,12 +330,22 @@ class AutodispatchPanel(Vertical):
                 "Cannot dispatch a pull request without a linked issue.", severity="error"
             )
             return
-        self._queue_dispatch_notice(str(started["id"]), str(started["scope"]))
+        session_id = str(started["id"])
+        scope = str(started["scope"])
+        self._queue_dispatch_notice(session_id, scope)
+        # The server already replaced any stale session for this target; refresh the
+        # progress list now instead of waiting for the next poll.
+        sessions = await asyncio.to_thread(self._session.autodispatch_sessions)
+        self._autodispatch_sessions = sessions
+        self._redraw()
 
     async def _poll_autodispatch_progress(self) -> None:
         if self._session is not None:
-            sessions = await asyncio.to_thread(self._session.autodispatch_sessions)
+            # Fetch blocked_panes first: it can hold the session lock for seconds.
+            # Fetching sessions last keeps the fetch-and-assign atomic, so an
+            # in-flight poll cannot overwrite a fresher list with a stale snapshot.
             blocked_panes = await asyncio.to_thread(self._session.autoclose.blocked_panes)
+            sessions = await asyncio.to_thread(self._session.autodispatch_sessions)
             if not self.app.is_running:
                 return
             self._autodispatch_sessions = sessions

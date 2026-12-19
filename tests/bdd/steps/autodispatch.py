@@ -30,6 +30,7 @@ from workdash.control.httpserver.app import make_control_app
 from workdash.control.session import WorkdashSession
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
+from workdash.tui.autodispatch import AutodispatchPanel
 from workdash.workdash import main
 
 from .common import install_zellij_agent_fakes, make_work_item, run_app, wait_for_ui
@@ -2114,3 +2115,94 @@ def standalone_blocked_explanation(standalone_info_output):
     assert "without changing an existing pull request's base" in standalone_info_output
     assert "after resolving" in standalone_info_output.lower()
     assert "interact with the agent pane" in standalone_info_output.lower()
+
+
+# ----- F-AUTODISPATCH-S059 (TUI): restarting replaces the finished row -----
+
+
+@given("a finished autodispatch session is visible in dashboard progress")
+def finished_session_in_progress(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    session.start_autodispatch(scope="owner/repo#42")
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    autodispatch_state["old_session_id"] = session.autodispatch_sessions()[0]["id"]
+    session.start_autodispatch(scope="owner/other#7")
+    wait_for(lambda: len(session.autodispatch_sessions()) == 2)
+    # Both rows must render as finished (with their ids) before the dashboard opens.
+    wait_for(
+        lambda: all(entry["status"] == "finished" for entry in session.autodispatch_sessions())
+    )
+    autodispatch_state["other_session_id"] = next(
+        entry["id"]
+        for entry in session.autodispatch_sessions()
+        if entry["scope"] == "owner/other#7"
+    )
+
+
+@when("the user starts autodispatch again on the same target from the dashboard")
+def restart_dispatch_from_dashboard(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    item = make_work_item(repo="owner/repo", number=42)
+    session.work_items = [item]
+    old_id = autodispatch_state["old_session_id"]
+    other_id = autodispatch_state["other_session_id"]
+    # Disable the live 1s poll so it cannot clear the stale row in place of the
+    # dispatch-start refresh under test; the saved original runs once to arrange
+    # the initial progress list.
+    original_poll = AutodispatchPanel._poll_autodispatch_progress
+    monkeypatch.setattr(AutodispatchPanel, "_poll_autodispatch_progress", lambda self: None)
+
+    async def interact(app, pilot):
+        panel = app.autodispatch_panel
+        progress = app.query_one("#autodispatch-progress", Static)
+        # Arrange: one manual poll picks up the finished sessions.
+        await original_poll(panel)
+        await pilot.pause()
+        autodispatch_state["progress_before"] = progress.render().plain
+        # Drive the real key flow: d opens agent selection, 1 picks pi, n declines automerge.
+        await pilot.press("d", "1", "n")
+        # Wait on the rendered list with a deadline, not on server state: the refresh
+        # under test assigns the TUI's list after the server already replaced the session.
+        for _ in range(250):
+            await pilot.pause(0.02)
+            if old_id[:20] not in progress.render().plain:
+                break
+        autodispatch_state["progress_after"] = progress.render().plain
+        autodispatch_state["sessions_after"] = [
+            entry["id"] for entry in session.autodispatch_sessions()
+        ]
+        autodispatch_state["new_session_id"] = next(
+            entry["id"]
+            for entry in session.autodispatch_sessions()
+            if entry["id"] not in {old_id, other_id}
+        )
+
+    run_app(work_items=[item], session=session, interactions=interact)
+
+
+@then("the progress list shows only the new session for that target")
+def only_new_session_for_target(autodispatch_state):
+    before = autodispatch_state["progress_before"]
+    after = autodispatch_state["progress_after"]
+    old_id = autodispatch_state["old_session_id"]
+    new_id = autodispatch_state["new_session_id"]
+    sessions_after = autodispatch_state["sessions_after"]
+    # The server replaced the old session with the new one.
+    assert old_id not in sessions_after
+    assert new_id in sessions_after
+    # The display no longer shows the old session's row (IDs are truncated in the UI).
+    assert old_id[:20] in before
+    assert old_id[:20] not in after
+
+
+@then("a finished session for a different target is still listed")
+def other_target_still_listed(autodispatch_state):
+    after = autodispatch_state["progress_after"]
+    assert autodispatch_state["other_session_id"][:20] in after
