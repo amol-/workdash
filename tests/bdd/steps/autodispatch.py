@@ -2144,6 +2144,10 @@ def restart_dispatch_from_dashboard(autodispatch_state, monkeypatch):
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
     )
+    item = make_work_item(repo="owner/repo", number=42)
+    session.work_items = [item]
+    old_id = autodispatch_state["old_session_id"]
+    other_id = autodispatch_state["other_session_id"]
 
     async def interact(app, pilot):
         # Let the poll pick up the finished sessions.
@@ -2152,10 +2156,14 @@ def restart_dispatch_from_dashboard(autodispatch_state, monkeypatch):
         autodispatch_state["progress_before"] = (
             app.query_one("#autodispatch-progress", Static).render().plain
         )
-        item = make_work_item(repo="owner/repo", number=42)
-        session.work_items = [item]
-        await app.autodispatch_panel._start_dashboard_dispatch(item, "pi")
-        await pilot.pause()
+# Drive the real key flow: d opens agent selection, 1 picks pi, n declines automerge.
+        await pilot.press("d", "1", "n")
+        # Wait for the server to replace the old session with the new one.
+        for _ in range(100):
+            await pilot.pause(0.02)
+            ids = [entry["id"] for entry in session.autodispatch_sessions()]
+            if old_id not in ids and any(i not in {old_id, other_id} for i in ids):
+                break
         autodispatch_state["progress_after"] = (
             app.query_one("#autodispatch-progress", Static).render().plain
         )
@@ -2165,10 +2173,10 @@ def restart_dispatch_from_dashboard(autodispatch_state, monkeypatch):
         autodispatch_state["new_session_id"] = next(
             entry["id"]
             for entry in session.autodispatch_sessions()
-            if entry["id"] != autodispatch_state["other_session_id"]
+            if entry["id"] not in {old_id, other_id}
         )
 
-    run_app(work_items=[], session=session, interactions=interact)
+    run_app(work_items=[item], session=session, interactions=interact)
 
 
 @then("the progress list shows only the new session for that target")
