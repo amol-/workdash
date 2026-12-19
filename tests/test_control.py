@@ -7756,6 +7756,10 @@ def test_control_imports_server_and_webdav_only_when_needed():
             dedent("""
                 import sys
 
+                import workdash.workdash
+
+                assert "tg" not in sys.modules, "CLI import loaded TurboGears"
+
                 from workdash.control.client import WorkdashControlClient
                 from workdash.control.session import WorkdashSession
 
