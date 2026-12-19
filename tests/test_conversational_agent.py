@@ -93,8 +93,7 @@ def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
         layout.unlink()
 
 
-def test_installed_distribution_configures_skill_link(tmp_path):
-    import os
+def _build_and_install_distribution(tmp_path):
     import subprocess
     import sys
 
@@ -132,6 +131,16 @@ def test_installed_distribution_configures_skill_link(tmp_path):
         ],
         check=True,
     )
+    return installed
+
+
+def test_installed_distribution_configures_skill_link(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    installed = _build_and_install_distribution(tmp_path)
+
     workdir = tmp_path / "work"
     script = f"""
 from pathlib import Path
@@ -150,6 +159,95 @@ configure(Path("config.json"), input_fn=lambda prompt: "" if prompt.startswith((
     assert skill.is_symlink()
     assert (skill / "SKILL.md").resolve() == installed / "workdash/skills/workdash-control/SKILL.md"
     assert "workdash" in (skill / "SKILL.md").read_text().lower()
+
+    plugin = installed / "workdash/plugins/move_panes.wasm"
+    assert plugin.is_file()
+    assert plugin.stat().st_size > 0
+    assert (installed / "workdash/plugins/README.md").is_file()
+    assert (installed / "workdash/plugins/move_panes/Cargo.toml").is_file()
+    assert (installed / "workdash/plugins/move_panes/Cargo.lock").is_file()
+    assert (installed / "workdash/plugins/move_panes/src/main.rs").is_file()
+
+
+@pytest.mark.private_zellij_server
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, monkeypatch):
+    import json
+    import os
+    import subprocess
+    import sys
+    import time
+
+    from test_zellij_integration import private_live_zellij_session
+    from workdash.launcher import zellij as zellij_client
+
+    installed = _build_and_install_distribution(tmp_path)
+
+    zellij = shutil.which("zellij")
+    assert zellij is not None
+    with private_live_zellij_session(monkeypatch) as name:
+        stop = tmp_path / "stop"
+        launch = zellij_client.launch_pane(
+            str(tmp_path),
+            ["/bin/sh", "-c", f"while [ ! -e {stop} ]; do sleep 0.1; done"],
+            context="test",
+            work_action="terminal",
+            zellij_session=name,
+            group=None,
+        )
+        output = tmp_path / "move-result.json"
+        move = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import json,sys; from pathlib import Path; from workdash.launcher import zellij; "
+                "result=zellij.move_live_panes_to_group_tab(sys.argv[1],[sys.argv[2]],'project',context='test');"
+                "Path(sys.argv[3]).write_text(json.dumps(result))",
+                name,
+                launch.pane_id,
+                str(output),
+            ],
+            env={**os.environ, "PYTHONPATH": str(installed)},
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                screen = subprocess.run(
+                    [zellij, "--session", name, "action", "dump-screen"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                ).stdout.lower()
+                if "permission" in screen and "plugin" in screen:
+                    subprocess.run(
+                        [zellij, "--session", name, "action", "write-chars", "y"],
+                        check=True,
+                        timeout=15,
+                    )
+                    break
+                time.sleep(0.1)
+            else:
+                pytest.fail("Zellij did not show the first-use plugin permission prompt")
+
+            assert move.wait(timeout=20) == 0
+            moved = json.loads(output.read_text())
+            assert moved["pane_ids"] == [launch.pane_id]
+            assert moved["tab_name"] == "project"
+
+            pane = next(
+                pane
+                for pane in zellij_client.load_zellij_panes(name)
+                if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
+                and not pane.get("is_plugin")
+            )
+            assert pane["tab_name"] == "project"
+        finally:
+            if move.poll() is None:
+                move.kill()
+            move.wait()
+            stop.touch()
 
 
 def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeypatch):
