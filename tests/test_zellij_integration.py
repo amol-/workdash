@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -680,6 +681,22 @@ def test_launch_pane_and_wait_blocks_until_the_pane_command_exits_in_its_group_t
         _cleanup_sessions(zellij, env, [(name, pid, fd)])
 
 
+def _zellij_version(zellij: str) -> tuple[int, int, int] | None:
+    version = subprocess.run(
+        [zellij, "--version"], capture_output=True, text=True, check=True
+    ).stdout
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def _require_zellij_move_test_support(zellij: str) -> None:
+    version = _zellij_version(zellij)
+    assert version is not None, "expected zellij --version output to include X.Y.Z"
+    assert version >= (0, 46, 1), f"expected zellij >= 0.46.1 for move tests, got {version!r}"
+
+
 def _wait_for_initial_pty_output(fd, marker, *, timeout):
     # A socket can appear before Zellij can handle actions from other clients.
     deadline = time.monotonic() + timeout
@@ -793,6 +810,539 @@ def test_grouped_agent_launches_in_new_and_existing_tabs(tmp_path, monkeypatch, 
             else:
                 assert pane["tab_name"] != tab_name
         assert len({p["tab_id"] for p in panes if p.get("tab_name") == tab_name}) == 1
+
+
+def _wait_for_plugin_permission_prompt(action) -> None:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        screen = action("dump-screen", check=False).stdout.lower()
+        if "permission" in screen and "plugin" in screen:
+            return
+        time.sleep(0.1)
+    pytest.fail("Zellij did not show the first-use plugin permission prompt")
+
+
+def _workdash_move_plugin_panes(panes: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        pane
+        for pane in panes
+        if pane.get("is_plugin") and pane.get("title") == "workdash-move-panes"
+    ]
+
+
+def _assert_move_plugin_cleanup(zellij_client, session: str) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        panes = zellij_client.load_zellij_panes(session)
+        if not _workdash_move_plugin_panes(panes):
+            return
+        time.sleep(0.1)
+    panes = zellij_client.load_zellij_panes(session)
+    assert not _workdash_move_plugin_panes(panes)
+
+
+@pytest.mark.private_zellij_server
+@pytest.mark.parametrize("preexisting_tab", [False, True], ids=["new-tab", "existing-tab"])
+def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
+    tmp_path, monkeypatch, preexisting_tab
+):
+    from workdash.launcher import zellij as zellij_client
+
+    with private_live_zellij_session(monkeypatch) as name:
+        zellij = shutil.which("zellij")
+        assert zellij is not None
+        _require_zellij_move_test_support(zellij)
+
+        def action(*args, check=True):
+            return subprocess.run(
+                [zellij, "--session", name, "action", *args],
+                capture_output=True,
+                text=True,
+                check=check,
+                timeout=15,
+            )
+
+        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
+        permissions.unlink(missing_ok=True)
+        if preexisting_tab:
+            action("new-tab", "--name=project", "--no-focus")
+
+        launches = []
+        for index in (1, 2):
+            stop = tmp_path / f"stop_{index}"
+            pid_file = tmp_path / f"pid_{index}"
+            launch = zellij_client.launch_pane(
+                str(tmp_path),
+                [
+                    "/bin/sh",
+                    "-c",
+                    f"echo $$ > {pid_file}; while [ ! -e {stop} ]; do sleep 0.1; done",
+                ],
+                context="test",
+                work_action="terminal",
+                zellij_session=name,
+                group=None,
+            )
+            launches.append((launch, stop, pid_file))
+
+        deadline = time.monotonic() + 15
+        while (
+            any(
+                not pid_file.exists() or not pid_file.read_text().strip()
+                for _, _, pid_file in launches
+            )
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.1)
+        assert all(
+            pid_file.exists() and pid_file.read_text().strip() for _, _, pid_file in launches
+        )
+        pids = [int(pid_file.read_text().strip()) for _, _, pid_file in launches]
+
+        outcome: dict[str, object] = {}
+
+        def move():
+            try:
+                outcome["result"] = zellij_client.move_live_panes_to_group_tab(
+                    name,
+                    [launch.pane_id for launch, _, _ in launches],
+                    "project",
+                    context="test",
+                )
+            except Exception as error:  # noqa: BLE001
+                outcome["error"] = error
+
+        thread = threading.Thread(target=move)
+        thread.start()
+        _wait_for_plugin_permission_prompt(action)
+        action("write-chars", "y")
+        thread.join(timeout=20)
+
+        assert not thread.is_alive()
+        assert "error" not in outcome
+        moved = outcome["result"]
+        assert isinstance(moved, dict)
+        assert moved["tab_name"] == "project"
+        panes = zellij_client.load_zellij_panes(name)
+        for launch, _, _ in launches:
+            pane = next(
+                pane
+                for pane in panes
+                if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
+                and not pane.get("is_plugin")
+            )
+            assert pane["tab_name"] == "project"
+        for pid in pids:
+            os.kill(pid, 0)
+        _assert_move_plugin_cleanup(zellij_client, name)
+        for _, stop, _ in launches:
+            stop.touch()
+
+
+@pytest.mark.private_zellij_server
+def test_move_live_panes_to_group_tab_retry_after_refusal_can_be_approved(tmp_path, monkeypatch):
+    from workdash.launcher import zellij as zellij_client
+
+    with private_live_zellij_session(monkeypatch) as name:
+        zellij = shutil.which("zellij")
+        assert zellij is not None
+        _require_zellij_move_test_support(zellij)
+
+        def action(*args, check=True):
+            return subprocess.run(
+                [zellij, "--session", name, "action", *args],
+                capture_output=True,
+                text=True,
+                check=check,
+                timeout=15,
+            )
+
+        stop = tmp_path / "stop"
+        launch = zellij_client.launch_pane(
+            str(tmp_path),
+            ["/bin/sh", "-c", f"while [ ! -e {stop} ]; do sleep 0.1; done"],
+            context="test",
+            work_action="terminal",
+            zellij_session=name,
+            group=None,
+        )
+
+        first_outcome: dict[str, object] = {}
+
+        def refuse_once():
+            try:
+                zellij_client.move_live_panes_to_group_tab(
+                    name,
+                    [launch.pane_id],
+                    "project",
+                    context="test",
+                )
+            except Exception as error:  # noqa: BLE001
+                first_outcome["error"] = error
+
+        first_thread = threading.Thread(target=refuse_once)
+        first_thread.start()
+        _wait_for_plugin_permission_prompt(action)
+        action("write-chars", "n")
+        first_thread.join(timeout=20)
+
+        assert not first_thread.is_alive()
+        first_error = first_outcome.get("error")
+        assert isinstance(first_error, RuntimeError)
+        assert "permission was refused" in str(first_error)
+
+        panes = zellij_client.load_zellij_panes(name)
+        original = next(
+            pane
+            for pane in panes
+            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
+            and not pane.get("is_plugin")
+        )
+        assert original["tab_name"] != "project"
+        _assert_move_plugin_cleanup(zellij_client, name)
+
+        second_outcome: dict[str, object] = {}
+
+        def approve_retry():
+            try:
+                second_outcome["result"] = zellij_client.move_live_panes_to_group_tab(
+                    name,
+                    [launch.pane_id],
+                    "project",
+                    context="test",
+                )
+            except Exception as error:  # noqa: BLE001
+                second_outcome["error"] = error
+
+        second_thread = threading.Thread(target=approve_retry)
+        second_thread.start()
+        _wait_for_plugin_permission_prompt(action)
+        action("write-chars", "y")
+        second_thread.join(timeout=20)
+
+        assert not second_thread.is_alive()
+        assert "error" not in second_outcome
+        moved = second_outcome["result"]
+        assert isinstance(moved, dict)
+        assert moved["tab_name"] == "project"
+        panes = zellij_client.load_zellij_panes(name)
+        moved_pane = next(
+            pane
+            for pane in panes
+            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
+            and not pane.get("is_plugin")
+        )
+        assert moved_pane["tab_name"] == "project"
+        _assert_move_plugin_cleanup(zellij_client, name)
+        stop.touch()
+
+
+@pytest.mark.private_zellij_server
+def test_move_live_panes_to_group_tab_reports_failed_move_after_permission_approval(
+    tmp_path, monkeypatch
+):
+    from workdash import launcher as launcher_module
+    from workdash.launcher import zellij as zellij_client
+
+    with private_live_zellij_session(monkeypatch) as name:
+        zellij = shutil.which("zellij")
+        assert zellij is not None
+        _require_zellij_move_test_support(zellij)
+
+        def action(*args, check=True):
+            return subprocess.run(
+                [zellij, "--session", name, "action", *args],
+                capture_output=True,
+                text=True,
+                check=check,
+                timeout=15,
+            )
+
+        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
+        permissions.unlink(missing_ok=True)
+        action("new-tab", "--name=project", "--no-focus")
+
+        stop = tmp_path / "stop"
+        launch = zellij_client.launch_pane(
+            str(tmp_path),
+            ["/bin/sh", "-c", f"while [ ! -e {stop} ]; do sleep 0.1; done"],
+            context="test",
+            work_action="terminal",
+            zellij_session=name,
+            group=None,
+        )
+
+        target_tab_id = next(
+            int(pane["tab_id"])
+            for pane in zellij_client.load_zellij_panes(name)
+            if pane.get("tab_name") == "project" and not pane.get("is_plugin")
+        )
+        monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 1.0)
+        monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
+
+        outcome: dict[str, object] = {}
+
+        def move():
+            try:
+                zellij_client.move_live_panes_to_group_tab(
+                    name,
+                    [launch.pane_id],
+                    "project",
+                    context="test",
+                )
+            except Exception as error:  # noqa: BLE001
+                outcome["error"] = error
+
+        thread = threading.Thread(target=move)
+        thread.start()
+        _wait_for_plugin_permission_prompt(action)
+        action("close-tab-by-id", str(target_tab_id))
+        action("write-chars", "y")
+        thread.join(timeout=20)
+
+        assert not thread.is_alive()
+        error = outcome.get("error")
+        assert isinstance(error, RuntimeError)
+        assert "target tab 'project' no longer exists" in str(error)
+
+        panes = zellij_client.load_zellij_panes(name)
+        pane = next(
+            pane
+            for pane in panes
+            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
+            and not pane.get("is_plugin")
+        )
+        assert pane["tab_name"] != "project"
+        _assert_move_plugin_cleanup(zellij_client, name)
+        stop.touch()
+
+
+@pytest.mark.private_zellij_server
+def test_move_live_panes_to_group_tab_after_tab_closure_refuses_diverged_target(
+    tmp_path, monkeypatch
+):
+    from workdash import launcher as launcher_module
+    from workdash.launcher import zellij as zellij_client
+
+    with private_live_zellij_session(monkeypatch) as name:
+        zellij = shutil.which("zellij")
+        assert zellij is not None
+        _require_zellij_move_test_support(zellij)
+
+        def action(*args, check=True):
+            return subprocess.run(
+                [zellij, "--session", name, "action", *args],
+                capture_output=True,
+                text=True,
+                check=check,
+                timeout=15,
+            )
+
+        monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 1.0)
+        monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
+
+        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
+        permissions.unlink(missing_ok=True)
+
+        action("new-tab", "--name=to-close", "--no-focus")
+        action("new-tab", "--name=project", "--no-focus")
+
+        panes = zellij_client.load_zellij_panes(name)
+        to_close_tab_id = next(
+            int(pane["tab_id"])
+            for pane in panes
+            if pane.get("tab_name") == "to-close" and not pane.get("is_plugin")
+        )
+
+        action("close-tab-by-id", str(to_close_tab_id))
+
+        project_tab = next(
+            pane
+            for pane in zellij_client.load_zellij_panes(name)
+            if pane.get("tab_name") == "project" and not pane.get("is_plugin")
+        )
+        assert int(project_tab["tab_id"]) != int(project_tab["tab_position"])
+
+        stop = tmp_path / "stop"
+        launch = zellij_client.launch_pane(
+            str(tmp_path),
+            ["/bin/sh", "-c", f"while [ ! -e {stop} ]; do sleep 0.1; done"],
+            context="test",
+            work_action="terminal",
+            zellij_session=name,
+            group=None,
+        )
+
+        outcome: dict[str, object] = {}
+
+        def move():
+            try:
+                outcome["result"] = zellij_client.move_live_panes_to_group_tab(
+                    name,
+                    [launch.pane_id],
+                    "project",
+                    context="test",
+                )
+            except Exception as error:  # noqa: BLE001
+                outcome["error"] = error
+
+        thread = threading.Thread(target=move)
+        thread.start()
+        _wait_for_plugin_permission_prompt(action)
+        action("write-chars", "y")
+        thread.join(timeout=20)
+
+        assert not thread.is_alive()
+        assert "result" not in outcome
+        assert "tab ID differs from its position" in str(outcome.get("error"))
+
+        panes = zellij_client.load_zellij_panes(name)
+        moved_pane = next(
+            pane
+            for pane in panes
+            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
+            and not pane.get("is_plugin")
+        )
+        assert moved_pane["tab_name"] not in {"project", "wrong-target"}
+        _assert_move_plugin_cleanup(zellij_client, name)
+        stop.touch()
+
+
+@pytest.mark.private_zellij_server
+def test_move_live_panes_to_group_tab_tab_changes_while_waiting_refuses_diverged_target(
+    tmp_path, monkeypatch
+):
+    from workdash import launcher as launcher_module
+    from workdash.launcher import zellij as zellij_client
+
+    with private_live_zellij_session(monkeypatch) as name:
+        zellij = shutil.which("zellij")
+        assert zellij is not None
+        _require_zellij_move_test_support(zellij)
+
+        def action(*args, check=True):
+            return subprocess.run(
+                [zellij, "--session", name, "action", *args],
+                capture_output=True,
+                text=True,
+                check=check,
+                timeout=15,
+            )
+
+        monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 1.0)
+        monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
+
+        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
+        permissions.unlink(missing_ok=True)
+
+        action("new-tab", "--name=to-close-1", "--no-focus")
+        action("new-tab", "--name=to-close-2", "--no-focus")
+        action("new-tab", "--name=to-close-3", "--no-focus")
+        action("new-tab", "--name=project", "--no-focus")
+        action("new-tab", "--name=wrong-target", "--no-focus")
+        action("new-tab", "--name=buffer", "--no-focus")
+
+        tab_ids_to_close = [
+            int(pane["tab_id"])
+            for pane in zellij_client.load_zellij_panes(name)
+            if pane.get("tab_name") in {"to-close-1", "to-close-2", "to-close-3"}
+            and not pane.get("is_plugin")
+        ]
+
+        stop = tmp_path / "stop"
+        launch = zellij_client.launch_pane(
+            str(tmp_path),
+            ["/bin/sh", "-c", f"while [ ! -e {stop} ]; do sleep 0.1; done"],
+            context="test",
+            work_action="terminal",
+            zellij_session=name,
+            group=None,
+        )
+
+        outcome: dict[str, object] = {}
+
+        def move():
+            try:
+                outcome["result"] = zellij_client.move_live_panes_to_group_tab(
+                    name,
+                    [launch.pane_id],
+                    "project",
+                    context="test",
+                )
+            except Exception as error:  # noqa: BLE001
+                outcome["error"] = error
+
+        thread = threading.Thread(target=move)
+        thread.start()
+        _wait_for_plugin_permission_prompt(action)
+        for tab_id in tab_ids_to_close:
+            action("close-tab-by-id", str(tab_id))
+        action("write-chars", "y")
+        thread.join(timeout=20)
+
+        assert not thread.is_alive()
+        assert "result" not in outcome
+        assert "tab ID differs from its position" in str(outcome.get("error"))
+
+        panes = zellij_client.load_zellij_panes(name)
+        moved_pane = next(
+            pane
+            for pane in panes
+            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
+            and not pane.get("is_plugin")
+        )
+        assert moved_pane["tab_name"] not in {"project", "wrong-target"}
+        _assert_move_plugin_cleanup(zellij_client, name)
+        stop.touch()
+
+
+@pytest.mark.private_zellij_server
+def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path, monkeypatch):
+    from workdash import launcher as launcher_module
+    from workdash.launcher import zellij as zellij_client
+
+    with private_live_zellij_session(monkeypatch) as name:
+        zellij = shutil.which("zellij")
+        assert zellij is not None
+        _require_zellij_move_test_support(zellij)
+
+        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
+        permissions.unlink(missing_ok=True)
+
+        stop = tmp_path / "stop"
+        launch = zellij_client.launch_pane(
+            str(tmp_path),
+            ["/bin/sh", "-c", f"while [ ! -e {stop} ]; do sleep 0.1; done"],
+            context="test",
+            work_action="terminal",
+            zellij_session=name,
+            group=None,
+        )
+
+        monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 0.6)
+        monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
+
+        with pytest.raises(
+            RuntimeError,
+            match="retry and respond to the new plugin permission prompt",
+        ):
+            zellij_client.move_live_panes_to_group_tab(
+                name,
+                [launch.pane_id],
+                "project",
+                context="test",
+            )
+
+        panes = zellij_client.load_zellij_panes(name)
+        original = next(
+            pane
+            for pane in panes
+            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
+            and not pane.get("is_plugin")
+        )
+        assert original["tab_name"] != "project"
+        _assert_move_plugin_cleanup(zellij_client, name)
+        stop.touch()
 
 
 def _session_name_for_address(address):
@@ -2093,3 +2643,56 @@ def test_attach_after_last_client_detaches_from_other_tab(tmp_path, attempt):
         dashboard["press_filter"]()
         dashboard["verify_original_dashboard"]()
         dashboard["verify_shell_draft"]()
+
+
+@pytest.mark.private_zellij_server
+def test_move_live_plugin_pane_preserves_identity(monkeypatch):
+    from workdash.launcher import zellij as zellij_client
+
+    with private_live_zellij_session(monkeypatch) as name:
+        zellij = shutil.which("zellij")
+        assert zellij is not None
+        _require_zellij_move_test_support(zellij)
+
+        def action(*args, check=True):
+            return subprocess.run(
+                [zellij, "--session", name, "action", *args],
+                capture_output=True,
+                text=True,
+                check=check,
+                timeout=15,
+            )
+
+        action("new-pane", "--plugin", "zellij:compact-bar", "--name", "move-target")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            panes = zellij_client.load_zellij_panes(name)
+            targets = [p for p in panes if p.get("is_plugin") and p.get("title") == "move-target"]
+            if targets:
+                break
+            time.sleep(0.1)
+        assert len(targets) == 1
+        pane_id = f"plugin_{targets[0]['id']}"
+        outcome = {}
+
+        def move():
+            try:
+                outcome["result"] = zellij_client.move_live_panes_to_group_tab(
+                    name, [pane_id], "project", context="test"
+                )
+            except Exception as error:  # noqa: BLE001
+                outcome["error"] = error
+
+        thread = threading.Thread(target=move)
+        thread.start()
+        _wait_for_plugin_permission_prompt(action)
+        action("write-chars", "y")
+        thread.join(timeout=20)
+        assert not thread.is_alive()
+        assert "error" not in outcome
+        assert outcome["result"]["pane_ids"] == [pane_id]
+        panes = zellij_client.load_zellij_panes(name)
+        target = next(p for p in panes if p.get("is_plugin") and p.get("id") == targets[0]["id"])
+        assert target["title"] == "move-target"
+        assert target["tab_name"] == "project"
+        _assert_move_plugin_cleanup(zellij_client, name)

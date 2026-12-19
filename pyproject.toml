@@ -60,7 +60,16 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-workdash = ["prompts/*.txt", "skills/workdash-control/*"]
+workdash = [
+    "prompts/*.txt",
+    "skills/workdash-control/*",
+    "plugins/*.wasm",
+    "plugins/README.md",
+    "plugins/move_panes/Cargo.toml",
+    "plugins/move_panes/Cargo.lock",
+    "plugins/move_panes/rust-toolchain.toml",
+    "plugins/move_panes/src/*.rs",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["site"]
