@@ -62,6 +62,12 @@ def _to_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC)
 
 
+def _is_todo_item(item: WorkItem, todo_repository: str) -> bool:
+    """Whether ``item`` is a todo issue living in the configured todo repository."""
+
+    return item.item_type == WorkItemType.ISSUE and item.repo.lower() == todo_repository.lower()
+
+
 def _type_column(item: WorkItem, *, bold: bool, todo_repository: str = "") -> Text:
     """Return the Type column cell, prefixed with the item's CI and review symbols.
 
@@ -78,9 +84,7 @@ def _type_column(item: WorkItem, *, bold: bool, todo_repository: str = "") -> Te
     prefix = f"{ci_symbol}{review_symbol}"
     label = format_type_label(item)
     code = (
-        "TD"
-        if item.item_type == WorkItemType.ISSUE and item.repo.lower() == todo_repository.lower()
-        else _TYPE_CODES[label.removesuffix("+")]
+        "TD" if _is_todo_item(item, todo_repository) else _TYPE_CODES[label.removesuffix("+")]
     ) + ("+" if item.included else "")
     cell = Text(
         f"{prefix}{code} {item.number}",
@@ -1190,6 +1194,9 @@ class WorkdashApp(App[None]):
             )
         else:
             hint_text = self.COMMAND_HINT_TEXT
+            item = self._selected_item()
+            if item is not None and _is_todo_item(item, self._todo_repository):
+                hint_text = hint_text.replace("(d)ispatch", "(d)one")
         hint = Text(hint_text)
         for match in re.finditer(r"\((.)\)", hint.plain):
             hint.stylize("bold", match.start() + 1, match.end() - 1)
@@ -1551,6 +1558,9 @@ class WorkdashApp(App[None]):
         if item is None or self._session is None:
             self._update_status("Dispatch skipped.")
             return
+        if _is_todo_item(item, self._todo_repository):
+            await self._close_todo(item)
+            return
         if item.kind != WorkItemKind.AUTHORED_PR and item.item_type != WorkItemType.ISSUE:
             self._update_status("Dispatch is only available for issues and authored pull requests.")
             return
@@ -1568,6 +1578,22 @@ class WorkdashApp(App[None]):
                 self._run_after_dialog(lambda: self._choose_dispatch_automerge(item, choice))
 
         await self.push_screen(ReviewDialog(choices=choices, dispatch=True), callback=on_choice)
+
+    async def _close_todo(self, item: WorkItem) -> None:
+        """Close the todo issue behind a TD row and drop it from the list."""
+
+        try:
+            result = await self._run_with_busy_screen(
+                message="Closing todo...",
+                callback=lambda: self._session.close_todo(item=format_work_item_id(item)),
+            )
+        except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
+            message = f"Close failed: {error}"
+            self._update_status(message)
+            self.notify(message, severity="error", timeout=10)
+            return
+        self.refresh_from_session()
+        self._update_status(f"Closed todo {result['item_id']}.")
 
     async def _choose_dispatch_automerge(self, item: WorkItem, agent: str) -> None:
         def on_choice(automerge: bool | None) -> None:
