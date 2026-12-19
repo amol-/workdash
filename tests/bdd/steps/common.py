@@ -11,6 +11,7 @@ import asyncio
 import json
 import re
 import subprocess
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -138,6 +139,13 @@ def modal_screen_names(app) -> list[str]:
     ]
 
 
+async def wait_for_ui(predicate: Callable[[], bool]) -> None:
+    """Wait for an observable result from a background dashboard operation."""
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0.02)
+
+
 def run_app(
     *,
     work_items: list[WorkItem],
@@ -162,7 +170,7 @@ def run_app(
 ) -> None:
     """Drive ``WorkdashApp`` through an async pilot routine for BDD tests."""
 
-    from workdash.tui import WorkdashApp
+    from workdash.tui.app import WorkdashApp
 
     markers = (
         dict(suggestion_markers)

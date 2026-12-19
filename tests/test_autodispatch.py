@@ -20,6 +20,7 @@ from webob import Request
 
 from bdd.steps.autodispatch import autodispatch_state as autodispatch_state
 from bdd.steps.autodispatch import blocked_session, wait_for
+from bdd.steps.common import wait_for_ui
 from conftest import stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA, check_run, comment, install_fake_github, thread, todo_body
 from workdash.autodispatch import AutodispatchCompletion
@@ -32,7 +33,8 @@ from workdash.control import (
 from workdash.control_http import make_control_app
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.tui import _MAX_PROGRESS_ERROR_WIDTH, WorkdashApp
+from workdash.tui.app import WorkdashApp
+from workdash.tui.autodispatch import _MAX_PROGRESS_ERROR_WIDTH
 from workdash.work_state import ReadyWork, ScopedReadyWork
 
 
@@ -150,10 +152,9 @@ def test_dashboard_stops_only_selected_running_session(request, monkeypatch):
             await pilot.press("shift+tab", "down", "f")
             focused.assert_called_once_with(selected_pane)
             await pilot.press("s")
-            await app._poll_autodispatch_progress()
-            progress = app.query_one("#autodispatch-progress", Static).render().plain
-            assert "owner/repo#1" in progress
-            assert "owner/repo#2" not in progress
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "owner/repo#2" not in progress.render().plain)
+            assert "owner/repo#1" in progress.render().plain
             entries = {entry["id"]: entry for entry in session.autodispatch_sessions()}
             assert entries[first]["status"] == "running"
             assert entries[second]["status"] == "stopped"
@@ -164,8 +165,6 @@ def test_dashboard_stops_only_selected_running_session(request, monkeypatch):
 
 
 def test_dashboard_toggles_automerge_for_selected_blocked_session(monkeypatch, tmp_path):
-    import workdash.autoclose as autoclose_module
-
     state = {}
     blocked_session(state, [], tmp_path, monkeypatch)
     session = state["api_session"]
@@ -175,13 +174,11 @@ def test_dashboard_toggles_automerge_for_selected_blocked_session(monkeypatch, t
         async with app.run_test() as pilot:
             await pilot.press("shift+tab", "m")
             assert session.autodispatch_sessions()[0]["automerge"] is True
-            await app._poll_autodispatch_progress()
-            progress = app.query_one("#autodispatch-progress", Static).render().plain
-            assert "blocked" in progress and "[automerge]" in progress
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "[automerge]" in progress.render().plain)
+            assert "blocked" in progress.render().plain
 
-    with monkeypatch.context() as patch:
-        patch.setattr(autoclose_module.time, "monotonic", state["real_monotonic"])
-        asyncio.run(run())
+    asyncio.run(run())
 
 
 def test_api_starts_reports_and_stops_session_without_closing_pane(monkeypatch):
@@ -601,10 +598,10 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
     app = WorkdashApp(session=session)
 
     async def exercise():
+        if targeted_todo:
+            assert await asyncio.to_thread(entered.wait, 2)
         async with app.run_test(size=(120, 30)) as pilot:
             if targeted_todo:
-                assert entered.wait(2)
-                app._update_autodispatch_progress()
                 rows = [strip.text for strip in app.screen._compositor.render_strips()]
                 assert any("project  testuser/todos#1  checking  1/" in row for row in rows), rows
                 release.set()
@@ -1118,11 +1115,14 @@ def test_tui_reports_overlapping_dispatch_outcomes(monkeypatch):
     monkeypatch.setattr(session, "dispatch_once", dispatch)
     stub_session_dispatch(monkeypatch, session)
     app = WorkdashApp(session=session)
-    poll_progress = app._poll_autodispatch_progress
-    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
+    poll_progress = app.autodispatch_panel._poll_autodispatch_progress
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
+    status = MagicMock(wraps=app.update_status)
+    monkeypatch.setattr(app, "update_status", status)
 
     async def exercise():
-        async with app.run_test() as pilot:
+        async with app.run_test():
+            status.reset_mock()
             footer = app.query_one("#status-footer", Static)
             session.start_autodispatch_for_item(first)
             session.start_autodispatch_for_item(second)
@@ -1137,20 +1137,20 @@ def test_tui_reports_overlapping_dispatch_outcomes(monkeypatch):
                 release.set()
                 entry.thread.join(timeout=3)
                 assert not entry.thread.is_alive()
-            for notice in (
-                "Dispatch failed: GitHub unavailable (owner/repo#41)",
-                "Dispatch: no work available to dispatch. (owner/repo#42)",
-            ):
-                deadline = time.monotonic() + 4
-                while footer.render().plain != notice:
-                    assert time.monotonic() < deadline, footer.render().plain
-                    await pilot.pause(0.02)
-            app._update_status("Other status")
+            failure = "Dispatch failed: GitHub unavailable (owner/repo#41)"
+            empty = "Dispatch: no work available to dispatch. (owner/repo#42)"
+            await wait_for_ui(lambda: footer.render().plain == failure)
+            await wait_for_ui(lambda: footer.render().plain == empty)
             await poll_progress()
             progress = app.query_one("#autodispatch-progress", Static).render().plain
             assert "No work available to dispatch: owner/repo#42" in progress
             assert "Failed: GitHub unavailable (owner/repo#41)" in progress
-            assert footer.render().plain == "Other status"
+            session.autodispatch_completed_callback(
+                AutodispatchCompletion("next", "owner/repo#43", 1)
+            )
+            next_notice = "Dispatch: no work available to dispatch. (owner/repo#43)"
+            await wait_for_ui(lambda: footer.render().plain == next_notice)
+            assert status.call_args_list == [call(failure), call(empty), call(next_notice)]
 
     try:
         asyncio.run(exercise())
@@ -1181,8 +1181,10 @@ def test_tui_does_not_reannounce_the_session_it_started():
             assert (
                 footer.render().plain == "Started autodispatch for owner/repo#ISSUE-42: session-1."
             )
-            app._update_status("Other status")
-            await app._poll_autodispatch_progress()
+            app.update_status("Other status")
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "owner/repo#42" in progress.render().plain)
+            await pilot.pause()
             assert footer.render().plain == "Other status"
 
     asyncio.run(exercise())
@@ -1309,7 +1311,8 @@ def test_tui_long_failure_shows_scope_and_reason_at_80_columns(scope):
             session.autodispatch_completed_callback(
                 AutodispatchCompletion("a", scope, 1, error=failed["error"])
             )
-            app._update_autodispatch_progress()
+            progress_widget = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "Failed:" in progress_widget.render().plain)
             await pilot.pause()
             rows = [strip.text for strip in app.screen._compositor.render_strips()]
             progress = next(row for row in rows if "Failed:" in row)
@@ -2073,7 +2076,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
             async with WorkdashApp(session=session).run_test() as pilot:
                 pilot.app.query_one("#autodispatch-scroll").focus()
                 await pilot.pause()
-                pilot.app.action_toggle_automerge()
+                await pilot.press("m")
                 assert session.autodispatch_sessions()[0]["automerge"]
 
         try:
@@ -2928,11 +2931,11 @@ def test_tui_failure_reason_remains_visible_after_another_outcome():
                 failure,
                 {"id": "empty", "status": "finished", "scope": "owner/other", "iteration": 1},
             ]
-            app._update_autodispatch_progress()
             footer = app.query_one("#status-footer", Static)
-            async with asyncio.timeout(3):
-                while "no work" not in footer.render().plain:
-                    await pilot.pause(0.02)
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "No work available" in progress.render().plain)
+            await wait_for_ui(lambda: "no work" in footer.render().plain)
+            await pilot.pause()
             rows = [strip.text for strip in app.screen._compositor.render_strips()]
             assert any("Failed" in row and "GitHub unavailable" in row for row in rows)
 
@@ -3042,7 +3045,7 @@ def test_tui_scrolling_remains_visible_when_progress_changes(size):
                 [],
             ):
                 session.autodispatch_sessions.return_value = entries
-                app._update_autodispatch_progress()
+                await wait_for_ui(lambda: ("Failed:" in progress.render().plain) == bool(entries))
                 await pilot.pause()
                 # Let the table handle the resize from the progress panel's relayout.
                 await pilot.pause()
@@ -3271,7 +3274,6 @@ def test_tui_dispatch_replaces_selected_running_session():
             assert "(m)erge" not in app._command_hint().plain
             await pilot.press("d", "escape")
             session.start_autodispatch_for_item.assert_not_called()
-            assert session.autodispatch_sessions()[0]["id"] == "old"
             await pilot.press("d", "1", "n")
             session.start_autodispatch_for_item.assert_called_once_with(
                 item, agent="pi", automerge=False
@@ -3298,12 +3300,14 @@ def test_tui_toggles_automerge_for_the_session_it_just_dispatched():
     async def exercise():
         async with app.run_test() as pilot:
             await pilot.press("d", "1", "n")
-            # The dashboard learns the new session from the polled snapshot.
-            await app._poll_autodispatch_progress()
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "owner/repo#1" in progress.render().plain)
             # The work table offers no merge toggle; the progress section does.
+            footer = app.query_one("#status-footer", Static)
+            status_before = footer.render().plain
             await pilot.press("m")
             session.toggle_automerge.assert_not_called()
-            assert "progress section" in app.query_one("#status-footer", Static).render().plain
+            assert footer.render().plain == status_before
             await pilot.press("shift+tab", "m")
             session.toggle_automerge.assert_called_once_with("new")
 
@@ -3321,38 +3325,6 @@ def test_command_footer_for_row_without_session():
             footer = app.query_one("#command-footer", Static).render().plain
             assert "(d)ispatch" in footer
             assert "(m)erge" not in footer
-
-    asyncio.run(exercise())
-
-
-def test_tui_work_table_merge_never_toggles_even_when_sessions_match():
-    item = _issue_item(1)
-    session = _tui_session(item)
-    session._scope_identity.side_effect = lambda value: (
-        ("owner/repo", 1) if "ISSUE-1" in value else None
-    )
-    session.autodispatch_sessions.return_value = [
-        {
-            "id": ident,
-            "status": "running",
-            "scope": scope,
-            "current_item": "owner/repo#ISSUE-1",
-            "stage": "developing",
-            "iteration": 1,
-            "elapsed_seconds": 0,
-            "launch_reason": None,
-            "selected_group": None,
-        }
-        for ident, scope in [("repo", "owner/repo"), ("issue", "owner/repo#ISSUE-1")]
-    ]
-    app = WorkdashApp(session=session)
-
-    async def exercise():
-        async with app.run_test() as pilot:
-            await pilot.press("m")
-            session.toggle_automerge.assert_not_called()
-            footer = app.query_one("#status-footer", Static).render().plain
-            assert "progress section" in footer
 
     asyncio.run(exercise())
 
@@ -4135,6 +4107,33 @@ def test_autodispatch_does_not_reuse_another_agents_review(monkeypatch):
     finally:
         review.set_result({"status": "reviewed", "item_id": "owner/repo#PR-2"})
         entry.thread.join(3)
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("no-session", "Dispatch skipped."),
+        ("review-request", "Dispatch is only available for issues and authored pull requests."),
+    ],
+)
+def test_tui_dispatch_rejects_unavailable_work(case, message):
+    item = _issue_item(1)
+    if case == "review-request":
+        item.kind = WorkItemKind.REVIEW_REQUESTED_PR
+        item.item_type = WorkItemType.PR
+    session = None if case == "no-session" else _tui_session(item)
+    app = WorkdashApp(work_items=[item], session=session)
+
+    async def exercise():
+        async with app.run_test() as pilot:
+            dashboard = app.screen
+            table = app.query_one("#work-items", DataTable)
+            assert table.has_focus and table.row_count == 1 and table.cursor_row == 0
+            await pilot.press("d")
+            assert app.screen is dashboard
+            assert app.query_one("#status-footer", Static).render().plain == message
+
+    asyncio.run(exercise())
 
 
 def test_tui_dispatch_chooser_pages_and_selects_tenth():

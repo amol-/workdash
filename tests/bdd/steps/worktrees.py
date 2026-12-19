@@ -18,7 +18,8 @@ from gh_work_state_fake import AFTER_PUSH, comment, install_fake_github, thread
 from workdash.backend import WorkdashBackend
 from workdash.control import WorkdashSession, format_work_item_id
 from workdash.models import WorkItemKind, WorkItemType
-from workdash.tui import CodeDialog, YesNoDialog
+from workdash.tui.app import CodeDialog
+from workdash.tui.dialogs import YesNoDialog
 from zellij_pane_launch import mark_pane_started
 
 from .common import (

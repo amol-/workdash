@@ -33,7 +33,7 @@ from workdash.control import format_work_item_id
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.tui import TodoDialog, WorkdashApp
+from workdash.tui.app import TodoDialog, WorkdashApp
 
 from .common import (
     NOW_UTC,

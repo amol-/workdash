@@ -18,7 +18,8 @@ import workdash.workdash as cli
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control import format_work_item_id
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.tui import BusyScreen, CodeDialog, ReviewDialog
+from workdash.tui.app import BusyScreen, CodeDialog
+from workdash.tui.dialogs import ReviewDialog
 
 from .common import run_app
 

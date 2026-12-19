@@ -43,7 +43,7 @@ from .launcher import (
 )
 from .models import WorkItem, WorkItemType, format_type_label
 from .repo_worktree import ensure_worktree
-from .tui import WorkdashApp
+from .tui.app import WorkdashApp
 
 
 def main(argv: Sequence[str] | None = None) -> int:
