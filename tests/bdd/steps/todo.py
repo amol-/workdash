@@ -33,7 +33,8 @@ from workdash.control import format_work_item_id
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.tui import TodoDialog, WorkdashApp
+from workdash.tui.app import TodoDialog, WorkdashApp
+from workdash.tui.dialogs import ReviewDialog
 
 from .common import (
     NOW_UTC,
@@ -678,7 +679,7 @@ def _dashboard_lists_todo_and_issue(scenario_state, work_items, tmp_path):
     session = ensure_api_session(scenario_state, work_items, tmp_path)
     session.config = replace(session.config, todo_repository="owner/todos")
     session.work_items.append(
-        make_work_item(repo="owner/todos", number=42, title="Close this todo")
+        make_work_item(repo="Owner/Todos", number=42, title="Close this todo")
     )
     session.work_items.append(make_work_item(repo="owner/repo", number=7, title="Regular issue"))
 
@@ -700,8 +701,13 @@ def _press_done_on_todo_row(scenario_state):
         await pilot.pause()
         scenario_state["todo_hint"] = footer.render().plain
         await pilot.press("d")
+        scenario_state["dispatch_chooser_opened"] = any(
+            isinstance(screen, ReviewDialog) for screen in app.screen_stack
+        )
         async with asyncio.timeout(3):
-            while not _static_text(status).startswith(("Closed todo ", "Close failed: ")):
+            while not _static_text(status).startswith(
+                ("Closed todo ", "Close failed: ", "Dispatch ")
+            ):
                 await pilot.pause(0.01)
         scenario_state["close_footer"] = _static_text(status)
         scenario_state["todo_rows"] = _dashboard_rows(app)
@@ -709,11 +715,17 @@ def _press_done_on_todo_row(scenario_state):
     run_app(work_items=session.work_items, session=session, interactions=interactions)
 
 
-@then('the command hint offered "(d)one" on the todo row')
+@then('the command hint offered "(d)one" instead of "(d)ispatch" on the todo row')
 def _todo_hint_offered_done(scenario_state):
     hint = scenario_state["todo_hint"]
     assert "(d)one" in hint, hint
     assert "(d)ispatch" not in hint, hint
+
+
+@then("no autodispatch agent chooser opens or session starts")
+def _todo_does_not_dispatch(scenario_state):
+    assert not scenario_state["dispatch_chooser_opened"]
+    assert not scenario_state["api_session"].autodispatch_sessions()
 
 
 @then("the status footer confirms the todo was closed")

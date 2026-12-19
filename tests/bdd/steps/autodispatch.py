@@ -10,6 +10,7 @@ import threading
 import time
 from dataclasses import replace
 from importlib.metadata import version
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -30,7 +31,7 @@ from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.workdash import main
 
-from .common import install_zellij_agent_fakes, make_work_item, run_app
+from .common import install_zellij_agent_fakes, make_work_item, run_app, wait_for_ui
 from .triage import is_linked_issues_query, linked_issues_response
 
 
@@ -784,9 +785,13 @@ def dashboard_toggle_automerge(autodispatch_state):
 
     async def interact(app, pilot):
         await pilot.press("shift+tab")
-        autodispatch_state["command_off"] = app.query_one("#command-footer", Static).render().plain
+        autodispatch_state["command_off"] = (
+            app.query_one("#autodispatch-footer", Static).render().plain
+        )
         await pilot.press("m")
-        autodispatch_state["command_on"] = app.query_one("#command-footer", Static).render().plain
+        autodispatch_state["command_on"] = (
+            app.query_one("#autodispatch-footer", Static).render().plain
+        )
         autodispatch_state["enabled"] = session.autodispatch_sessions()[0]["automerge"]
         autodispatch_state["footer"] = app.query_one("#status-footer", Static).render().plain
         autodispatch_state["progress_text"] = (
@@ -797,13 +802,15 @@ def dashboard_toggle_automerge(autodispatch_state):
             app.query_one("#status-footer", Static).render().plain
         )
         autodispatch_state["command_disabled"] = (
-            app.query_one("#command-footer", Static).render().plain
+            app.query_one("#autodispatch-footer", Static).render().plain
         )
 
     run_app(work_items=[autodispatch_state["item"]], session=session, interactions=interact)
 
 
-@given("the dashboard has different sessions selected in the work table and progress")
+@given(
+    "the work table has an issue selected and progress shows its session and another issue's session"
+)
 def dashboard_different_sessions(autodispatch_state):
     session = autodispatch_state["session"]
     item = make_work_item(item_type=WorkItemType.ISSUE, number=1)
@@ -816,21 +823,24 @@ def dashboard_different_sessions(autodispatch_state):
     autodispatch_state["ids"] = (first, second)
 
 
-@when("the user presses Shift+Tab, Down and m for the session in progress")
+@when(
+    "the user presses Shift+Tab to move to session progress, Down and m to change automerge, "
+    "then Tab to return to the work table"
+)
 def toggle_progress_automerge(autodispatch_state):
     async def interact(app, pilot):
+        def terminal_rows():
+            return [strip.text.strip() for strip in app.screen._compositor.render_strips()]
+
+        autodispatch_state["rows_before"] = terminal_rows()
         await pilot.press("shift+tab")
-        autodispatch_state["focused"] = app.query_one("#autodispatch-scroll").has_focus
-        await pilot.press("down")
-        autodispatch_state["index"] = app._progress_index
-        autodispatch_state["hint_before"] = app.query_one("#command-footer", Static).render().plain
-        await pilot.press("m")
+        autodispatch_state["progress_rows"] = terminal_rows()
+
+        await pilot.press("down", "m")
         autodispatch_state["footer"] = app.query_one("#status-footer", Static).render().plain
-        autodispatch_state["hint_after"] = app.query_one("#command-footer", Static).render().plain
-        autodispatch_state["after_progress"] = {
-            entry["id"]: entry["automerge"]
-            for entry in autodispatch_state["session"].autodispatch_sessions()
-        }
+
+        await pilot.press("tab")
+        autodispatch_state["rows_after"] = terminal_rows()
 
     run_app(
         work_items=[autodispatch_state["item"]],
@@ -839,25 +849,40 @@ def toggle_progress_automerge(autodispatch_state):
     )
 
 
+@then(
+    "on entering session progress, Focus, Merge and Stop appear directly below it "
+    "in place of the work table actions"
+)
+def progress_actions_replace_table_actions(autodispatch_state):
+    rows = autodispatch_state["progress_rows"]
+    assert any(
+        "owner/repo#2 " in progress and actions.split() == ["(f)ocus", "(m)erge", "(s)top"]
+        for progress, actions in pairwise(rows)
+    ), rows
+    assert not any("(d)ispatch" in row for row in rows)
+
+
 @then("only the selected progress session changes and the dashboard identifies it")
 def progress_automerge_visible(autodispatch_state):
     first, second = autodispatch_state["ids"]
-    assert autodispatch_state["focused"]
-    assert autodispatch_state["index"] == 1
     entries = {
         entry["id"]: entry for entry in autodispatch_state["session"].autodispatch_sessions()
     }
-    assert not autodispatch_state["after_progress"][first]
-    assert autodispatch_state["after_progress"][second]
     assert not entries[first]["automerge"]
     assert entries[second]["automerge"]
     assert second in autodispatch_state["footer"]
     assert "enabled" in autodispatch_state["footer"]
-    assert "(f)ocus" in autodispatch_state["hint_before"]
-    assert "(m)erge off" not in autodispatch_state["hint_before"]
-    assert "(m)erge" in autodispatch_state["hint_before"]
-    assert "(m)erge off" in autodispatch_state["hint_after"]
-    assert "(d)ispatch" not in autodispatch_state["hint_after"]
+
+
+@then(
+    "on returning to the work table, its actions reappear and the session progress actions disappear"
+)
+def table_actions_restored(autodispatch_state):
+    before = [row for row in autodispatch_state["rows_before"] if "(d)ispatch" in row]
+    after = [row for row in autodispatch_state["rows_after"] if "(d)ispatch" in row]
+    assert before and after == before
+    assert not any("(f)ocus" in row for row in autodispatch_state["rows_before"])
+    assert not any("(f)ocus" in row for row in autodispatch_state["rows_after"])
 
 
 @when("the user presses m in the work table")
@@ -866,6 +891,9 @@ def press_merge_in_work_table(autodispatch_state):
 
     async def interact(app, pilot):
         autodispatch_state["table_hint"] = app.query_one("#command-footer", Static).render().plain
+        autodispatch_state["table_footer_before"] = (
+            app.query_one("#status-footer", Static).render().plain
+        )
         await pilot.press("m")
         autodispatch_state["table_footer"] = app.query_one("#status-footer", Static).render().plain
         autodispatch_state["automerge_after"] = session.autodispatch_sessions()[0]["automerge"]
@@ -873,9 +901,9 @@ def press_merge_in_work_table(autodispatch_state):
     run_app(work_items=[autodispatch_state["item"]], session=session, interactions=interact)
 
 
-@then("the dashboard reports that automerge is only available in the progress section")
-def work_table_merge_reports_progress_only(autodispatch_state):
-    assert "progress section" in autodispatch_state["table_footer"]
+@then("the work table offers no automerge action and the key has no effect")
+def work_table_merge_has_no_effect(autodispatch_state):
+    assert autodispatch_state["table_footer"] == autodispatch_state["table_footer_before"]
     assert "(m)erge" not in autodispatch_state["table_hint"]
     assert "(d)ispatch" in autodispatch_state["table_hint"]
 
@@ -907,12 +935,10 @@ def dashboard_automerge_visible(autodispatch_state):
 @given("an autodispatch agent remains idle without a linked pull request")
 @given("a blocked autodispatch session visible in dashboard progress")
 def blocked_session(scenario_state, work_items, tmp_path, monkeypatch):
-    import workdash.autoclose as autoclose_module
     from workdash.autodispatch import _AutodispatchSession
 
     from .autoclose import _supervised_coding_pane_without_pull_request
 
-    scenario_state["real_monotonic"] = autoclose_module.time.monotonic
     scenario_state["github"] = install_fake_github(monkeypatch)
     _supervised_coding_pane_without_pull_request(scenario_state, work_items, tmp_path, monkeypatch)
     session = scenario_state["api_session"]
@@ -942,7 +968,6 @@ def blocked_session_explanation(autodispatch_info_output):
 
 @when("the user presses Shift+Tab and f, then types guidance directly into the focused agent pane")
 def guide_blocked_agent(scenario_state, work_items, monkeypatch):
-    import workdash.autoclose as autoclose_module
 
     session = scenario_state["api_session"]
     focus = MagicMock()
@@ -954,33 +979,23 @@ def guide_blocked_agent(scenario_state, work_items, monkeypatch):
         await pilot.press("shift+tab", "f")
         pane_id = scenario_state["supervised_pane_id"]
         footer = app.query_one("#status-footer", Static)
-        for _ in range(100):
-            if f"Focused pane {pane_id}" in footer.render().plain:
-                break
-            await pilot.pause(0.02)
-        assert f"Focused pane {pane_id}" in footer.render().plain
+        await wait_for_ui(lambda: f"Focused pane {pane_id}" in footer.render().plain)
         assert "blocked" in progress.render().plain
         focus.assert_called_once_with(session.zellij_session, pane_id)
 
         # Typing directly into Zellij is observed by Workdash only as changed pane content.
         scenario_state["screen"] = "Please continue with the implementation.\n"
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                autoclose_module.time, "monotonic", lambda: scenario_state["clock"]["now"]
-            )
-            scenario_state["clock"]["now"] += 30
-            session.autoclose.poll_once()
-        await app._poll_autodispatch_progress()
+        scenario_state["clock"]["now"] += 30
+        session.autoclose.poll_once()
+        await wait_for_ui(lambda: "developing" in progress.render().plain)
         scenario_state["resumed_progress"] = progress.render().plain
 
-    with monkeypatch.context() as patch:
-        patch.setattr(autoclose_module.time, "monotonic", scenario_state["real_monotonic"])
-        run_app(
-            work_items=work_items,
-            session=session,
-            interactions=interact,
-            focus_callback=session.focus_pane,
-        )
+    run_app(
+        work_items=work_items,
+        session=session,
+        interactions=interact,
+        focus_callback=session.focus_pane,
+    )
 
 
 @then("the dashboard shows that the session has resumed")
@@ -992,19 +1007,14 @@ def blocked_session_resumes(scenario_state):
 
 
 @when("the user presses Shift+Tab and s to stop the blocked session")
-def stop_blocked_session(scenario_state, work_items, monkeypatch):
-    import workdash.autoclose as autoclose_module
-
+def stop_blocked_session(scenario_state, work_items):
     async def stop(app, pilot):
         progress = app.query_one("#autodispatch-progress", Static)
         assert "blocked" in progress.render().plain
         await pilot.press("shift+tab", "s")
-        await app._poll_autodispatch_progress()
         scenario_state["progress_visible"] = app.query_one("#autodispatch-scroll").display
 
-    with monkeypatch.context() as patch:
-        patch.setattr(autoclose_module.time, "monotonic", scenario_state["real_monotonic"])
-        run_app(work_items=work_items, session=scenario_state["api_session"], interactions=stop)
+    run_app(work_items=work_items, session=scenario_state["api_session"], interactions=stop)
 
 
 @then("the session disappears from progress")
@@ -1065,18 +1075,27 @@ def failed_selected_in_progress(autodispatch_state, monkeypatch):
 
 
 @when("the user presses Shift+Tab and s on the failed session")
-def stop_selected_progress(autodispatch_state):
-    async def interact(app, pilot):
-        await pilot.press("shift+tab", "s")
-        autodispatch_state["progress_after_stop"] = (
-            app.query_one("#autodispatch-progress", Static).render().plain
-        )
-        await app._poll_autodispatch_progress()
-        autodispatch_state["progress_after_poll"] = (
-            app.query_one("#autodispatch-progress", Static).render().plain
-        )
+def stop_selected_progress(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
 
-    run_app(work_items=[], session=autodispatch_state["session"], interactions=interact)
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        assert "Failed:" in progress.render().plain
+        await pilot.press("shift+tab", "s")
+        autodispatch_state["progress_after_stop"] = progress.render().plain
+
+        # A newly visible blocker proves the dashboard has applied a fresh poll.
+        monkeypatch.setattr(
+            session.autoclose,
+            "blocked_panes",
+            lambda: [
+                {"pane_id": "terminal_21", "item": "owner/repo#43", "error": "Unpublished work"}
+            ],
+        )
+        await wait_for_ui(lambda: "terminal_21" in progress.render().plain)
+        autodispatch_state["progress_after_poll"] = progress.render().plain
+
+    run_app(work_items=[], session=session, interactions=interact)
 
 
 @then("the failed session disappears from progress")

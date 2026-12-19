@@ -7,7 +7,8 @@ Feature: Close a todo
   Scenario: Close a todo from the dashboard with the done key
     Given the dashboard lists todo `owner/todos#ISSUE-42`
     When the user presses "d" on the todo row
-    Then the command hint offered "(d)one" on the todo row
+    Then the command hint offered "(d)one" instead of "(d)ispatch" on the todo row
+    And no autodispatch agent chooser opens or session starts
     And the status footer confirms the todo was closed
     And the closed todo is removed from the dashboard
 

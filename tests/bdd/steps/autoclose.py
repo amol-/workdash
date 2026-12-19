@@ -22,10 +22,10 @@ import workdash.control as control_module
 import workdash.workdash as workdash_module
 from gh_work_state_fake import AFTER_PUSH, HEAD_SHA, check_run, review
 from workdash.models import WorkItem
-from workdash.tui import WorkdashApp
+from workdash.tui.app import WorkdashApp
 
 from .api import _call_api
-from .common import install_zellij_agent_fakes
+from .common import install_zellij_agent_fakes, wait_for_ui
 
 # The phrase each instructed action must contain to prove the right work was sent.
 INSTRUCTION_PHRASES = {
@@ -92,7 +92,7 @@ def _install_supervision(
     monkeypatch.setattr(autoclose_module.launcher.zellij, "press_zellij_pane_enter", press_enter)
     monkeypatch.setattr(autoclose_module.launcher.zellij, "close_zellij_pane", close)
     # A fake clock makes minute-by-minute checks instant and deterministic.
-    monkeypatch.setattr(autoclose_module.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(autoclose_module, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
 
 
 def _supervised_coding_pane_without_pull_request(
@@ -260,40 +260,51 @@ def _agent_remains_idle(scenario_state: dict[str, Any]) -> None:
         _agent_goes_idle(scenario_state)
 
 
+async def _wait_for_unpublished_pane(progress: Static, pane_id: str) -> None:
+    def pane_is_blocked() -> bool:
+        text = progress.render().plain
+        return pane_id in text and "blocked" in text and "unpublished work" in text
+
+    await wait_for_ui(pane_is_blocked)
+
+
 @then("the dashboard reports the pane is blocked by unpublished work")
 def _dashboard_reports_unpublished(scenario_state: dict[str, Any]) -> None:
     app = WorkdashApp(session=scenario_state["api_session"])
 
     async def check_dashboard() -> None:
         async with app.run_test():
-            await app._poll_autodispatch_progress()
-            progress = app.query_one("#autodispatch-progress", Static).render().plain
-            assert scenario_state["supervised_pane_id"] in progress
-            assert "blocked" in progress
-            assert "unpublished work" in progress
+            await _wait_for_unpublished_pane(
+                app.query_one("#autodispatch-progress", Static),
+                scenario_state["supervised_pane_id"],
+            )
 
     asyncio.run(check_dashboard())
 
 
 @when("the user resolves the unpublished work in another terminal")
 def _user_resolves_unpublished(scenario_state: dict[str, Any]) -> None:
-    scenario_state["unpublished"] = False
-    scenario_state["sent_before_cleanup"] = list(scenario_state.get("sent", []))
-    _agent_goes_idle(scenario_state)
+    app = WorkdashApp(session=scenario_state["api_session"])
+
+    async def resolve() -> None:
+        async with app.run_test():
+            progress = app.query_one("#autodispatch-progress", Static)
+            pane_id = scenario_state["supervised_pane_id"]
+            await _wait_for_unpublished_pane(progress, pane_id)
+            scenario_state["unpublished"] = False
+            scenario_state["sent_before_cleanup"] = list(scenario_state.get("sent", []))
+            _agent_goes_idle(scenario_state)
+            await wait_for_ui(lambda: pane_id not in progress.render().plain)
+            scenario_state["progress_after_resolution"] = progress.render().plain
+
+    asyncio.run(resolve())
 
 
 @then("the dashboard no longer reports the blocked pane")
 def _dashboard_clears_unpublished(scenario_state: dict[str, Any]) -> None:
-    app = WorkdashApp(session=scenario_state["api_session"])
-
-    async def check_dashboard() -> None:
-        async with app.run_test():
-            await app._poll_autodispatch_progress()
-            progress = app.query_one("#autodispatch-progress", Static).render().plain
-            assert scenario_state["supervised_pane_id"] not in progress
-            assert "unpublished work" not in progress
-
-    asyncio.run(check_dashboard())
+    progress = scenario_state["progress_after_resolution"]
+    assert scenario_state["supervised_pane_id"] not in progress
+    assert "unpublished work" not in progress
 
 
 @then("the agent receives no further reminders")
