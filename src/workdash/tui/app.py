@@ -490,7 +490,7 @@ class SearchDialog(ModalScreen[str | None]):
 
 
 class WorkItemsTable(DataTable):
-    BINDINGS = [("d", "app.dispatch_item", "Dispatch")]
+    BINDINGS = [("d", "app.dispatch_item", "Done or dispatch")]
 
     def on_resize(self, event: events.Resize) -> None:
         old_height = getattr(self, "_previous_height", 0)
@@ -784,7 +784,7 @@ class WorkdashApp(App[None]):
         item = self._selected_item()
         hint_text = self.COMMAND_HINT_TEXT
         if item is not None and _is_todo(item, self._todo_repository):
-            hint_text = hint_text.replace(" (d)ispatch", "")
+            hint_text = hint_text.replace("(d)ispatch", "(d)one")
         hint = Text(hint_text)
         for match in re.finditer(r"\((.)\)", hint.plain):
             hint.stylize("bold", match.start() + 1, match.end() - 1)
@@ -1116,12 +1116,28 @@ class WorkdashApp(App[None]):
     async def action_dispatch_item(self) -> None:
         item = self._selected_item()
         if item is None:
-            self.update_status("Dispatch skipped.")
+            self.update_status("No item selected.")
             return
         if _is_todo(item, self._todo_repository):
-            self.update_status("Dispatch is not available for todos.")
+            await self._close_todo(item)
             return
         await self.autodispatch_panel.dispatch(item)
+
+    async def _close_todo(self, item: WorkItem) -> None:
+        """Close the todo issue behind a TD row and drop it from the list."""
+
+        try:
+            result = await self.run_with_busy_screen(
+                message="Closing todo...",
+                callback=lambda: self._session.close_todo(item=format_work_item_id(item)),
+            )
+        except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
+            message = f"Close failed: {error}"
+            self.update_status(message)
+            self.notify(message, severity="error", timeout=10)
+            return
+        self.refresh_from_session()
+        self.update_status(f"Closed todo {result['item_id']}.")
 
     async def action_show_branchdiff(self, item: WorkItem | None = None) -> None:
         """Launch branchdiff command in a new zellij pane for ``item``.

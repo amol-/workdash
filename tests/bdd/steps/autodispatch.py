@@ -913,36 +913,6 @@ def work_table_merge_leaves_automerge_unchanged(autodispatch_state):
     assert not autodispatch_state["automerge_after"]
 
 
-@given("a todo is selected in the work table")
-def dashboard_todo(autodispatch_state):
-    session = autodispatch_state["session"]
-    session.config.todo_repository = "owner/todos"
-    item = make_work_item(item_type=WorkItemType.ISSUE, repo="Owner/Todos", number=7)
-    session.work_items = [item]
-    autodispatch_state["item"] = item
-
-
-@when("the user presses d")
-def press_dispatch_in_work_table(autodispatch_state):
-    async def interact(app, pilot):
-        await pilot.press("d")
-        autodispatch_state["table_focused"] = app.focused is app.query_one("#work-items")
-        autodispatch_state["table_hint"] = app.query_one("#command-footer", Static).render().plain
-
-    run_app(
-        work_items=[autodispatch_state["item"]],
-        session=autodispatch_state["session"],
-        interactions=interact,
-    )
-
-
-@then("the work table offers no dispatch action and no dispatch dialog opens")
-def todo_cannot_be_dispatched(autodispatch_state):
-    assert "(d)ispatch" not in autodispatch_state["table_hint"]
-    assert autodispatch_state["table_focused"]
-    assert not autodispatch_state["session"].autodispatch_sessions()
-
-
 @then("the pull request is left open")
 def dashboard_merge_outcome(autodispatch_state):
     assert not autodispatch_state["merged"]

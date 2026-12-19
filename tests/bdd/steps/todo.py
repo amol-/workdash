@@ -34,6 +34,7 @@ from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui.app import TodoDialog, WorkdashApp
+from workdash.tui.dialogs import ReviewDialog
 
 from .common import (
     NOW_UTC,
@@ -668,3 +669,102 @@ def _closed_todo_removed(scenario_state):
 def _close_confirmation(reference, scenario_state):
     assert reference in scenario_state["close_output"]
     assert "closed" in scenario_state["close_output"].lower()
+
+
+# ----- F-TODO-CLOSE-S002/S003 (TUI) -----
+
+
+@given("the dashboard lists a todo and an issue in another repository")
+def _dashboard_lists_todo_and_issue(scenario_state, work_items, tmp_path):
+    session = ensure_api_session(scenario_state, work_items, tmp_path)
+    session.config = replace(session.config, todo_repository="owner/todos")
+    session.work_items.append(
+        make_work_item(repo="Owner/Todos", number=42, title="Close this todo")
+    )
+    session.work_items.append(make_work_item(repo="owner/repo", number=7, title="Regular issue"))
+
+
+@when('the user presses "d" on the todo row')
+def _press_done_on_todo_row(scenario_state):
+    session = scenario_state["api_session"]
+
+    async def interactions(app, pilot):
+        table = app.query_one("#work-items", DataTable)
+        footer = app.query_one("#command-footer", Static)
+        status = app.query_one("#status-footer", Static)
+        todo_row = next(
+            index
+            for index in range(table.row_count)
+            if "Close this todo" in str(table.get_row_at(index)[2])
+        )
+        table.move_cursor(row=todo_row)
+        await pilot.pause()
+        scenario_state["todo_hint"] = footer.render().plain
+        await pilot.press("d")
+        scenario_state["dispatch_chooser_opened"] = any(
+            isinstance(screen, ReviewDialog) for screen in app.screen_stack
+        )
+        async with asyncio.timeout(3):
+            while not _static_text(status).startswith(
+                ("Closed todo ", "Close failed: ", "Dispatch ")
+            ):
+                await pilot.pause(0.01)
+        scenario_state["close_footer"] = _static_text(status)
+        scenario_state["todo_rows"] = _dashboard_rows(app)
+
+    run_app(work_items=session.work_items, session=session, interactions=interactions)
+
+
+@then('the command hint offered "(d)one" instead of "(d)ispatch" on the todo row')
+def _todo_hint_offered_done(scenario_state):
+    hint = scenario_state["todo_hint"]
+    assert "(d)one" in hint, hint
+    assert "(d)ispatch" not in hint, hint
+
+
+@then("no autodispatch agent chooser opens or session starts")
+def _todo_does_not_dispatch(scenario_state):
+    assert not scenario_state["dispatch_chooser_opened"]
+    assert not scenario_state["api_session"].autodispatch_sessions()
+
+
+@then("the status footer confirms the todo was closed")
+def _status_confirms_todo_closed(scenario_state):
+    footer = scenario_state["close_footer"]
+    assert footer.startswith("Closed todo "), footer
+    assert "owner/todos#ISSUE-42" in footer, footer
+
+
+@when("the user moves the selection over every row")
+def _move_selection_over_every_row(scenario_state):
+    session = scenario_state["api_session"]
+
+    async def interactions(app, pilot):
+        table = app.query_one("#work-items", DataTable)
+        footer = app.query_one("#command-footer", Static)
+        seen = []
+        for _ in range(table.row_count):
+            seen.append((str(table.get_row_at(table.cursor_row)[0]), footer.render().plain))
+            await pilot.press("down")
+        scenario_state["row_hints"] = seen
+
+    run_app(work_items=session.work_items, session=session, interactions=interactions)
+
+
+@then('the hint shows "(d)one" on the todo row and "(d)ispatch" on every other row')
+def _hint_follows_the_selected_row(scenario_state):
+    seen = scenario_state["row_hints"]
+    assert seen
+    todo_rows = 0
+    other_rows = 0
+    for cell, hint in seen:
+        if type_column_label(cell).startswith("TD "):
+            todo_rows += 1
+            assert "(d)one" in hint, hint
+            assert "(d)ispatch" not in hint, hint
+        else:
+            other_rows += 1
+            assert "(d)ispatch" in hint, hint
+            assert "(d)one" not in hint, hint
+    assert todo_rows >= 1, f"no TD row was seen: {seen}"
+    assert other_rows >= 1, f"no non-TD row was seen: {seen}"

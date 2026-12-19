@@ -93,7 +93,7 @@ request; one row is marked `*` as the suggested next pick. Keys:
 | `a` | Analyze the selected item with a configured agent; the result opens in the analysis viewer (cached while the item is unchanged). |
 | `c` | Code menu: launch a coding agent in the item's dedicated worktree, or choose a terminal or an autonomous review. |
 | `e` | Edit menu: open a configured editor (or a branch diff) on the item's worktree. |
-| `d` | Start an autodispatch session on the selected issue: the agent implements it, reviews the resulting PR, and loops until done. While a session is selected in the progress section, `m` toggles its automerge. |
+| `d` | Start an autodispatch session on the selected issue: the agent implements it, reviews the resulting PR, and loops until done. On a todo (TD) row, close the todo instead. While a session is selected in the progress section, `m` toggles its automerge. |
 | `t` | Track menu for the selected item: include work by URL, capture a todo (created as an issue in your todo repository), or pin/unpin the item to keep it at the top of the list. |
 | `q` | Quit the dashboard; the session and its panes keep running. |
 

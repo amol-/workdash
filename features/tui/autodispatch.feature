@@ -80,12 +80,6 @@ Feature: Control autodispatch from the dashboard
     Then the work table offers no automerge action and the key has no effect
     And the session's automerge stays unchanged
 
-  @id:F-AUTODISPATCH-S059
-  Scenario: Find the available actions for a todo
-    Given a todo is selected in the work table
-    When the user presses d
-    Then the work table offers no dispatch action and no dispatch dialog opens
-
   @id:F-AUTODISPATCH-S022
   Scenario: Leave a pull request open by turning automerge back off
     Given an autodispatch session for the selected dashboard work
