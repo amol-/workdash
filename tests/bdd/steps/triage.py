@@ -28,7 +28,7 @@ from workdash.control.session import WorkdashSession
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.tui import IncludeDialog, SearchDialog
+from workdash.tui.app import IncludeDialog, SearchDialog
 
 from .common import (
     NOW_UTC,

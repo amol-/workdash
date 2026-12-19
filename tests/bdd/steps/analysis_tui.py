@@ -29,7 +29,7 @@ from workdash.control.session import (
 )
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
-from workdash.tui import AnalyzeDialog, WorkdashApp
+from workdash.tui.app import AnalyzeDialog, WorkdashApp
 from workdash.view import Document, _MarkdownApp
 
 

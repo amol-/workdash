@@ -11,7 +11,7 @@ from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from textual.widgets import Static
@@ -19,12 +19,13 @@ from webob import Request
 
 from conftest import stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA
+from workdash.autodispatch import AutodispatchCompletion
 from workdash.control.client import WorkdashControlClient
 from workdash.models import WorkItemKind, WorkItemType
-from workdash.tui import WorkdashApp
+from workdash.tui.app import WorkdashApp
 
 from .steps.autodispatch import dashboard_dispatch  # noqa: F401
-from .steps.common import make_work_item
+from .steps.common import make_work_item, wait_for_ui
 
 
 def _request_api(app, endpoint, payload):
@@ -186,7 +187,7 @@ def test_running_ready_descendant_is_not_reported_as_missing(scenario_state, mon
     ]
     app = WorkdashApp(session=session)
     # The footer should receive the worker result without a progress poll.
-    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
 
     async def exercise():
         async with app.run_test(size=(80, 24)) as pilot:
@@ -531,8 +532,10 @@ def test_cli_session_blocker_reaches_dashboard_status_once(
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4",)
     app = WorkdashApp(session=session)
     # Only the explicit polls below should observe the session.
-    poll_progress = app._poll_autodispatch_progress
-    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
+    poll_progress = app.autodispatch_panel._poll_autodispatch_progress
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
+    status = Mock(wraps=app.update_status)
+    monkeypatch.setattr(app, "update_status", status)
     entered = threading.Event()
     release = threading.Event()
     if seen_running:
@@ -546,26 +549,30 @@ def test_cli_session_blocker_reaches_dashboard_status_once(
         monkeypatch.setattr(session, "_dispatch_once", pause_dispatch)
 
     async def exercise():
-        async with app.run_test() as pilot:
+        async with app.run_test():
+            status.reset_mock()
             footer = app.query_one("#status-footer", Static)
             started = session.start_autodispatch(scope="other/repo#3")
+            expected = []
             if seen_running:
                 try:
                     assert await asyncio.to_thread(entered.wait, 2), "Worker did not enter gate"
                     await poll_progress()
-                    assert footer.render().plain == (
-                        f"Started autodispatch for other/repo#3: {started['id']}."
-                    )
+                    announcement = f"Started autodispatch for other/repo#3: {started['id']}."
+                    await wait_for_ui(lambda: footer.render().plain == announcement)
+                    expected.append(call(announcement))
                 finally:
                     release.set()
-            deadline = time.monotonic() + 5
-            while "blocked by other/repo#4" not in footer.render().plain:
-                assert time.monotonic() < deadline, footer.render().plain
-                await pilot.pause(0.02)
+            await wait_for_ui(lambda: "blocked by other/repo#4" in footer.render().plain)
+            expected.append(call(footer.render().plain))
             assert session.autodispatch_sessions()[0]["status"] == "finished"
-            app._update_status("Other status")
             await poll_progress()
-            assert footer.render().plain == "Other status"
+            session.autodispatch_completed_callback(
+                AutodispatchCompletion("next", "other/repo#5", 1)
+            )
+            next_notice = "Dispatch: no work available to dispatch. (other/repo#5)"
+            await wait_for_ui(lambda: footer.render().plain == next_notice)
+            assert status.call_args_list == [*expected, call(next_notice)]
 
     asyncio.run(exercise())
 
@@ -608,7 +615,7 @@ def test_cli_issue_readiness_failure_exits_nonzero_and_updates_footer(
 
     monkeypatch.setattr(WorkdashControlClient, "request", request)
     dashboard = WorkdashApp(session=session)
-    monkeypatch.setattr(dashboard, "_poll_autodispatch_progress", lambda: None)
+    monkeypatch.setattr(dashboard.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
 
     async def exercise():
         async with dashboard.run_test() as pilot:

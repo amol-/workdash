@@ -67,15 +67,17 @@ Feature: Control autodispatch from the dashboard
 
   @id:F-AUTODISPATCH-S034
   Scenario: Change automerge for the session selected in progress
-    Given the dashboard has different sessions selected in the work table and progress
-    When the user presses Shift+Tab, Down and m for the session in progress
-    Then only the selected progress session changes and the dashboard identifies it
+    Given the work table has an issue selected and progress shows its session and another issue's session
+    When the user presses Shift+Tab to move to session progress, Down and m to change automerge, then Tab to return to the work table
+    Then on entering session progress, Focus, Merge and Stop appear directly below it in place of the work table actions
+    And only the selected progress session changes and the dashboard identifies it
+    And on returning to the work table, its actions reappear and the session progress actions disappear
 
   @id:F-AUTODISPATCH-S058
   Scenario: The work table offers no merge toggle
     Given an autodispatch session for the selected dashboard work
     When the user presses m in the work table
-    Then the dashboard reports that automerge is only available in the progress section
+    Then the work table offers no automerge action and the key has no effect
     And the session's automerge stays unchanged
 
   @id:F-AUTODISPATCH-S022

@@ -255,7 +255,7 @@ def test_autodispatch_refresh_uses_changed_todo_target(target, monkeypatch) -> N
     ],
 )
 def test_autodispatch_refresh_keeps_status_symbols_for_authored_prs_only(kind, expected) -> None:
-    from workdash.tui import _type_column
+    from workdash.tui.app import _type_column
 
     pr = replace(
         _work_item(number=2, title="Linked PR", item_type=WorkItemType.PR),
@@ -8640,7 +8640,7 @@ def test_close_todo_api_updates_tui_table():
 
     from textual.widgets import DataTable
 
-    from workdash.tui import WorkdashApp
+    from workdash.tui.app import WorkdashApp
 
     todo = _work_item(number=10, title="Close this todo")
     todo.repo = "testuser/todos"

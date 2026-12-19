@@ -19,7 +19,8 @@ from webob import Request
 
 import workdash.control.session as control_module
 import workdash.launcher as launcher_module
-import workdash.tui as tui_module
+import workdash.tui.app as tui_module
+from bdd.steps.common import wait_for_ui
 from conftest import stub_session_dispatch
 from workdash.autodispatch import AutodispatchCompletion
 from workdash.backend import IncludeResult
@@ -28,7 +29,7 @@ from workdash.control.httpserver.app import make_control_app
 from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.editors import EditorConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.tui import (
+from workdash.tui.app import (
     AnalyzeDialog,
     BusyScreen,
     CodeDialog,
@@ -37,9 +38,9 @@ from workdash.tui import (
     SearchDialog,
     ViewDialog,
     WorkdashApp,
-    YesNoDialog,
     _type_column,
 )
+from workdash.tui.dialogs import YesNoDialog
 from workdash.work_state import ReadyWork, ScopedReadyWork
 
 _DEFAULT_TUI_CONFIG = WorkdashConfig(
@@ -240,8 +241,8 @@ def test_dashboard_preserves_blocker_reported_during_start(monkeypatch, start_so
     started = {"id": "session-1", "scope": "owner/repo#ISSUE-42"}
     running = _started_session(started["id"], started["scope"])
     other = _started_session("other-session", "owner/other")
-    poll_progress = app._poll_autodispatch_progress
-    monkeypatch.setattr(app, "_poll_autodispatch_progress", lambda: None)
+    poll_progress = app.autodispatch_panel._poll_autodispatch_progress
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
     completion = AutodispatchCompletion(
         started["id"], started["scope"], 1, outcome="blocked by other/repo#4"
     )
@@ -257,8 +258,10 @@ def test_dashboard_preserves_blocker_reported_during_start(monkeypatch, start_so
                 await release.wait()
                 return acknowledgement
 
-            app._run_with_busy_screen = start_with_busy_screen
-            task = asyncio.create_task(app._start_dashboard_dispatch(MagicMock(), "claude"))
+            app.run_with_busy_screen = start_with_busy_screen
+            task = asyncio.create_task(
+                app.autodispatch_panel._start_dashboard_dispatch(MagicMock(), "claude")
+            )
             captured = asyncio.Event()
             release_poll = threading.Event()
             loop = asyncio.get_running_loop()
@@ -289,7 +292,7 @@ def test_dashboard_preserves_blocker_reported_during_start(monkeypatch, start_so
                     release.set()
                     await asyncio.wait_for(task, 5)
                     acknowledgement = other
-                    await app._start_dashboard_dispatch(MagicMock(), "claude")
+                    await app.autodispatch_panel._start_dashboard_dispatch(MagicMock(), "claude")
                 else:
                     progress = app.query_one("#autodispatch-progress", Static)
                     assert "owner/other" in progress.render().plain
@@ -694,7 +697,7 @@ def test_workdash_app_renders_review_for_review_requested_pr_type() -> None:
 def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path, **_item: None)
+    monkeypatch.setattr("workdash.tui.app.open_markdown", lambda path, **_item: None)
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     work_items = [
         WorkItem(
@@ -986,7 +989,7 @@ def test_workdash_app_refresh_from_session_reloads_visible_rows() -> None:
 def test_workdash_app_footer_shows_success_status_for_actions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path, **_item: None)
+    monkeypatch.setattr("workdash.tui.app.open_markdown", lambda path, **_item: None)
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     work_item = WorkItem(
         kind=WorkItemKind.TRACKED_PR,
@@ -1071,7 +1074,7 @@ def test_workdash_app_analyze_opens_markdown_file(
     )
     opened_paths: list[str] = []
     monkeypatch.setattr(
-        "workdash.tui.open_markdown", lambda path, **_item: opened_paths.append(path)
+        "workdash.tui.app.open_markdown", lambda path, **_item: opened_paths.append(path)
     )
 
     def analyze_callback(item: WorkItem, tool: str = "codex") -> str:
@@ -1099,7 +1102,7 @@ def test_workdash_app_analyze_opens_markdown_file(
 def test_workdash_app_analyze_runs_without_blocking_ui_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path, **_item: None)
+    monkeypatch.setattr("workdash.tui.app.open_markdown", lambda path, **_item: None)
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     work_item = WorkItem(
         kind=WorkItemKind.TRACKED_ISSUE,
@@ -1500,7 +1503,7 @@ def test_code_menu_auto_review_failure_reports_the_error() -> None:
 def test_code_dialog_actions_target_the_item_selected_when_the_dialog_opened(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.launch_branchdiff_context", MagicMock())
+    monkeypatch.setattr("workdash.tui.app.launch_branchdiff_context", MagicMock())
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     selected = WorkItem(
         kind=WorkItemKind.TRACKED_PR,
@@ -1604,7 +1607,7 @@ def test_agent_names_with_markup_characters_are_shown_literally() -> None:
 def test_workdash_app_uses_only_configured_tui_agent_choices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("workdash.tui.open_markdown", lambda path, **_item: None)
+    monkeypatch.setattr("workdash.tui.app.open_markdown", lambda path, **_item: None)
     now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
     work_item = WorkItem(
         kind=WorkItemKind.TRACKED_PR,
@@ -3135,7 +3138,7 @@ def test_refresh_renders_sub_issue_parents_from_github(monkeypatch, tmp_path) ->
     asyncio.run(run())
 
 
-def test_autodispatch_refresh_coalesces_transitions_without_blocking() -> None:
+def test_autodispatch_refresh_coalesces_transitions_without_blocking(monkeypatch) -> None:
     from dataclasses import replace
 
     now = datetime(2026, 2, 26, tzinfo=UTC)
@@ -3183,6 +3186,8 @@ def test_autodispatch_refresh_coalesces_transitions_without_blocking() -> None:
     }
     session.autodispatch_sessions = MagicMock(return_value=[entry])
     app = WorkdashApp(session=session, now_utc=now)
+    poll_progress = app.autodispatch_panel._poll_autodispatch_progress
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
 
     async def run():
         async with app.run_test() as pilot:
@@ -3191,7 +3196,7 @@ def test_autodispatch_refresh_coalesces_transitions_without_blocking() -> None:
             assert table.get_row("issue:owner/repo#2")[2].style == "bold"
             session.completed_autodispatch_item(entry["current_item"])
             entry["current_item"] = "owner/repo#ISSUE-2"
-            app._update_autodispatch_progress()
+            await poll_progress()
             for _ in range(100):
                 await pilot.pause(0.01)
                 if started.is_set():
@@ -3203,7 +3208,9 @@ def test_autodispatch_refresh_coalesces_transitions_without_blocking() -> None:
             assert table.get_row("issue:owner/repo#2")[2].style == "bold magenta"
             session.completed_autodispatch_item(entry["current_item"])
             entry["status"] = "stopped"
-            app._update_autodispatch_progress()
+            await poll_progress()
+            await wait_for_ui(lambda: table.get_row("issue:owner/repo#2")[2].style == "bold")
+            backend.github_client.fetch_item.assert_called_once()
             release.set()
             for _ in range(150):
                 await pilot.pause(0.02)
@@ -3259,11 +3266,7 @@ def test_autodispatch_refresh_retries_after_failure_without_blocking() -> None:
 
             app.set_timer = shorten_retry
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
-            app._update_autodispatch_progress()
-            for _ in range(100):
-                await pilot.pause(0.01)
-                if backend.github_client.fetch_item.call_count:
-                    break
+            await wait_for_ui(lambda: bool(delays))
             assert backend.github_client.fetch_item.call_count == 1
             assert delays == [30]
             await pilot.press("down")
@@ -3307,16 +3310,11 @@ def test_autodispatch_updates_known_linked_pull_request_status() -> None:
     app = WorkdashApp(session=session, now_utc=now)
 
     async def run():
-        async with app.run_test() as pilot:
+        async with app.run_test():
             table = app.query_one("#work-items", DataTable)
             assert str(table.get_row("pr:owner/repo#9")[0]).startswith("✓")
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
-            app._update_autodispatch_progress()
-            for _ in range(100):
-                await pilot.pause(0.02)
-                if str(table.get_row("pr:owner/repo#9")[0]).startswith("✗"):
-                    break
-            assert str(table.get_row("pr:owner/repo#9")[0]).startswith("✗")
+            await wait_for_ui(lambda: str(table.get_row("pr:owner/repo#9")[0]).startswith("✗"))
             backend.load_items.assert_not_called()
             assert backend.github_client.fetch_item.call_args.args[:2] == ("owner/repo", 9)
 
@@ -3381,12 +3379,7 @@ def test_autodispatch_refresh_updates_filtered_linked_pr_status() -> None:
             assert str(table.get_row("pr:owner/repo#9")[0]).startswith("✓")
             entry["status"] = "stopped"
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
-            app._update_autodispatch_progress()
-            for _ in range(100):
-                await pilot.pause(0.02)
-                if str(table.get_row("pr:owner/repo#9")[0]).startswith("✗"):
-                    break
-            assert str(table.get_row("pr:owner/repo#9")[0]).startswith("✗")
+            await wait_for_ui(lambda: str(table.get_row("pr:owner/repo#9")[0]).startswith("✗"))
             assert table.get_row("pr:owner/repo#9")[2].style == "bold"
             assert issue.title == "Updated issue"
             assert app._selected_item() is pr
@@ -3416,18 +3409,19 @@ def test_autodispatch_progress_preserves_scroll_away_from_selection() -> None:
         suggestion_markers={},
         zellij_session=None,
     )
-    entries = []
-    session.autodispatch_sessions = MagicMock(return_value=entries)
+    session.autodispatch_sessions = MagicMock(return_value=[])
     app = WorkdashApp(session=session, now_utc=now)
 
     async def run():
         async with app.run_test(size=(80, 12)) as pilot:
             table = app.query_one("#work-items", DataTable)
+            progress = app.query_one("#autodispatch-scroll")
             await pilot.pause()
+            assert not progress.display
             table.scroll_to(y=25, animate=False, force=True)
             await pilot.pause()
             assert table.cursor_row == 0 and table.scroll_y == 25
-            entries.append(
+            session.autodispatch_sessions.return_value = [
                 {
                     "id": "s",
                     "status": "running",
@@ -3440,12 +3434,12 @@ def test_autodispatch_progress_preserves_scroll_away_from_selection() -> None:
                     "elapsed_seconds": 0,
                     "error": None,
                 }
-            )
-            app._update_autodispatch_progress()
+            ]
+            await wait_for_ui(lambda: progress.display and progress.region.height > 0)
             await pilot.pause()
             assert table.cursor_row == 0 and table.scroll_y == 25
-            entries.clear()
-            app._update_autodispatch_progress()
+            session.autodispatch_sessions.return_value = []
+            await wait_for_ui(lambda: not progress.display)
             await pilot.pause()
             assert table.cursor_row == 0 and table.scroll_y == 25
             await pilot.resize_terminal(80, 10)
@@ -3751,13 +3745,8 @@ def test_autodispatch_refresh_preserves_scrolled_selection_when_timestamp_change
             scroll = table.scroll_y
             assert scroll > 0
             session.completed_autodispatch_item("owner/repo#ISSUE-20")
-            app._update_autodispatch_progress()
-            for _ in range(100):
-                await pilot.pause(0.02)
-                if app._selected_item().updated_at == updated_at:
-                    break
+            await wait_for_ui(lambda: app._selected_item().updated_at == updated_at)
             assert app._selected_item().number == 20
-            assert app._selected_item().updated_at == updated_at
             assert table.cursor_row == 0
             await pilot.pause()
             assert table._get_row_region(table.cursor_row).y - table.scroll_y >= table.header_height
@@ -3920,18 +3909,15 @@ def test_autodispatch_highlights_linked_prs_when_issue_row_is_absent() -> None:
             await _submit_search(app, pilot, "Same repo")
             assert table.get_row("pr:owner/repo#9")[2].style == "bold magenta"
             entry["status"] = "stopped"
-            app._update_autodispatch_progress()
-            assert table.get_row("pr:owner/repo#9")[2].style == "bold"
+            await wait_for_ui(lambda: table.get_row("pr:owner/repo#9")[2].style == "bold")
             entry["status"] = "running"
-            app._update_autodispatch_progress()
-            assert table.get_row("pr:owner/repo#9")[2].style == "bold magenta"
+            await wait_for_ui(lambda: table.get_row("pr:owner/repo#9")[2].style == "bold magenta")
             await pilot.press("/")
             assert table.get_row("pr:owner/repo#9")[2].style == "bold"
             session.work_items.remove(issue)
             app.refresh_from_session()
             entry["status"] = "stopped"
-            app._update_autodispatch_progress()
-            assert table.get_row("pr:owner/repo#9")[2].style == "bold"
+            await wait_for_ui(lambda: table.get_row("pr:owner/repo#9")[2].style == "bold")
             assert table.get_row("pr:other/repo#10")[2].style == "bold"
 
     asyncio.run(run())
@@ -3983,11 +3969,7 @@ def test_autodispatch_retries_all_pr_rows_after_fetch_failure() -> None:
             app.set_timer = shorten_retry
             table = app.query_one("#work-items", DataTable)
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
-            app._update_autodispatch_progress()
-            for _ in range(100):
-                await pilot.pause(0.01)
-                if delays:
-                    break
+            await wait_for_ui(lambda: bool(delays))
             assert delays == [30]
             assert [pr.title for pr in session.work_items] == ["New 2", "Old 3"]
             assert [str(table.get_row(f"pr:owner/repo#{n}")[2]) for n in (2, 3)] == [
@@ -4037,13 +4019,8 @@ def test_autodispatch_refresh_removes_selected_nonmatching_search_result() -> No
             await pilot.press("/", "m", "a", "t", "c", "h", "enter")
             assert app._selected_item().number == 1
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
-            app._update_autodispatch_progress()
-            for _ in range(100):
-                await pilot.pause(0.02)
-                if app.query_one("#work-items", DataTable).row_count == 1:
-                    break
             table = app.query_one("#work-items", DataTable)
-            assert table.row_count == 1
+            await wait_for_ui(lambda: table.row_count == 1)
             assert app._selected_item().number == 2
             assert str(table.get_row_at(0)[2]) == "Match second"
 
@@ -4406,7 +4383,7 @@ def test_refresh_does_not_restore_todo_closed_after_capture() -> None:
                 session.close_todo(item="42")
                 return captured
 
-            app._run_with_busy_screen = interrupted_refresh
+            app.run_with_busy_screen = interrupted_refresh
             await app.action_refresh_items()
             assert app.query_one("#work-items", DataTable).row_count == 0
             assert session.list_items()["items"] == []
@@ -4472,7 +4449,7 @@ def test_include_closed_todo_is_pruned_on_refresh(tmp_path, duplicate: bool) -> 
                 session.close_todo(item="42")
                 return captured
 
-            app._run_with_busy_screen = interrupted_include
+            app.run_with_busy_screen = interrupted_include
             await app._perform_include(item.url)
             assert app.query_one("#work-items", DataTable).row_count == 0
             assert session.list_items()["items"] == []
@@ -4482,6 +4459,56 @@ def test_include_closed_todo_is_pruned_on_refresh(tmp_path, duplicate: bool) -> 
             assert store.load() == []
             github.close_todo.assert_called_once_with(todo_repository="owner/todos", number=42)
             assert github.fetch_item_by_url.call_count == (1 if duplicate else 2)
+
+    asyncio.run(run_test())
+
+
+def test_done_key_on_todo_row_reports_close_failure_and_keeps_the_row() -> None:
+    now = datetime.now(UTC)
+    item = WorkItem(
+        kind=WorkItemKind.TRACKED_ISSUE,
+        item_type=WorkItemType.ISSUE,
+        repo="owner/todos",
+        number=42,
+        title="Close me",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/todos/issues/42",
+    )
+    session = WorkdashSession(
+        config=replace(_DEFAULT_TUI_CONFIG, todo_repository="owner/todos"),
+        backend=MagicMock(),
+        work_items=[item],
+        suggestion_markers={},
+        zellij_session=None,
+    )
+    session.close_todo = MagicMock(side_effect=RuntimeError("API down"))
+    app = WorkdashApp(session=session)
+    notifications = []
+    app.notify = lambda message, **kwargs: notifications.append((message, kwargs.get("severity")))
+
+    async def run_test() -> None:
+        async with app.run_test() as pilot:
+            table = app.query_one("#work-items", DataTable)
+            status = app.query_one("#status-footer", Static)
+            table.move_cursor(row=0)
+            await pilot.pause()
+            await pilot.press("d")
+            for _ in range(50):
+                await pilot.pause(0.02)
+                if status.render().plain.startswith("Close failed: "):
+                    break
+            footer = status.render().plain
+            assert footer.startswith("Close failed: "), footer
+            assert "API down" in footer
+            session.close_todo.assert_called_once()
+            assert table.row_count == 1
+            assert "Close me" in str(table.get_row_at(0)[2])
+            assert any(
+                message.startswith("Close failed: ") and severity == "error"
+                for message, severity in notifications
+            )
+            _assert_no_modal_screens(app)
 
     asyncio.run(run_test())
 
@@ -4507,24 +4534,27 @@ def test_progress_command_hint_tracks_selection_and_focus():
         "error": None,
         "automerge": True,
     }
-    blocked = {**running, "id": "blocked", "status": "blocked"}
-    failed = {**running, "id": "failed", "status": "failed", "error": "failed"}
+    blocked = {**running, "id": "blocked", "status": "blocked", "automerge": False}
+    failed = {**blocked, "id": "failed", "status": "failed", "error": "failed"}
     session.autodispatch_sessions = MagicMock(return_value=[running, blocked, failed])
     app = WorkdashApp(session=session)
 
     async def run():
         async with app.run_test() as pilot:
-            footer = app.query_one("#command-footer", Static)
-            assert "(d)ispatch" in footer.render().plain
+            table_footer = app.query_one("#command-footer", Static)
+            progress_footer = app.query_one("#autodispatch-footer", Static)
+            assert table_footer.display and "(d)ispatch" in table_footer.render().plain
+            assert not progress_footer.display
             await pilot.press("shift+tab")
-            for _ in range(3):
-                assert all(
-                    hint in footer.render().plain for hint in ("(f)ocus", "(m)erge", "(s)top")
-                )
-                assert "(d)ispatch" not in footer.render().plain
+            assert not table_footer.display
+            assert progress_footer.display
+            assert progress_footer.render().plain == "(f)ocus (m)erge off (s)top"
+            for _ in range(2):
                 await pilot.press("down")
+                assert progress_footer.render().plain == "(f)ocus (m)erge (s)top"
             await pilot.press("tab")
-            assert "(d)ispatch" in footer.render().plain
+            assert table_footer.display and "(d)ispatch" in table_footer.render().plain
+            assert not progress_footer.display
 
     asyncio.run(run())
 
@@ -4553,6 +4583,7 @@ def test_progress_selects_and_stops_a_blocked_session():
         "status": "running",
         "scope": "owner/repo#1",
         "current_item": "owner/repo#1",
+        "pane_id": "terminal_1",
         "selected_group": None,
         "stage": "developing",
         "launch_reason": None,
@@ -4565,11 +4596,13 @@ def test_progress_selects_and_stops_a_blocked_session():
         "id": "blocked",
         "scope": "owner/repo#2",
         "status": "blocked",
+        "pane_id": "terminal_2",
         "error": "The worktree still contains unpublished work.",
     }
     session.autodispatch_sessions = MagicMock(return_value=[entry, blocked])
     session.stop_autodispatch = MagicMock()
-    app = WorkdashApp(session=session, todo_callback=MagicMock())
+    focus = MagicMock()
+    app = WorkdashApp(session=session, todo_callback=MagicMock(), focus_callback=focus)
 
     async def run():
         async with app.run_test() as pilot:
@@ -4584,15 +4617,19 @@ def test_progress_selects_and_stops_a_blocked_session():
             await pilot.press("escape")
             assert progress.render().plain.splitlines()[1].startswith("> ")
             await pilot.press("tab")
+            assert app.focused is app.query_one("#work-items")
             assert all(not row.startswith(">") for row in progress.render().plain.splitlines())
+            await pilot.press("f", "s")
+            focus.assert_not_called()
+            session.stop_autodispatch.assert_not_called()
             await pilot.press("shift+tab")
             assert progress.render().plain.splitlines()[1].startswith("> ")
-            footer = str(app.query_one("#command-footer").render())
+            footer = str(app.query_one("#autodispatch-footer").render())
             assert "(s)top" in footer
             assert "(d)ispatch" not in footer
-            app._selected_item = MagicMock()
             await pilot.press("d")
-            app._selected_item.assert_not_called()
+            _assert_no_modal_screens(app)
+            assert app.focused is app.query_one("#autodispatch-scroll")
             progress_text = app.query_one("#autodispatch-progress", Static).render().plain
             assert "blocked (s)top" in progress_text
             assert "The worktree still contains unpublished work." in progress_text
@@ -4758,10 +4795,59 @@ def test_autodispatch_poll_finishing_after_dashboard_shutdown(monkeypatch) -> No
     async def run() -> None:
         async with app.run_test():
             monkeypatch.setattr(session, "autodispatch_sessions", sessions)
-            poll = asyncio.create_task(app._poll_autodispatch_progress())
+            poll = asyncio.create_task(app.autodispatch_panel._poll_autodispatch_progress())
             assert await asyncio.to_thread(started.wait, 5)
         release.set()
         await poll
+
+    asyncio.run(run())
+
+
+def test_dashboard_reports_dispatch_failure_after_refresh() -> None:
+    session = _dashboard_session()
+    refreshing, release_refresh = threading.Event(), threading.Event()
+    items = _search_work_items()[:1]
+    failure = "GitHub lookup for 'owner/repo' failed: GitHub unavailable"
+
+    def load_items():
+        refreshing.set()
+        assert release_refresh.wait(5)
+        return items, {}
+
+    def find_ready_work(**_kwargs):
+        assert refreshing.wait(5)
+        raise RuntimeError("GitHub unavailable")
+
+    session.backend.load_items.side_effect = load_items
+    session.backend.github_client.find_ready_work.side_effect = find_ready_work
+    app = WorkdashApp(session=session, refresh_callback=lambda: session.list_items(refresh=True))
+
+    async def run() -> None:
+        async with app.run_test(size=(100, 24)) as pilot:
+            loop = asyncio.get_running_loop()
+            completed = asyncio.Event()
+            callback = session.autodispatch_completed_callback
+
+            def dispatch_completed(completion):
+                callback(completion)
+                # Let the panel process any queued completion while refresh is still held.
+                loop.call_soon_threadsafe(app.autodispatch_panel.call_later, completed.set)
+
+            session.autodispatch_completed_callback = dispatch_completed
+            session.start_autodispatch(scope="owner/repo", agent="claude")
+            press = asyncio.create_task(pilot.press("r"))
+            try:
+                await _wait_for_busy_message("Refreshing work items...", pilot)
+                await asyncio.wait_for(completed.wait(), 3)
+            finally:
+                refreshing.set()
+                release_refresh.set()
+                await press
+                session.stop_autodispatch_sessions()
+            _assert_no_modal_screens(app)
+            assert _listed_titles(app) == [items[0].title]
+            footer = app.query_one("#status-footer", Static)
+            assert footer.render().plain.startswith(f"Dispatch failed: {failure}")
 
     asyncio.run(run())
 
@@ -4820,8 +4906,9 @@ def test_narrow_progress_prioritizes_terminal_outcome_over_automerge(status):
             else:
                 assert row.startswith("  No work available to dispatch")
             await pilot.resize_terminal(100, 10)
-            app._update_autodispatch_progress()
-            row = app.query_one("#autodispatch-progress", Static).render().plain
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "[automerge]" in progress.render().plain)
+            row = progress.render().plain
             assert row.index("[automerge]") > row.index("owner/repo")
 
     asyncio.run(run())
@@ -4858,7 +4945,7 @@ def test_busy_dialog_and_row_highlight_render_from_the_polled_snapshot() -> None
         async with app.run_test() as pilot:
             # Mounting seeds the cache once; everything after it reads that cache.
             reader_threads.clear()
-            await app._poll_autodispatch_progress()
+            await wait_for_ui(lambda: bool(reader_threads))
             footer = app.query_one("#command-footer", Static)
             # Row 1 is the dispatched pull request; the work table never offers (m)erge.
             await pilot.press("down")
@@ -5216,6 +5303,8 @@ def test_progress_stops_selected_running_session_and_rejects_failed_merge():
             await pilot.press("s")
             session.stop_autodispatch.assert_called_with("failed", dismiss=True)
             assert not app.query_one("#autodispatch-scroll").display
+            assert app.focused is app.query_one("#work-items")
+            assert app.query_one("#command-footer").display
 
     asyncio.run(run())
 
@@ -5306,27 +5395,25 @@ def test_standalone_unpublished_blocker_in_progress():
         suggestion_markers={},
         zellij_session=None,
     )
-    session.autoclose.blocked_panes = MagicMock(
-        return_value=[
-            {
-                "pane_id": "terminal_21",
-                "item": "owner/repo#42",
-                "error": "The worktree still contains unpublished work.",
-            }
-        ]
-    )
+    session.autoclose.blocked_panes = MagicMock(return_value=[])
     session.stop_autodispatch = MagicMock()
     focus = MagicMock()
     app = WorkdashApp(session=session, focus_callback=focus)
 
     async def run():
         async with app.run_test() as pilot:
-            await app._poll_autodispatch_progress()
-            progress = app.query_one("#autodispatch-progress", Static).render().plain
-            assert "unpublished work" in progress
-            assert "terminal_21" in progress
+            session.autoclose.blocked_panes.return_value = [
+                {
+                    "pane_id": "terminal_21",
+                    "item": "owner/repo#42",
+                    "error": "The worktree still contains unpublished work.",
+                }
+            ]
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "terminal_21" in progress.render().plain)
+            assert "unpublished work" in progress.render().plain
             await pilot.press("shift+tab")
-            footer = app.query_one("#command-footer", Static).render().plain
+            footer = app.query_one("#autodispatch-footer", Static).render().plain
             assert "(f)ocus" in footer
             assert "(s)top" not in footer
             assert "(m)erge" not in footer
@@ -5346,19 +5433,21 @@ def test_existing_dashboard_clears_standalone_blocker_after_cleanup():
         suggestion_markers={},
         zellij_session=None,
     )
-    blocked = [{"pane_id": "terminal_21", "item": "owner/repo#42", "error": "unpublished work"}]
-    session.autoclose.blocked_panes = MagicMock(return_value=blocked)
+    session.autoclose.blocked_panes = MagicMock(
+        return_value=[
+            {"pane_id": "terminal_21", "item": "owner/repo#42", "error": "unpublished work"}
+        ]
+    )
     app = WorkdashApp(session=session)
 
     async def run():
         async with app.run_test():
-            await app._poll_autodispatch_progress()
             progress = app.query_one("#autodispatch-progress", Static)
-            assert "terminal_21" in progress.render().plain
-            blocked.clear()
-            await app._poll_autodispatch_progress()
+            await wait_for_ui(lambda: "terminal_21" in progress.render().plain)
+            session.autoclose.blocked_panes.return_value = []
+            scroll = app.query_one("#autodispatch-scroll")
+            await wait_for_ui(lambda: not scroll.display)
             assert "terminal_21" not in progress.render().plain
-            assert not app.query_one("#autodispatch-scroll").display
 
     asyncio.run(run())
 
@@ -5398,10 +5487,10 @@ def test_progress_does_not_duplicate_managed_blocker_with_standalone_blocker():
 
     async def run():
         async with app.run_test():
-            await app._poll_autodispatch_progress()
-            progress = app.query_one("#autodispatch-progress", Static).render().plain
-            assert len(progress.splitlines()) == 2
-            assert progress.count("repo#42") == 1
-            assert "terminal_22" in progress
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "terminal_22" in progress.render().plain)
+            rows = progress.render().plain
+            assert len(rows.splitlines()) == 2
+            assert rows.count("repo#42") == 1
 
     asyncio.run(run())

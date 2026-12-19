@@ -20,7 +20,7 @@ from workdash.config import AgentConfig, WorkdashConfig, load_pins, save_pins
 from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.models import WorkItemKind, WorkItemType, pin_key
-from workdash.tui import TrackDialog
+from workdash.tui.app import TrackDialog
 
 from .common import NOW_UTC, make_work_item, run_app
 
