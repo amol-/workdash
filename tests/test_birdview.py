@@ -266,6 +266,8 @@ def test_queued_session_included_in_autodispatch_section(monkeypatch, tmp_path, 
         lambda: [
             {
                 "status": "queued",
+                "stage": "queued",
+                "iteration": 5,
                 "scope": "owner/repo#ISSUE-1",
                 "queued_behind": "owner/repo#ISSUE-2",
             }
@@ -283,6 +285,10 @@ def test_queued_session_included_in_autodispatch_section(monkeypatch, tmp_path, 
         assert result["autodispatch"]["items"][0]["queued_behind"] == "owner/repo#ISSUE-2"
     else:
         assert "queued" in result["text"]
+        assert "behind" in result["text"]
+        assert "queued · queued" not in result["text"]
+        if format == "markdown":
+            assert "owner/repo#ISSUE-2" in result["text"]
     assert session.backend.github_client.mock_calls == []
 
 

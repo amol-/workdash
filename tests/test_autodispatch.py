@@ -6062,6 +6062,74 @@ def test_queued_session_gives_up_after_poll_budget(monkeypatch):
         session.stop_autodispatch(blocker.id)
 
 
+def test_queue_poll_budget_resets_when_leaving_queue(monkeypatch):
+    """Each continuous wait gets the full poll budget, not the session's lifetime total."""
+    from workdash.autodispatch import _AutodispatchSession
+
+    session = WorkdashSession(
+        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    parent = _issue_item(1)
+    child = _issue_item(2)
+    parent_state = _clean_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
+    child_state = _clean_issue_state(child)
+
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: parent_state)
+    session.backend.github_client.resolve_issue_scope.return_value = [parent_state, child_state]
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    stub_session_dispatch(monkeypatch, session)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.02)
+    monkeypatch.setattr("workdash.autodispatch.launcher.zellij.list_workdash_panes", lambda _: [])
+
+    blocker = _AutodispatchSession(session, "owner/repo#ISSUE-2", None, "pi")
+    blocker.status = blocker.Status.RUNNING
+    blocker.current_item = "owner/repo#ISSUE-2"
+    session._autodispatch[blocker.id] = blocker
+
+    started = session.start_autodispatch(scope="owner/repo#ISSUE-1", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        wait_for(lambda: entry.status == "queued")
+        # Simulate a first wait that banked most of the default budget of 40.
+        with entry.lock:
+            entry.queued_polls = 30
+
+        # The scope dispatches through the ordinary path, leaving the queue.
+        monkeypatch.setattr(
+            session,
+            "dispatch_once",
+            MagicMock(
+                return_value={
+                    "status": "launched",
+                    "item_id": "owner/repo#ISSUE-1",
+                    "pane_id": "terminal_1",
+                    "session": "workdash",
+                }
+            ),
+        )
+        wait_for(lambda: entry.status == "running")
+        assert entry.queued_polls == 0
+
+        # A later wait behind in-flight work gets the full budget again.
+        monkeypatch.setattr(
+            session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+        )
+        wait_for(lambda: entry.status == "queued")
+        time.sleep(0.5)
+        assert entry.status == "queued"
+        assert entry.snapshot()["queued_behind"] == "owner/repo#ISSUE-2"
+    finally:
+        session.stop_autodispatch(started["id"])
+        session.stop_autodispatch(blocker.id)
+        entry.thread.join(3)
+
+
 def test_stopping_a_queued_session(monkeypatch):
     """A queued session stopped by the user ends like any other stopped session."""
     from workdash.autodispatch import _AutodispatchSession

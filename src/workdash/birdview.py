@@ -97,11 +97,18 @@ def birdview(session, *, top: int, format: str) -> dict:
                 scope = item.get("scope") or "unknown"
                 target = reference_link(scope)
                 current = item.get("current_item")
-                details = f"{target} · {escape(item['status'])} · {escape(item.get('stage') or '')} · {escape(item.get('iteration', 0))}"
+                status = item["status"]
+                stage = item.get("stage") or ""
+                details = f"{target} · {escape(status)}"
+                if stage and stage != status:
+                    details += f" · {escape(stage)}"
+                details += f" · {escape(item.get('iteration', 0))}"
                 if item.get("sub_issue_total"):
                     details += " · " + escape(f"{item['sub_issue_total']} sub-issues")
                 if current:
                     details += " · " + reference_link(current)
+                if item.get("queued_behind"):
+                    details += " · behind " + reference_link(item["queued_behind"])
                 if item.get("agent"):
                     details += " · " + escape(item["agent"])
                 if item.get("pane_id") is not None:

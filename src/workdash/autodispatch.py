@@ -456,6 +456,7 @@ class _AutodispatchSession:
                         logger.info("Session %s leaving queue", self.id)
                         self.status = self.Status.RUNNING
                         self.queued_behind = None
+                        self.queued_polls = 0
                     # In-flight visibility hands off from awaiting_item to current_item.
                     self.awaiting_item = None
                     self.current_item = str(result["item_id"])
