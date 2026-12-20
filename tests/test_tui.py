@@ -30,6 +30,7 @@ from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.editors import EditorConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui.app import (
+    AnalyzeChoice,
     AnalyzeDialog,
     BusyScreen,
     CodeDialog,
@@ -39,6 +40,7 @@ from workdash.tui.app import (
     ViewDialog,
     WorkdashApp,
     _type_column,
+    format_analysis_age,
 )
 from workdash.tui.dialogs import YesNoDialog
 from workdash.work_state import ReadyWork, ScopedReadyWork
@@ -912,9 +914,8 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
             await _choose_open(pilot)
             await pilot.pause()
 
-            # Press "a" to open the AnalyzeDialog, then "1" to choose Claude
-            await pilot.press("a")
-            await pilot.press("1")
+            # Press "a" to open the AnalyzeDialog, "a" for perform, then "1" for Claude
+            await pilot.press("a", "a", "1")
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
             await pilot.press("c", "2", "n")
@@ -1177,9 +1178,8 @@ def test_workdash_app_footer_shows_success_status_for_actions(
             await pilot.press("r")
             assert footer.render().plain == "Refreshed 1 item(s)."
 
-            # Press "a" to open AnalyzeDialog, then "1" to choose Claude
-            await pilot.press("a")
-            await pilot.press("1")
+            # Press "a" to open AnalyzeDialog, "a" for perform, then "1" to choose Claude
+            await pilot.press("a", "a", "1")
             assert footer.render().plain == "Analyzed pr owner/repo#22 with claude."
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
@@ -1235,9 +1235,8 @@ def test_workdash_app_analyze_opens_markdown_file(
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            # Press "a" to open AnalyzeDialog, then "2" to choose Codex
-            await pilot.press("a")
-            await pilot.press("2")
+            # Press "a" to open AnalyzeDialog, "a" for perform, then "2" to choose Codex
+            await pilot.press("a", "a", "2")
             assert opened_paths == ["/tmp/analyses/owner_repo_ISSUE11.md"]
             await pilot.press("q")
 
@@ -1277,8 +1276,8 @@ def test_workdash_app_analyze_runs_without_blocking_ui_loop(
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            # Press "a" to open the dialog, then "1" to trigger analysis
-            await pilot.press("a")
+            # Press "a" to open the dialog, "a" for perform, then "1" to trigger analysis
+            await pilot.press("a", "a")
             analyze_press = asyncio.create_task(pilot.press("1"))
             while not analyze_started.is_set():
                 await pilot.pause()
@@ -1407,17 +1406,26 @@ def test_analyze_dialog_lists_agent_choices_in_configuration_order(cached):
             await pilot.press("a")
             assert isinstance(app.screen, AnalyzeDialog)
             lines = [line.render().plain for line in app.screen.query(".analyze-line")]
-            assert [line for line in lines if "Analyze with" in line] == [
-                "(1) Analyze with pi",
-                "(2) Analyze with claude",
-            ]
+            assert lines[0] == "Analyze"
+            assert "  (a) Perform issue analysis" in lines
             if cached:
-                assert "Last analyzed: 2d ago" in lines
-                assert "(a) Open analysis" in lines
+                assert "  (v) View current analysis [2d old]" in lines
             else:
-                assert "No previous analysis." in lines
-                assert "(a) Open analysis" not in lines
+                assert not any("View current analysis" in line for line in lines)
+            # Level 2 lists the agents numbered from 1 in configuration order.
+            await pilot.press("a")
+            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            assert lines == [
+                "Perform issue analysis with:",
+                "  (1) pi",
+                "  (2) claude",
+                "  (Esc) Back",
+            ]
+            # Esc at level 2 returns to the actions; a second Esc closes the dialog.
             await pilot.press("escape")
+            assert isinstance(app.screen, AnalyzeDialog)
+            await pilot.press("escape")
+            assert not isinstance(app.screen, AnalyzeDialog)
             analyze.assert_not_called()
 
     asyncio.run(exercise())
@@ -1450,8 +1458,161 @@ def test_analyze_dialog_shows_nine_agents_and_cached_analysis_without_scrolling(
             await pilot.press("a")
             assert isinstance(app.screen, AnalyzeDialog)
             lines = [str(line.render()) for line in app.screen.query(".analyze-line")]
-            assert lines[-2:] == ["(9) Analyze with agent9", "(Esc) Cancel"]
+            assert "  (v) View current analysis [2d old]" in lines
+            await pilot.press("a")
+            lines = [str(line.render()) for line in app.screen.query(".analyze-line")]
+            assert lines[-2:] == ["  (9) agent9", "  (Esc) Back"]
             assert app.screen.query_one("#analyze-shell").max_scroll_y == 0
+
+    asyncio.run(run_smoke())
+
+
+@pytest.mark.parametrize(
+    ("age", "expected"),
+    [
+        (timedelta(minutes=30), "<1h"),
+        (timedelta(hours=1), "1h"),
+        (timedelta(hours=3, minutes=30), "3h"),
+        (timedelta(hours=23), "23h"),
+        (timedelta(days=2), "2d"),
+        (timedelta(days=11), "11d"),
+    ],
+)
+def test_format_analysis_age(age, expected):
+    assert format_analysis_age(age) == expected
+
+
+def test_analyze_dialog_says_pr_for_pull_request_items() -> None:
+    work_item = WorkItem(
+        kind=WorkItemKind.TRACKED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=22,
+        title="Implement renderer",
+        created_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 25, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/pull/22",
+    )
+    app = WorkdashApp(
+        work_items=[work_item],
+        analyze_callback=lambda item, tool: None,
+        analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
+        now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("a")
+            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            assert "  (a) Perform PR analysis" in lines
+            await pilot.press("a")
+            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            assert lines[0] == "Perform PR analysis with:"
+            await pilot.press("escape", "escape")
+
+    asyncio.run(run_smoke())
+
+
+def test_analyze_dialog_view_opens_the_cached_analysis_without_running_an_agent() -> None:
+    now_utc = datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC)
+    work_item = WorkItem(
+        kind=WorkItemKind.TRACKED_ISSUE,
+        item_type=WorkItemType.ISSUE,
+        repo="owner/repo",
+        number=11,
+        title="Fix parser",
+        created_at=datetime(2026, 2, 20, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 20, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/issues/11",
+        analyzed_at=now_utc - timedelta(hours=3),
+    )
+    analyze_calls: list[tuple[WorkItem, str]] = []
+    open_markdown = MagicMock()
+    app = WorkdashApp(
+        work_items=[work_item],
+        analyze_callback=lambda item, tool="codex": (
+            analyze_calls.append((item, tool)) or "/tmp/analysis.md"
+        ),
+        analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
+        open_markdown_callback=open_markdown,
+        now_utc=now_utc,
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("a")
+            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            assert "  (v) View current analysis [3h old]" in lines
+            await pilot.press("v")
+            await _wait_for_footer(
+                app.query_one("#status-footer", Static),
+                "Opened analysis for issue owner/repo#11.",
+                pilot,
+            )
+            # The callback receives the cache-only tool, so no agent runs.
+            assert analyze_calls == [(work_item, "cached")]
+            open_markdown.assert_called_once_with(
+                "/tmp/analysis.md", "https://example.com/issues/11"
+            )
+            await pilot.press("q")
+
+    asyncio.run(run_smoke())
+
+
+def test_analyze_dialog_view_key_does_nothing_without_a_cached_analysis() -> None:
+    work_item = WorkItem(
+        kind=WorkItemKind.TRACKED_ISSUE,
+        item_type=WorkItemType.ISSUE,
+        repo="owner/repo",
+        number=11,
+        title="Fix parser",
+        created_at=datetime(2026, 2, 20, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 20, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/issues/11",
+    )
+    analyze = MagicMock()
+    app = WorkdashApp(
+        work_items=[work_item],
+        analyze_callback=analyze,
+        analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
+        now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("a", "v")
+            assert isinstance(app.screen, AnalyzeDialog)
+            analyze.assert_not_called()
+            await pilot.press("escape")
+
+    asyncio.run(run_smoke())
+
+
+def test_analyze_dialog_dismisses_with_a_typed_choice() -> None:
+    work_item = WorkItem(
+        kind=WorkItemKind.TRACKED_ISSUE,
+        item_type=WorkItemType.ISSUE,
+        repo="owner/repo",
+        number=11,
+        title="Fix parser",
+        created_at=datetime(2026, 2, 20, 0, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 20, 0, 0, 0, tzinfo=UTC),
+        url="https://example.com/issues/11",
+    )
+    dialog = AnalyzeDialog(
+        item=work_item,
+        now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
+        choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
+    )
+    app = WorkdashApp(work_items=[work_item])
+
+    async def run_smoke() -> None:
+        results = []
+        async with app.run_test() as pilot:
+            await app.push_screen(dialog, callback=results.append)
+            await pilot.press("a", "2")
+            await pilot.pause()
+        assert results == [AnalyzeChoice(kind="perform", agent="codex")]
 
     asyncio.run(run_smoke())
 
@@ -1788,6 +1949,12 @@ def test_workdash_app_uses_only_configured_tui_agent_choices(
         async with app.run_test() as pilot:
             await pilot.press("a")
             assert isinstance(app.screen, AnalyzeDialog)
+            # Digits do nothing on the action level.
+            await pilot.press("2")
+            assert analyze_calls == []
+            assert isinstance(app.screen, AnalyzeDialog)
+            await pilot.press("a")
+            # Only agent 1 (codex) is configured, so key 2 chooses nothing.
             await pilot.press("2")
             assert analyze_calls == []
             assert isinstance(app.screen, AnalyzeDialog)
@@ -1847,8 +2014,7 @@ def test_workdash_app_reports_shared_analysis_failure_without_opening_viewer() -
         async with app.run_test() as pilot:
             footer = app.query_one("#status-footer", Static)
 
-            await pilot.press("a")
-            await pilot.press("1")
+            await pilot.press("a", "a", "1")
             await _wait_for_footer(
                 footer,
                 "Analyze failed: Invalid configured analysis command for agent 'claude'",
@@ -1898,8 +2064,7 @@ def test_analysis_viewer_receives_the_items_launch_target(todo_target, number, e
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            await pilot.press("a")
-            await pilot.press("1")
+            await pilot.press("a", "a", "1")
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 f"Analyzed issue {repo}#{number} with claude.",
@@ -3101,8 +3266,7 @@ def test_workdash_app_analyze_keeps_the_active_search_filter() -> None:
 
             # A fresh analysis re-renders the table to show the new suggestion
             # markers, but it does not change the loaded list, so the filter stays.
-            await pilot.press("a")
-            await pilot.press("1")
+            await pilot.press("a", "a", "1")
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 "Analyzed issue owner/repo#11 with claude.",

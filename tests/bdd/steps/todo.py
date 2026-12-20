@@ -524,7 +524,7 @@ def _choose_todo_analysis(scenario_state, monkeypatch, tmp_path):
 
     async def interactions():
         async with app.run_test() as pilot:
-            await pilot.press("a", "1")
+            await pilot.press("a", "a", "1")
             footer = app.query_one("#status-footer", Static)
             async with asyncio.timeout(3):
                 while not opened and not _static_text(footer).startswith("Analyze failed: "):
