@@ -38,6 +38,7 @@ from workdash.tui.dialogs import ReviewDialog
 
 from .common import (
     NOW_UTC,
+    analyze_dialog_lines,
     api_config,
     ensure_api_session,
     install_pane,
@@ -524,7 +525,15 @@ def _choose_todo_analysis(scenario_state, monkeypatch, tmp_path):
 
     async def interactions():
         async with app.run_test() as pilot:
-            await pilot.press("a", "1")
+            await pilot.press("a")
+            async with asyncio.timeout(3):
+                while not analyze_dialog_lines(app):
+                    await pilot.pause(0.01)
+            await pilot.press("a")
+            async with asyncio.timeout(3):
+                while not any("(Esc) Back" in line for line in analyze_dialog_lines(app)):
+                    await pilot.pause(0.01)
+            await pilot.press("1")
             footer = app.query_one("#status-footer", Static)
             async with asyncio.timeout(3):
                 while not opened and not _static_text(footer).startswith("Analyze failed: "):

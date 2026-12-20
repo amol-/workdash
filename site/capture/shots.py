@@ -28,7 +28,7 @@ SHOTS = {
     "analysis-viewer": (
         "work.html",
         (110, 28),
-        [("wait", 15), ("keys", "a"), ("wait", 2), ("keys", "a"), ("hold", 8)],
+        [("wait", 15), ("keys", "a"), ("wait", 2), ("keys", "v"), ("hold", 8)],
         False,
     ),
     "viewer": (
