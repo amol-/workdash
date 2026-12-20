@@ -385,8 +385,8 @@ class _AutodispatchSession:
                     if scope_issue is not None:
                         pending_pr = resumed.pr.item
                     result = resumed.result
-                # A queued session adopts no CI wait: the queue accounting below
-                # spends its poll budget on this no_ready_task result instead.
+                # A session still queued behind in-flight work adopts no CI wait:
+                # the queue accounting below spends its poll budget on this result.
                 if (
                     result["status"] == "no_ready_task"
                     and self._awaiting_observed_ci
@@ -410,6 +410,19 @@ class _AutodispatchSession:
                         outcome = f"blocked by {blockers[0]}"
                 if result["status"] == "no_ready_task" and not self.stop_event.is_set():
                     queued_behind = self._in_flight_blocker(scope_issue)
+                    if queued_behind is None and self.status == self.Status.QUEUED:
+                        # The in-flight blocker cleared: rejoin the ordinary path so
+                        # the CI wait or finish decision applies as for a fresh start.
+                        with self.lock:
+                            if self.stop_event.is_set():
+                                return
+                            logger.info("Session %s leaving queue", self.id)
+                            self.status = self.Status.RUNNING
+                            self.queued_behind = None
+                            self.queued_polls = 0
+                        if self._awaiting_observed_ci:
+                            # The next poll takes the ordinary CI wait as a running session.
+                            continue
                     if queued_behind is not None:
                         with self.lock:
                             if self.stop_event.is_set():

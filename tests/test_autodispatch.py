@@ -6395,6 +6395,129 @@ def test_queued_session_poll_resuming_pending_ci_pr_spends_budget(monkeypatch):
         entry.thread.join(3)
 
 
+def test_queued_session_takes_ordinary_ci_wait_when_blocker_clears(monkeypatch):
+    """A queued session whose blocker clears while a PR awaits CI shepherds it.
+
+    Regression: the poll skipped the CI-wait branch while still QUEUED and, with
+    the blocker gone, fell through to the finish block with no outcome, dropping
+    the standing request silently instead of waiting on CI like a fresh start.
+    """
+    from workdash.autodispatch import _AutodispatchSession
+    from workdash.work_state import PullRequestWorkState
+
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    parent = _issue_item(1)
+    child = _issue_item(2)
+    parent_state = _clean_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
+    now = datetime.now(UTC)
+    pr_item = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=9,
+        title="Child work",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/9",
+    )
+    pr_state = PullRequestWorkState(
+        item=pr_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="pending",
+        failing_checks=(),
+        feedback=(),
+        observed_ci_status="pending",
+    )
+    child_state = _clean_issue_state(child, open_pull_requests=(("owner/repo", 9),))
+
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: parent_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.side_effect = lambda repo, number, **kwargs: (
+        [parent_state, child_state] if number == 1 else [child_state]
+    )
+    github.work_pull_request.return_value = pr_state
+    github.confirm_ready_ci.side_effect = lambda state: state
+    monkeypatch.setattr(
+        session,
+        "_launch_resumed_work",
+        MagicMock(return_value=({"status": "no_ready_task"}, None)),
+    )
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
+
+    # Another session is actively working on the child.
+    worker = _AutodispatchSession(session, "owner/repo#ISSUE-2", None, "pi")
+    worker.status = worker.Status.RUNNING
+    worker.current_item = "owner/repo#ISSUE-2"
+    session._autodispatch[worker.id] = worker
+
+    # The child's pull request appears after the first pass, so later polls
+    # reach the real resume path through the dispatch's resume callback.
+    armed = threading.Event()
+    dispatches = 0
+
+    def dispatch(**kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        if dispatches > 1:
+            armed.wait(3)
+            kwargs["resume_pull_request"](ReadyWork(item=child, pull_request=pr_state))
+        return {"status": "no_ready_task"}
+
+    monkeypatch.setattr(session, "_dispatch_once", dispatch)
+
+    started = session.start_autodispatch(scope="owner/repo#ISSUE-1", agent="pi", automerge=True)
+    entry = session._autodispatch[started["id"]]
+    try:
+        wait_for(lambda: entry.status == "queued")
+        assert entry.snapshot()["queued_behind"] == "owner/repo#ISSUE-2"
+        # Polls that reach the pending-CI resume path stay queued while the
+        # worker is still active.
+        armed.set()
+        wait_for(lambda: entry.queued_polls >= 2)
+        assert entry.status == "queued"
+
+        # The worker stops while the child's pull request still awaits CI.
+        worker.status = worker.Status.FINISHED
+        worker.current_item = None
+
+        # The session leaves the queue and takes the ordinary CI wait instead
+        # of finishing silently: it advertises the awaited item and keeps
+        # polling like a fresh session in the same state.
+        wait_for(lambda: entry.status == "running")
+        snap = entry.snapshot()
+        assert snap["queued_behind"] is None
+        assert entry.queued_polls == 0
+        wait_for(lambda: entry.snapshot()["awaiting_item"] == "owner/repo#ISSUE-2")
+        iteration = entry.iteration
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            assert entry.status == "running"
+            assert entry.outcome is None
+            time.sleep(0.01)
+        assert entry.iteration > iteration
+    finally:
+        session.stop_autodispatch_sessions()
+        entry.thread.join(3)
+
+
 def test_queued_session_give_up_names_current_blocker(monkeypatch):
     """The give-up outcome names the blocker from the final poll, not an earlier one."""
     from workdash.autodispatch import _AutodispatchSession
