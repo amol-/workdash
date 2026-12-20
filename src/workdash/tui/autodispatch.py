@@ -212,7 +212,9 @@ class AutodispatchPanel(Vertical):
         if self._session is None:
             return
         sessions = self._autodispatch_sessions
-        running = [entry for entry in sessions if entry["status"] in {"running", "blocked"}]
+        running = [
+            entry for entry in sessions if entry["status"] in {"running", "blocked", "queued"}
+        ]
         failed = [entry for entry in sessions if entry["status"] == "failed"]
         empty = [
             entry
@@ -257,6 +259,10 @@ class AutodispatchPanel(Vertical):
                     line += suffix
             elif entry["status"] == "finished":
                 line = f"{entry.get('outcome') or 'No work available to dispatch'}: {format_short_item_label(entry['scope'])}  ({entry['id']})"
+            elif entry["status"] == "queued":
+                scope = format_short_item_label(entry["scope"])
+                behind = format_short_item_label(str(entry.get("queued_behind") or ""))
+                line = f"queued  scope: {scope}  behind {behind}  {entry['iteration']}/{entry['elapsed_seconds']}s"
             else:
                 scope = format_short_item_label(entry["scope"])
                 item = (
@@ -352,7 +358,7 @@ class AutodispatchPanel(Vertical):
             self._blocked_panes = blocked_panes
             for entry in sessions:
                 session_id = str(entry["id"])
-                if entry["status"] in {"running", "blocked"}:
+                if entry["status"] in {"running", "blocked", "queued"}:
                     self._queue_dispatch_notice(session_id, str(entry["scope"]))
                 else:
                     self._known_autodispatch.add(session_id)
@@ -365,7 +371,7 @@ class AutodispatchPanel(Vertical):
                 {
                     str(entry["current_item"])
                     for entry in self._autodispatch_sessions
-                    if entry["status"] in {"running", "blocked"} and entry["current_item"]
+                    if entry["status"] in {"running", "blocked", "queued"} and entry["current_item"]
                 },
                 self._session.take_completed_autodispatch_items(),
             )

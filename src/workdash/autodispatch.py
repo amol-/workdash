@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _AUTODISPATCH_POLL_SECONDS = 30.0
+# A queued session gives up after this many polls on the normal interval.
+_QUEUED_POLL_LIMIT = 40
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class _AutodispatchSession:
 
     class Status(StrEnum):
         RUNNING = "running"
+        QUEUED = "queued"
         STOPPED = "stopped"
         FINISHED = "finished"
         FAILED = "failed"
@@ -87,6 +90,8 @@ class _AutodispatchSession:
         self.iteration = 0
         self.error: str | None = None
         self.outcome: str | None = None
+        self.queued_behind: str | None = None
+        self.queued_polls = 0
         self.ci_confirmation = CIConfirmation()
         self.ci_no_checks_head = None
         self.initial_check = threading.Event()
@@ -123,6 +128,7 @@ class _AutodispatchSession:
                 "error": self.error
                 or (self.owner.autoclose.blocked_reason(*self.pane) if blocked else None),
                 "outcome": self.outcome,
+                "queued_behind": self.queued_behind,
                 "dismissed": self.dismissed,
                 "initial_check_complete": self.initial_check.is_set(),
             }
@@ -133,10 +139,65 @@ class _AutodispatchSession:
                 self.owner.autoclose.stop_blocked(*self.pane)
             self.stop_event.set()
             self.initial_check.set()
-            if self.status == self.Status.RUNNING:
+            if self.status in {self.Status.RUNNING, self.Status.QUEUED}:
                 self.status = self.Status.STOPPED
                 self.ended = time.monotonic()
                 self.owner.completed_autodispatch_item(self.current_item)
+
+    def _in_flight_blocker(
+        self, result: dict[str, object], scope_issue: WorkItem | None
+    ) -> str | None:
+        """Return the identifier of in-flight work blocking this scope, or None.
+
+        In-flight work is an open descendant or open blocker being worked on by
+        another active autodispatch session. An item blocked only by an open
+        issue with no active work returns None, so the session finishes normally.
+        """
+        from .control.session import format_work_item_id, parse_item_target
+
+        if scope_issue is None:
+            return None
+        active_items = {
+            str(entry["current_item"])
+            for entry in self.owner.autodispatch_sessions()
+            if entry.get("status") in {"running", "blocked", "queued"}
+            and entry.get("current_item")
+            and str(entry["id"]) != self.id
+        }
+        if not active_items:
+            return None
+        github = self.owner.backend.github_client
+
+        # An open descendant being worked on by another session holds the scope's turn.
+        try:
+            tree = github.resolve_issue_scope(
+                scope_issue.repo,
+                scope_issue.number,
+                todo_repository=self.owner.config.todo_repository,
+            )
+        except RuntimeError:
+            tree = []
+        for entry in tree[1:]:
+            if entry.is_open and format_work_item_id(entry.item) in active_items:
+                return format_work_item_id(entry.item)
+
+        # An open blocker being worked on by another session holds the scope's turn.
+        blocked_issue = result.get("blocked_issue")
+        if not blocked_issue:
+            return None
+        try:
+            blockers = github.open_issue_blockers(*blocked_issue)
+        except RuntimeError:
+            return None
+        for ref in blockers:
+            parsed = parse_item_target(ref)
+            if parsed is None:
+                continue
+            repo, number, _, _ = parsed
+            blocker_id = f"{repo}#ISSUE-{number}"
+            if blocker_id in active_items:
+                return blocker_id
+        return None
 
     def _development_revealed_dependencies(self, result: dict[str, object]) -> bool:
         """True when the worked issue gained open sub-issues or blockers during development.
@@ -341,6 +402,38 @@ class _AutodispatchSession:
                     blockers = github.open_issue_blockers(*blocked_issue)
                     if blockers:
                         outcome = f"blocked by {blockers[0]}"
+                if result["status"] == "no_ready_task" and not self.stop_event.is_set():
+                    queued_behind = self._in_flight_blocker(result, scope_issue)
+                    if queued_behind is not None:
+                        with self.lock:
+                            if self.stop_event.is_set():
+                                return
+                            self.queued_polls += 1
+                            if self.queued_polls > _QUEUED_POLL_LIMIT:
+                                logger.info(
+                                    "Session %s gave up waiting behind %s",
+                                    self.id,
+                                    self.queued_behind,
+                                )
+                                self.outcome = f"gave up waiting behind {self.queued_behind}"
+                                self.status = self.Status.FINISHED
+                                self.ended = time.monotonic()
+                                self.initial_check.set()
+                                return
+                            self.queued_behind = queued_behind
+                            self.status = self.Status.QUEUED
+                            self.stage = "queued"
+                            self.initial_check.set()
+                        logger.info(
+                            "Session %s queued behind %s (poll %d/%d)",
+                            self.id,
+                            queued_behind,
+                            self.queued_polls,
+                            _QUEUED_POLL_LIMIT,
+                        )
+                        if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
+                            return
+                        continue
                 with self.lock:
                     if self.stop_event.is_set():
                         if result["status"] == "launched":
@@ -354,6 +447,10 @@ class _AutodispatchSession:
                         self.ended = time.monotonic()
                         self.initial_check.set()
                         return
+                    if self.status == self.Status.QUEUED:
+                        logger.info("Session %s leaving queue", self.id)
+                        self.status = self.Status.RUNNING
+                        self.queued_behind = None
                     self.current_item = str(result["item_id"])
                     skipped = result["status"] in {"already_running", "nothing_to_do"}
                     if skipped:
