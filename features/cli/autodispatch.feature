@@ -264,3 +264,9 @@ Feature: Run and monitor autodispatch from the command line
     When the user runs `workdash autodispatch owner/repo#ISSUE-1`
     Then `workdash info` shows the session queued behind `owner/repo#ISSUE-2`
     And `workdash info` reports the session gave up waiting behind `owner/repo#ISSUE-2`
+
+  @id:F-AUTODISPATCH-S064
+  Scenario: Queue a start while another session works on a sub-issue's blocker
+    Given another autodispatch session is working on `owner/repo#ISSUE-77`, which blocks `owner/repo#ISSUE-2`, a sub-issue of `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then `workdash info` shows the session queued behind `owner/repo#ISSUE-77`

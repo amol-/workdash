@@ -2389,3 +2389,39 @@ def stop_queued_session(autodispatch_state, scenario_state):
         scenario_state["progress_visible"] = app.query_one("#autodispatch-scroll").display
 
     run_app(work_items=[], session=session, interactions=stop)
+
+
+@given(
+    parsers.parse(
+        "another autodispatch session is working on `{item}`, which blocks `{child}`, "
+        "a sub-issue of `{scope}`"
+    )
+)
+def session_working_on_descendant_blocker(autodispatch_state, monkeypatch, item, child, scope):
+    from workdash.autodispatch import _AutodispatchSession
+
+    session = autodispatch_state["session"]
+    repo, number, _, _ = control_module.parse_item_target(scope)
+    child_repo, child_number, _, _ = control_module.parse_item_target(child)
+    blocker_repo, blocker_number, _, _ = control_module.parse_item_target(item)
+    parent = make_work_item(repo=repo, number=number)
+    parent_state = _open_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
+    child_state = _open_issue_state(
+        make_work_item(repo=child_repo, number=child_number), blocked=True
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: parent_state)
+    session.backend.github_client.resolve_issue_scope.return_value = [parent_state, child_state]
+    session.backend.github_client.open_issue_blockers.return_value = [
+        f"{blocker_repo}#{blocker_number}"
+    ]
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    # A generous budget keeps the queue alive until the scenario ends it.
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
+    blocker = _AutodispatchSession(session, item, None, "pi")
+    blocker.status = blocker.Status.RUNNING
+    blocker.current_item = item
+    session._autodispatch[blocker.id] = blocker
+    autodispatch_state["blocker"] = blocker
+    _install_cli(monkeypatch, session)

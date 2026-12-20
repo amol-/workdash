@@ -718,7 +718,8 @@ def test_checking_next_task_retains_previous_group(monkeypatch, group):
         ) == (
             "checking",
             2,
-            None,
+            # The previous item stays advertised while the next task is checked.
+            "owner/repo#ISSUE-1",
             "previous-task",
         )
     finally:
@@ -6376,3 +6377,269 @@ def test_queued_session_fails_when_blocker_check_errors(monkeypatch):
     finally:
         session.stop_autodispatch(started["id"])
         session.stop_autodispatch(blocker.id)
+
+
+def test_queued_session_clears_stale_in_flight_items(monkeypatch):
+    """A session queuing after a CI wait advertises no phantom in-flight work.
+
+    Regression: the queue transition kept the stale awaiting_item, so other
+    sessions read it as in-flight work and queued behind an item nobody was
+    working on instead of finishing with "blocked by X".
+    """
+    from workdash.autodispatch import _AutodispatchSession
+    from workdash.work_state import PullRequestWorkState
+
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    scope_item = _issue_item(1)
+    now = datetime.now(UTC)
+    pr_item = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=9,
+        title="Scope work",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/9",
+    )
+    pr_state = PullRequestWorkState(
+        item=pr_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(scope_item,),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="pending",
+        failing_checks=(),
+        feedback=(),
+        observed_ci_status="pending",
+    )
+    open_state = _clean_issue_state(scope_item, open_pull_requests=(("owner/repo", 9),))
+    blocked_state = _clean_issue_state(scope_item, blocked=True)
+
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: open_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.side_effect = lambda repo, number, **kwargs: [blocked_state]
+    github.evaluate_pull_requests.side_effect = lambda *args, **kwargs: [pr_state]
+    github.confirm_ready_ci.side_effect = lambda state: state
+    github.open_issue_blockers.return_value = ["owner/repo#77"]
+    monkeypatch.setattr(
+        session,
+        "_launch_resumed_work",
+        MagicMock(return_value=({"status": "no_ready_task"}, None)),
+    )
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
+
+    # Another session is genuinely working on the scope's blocker.
+    worker = _AutodispatchSession(session, "owner/repo#ISSUE-77", None, "pi")
+    worker.status = worker.Status.RUNNING
+    worker.current_item = "owner/repo#ISSUE-77"
+    session._autodispatch[worker.id] = worker
+
+    release = threading.Event()
+    dispatches = 0
+
+    def dispatch(**kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        if dispatches >= 2:
+            # Hold the second pass so the test can observe the CI-wait state.
+            release.wait(3)
+        return {"status": "no_ready_task"}
+
+    monkeypatch.setattr(session, "dispatch_once", dispatch)
+    stub_session_dispatch(monkeypatch, session)
+
+    started = session.start_autodispatch(scope="owner/repo#ISSUE-1", agent="pi", automerge=True)
+    entry = session._autodispatch[started["id"]]
+    try:
+        # The first pass waits on the scope PR's pending CI, advertising it.
+        wait_for(lambda: entry.snapshot()["awaiting_item"] == "owner/repo#ISSUE-1")
+        assert entry.snapshot()["status"] == "running"
+        # The PR is closed externally and the scope is now blocked by the item the
+        # other session works on: the session queues, holding no work of its own.
+        release.set()
+        wait_for(lambda: entry.status == "queued")
+        snap = entry.snapshot()
+        assert snap["queued_behind"] == "owner/repo#ISSUE-77"
+        assert snap["awaiting_item"] is None
+        assert snap["current_item"] is None
+        advertised = {
+            str(item)
+            for other in session.autodispatch_sessions()
+            if other["status"] in {"running", "blocked", "queued"}
+            for item in (other["current_item"], other["awaiting_item"])
+            if item
+        }
+        assert advertised == {"owner/repo#ISSUE-77"}
+    finally:
+        release.set()
+        session.stop_autodispatch_sessions()
+        entry.thread.join(3)
+
+
+def test_queued_session_survives_blocker_checking_window(monkeypatch):
+    """A queued session must not finish while the blocker re-checks between dispatches.
+
+    Regression: the run loop cleared current_item at the top of every iteration,
+    so a poll landing in the blocker's checking phase saw no in-flight work and
+    the queued session finished while the blocker was still working.
+    """
+    session = WorkdashSession(
+        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    parent = _issue_item(1)
+    child = _issue_item(2)
+    parent_state = _clean_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
+    child_state = _clean_issue_state(child)
+    states = {"owner/repo#ISSUE-1": parent_state, "owner/repo#ISSUE-2": child_state}
+
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: states[scope])
+    session.backend.github_client.resolve_issue_scope.side_effect = lambda repo, number, **kwargs: (
+        [parent_state, child_state] if number == 1 else [child_state]
+    )
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
+
+    def dispatch(**kwargs):
+        if kwargs.get("scope") == "owner/repo#ISSUE-2":
+            # The blocker keeps working on the child; the sleep widens its
+            # checking phase so a poll can land inside it.
+            time.sleep(0.05)
+            return {"status": "nothing_to_do", "item_id": "owner/repo#ISSUE-2"}
+        return {"status": "no_ready_task"}
+
+    monkeypatch.setattr(session, "dispatch_once", dispatch)
+    stub_session_dispatch(monkeypatch, session)
+
+    blocker_started = session.start_autodispatch(scope="owner/repo#ISSUE-2", agent="pi")
+    blocker = session._autodispatch[blocker_started["id"]]
+    entry = None
+    try:
+        wait_for(lambda: blocker.snapshot()["current_item"] == "owner/repo#ISSUE-2")
+        started = session.start_autodispatch(scope="owner/repo#ISSUE-1", agent="pi")
+        entry = session._autodispatch[started["id"]]
+        wait_for(lambda: entry.status == "queued")
+        assert entry.snapshot()["queued_behind"] == "owner/repo#ISSUE-2"
+        # Across several blocker iterations the child must stay advertised and
+        # the queued session must never finish.
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline:
+            assert entry.status == "queued"
+            assert blocker.snapshot()["current_item"] == "owner/repo#ISSUE-2"
+            time.sleep(0.005)
+        assert blocker.iteration >= 3
+    finally:
+        session.stop_autodispatch_sessions()
+        if entry is not None:
+            entry.thread.join(3)
+        blocker.thread.join(3)
+
+
+def test_queued_session_waits_for_descendant_blocker(monkeypatch):
+    """A scope whose open descendant is blocked by in-flight work queues behind it.
+
+    Regression: only the scope root's blockers were checked, so a descendant
+    blocked by an item another session is working on finished instead of queuing.
+    """
+    from workdash.autodispatch import _AutodispatchSession
+
+    session = WorkdashSession(
+        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    parent = _issue_item(1)
+    child = _issue_item(2)
+    parent_state = _clean_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
+    child_state = _clean_issue_state(child, blocked=True)
+
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: parent_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [parent_state, child_state]
+    github.open_issue_blockers.return_value = ["owner/repo#77"]
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    stub_session_dispatch(monkeypatch, session)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
+
+    worker = _AutodispatchSession(session, "owner/repo#ISSUE-77", None, "pi")
+    worker.status = worker.Status.RUNNING
+    worker.current_item = "owner/repo#ISSUE-77"
+    session._autodispatch[worker.id] = worker
+
+    started = session.start_autodispatch(scope="owner/repo#ISSUE-1", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        wait_for(lambda: entry.status == "queued")
+        assert entry.snapshot()["queued_behind"] == "owner/repo#ISSUE-77"
+        assert call("owner/repo", 2) in github.open_issue_blockers.call_args_list
+    finally:
+        session.stop_autodispatch(started["id"])
+        session.stop_autodispatch(worker.id)
+        entry.thread.join(3)
+
+
+def test_queued_session_waits_for_scope_blocker(monkeypatch):
+    """A scope blocked by an item another session works on queues behind that item."""
+    from workdash.autodispatch import _AutodispatchSession
+
+    session = WorkdashSession(
+        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    issue = _issue_item(1)
+    issue_state = _clean_issue_state(issue, blocked=True)
+
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: issue_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.return_value = [issue_state]
+    github.open_issue_blockers.return_value = ["owner/repo#77"]
+    monkeypatch.setattr(
+        session,
+        "dispatch_once",
+        MagicMock(return_value={"status": "no_ready_task", "blocked_issue": ("owner/repo", 1)}),
+    )
+    stub_session_dispatch(monkeypatch, session)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
+
+    worker = _AutodispatchSession(session, "owner/repo#ISSUE-77", None, "pi")
+    worker.status = worker.Status.RUNNING
+    worker.current_item = "owner/repo#ISSUE-77"
+    session._autodispatch[worker.id] = worker
+
+    started = session.start_autodispatch(scope="owner/repo#ISSUE-1", agent="pi")
+    entry = session._autodispatch[started["id"]]
+    try:
+        wait_for(lambda: entry.status == "queued")
+        assert entry.snapshot()["queued_behind"] == "owner/repo#ISSUE-77"
+    finally:
+        session.stop_autodispatch(started["id"])
+        session.stop_autodispatch(worker.id)
+        entry.thread.join(3)

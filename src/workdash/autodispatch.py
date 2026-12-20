@@ -148,14 +148,13 @@ class _AutodispatchSession:
                 self.ended = time.monotonic()
                 self.owner.completed_autodispatch_item(self.current_item)
 
-    def _in_flight_blocker(
-        self, result: dict[str, object], scope_issue: WorkItem | None
-    ) -> str | None:
+    def _in_flight_blocker(self, scope_issue: WorkItem | None) -> str | None:
         """Return the identifier of in-flight work blocking this scope, or None.
 
-        In-flight work is an open descendant or open blocker being worked on by
-        another active autodispatch session. An item blocked only by an open
-        issue with no active work returns None, so the session finishes normally.
+        In-flight work is an open descendant, or an open blocker of the scope or
+        of an open descendant, being worked on by another active autodispatch
+        session. An item blocked only by an open issue with no active work
+        returns None, so the session finishes normally.
         """
         from .control.session import format_work_item_id, parse_item_target
 
@@ -172,30 +171,30 @@ class _AutodispatchSession:
         if not active_items:
             return None
         github = self.owner.backend.github_client
-
-        # An open descendant being worked on by another session holds the scope's turn.
         tree = github.resolve_issue_scope(
             scope_issue.repo,
             scope_issue.number,
             todo_repository=self.owner.config.todo_repository,
         )
-        for entry in tree[1:]:
-            if entry.is_open and format_work_item_id(entry.item) in active_items:
-                return format_work_item_id(entry.item)
-
-        # An open blocker being worked on by another session holds the scope's turn.
-        blocked_issue = result.get("blocked_issue")
-        if not blocked_issue:
-            return None
-        blockers = github.open_issue_blockers(*blocked_issue)
-        for ref in blockers:
-            parsed = parse_item_target(ref)
-            if parsed is None:
+        for index, entry in enumerate(tree):
+            if not entry.is_open:
                 continue
-            repo, number, _, _ = parsed
-            blocker_id = f"{repo}#ISSUE-{number}"
-            if blocker_id in active_items:
-                return blocker_id
+            item_id = format_work_item_id(entry.item)
+            if index and item_id in active_items:
+                # An open descendant worked on by another session holds the scope's turn.
+                return item_id
+            if not entry.blocked:
+                continue
+            # An open blocker of the scope or of an open descendant, worked on by
+            # another session, holds the scope's turn.
+            for ref in github.open_issue_blockers(entry.item.repo, entry.item.number):
+                parsed = parse_item_target(ref)
+                if parsed is None:
+                    continue
+                repo, number, _, _ = parsed
+                blocker_id = f"{repo}#ISSUE-{number}"
+                if blocker_id in active_items:
+                    return blocker_id
         return None
 
     def _development_revealed_dependencies(self, result: dict[str, object]) -> bool:
@@ -313,7 +312,9 @@ class _AutodispatchSession:
                     self.iteration += 1
                     self.stage = "checking"
                     self.owner.completed_autodispatch_item(self.current_item)
-                    self.current_item = None
+                    # Keep current_item advertised across the checking phase: the
+                    # session is still working on it until the next dispatch replaces
+                    # it, and queued sessions read it as in-flight work.
                     self.pane = None
                     self.launch_reason = None
                 self._diagnostic_stage = "dispatch"
@@ -402,11 +403,14 @@ class _AutodispatchSession:
                     if blockers:
                         outcome = f"blocked by {blockers[0]}"
                 if result["status"] == "no_ready_task" and not self.stop_event.is_set():
-                    queued_behind = self._in_flight_blocker(result, scope_issue)
+                    queued_behind = self._in_flight_blocker(scope_issue)
                     if queued_behind is not None:
                         with self.lock:
                             if self.stop_event.is_set():
                                 return
+                            # A queued session holds no in-flight work of its own.
+                            self.current_item = None
+                            self.awaiting_item = None
                             self.queued_polls += 1
                             self.queued_behind = queued_behind
                             if self.queued_polls > _QUEUED_POLL_LIMIT:
@@ -443,6 +447,7 @@ class _AutodispatchSession:
                         self.outcome = outcome
                         self.status = self.Status.FINISHED
                         self.current_item = None
+                        self.awaiting_item = None
                         self.queued_behind = None
                         self.ended = time.monotonic()
                         self.initial_check.set()
