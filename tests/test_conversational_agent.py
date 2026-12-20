@@ -42,6 +42,7 @@ def test_new_session_layout_launches_agent_with_prompt_in_workdir(tmp_path, monk
         _write_zellij_startup_layout(
             ["workdash"],
             session_name="workdash-1",
+            address="127.0.0.1:1",
             agent_command=["agent", "--flag"],
             workdir=str(tmp_path),
         )
@@ -76,6 +77,7 @@ def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
         _write_zellij_startup_layout(
             ["workdash"],
             session_name="workdash-1",
+            address="127.0.0.1:1",
             agent_command=shlex.split(f'API_KEY="hello world" {shlex.quote(str(agent))}'),
             workdir=str(tmp_path / "it's $(false)"),
         )

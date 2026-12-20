@@ -412,6 +412,7 @@ def _write_zellij_startup_layout(
     workdash_command: Sequence[str],
     *,
     session_name: str,
+    address: str,
     agent_command: Sequence[str],
     workdir: str,
 ) -> str:
@@ -430,6 +431,7 @@ def _write_zellij_startup_layout(
     agent = build_agent_command_line(agent_command, prompt)
     layout = (
         f"session_name {_quote_kdl_string(session_name)}\n"
+        f"env {{ WORKDASH_HOST {_quote_kdl_string(address)}; }}\n"
         'on_force_close "detach"\n'
         "session_serialization true\n"
         "disable_session_metadata false\n"
@@ -1534,6 +1536,7 @@ class Zellij:
         layout_path = _write_zellij_startup_layout(
             workdash_command,
             session_name=session_name,
+            address=address,
             agent_command=config.code_agent_launch_command_tokens(config.conversational_agent),
             workdir=config.workdir,
         )

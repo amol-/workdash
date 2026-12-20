@@ -62,7 +62,12 @@ def _cleanup_sessions(zellij, env, sessions, *, previously_owned=None):
             while True:
                 try:
                     current = _session_processes(
-                        zellij, env, by_name, pane_groups=pane_groups, deadline=discovery_deadline
+                        zellij,
+                        env,
+                        by_name,
+                        pane_groups=pane_groups,
+                        deadline=discovery_deadline,
+                        previously_owned=previously_owned,
                     )
                     break
                 except subprocess.TimeoutExpired:
@@ -74,7 +79,11 @@ def _cleanup_sessions(zellij, env, sessions, *, previously_owned=None):
                 if pid in by_name[name]:
                     with suppress(ProcessLookupError, PermissionError):
                         os.kill(pid, signal.SIGKILL)
-            owned.update(_session_processes(zellij, env, by_name, pane_groups=pane_groups))
+            owned.update(
+                _session_processes(
+                    zellij, env, by_name, pane_groups=pane_groups, previously_owned=previously_owned
+                )
+            )
             for name in by_name:
                 with suppress(subprocess.TimeoutExpired):
                     subprocess.run(
@@ -84,7 +93,9 @@ def _cleanup_sessions(zellij, env, sessions, *, previously_owned=None):
                         timeout=1,
                         start_new_session=True,
                     )
-            owned.update(_session_processes(zellij, env, by_name))
+            owned.update(
+                _session_processes(zellij, env, by_name, previously_owned=previously_owned)
+            )
         finally:
             _kill_and_verify_owned_processes(owned, pane_groups)
     finally:
@@ -142,7 +153,9 @@ def _kill_and_verify_owned_processes(owned, pane_groups=None):
             raise timeout
 
 
-def _session_processes(zellij, env, sessions, *, pane_groups=None, deadline=None):
+def _session_processes(
+    zellij, env, sessions, *, pane_groups=None, deadline=None, previously_owned=None
+):
     """Find the server by its private socket path, even if Workdash started it."""
 
     def ps_timeout():
@@ -219,6 +232,11 @@ def _session_processes(zellij, env, sessions, *, pane_groups=None, deadline=None
     owned = {}
     for name, clients in sessions.items():
         roots = {pid for pid in clients if pid in live and live[pid].parent == os.getpid()}
+        roots.update(
+            pid
+            for (pid, started), owner in (previously_owned or {}).items()
+            if owner == name and pid in live and live[pid].started == started
+        )
         if name in servers:
             roots.add(servers[name])
         pids = roots.copy()
@@ -371,6 +389,31 @@ def test_zellij_cleanup_does_not_signal_pid_from_multiline_args(tmp_path, monkey
     fd = os.open(os.devnull, os.O_RDONLY)
     _cleanup_sessions("zellij", env, [(socket.name, os.getpid(), fd)])
     kill.assert_not_called()
+
+
+def test_zellij_cleanup_follows_only_matching_recorded_processes(tmp_path, monkeypatch):
+    session = "test-session"
+    started = ("Mon", "Jan", "1", "00:00:00", "2024")
+    shim, child, reused_pid, unrelated_child = range(12345, 12349)
+    live = {
+        shim: _LiveProcess(1, started, "shim", shim),
+        child: _LiveProcess(shim, started, "child", shim),
+        reused_pid: _LiveProcess(1, (*started[:-1], "2025"), "unrelated", reused_pid),
+        unrelated_child: _LiveProcess(reused_pid, started, "child", reused_pid),
+    }
+
+    monkeypatch.setattr(f"{__name__}._live_processes", lambda **kwargs: live.copy())
+    monkeypatch.setattr(
+        subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "")
+    )
+    monkeypatch.setattr(os, "kill", lambda pid, sig: live.pop(pid))
+    _cleanup_sessions(
+        "zellij",
+        {"ZELLIJ_SOCKET_DIR": str(tmp_path)},
+        [(session, os.getpid(), os.open(os.devnull, os.O_RDONLY))],
+        previously_owned={(shim, started): session, (reused_pid, started): session},
+    )
+    assert set(live) == {reused_pid, unrelated_child}
 
 
 @pytest.mark.parametrize(
@@ -1886,14 +1929,68 @@ def dashboard_restart(tmp_path, sockets, *, host_flag=False, quit_on_close=False
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_selected_address_overrides_zellij_config_environment(tmp_path):
+    from workdash.control.client import WorkdashControlClient
+
+    zellij = shutil.which("zellij")
+    with _private_socket_dir() as sockets:
+        script, env = _dashboard_startup_environment(tmp_path, sockets)
+        address = env.pop("WORKDASH_HOST")
+        name = _session_name_for_address(address)
+        other_address = f"127.0.0.2:{address.rsplit(':', 1)[1]}"
+        Path(env["ZELLIJ_CONFIG_FILE"]).write_text(
+            ZELLIJ_TEST_CONFIG
+            + f'env {{ WORKDASH_HOST "{other_address}"; WORKDASH_TEST_SENTINEL "from-config"; }}\n'
+        )
+        pid, fd = _start_dashboard_terminal(script, env, "--host", address)
+        try:
+            record = Path(env["HOME"]) / ".config/workdash/sessions" / f"{name}.json"
+            agent_host = tmp_path / "agent-host"
+            deadline = time.monotonic() + 10
+            while not (record.exists() and agent_host.exists() and agent_host.read_text()):
+                assert time.monotonic() < deadline, "dashboard or agent did not start"
+                time.sleep(0.05)
+            assert json.loads(record.read_text())["dashboard"]["address"] == address
+            assert agent_host.read_text() == address
+            assert WorkdashControlClient(address).dashboard_session(timeout=2) == name
+
+            pane_env = tmp_path / "pane-env"
+            subprocess.run(
+                [
+                    zellij,
+                    "--session",
+                    name,
+                    "action",
+                    "new-pane",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    f'printf "%s\\n" "$WORKDASH_HOST" "$WORKDASH_TEST_SENTINEL" > {shlex.quote(str(pane_env))}',
+                ],
+                env=env,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+            deadline = time.monotonic() + 5
+            while not (pane_env.exists() and pane_env.read_text().endswith("\n")):
+                assert time.monotonic() < deadline, "new pane did not report its environment"
+                time.sleep(0.05)
+            assert pane_env.read_text().splitlines() == [address, "from-config"]
+        finally:
+            _cleanup_sessions(zellij, env, [(name, pid, fd)])
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
 def test_surviving_creator_registers_its_address_after_the_launcher_is_killed(tmp_path):
     zellij = shutil.which("zellij")
     with _private_socket_dir() as sockets:
         script, env = _dashboard_startup_environment(tmp_path, sockets)
         address = env["WORKDASH_HOST"]
         name = _session_name_for_address(address)
-        ready, release, done = (
-            shlex.quote(str(tmp_path / marker)) for marker in ("ready", "release", "done")
+        ready, competing, release, done = (
+            shlex.quote(str(tmp_path / marker))
+            for marker in ("ready", "competing", "release", "done")
         )
         shim = tmp_path / "zellij"
         shim.write_text(
@@ -1901,7 +1998,7 @@ def test_surviving_creator_registers_its_address_after_the_launcher_is_killed(tm
             'if [ "$1" = --layout ] && [ "$3" = attach ] && [ "$4" = -b ]; then\n'
             f'  if [ "$WORKDASH_HOST" = {shlex.quote(address)} ]; then\n'
             "    trap '' HUP\n"
-            f"    : > {ready}\n"
+            f'    echo "$$" > {ready}\n'
             f"    while [ ! -e {release} ]; do sleep 0.05; done\n"
             "    trap - HUP\n"
             f'    {shlex.quote(zellij)} "$@"\n'
@@ -1909,7 +2006,7 @@ def test_surviving_creator_registers_its_address_after_the_launcher_is_killed(tm
             f"    : > {done}\n"
             '    exit "$status"\n'
             "  fi\n"
-            f"  : > {release}\n"
+            f'  echo "$$" > {competing}\n'
             f"  while [ ! -e {done} ]; do sleep 0.05; done\n"
             "fi\n"
             f'exec {shlex.quote(zellij)} "$@"\n'
@@ -1917,23 +2014,37 @@ def test_surviving_creator_registers_its_address_after_the_launcher_is_killed(tm
         shim.chmod(0o755)
         pid, fd = _start_dashboard_terminal(script, env)
         clients = [(name, pid, fd)]
-        try:
+        previously_owned = {}
+
+        def track_shim(marker, launcher_pid):
             deadline = time.monotonic() + 10
-            while not (tmp_path / "ready").exists():
-                assert time.monotonic() < deadline, "detached creator did not reach the handoff"
+            marker = tmp_path / marker
+            while not marker.exists() or not (shim_pid := marker.read_text().strip()):
+                assert time.monotonic() < deadline, f"Zellij shim did not write {marker.name}"
                 time.sleep(0.05)
+            shim_pid = int(shim_pid)
+            process = _live_processes()[shim_pid]
+            assert process.parent == launcher_pid
+            previously_owned[shim_pid, process.started] = name
+
+        try:
+            # Both shims must be recorded before their launchers can leave them behind.
+            track_shim("ready", pid)
             os.kill(pid, signal.SIGKILL)
             assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGKILL
             other_address = f"127.0.0.2:{address.rsplit(':', 1)[1]}"
-            refusal = subprocess.run(
-                [script],
-                env={**env, "WORKDASH_HOST": other_address},
-                capture_output=True,
-                text=True,
-                timeout=10,
+            other_pid, other_fd = _start_dashboard_terminal(
+                script, {**env, "WORKDASH_HOST": other_address}
             )
-            assert refusal.returncode == 1, refusal
-            assert "Session already exists" in refusal.stderr
+            clients.append((name, other_pid, other_fd))
+            track_shim("competing", other_pid)
+            (tmp_path / "release").touch()
+            _wait_for_initial_pty_output(other_fd, b"Session already exists", timeout=10)
+            deadline = time.monotonic() + 10
+            while not (exited := os.waitpid(other_pid, os.WNOHANG))[0]:
+                assert time.monotonic() < deadline, "competing launcher did not exit"
+                time.sleep(0.05)
+            assert os.waitstatus_to_exitcode(exited[1]) == 1
 
             record = Path(env["HOME"]) / ".config/workdash/sessions" / f"{name}.json"
             deadline = time.monotonic() + 10
@@ -1966,13 +2077,12 @@ def test_surviving_creator_registers_its_address_after_the_launcher_is_killed(tm
                 assert time.monotonic() < deadline, "matching launcher did not attach"
                 time.sleep(0.05)
         finally:
-            (tmp_path / "release").touch()
             deadline = time.monotonic() + 10
-            while (tmp_path / "ready").exists() and not (tmp_path / "done").exists():
+            while (tmp_path / "release").exists() and not (tmp_path / "done").exists():
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
-            _cleanup_sessions(zellij, env, clients)
+            _cleanup_sessions(zellij, env, clients, previously_owned=previously_owned)
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
