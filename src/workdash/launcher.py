@@ -1021,13 +1021,13 @@ class Zellij:
         candidates = (address,)
         if hint and hint != address:
             candidates = (hint, address) if current_session else (address, hint)
-        ambiguous_hint = False
+        hint_problem = None
         for candidate in candidates:
             try:
                 identity = probe_dashboard_session(candidate)
             except WorkdashControlError as error:
                 if candidate != address:
-                    ambiguous_hint = True
+                    hint_problem = f"Probe failed: {error}"
                     continue
                 if error.code == "version_mismatch":
                     raise
@@ -1038,7 +1038,8 @@ class Zellij:
                 continue
             reported_session, reported_pane_id = identity
             if reported_session != session_name:
-                ambiguous_hint = ambiguous_hint or candidate != address
+                if candidate != address:
+                    hint_problem = f"The responder reported Zellij session {reported_session!r}."
                 continue
             if reported_pane_id is None:
                 print(
@@ -1059,11 +1060,11 @@ class Zellij:
             address = candidate
             break
         else:
-            if ambiguous_hint:
+            if hint_problem:
                 raise RuntimeError(
                     f"Cannot confirm a dashboard for Zellij session {session_name} at its "
-                    f"recorded address {hint}. Retry in a moment, or restart the dashboard "
-                    "in this session if it is stuck."
+                    f"recorded address {hint}. {hint_problem} Retry in a moment, or restart "
+                    "the dashboard in this session if it is stuck."
                 )
         if attach_only and reuse_pane_id is None:
             return False

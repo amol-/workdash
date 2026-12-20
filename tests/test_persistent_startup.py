@@ -336,16 +336,25 @@ def test_an_address_that_does_not_answer_stops_startup(monkeypatch, no_dashboard
 
 @pytest.mark.parametrize("current_session", [SESSION, None], ids=["inside", "outside"])
 @pytest.mark.parametrize(
-    "hint_result",
+    ("hint_result", "reason"),
     [
-        WorkdashControlError("server_unresponsive", "The server did not answer."),
-        WorkdashControlError("version_mismatch", "Restart the running Workdash dashboard."),
-        ("other", "terminal_9"),
+        (
+            WorkdashControlError("server_unresponsive", "The server did not answer."),
+            "The server did not answer.",
+        ),
+        (
+            WorkdashControlError(
+                "version_mismatch",
+                "Workdash client version '1' does not match dashboard version '2'.",
+            ),
+            "Workdash client version '1' does not match dashboard version '2'.",
+        ),
+        (("other", "terminal_9"), "reported Zellij session 'other'"),
     ],
     ids=["busy", "version-mismatch", "foreign-dashboard"],
 )
 def test_ambiguous_recorded_address_without_a_match_stops_startup(
-    monkeypatch, no_dashboard_at_address, current_session, hint_result
+    monkeypatch, no_dashboard_at_address, current_session, hint_result, reason
 ):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     hint = "127.0.0.1:9433"
@@ -361,9 +370,9 @@ def test_ambiguous_recorded_address_without_a_match_stops_startup(
     with pytest.raises(RuntimeError, match=r"recorded address 127\.0\.0\.1:9433") as error:
         launcher.zellij.exec_zellij_wrapped_workdash([], preflight, current_session=current_session)
 
-    message = str(error.value).lower()
-    assert "retry" in message and "restart" in message
-    assert "restart the running workdash dashboard" not in message
+    message = str(error.value)
+    assert "Retry" in message and "restart" in message
+    assert reason in message
     assert [call.args[0] for call in probe.call_args_list] == (
         [hint, ADDRESS] if current_session else [ADDRESS, hint]
     )
