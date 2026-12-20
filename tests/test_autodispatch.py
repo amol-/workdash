@@ -6283,6 +6283,118 @@ def test_queued_session_stays_queued_while_blocker_awaits_ci(monkeypatch):
         blocker.thread.join(3)
 
 
+def test_queued_session_poll_resuming_pending_ci_pr_spends_budget(monkeypatch):
+    """A queued session whose poll reaches the resume path still spends budget.
+
+    Regression: the awaiting-CI branch ran before the queue accounting, so a
+    queued session whose poll resumed an open PR with pending CI kept polling
+    without incrementing queued_polls and advertised awaiting_item while queued.
+    """
+    from workdash.autodispatch import _AutodispatchSession
+    from workdash.work_state import PullRequestWorkState
+
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            github_username="testuser",
+            agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
+        ),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+    )
+    parent = _issue_item(1)
+    child = _issue_item(2)
+    parent_state = _clean_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
+    now = datetime.now(UTC)
+    pr_item = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=9,
+        title="Child work",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/9",
+    )
+    pr_state = PullRequestWorkState(
+        item=pr_item,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="pending",
+        failing_checks=(),
+        feedback=(),
+        observed_ci_status="pending",
+    )
+    child_state = _clean_issue_state(child, open_pull_requests=(("owner/repo", 9),))
+
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: parent_state)
+    github = session.backend.github_client
+    github.resolve_issue_scope.side_effect = lambda repo, number, **kwargs: (
+        [parent_state, child_state] if number == 1 else [child_state]
+    )
+    github.work_pull_request.return_value = pr_state
+    github.confirm_ready_ci.side_effect = lambda state: state
+    monkeypatch.setattr(
+        session,
+        "_launch_resumed_work",
+        MagicMock(return_value=({"status": "no_ready_task"}, None)),
+    )
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 3)
+
+    # Another session is actively working on the child.
+    worker = _AutodispatchSession(session, "owner/repo#ISSUE-2", None, "pi")
+    worker.status = worker.Status.RUNNING
+    worker.current_item = "owner/repo#ISSUE-2"
+    session._autodispatch[worker.id] = worker
+
+    # The child's pull request appears after the first pass, so every later poll
+    # reaches the real resume path through the dispatch's resume callback.
+    armed = threading.Event()
+    resume_observations = []
+    dispatches = 0
+
+    def dispatch(**kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        if dispatches > 1:
+            armed.wait(3)
+            kwargs["resume_pull_request"](ReadyWork(item=child, pull_request=pr_state))
+            resume_observations.append(
+                (entry.status, entry._awaiting_observed_ci, entry.awaiting_item)
+            )
+        return {"status": "no_ready_task"}
+
+    monkeypatch.setattr(session, "_dispatch_once", dispatch)
+
+    started = session.start_autodispatch(scope="owner/repo#ISSUE-1", agent="pi", automerge=True)
+    entry = session._autodispatch[started["id"]]
+    armed.set()
+    try:
+        wait_for(lambda: entry.status == "queued")
+        assert entry.snapshot()["queued_behind"] == "owner/repo#ISSUE-2"
+        wait_for(lambda: entry.status == "finished")
+        assert entry.outcome == "gave up waiting behind owner/repo#ISSUE-2"
+        # Every poll that reached the resume path ran with the CI-wait flag set
+        # while queued, advertised no in-flight work, and still spent budget.
+        assert len(resume_observations) >= 2
+        for status, awaiting_ci, awaiting_item in resume_observations:
+            assert status == "queued"
+            assert awaiting_ci is True
+            assert awaiting_item is None
+    finally:
+        session.stop_autodispatch_sessions()
+        entry.thread.join(3)
+
+
 def test_queued_session_give_up_names_current_blocker(monkeypatch):
     """The give-up outcome names the blocker from the final poll, not an earlier one."""
     from workdash.autodispatch import _AutodispatchSession

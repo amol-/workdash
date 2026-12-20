@@ -385,7 +385,13 @@ class _AutodispatchSession:
                     if scope_issue is not None:
                         pending_pr = resumed.pr.item
                     result = resumed.result
-                if result["status"] == "no_ready_task" and self._awaiting_observed_ci:
+                # A queued session adopts no CI wait: the queue accounting below
+                # spends its poll budget on this no_ready_task result instead.
+                if (
+                    result["status"] == "no_ready_task"
+                    and self._awaiting_observed_ci
+                    and self.status != self.Status.QUEUED
+                ):
                     self.initial_check.set()
                     if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
                         return
@@ -913,7 +919,8 @@ class _AutodispatchSession:
             self._awaiting_observed_ci = True
         if resume and resume.state == "OPEN" and resume.head_writable and resume.head_sha:
             issue_id = format_work_item_id(issue.item)
-            if awaiting_ci:
+            # A queued session holds no in-flight work, so it advertises none.
+            if awaiting_ci and self.status != self.Status.QUEUED:
                 self.awaiting_item = issue_id
             group = self.group or _default_group(resume.item)
             check_launch = partial(before_launch, issue_id)
