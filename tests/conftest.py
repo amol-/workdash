@@ -100,30 +100,6 @@ def _not_inside_zellij(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _restore_workdash_host():
-    """Restore WORKDASH_HOST around every test.
-
-    Startup writes the resolved address into os.environ directly (that is how the
-    Zellij session and its panes inherit it), and monkeypatch records no undo for a
-    key that is absent, so snapshot and restore it explicitly.
-    """
-    missing = object()
-    original = os.environ.get("WORKDASH_HOST", missing)
-    yield
-    if original is missing:
-        os.environ.pop("WORKDASH_HOST", None)
-    else:
-        os.environ["WORKDASH_HOST"] = original
-
-
-@pytest.fixture(autouse=True)
-def _dashboard_records_in_tmp_path(tmp_path, monkeypatch):
-    """Keep dashboard session records away from the developer's own config directory."""
-
-    monkeypatch.setattr("workdash.dashboard_record.SESSIONS_DIR", tmp_path / "sessions")
-
-
-@pytest.fixture(autouse=True)
 def _no_answering_dashboard(monkeypatch):
     """Keep dashboard startup from probing a dashboard that may run on this machine."""
 

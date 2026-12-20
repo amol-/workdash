@@ -14,7 +14,7 @@ from wsgiref.simple_server import make_server
 from tg import MinimalApplicationConfigurator, TGController, expose
 from webob.exc import HTTPNotFound
 
-from ..session import WorkdashSession, server_address
+from ..session import WorkdashSession
 from .api import V0Controller
 from .items import ItemsController
 from .middleware import (
@@ -91,11 +91,14 @@ class WorkdashControlServer:
     """Background HTTP listeners for a server-backed Workdash session."""
 
     def __init__(
-        self, session: WorkdashSession, *, listeners: Sequence[tuple[str, Sequence[str]]] = ()
+        self,
+        session: WorkdashSession,
+        *,
+        listeners: Sequence[tuple[str, Sequence[str]]] = (),
     ) -> None:
         self._session = session
         self._listeners = listeners
-        host, port = server_address()
+        host, port = session.bind_address
         self._session.addresses = [
             f"{address}:{port}"
             for address in dict.fromkeys([host, *(address for address, _ in listeners)])
@@ -108,7 +111,7 @@ class WorkdashControlServer:
     def start(self) -> None:
         """Bind every listener before serving the shared JSON API."""
 
-        primary_host, port = server_address()
+        primary_host, port = self._session.bind_address
         accepted_ips = {
             "127.0.0.1",
             primary_host,

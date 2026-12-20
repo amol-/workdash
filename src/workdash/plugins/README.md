@@ -18,5 +18,5 @@ sha256sum ../move_panes.wasm
 Expected SHA-256 for the checked-in artifact:
 
 ```text
-3b49cdf08bb2fcbaa409b5a7f40a9117b4383b27c720bcebcccaedc74038caa1
+6a0f90987cc227596904b7421bfaa1a472c2d7cd09055b90b249a338daccbf8b
 ```

@@ -28,11 +28,11 @@ from .control.session import (
     WorkdashSession,
     format_short_item_label,
     format_work_item_id,
+    is_workdash_session_name,
     parse_item_target,
     server_address,
     show_config_payload,
 )
-from .dashboard_record import DashboardRecord, DashboardRecords
 from .github_client import GitHubClient
 from .launcher import (
     inject_workdash_local_bin_into_path,
@@ -107,6 +107,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.command == "show-config":
         return commands.show_config(json_output=options.json_output)
 
+    wrap_interactive = _should_wrap_interactive_start(options)
+    current_session = (
+        os.getenv("ZELLIJ_SESSION_NAME")
+        if os.getenv("ZELLIJ") and os.getenv("ZELLIJ_PANE_ID") and not options.persistent_pane
+        else None
+    )
     config_access_error = None
     if options.command is None:
         try:
@@ -121,17 +127,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 1
             original_path = os.environ.get("PATH")
             try:
-                if _should_wrap_interactive_start(options):
-                    launcher.zellij.exec_zellij_wrapped_workdash(argv, attach_only=True)
-                elif os.getenv("ZELLIJ"):
-                    session = os.getenv("ZELLIJ_SESSION_NAME")
-                    if (
-                        session
-                        and os.getenv("ZELLIJ_PANE_ID")
-                        and launcher.dashboard_is_running(session, attach_only=True)
-                    ):
-                        print("Workdash is already running; new options are ignored.", flush=True)
-                        return 0
+                if (
+                    wrap_interactive or current_session
+                ) and launcher.zellij.exec_zellij_wrapped_workdash(
+                    argv,
+                    attach_only=True,
+                    current_session=current_session,
+                    bind_address=options.bind_address,
+                ):
+                    return 0
             except launcher.ZellijBinaryUnavailableError:
                 # First-time setup can install the Zellij binary.
                 pass
@@ -168,9 +172,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return None
         return commands.preload_config()
 
-    if _should_wrap_interactive_start(options):
+    if wrap_interactive:
         try:
-            launcher.zellij.exec_zellij_wrapped_workdash(argv, preflight)
+            launcher.zellij.exec_zellij_wrapped_workdash(
+                argv, preflight, bind_address=options.bind_address
+            )
         except RuntimeError as error:
             message = str(error)
             if config_access_error is not None and isinstance(
@@ -180,23 +186,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {message}", file=sys.stderr, flush=True)
             return 1
         return 1
+    elif current_session:
+        try:
+            started = launcher.zellij.exec_zellij_wrapped_workdash(
+                argv, preflight, current_session=current_session, bind_address=options.bind_address
+            )
+        except RuntimeError as error:
+            print(f"Error: {error}", file=sys.stderr, flush=True)
+            return 1
+        return 0 if started else 1
     elif preflight() is None:
         return 1
 
-    if os.getenv("ZELLIJ") and not options.persistent_pane:
-        session = os.getenv("ZELLIJ_SESSION_NAME")
-        pane = os.getenv("ZELLIJ_PANE_ID")
-        if session and pane:
-            try:
-                if launcher.dashboard_is_running(session):
-                    print("Workdash is already running; new options are ignored.", flush=True)
-                    return 0
-                launcher.zellij.name_dashboard_pane(session, pane)
-            except RuntimeError as error:
-                print(f"Error: {error}", file=sys.stderr, flush=True)
-                return 1
-
-    result = commands.interactive()
+    result = commands.interactive(bind_address=options.bind_address)
     if (options.persistent_pane or os.getenv("ZELLIJ")) and result == 0:
         print(
             "Dashboard exited. Ctrl+Q quits the entire Zellij session and all its panes.",
@@ -241,6 +243,7 @@ class CLIOptions:
     autoclose: bool = False
     automerge: bool = False
     host: str = "127.0.0.1"
+    bind_address: tuple[str, int] | None = None
     top: int = DEFAULT_TOP
     summarize: bool = False
     output_format: str = "telegram"
@@ -642,7 +645,7 @@ class WorkdashCommands:
             return None
         return self._config
 
-    def interactive(self) -> int:
+    def interactive(self, *, bind_address: tuple[str, int] | None = None) -> int:
         """Start the interactive dashboard and JSON server."""
 
         loaded = self._load_config_and_backend()
@@ -665,6 +668,7 @@ class WorkdashCommands:
             work_items=work_items,
             suggestion_markers=suggestion_markers,
             zellij_session=zellij_session,
+            bind_address=bind_address,
         )
         app = WorkdashApp(
             work_items=session.work_items,
@@ -750,24 +754,10 @@ class WorkdashCommands:
         except RuntimeError as error:
             print(f"Error: {error}", file=sys.stderr, flush=True)
             return 1
-        records = DashboardRecords()
         try:
-            if zellij_session:
-                host, port = server_address()
-                records.save(
-                    DashboardRecord(
-                        session=zellij_session,
-                        pid=os.getpid(),
-                        address=f"{host}:{port}",
-                        pane_id=os.environ.get("ZELLIJ_PANE_ID"),
-                    )
-                )
             # Keyboard-only dashboard: preserve native terminal mouse behavior.
             app.run(mouse=False)
         finally:
-            record = records.load(zellij_session) if zellij_session else None
-            if record is not None and record.pid == os.getpid():
-                records.remove(zellij_session)
             control_server.stop()
         return 0
 
@@ -951,8 +941,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
     parser.add_argument(
         "--host",
         default=argparse.SUPPRESS,
-        help="Workdash server HOST[:PORT]; on a plain start this selects where the server "
-        "binds, like setting WORKDASH_HOST.",
+        help="Workdash server HOST[:PORT]; on a plain start this selects "
+        "where the server binds, like setting WORKDASH_HOST.",
     )
     parser.add_argument(
         "--json",
@@ -1369,18 +1359,23 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         namespace.command not in client_commands | {None} or namespace.configure
     ):
         parser.error("--host is only supported by server-backed client commands and a plain start")
-    if host is not None and namespace.command is None and not namespace.configure:
-        # A plain start with --host behaves like setting WORKDASH_HOST: the address is
-        # validated with the same IPv4-only rules and propagated to the Zellij session.
-        if "WORKDASH_HOST" in os.environ:
-            parser.error("--host cannot be combined with WORKDASH_HOST; set only one of them")
-        os.environ["WORKDASH_HOST"] = host
-        host = None
+    bind_address = None
     if namespace.command in client_commands | {"show-config", None} and not (
         namespace.configure or namespace.dependencies
     ):
         try:
-            server_address(None if namespace.command not in client_commands else host)
+            if host is not None and namespace.command is None:
+                if "WORKDASH_HOST" in os.environ:
+                    parser.error(
+                        "--host cannot be combined with WORKDASH_HOST; set only one of them"
+                    )
+                if os.getenv("ZELLIJ") and is_workdash_session_name(
+                    os.getenv("ZELLIJ_SESSION_NAME", "")
+                ):
+                    parser.error("Workdash Zellij sessions use their inherited WORKDASH_HOST")
+                bind_address = server_address(host, bind=True)
+            else:
+                server_address(host)
         except ValueError as error:
             parser.error(str(error))
         if host is None:
@@ -1415,6 +1410,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         autoclose=getattr(namespace, "autoclose", False),
         automerge=getattr(namespace, "automerge", False),
         host=host or "127.0.0.1",
+        bind_address=bind_address,
         top=getattr(namespace, "top", DEFAULT_TOP),
         summarize=getattr(namespace, "summarize", False),
         output_format=getattr(namespace, "output_format", "telegram"),

@@ -112,6 +112,7 @@ for _step_module in (
     for _name in dir(_step_module):
         if _name.startswith("pytestbdd_stepdef_") or _name in {
             "scenario_state",
+            "dashboard_lifecycle",
             "analysis_dashboard",
             "review_state",
             "work_items",

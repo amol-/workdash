@@ -42,14 +42,17 @@ def test_new_session_layout_launches_agent_with_prompt_in_workdir(tmp_path, monk
         _write_zellij_startup_layout(
             ["workdash"],
             session_name="workdash-1",
-            agent_command=["agent", "--flag"],
-            workdir=str(tmp_path),
+            config=WorkdashConfig(
+                agents={"chat": AgentConfig(launch="agent --flag")},
+                conversational_agent="chat",
+                workdir=str(tmp_path),
+            ),
         )
     )
     try:
         contents = layout.read_text()
         assert 'name="workdash tui"' in contents
-        assert 'name="workdash agent"' in contents
+        assert 'name="workdash assistant"' in contents
         assert str(tmp_path) in contents
         assert "agent --flag" in contents
         assert 'command="/bin/bash"' in contents
@@ -76,8 +79,13 @@ def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
         _write_zellij_startup_layout(
             ["workdash"],
             session_name="workdash-1",
-            agent_command=shlex.split(f'API_KEY="hello world" {shlex.quote(str(agent))}'),
-            workdir=str(tmp_path / "it's $(false)"),
+            config=WorkdashConfig(
+                agents={
+                    "chat": AgentConfig(launch=f'API_KEY="hello world" {shlex.quote(str(agent))}')
+                },
+                conversational_agent="chat",
+                workdir=str(tmp_path / "it's $(false)"),
+            ),
         )
     )
     try:
@@ -303,23 +311,23 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
     class Launched(Exception):
         pass
 
-    def launch_zellij(binary, args):
+    def launch_zellij(binary, args, env):
         layout = Path(args[args.index("--layout") + 1])
         try:
             lines = layout.read_text().splitlines()
-            pane = next(line for line in lines if 'pane name="workdash agent"' in line)
+            pane = next(line for line in lines if 'pane name="workdash assistant"' in line)
             cwd = json.loads(pane.split("cwd=", 1)[1].split(" command=", 1)[0])
             command = json.loads(
                 next(line for line in lines if 'args "-ic"' in line).split('args "-ic" ', 1)[1]
             )
-            subprocess.run(["/bin/sh", "-c", command], cwd=cwd, check=True)
+            subprocess.run(["/bin/sh", "-c", command], cwd=cwd, env=env, check=True)
         finally:
             layout.unlink()
         raise Launched
 
-    monkeypatch.setattr(launcher.os, "execvp", launch_zellij)
+    monkeypatch.setattr(launcher.os, "execvpe", launch_zellij)
     with pytest.raises(Launched):
-        launcher.Zellij.exec_zellij_wrapped_workdash([], lambda: load_config(path).require_valid())
+        launcher.zellij.exec_zellij_wrapped_workdash([], lambda: load_config(path).require_valid())
     recorded = json.loads(output.read_text())
     assert recorded["cwd"] == str(workdir)
     assert "conversational interface to Workdash" in recorded["prompt"]

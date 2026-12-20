@@ -8,7 +8,9 @@ the pane command back from the recorded ``zellij`` invocation.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 _PANE_MARKER_NAME = "workdash-pane"
 
@@ -34,3 +36,22 @@ def mark_pane_started(argv: list[str], pane_id: str = "17") -> None:
 
     if (marker := pane_marker(argv)) is not None:
         marker.symlink_to(pane_id)
+
+
+def stub_zellij_attach(monkeypatch, run):
+    """Simulate a client joining a session and exiting when it is done."""
+    client = Mock()
+    client.wait.return_value = 0
+    attach = Mock(return_value=client)
+
+    def run_with_client(command, **kwargs):
+        if command[3:] == ["action", "list-clients"]:
+            output = "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n1 terminal_0 sh\n"
+            if attach.called:
+                output += "2 terminal_0 sh\n"
+            return subprocess.CompletedProcess(command, 0, output, "")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", attach)
+    monkeypatch.setattr(subprocess, "run", run_with_client)
+    return attach

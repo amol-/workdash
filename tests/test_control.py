@@ -3754,9 +3754,8 @@ def test_listener_bind_failure_releases_all_earlier_sockets(monkeypatch) -> None
         occupied.bind(("127.0.0.3", 0))
         occupied.listen()
         port = occupied.getsockname()[1]
-        monkeypatch.setattr(control_module, "SERVER_PORT", port)
         server = app_module.WorkdashControlServer(
-            MagicMock(),
+            MagicMock(bind_address=("127.0.0.1", port)),
             listeners=(
                 ("127.0.0.2", ("192.0.2.1",)),
                 (failing_host, ("192.0.2.2",)),
@@ -3777,15 +3776,14 @@ def test_listener_bind_failure_releases_all_earlier_sockets(monkeypatch) -> None
         server.stop()
 
 
-def test_duplicate_extra_listener_fails_and_releases_sockets(monkeypatch) -> None:
+def test_duplicate_extra_listener_fails_and_releases_sockets() -> None:
     import socket
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setattr(control_module, "SERVER_PORT", port)
     server = app_module.WorkdashControlServer(
-        MagicMock(),
+        MagicMock(bind_address=("127.0.0.1", port)),
         listeners=(("127.0.0.2", ("192.0.2.1",)), ("127.0.0.2", ("192.0.2.2",))),
     )
     try:
@@ -3800,14 +3798,15 @@ def test_duplicate_extra_listener_fails_and_releases_sockets(monkeypatch) -> Non
         server.stop()
 
 
-def test_wildcard_listener_is_rejected_and_closed(monkeypatch) -> None:
+def test_wildcard_listener_is_rejected_and_closed() -> None:
     import socket
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setattr(control_module, "SERVER_PORT", port)
-    server = app_module.WorkdashControlServer(MagicMock(), listeners=(("0.0.0.0", ("192.0.2.1",)),))
+    server = app_module.WorkdashControlServer(
+        MagicMock(bind_address=("127.0.0.1", port)), listeners=(("0.0.0.0", ("192.0.2.1",)),)
+    )
     with pytest.raises(RuntimeError, match="Cannot bind Workdash server"):
         server.start()
     with socket.socket() as replacement:
@@ -3926,7 +3925,7 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setattr(control_module, "SERVER_PORT", port)
+    monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.2:{port}")
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda session: [])
     session = WorkdashSession(
         config=WorkdashConfig(),
@@ -3934,6 +3933,7 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
+        bind_address=("127.0.0.1", port),
     )
     server = app_module.WorkdashControlServer(session)
     real_build_opener = client_module.urllib.request.build_opener
@@ -4255,15 +4255,14 @@ def test_selected_primary_accepts_itself_but_not_an_unlisted_peer(monkeypatch):
         server.stop()
 
 
-def test_wildcard_primary_is_rejected_without_opening_listeners(monkeypatch):
+def test_wildcard_primary_is_rejected_without_opening_listeners():
     import socket
 
     with socket.socket() as probe:
         probe.bind(("0.0.0.0", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setenv("WORKDASH_HOST", f"0.0.0.0:{port}")
     server = app_module.WorkdashControlServer(
-        MagicMock(), listeners=(("127.0.0.2", ("192.0.2.1",)),)
+        MagicMock(bind_address=("0.0.0.0", port)), listeners=(("127.0.0.2", ("192.0.2.1",)),)
     )
     with pytest.raises(RuntimeError, match="Wildcard listener binds"):
         server.start()

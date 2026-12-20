@@ -10,4 +10,4 @@ Feature: Sign in to GitHub before opening the dashboard
     Then Workdash tells the user to sign in with `gh auth login`
     When the user signs in with `gh auth login`
     And the user runs `workdash` again
-    Then the dashboard opens in the current pane and shows "Fix the issue"
+    Then the dashboard opens in the `dashboard` tab and shows "Fix the issue"

@@ -9,7 +9,7 @@ Feature: Start and reopen a persistent dashboard
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
     When the user presses `q` in the dashboard and runs `workdash --debug` from another terminal
     Then the reopened dashboard is usable and the existing conversational agent pane remains open
-    And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
+    And the `dashboard` tab contains the running `workdash tui` pane above the existing running `workdash assistant` pane
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S017
   Scenario: Refresh from a sibling shell without replacing the running dashboard
@@ -19,8 +19,8 @@ Feature: Start and reopen a persistent dashboard
     When the user runs `workdash --refresh` in the sibling shell
     Then Workdash reports that the new options are ignored and leaves the original dashboard running
     When the user presses `q` in the dashboard and runs `workdash --debug` from another terminal
-    Then the reopened dashboard is usable and the sibling shell still holds the user's work
-    And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
+    Then the reopened dashboard is usable and the sibling shell still holds the user's work in the `user` tab
+    And the `dashboard` tab contains the running `workdash tui` pane above the running `workdash assistant` pane
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S027
   Scenario: Restart the dashboard when its tab holds only the stale pane
@@ -28,7 +28,7 @@ Feature: Start and reopen a persistent dashboard
     When the user launches `workdash` from the terminal
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
     When the user opens another tab, closes the dashboard tab's agent pane, quits the dashboard, and runs `workdash --debug`
-    Then the `dashboard` tab is recreated with exactly one `workdash tui` pane: the reopened dashboard
+    Then the `dashboard` tab contains the reopened `workdash tui` pane above a new running `workdash assistant` pane using the configured conversational agent
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S015
   Scenario: Start a second dashboard on a different port
@@ -46,10 +46,37 @@ Feature: Start and reopen a persistent dashboard
   Scenario: Start a conversational agent in a new dashboard session
     Given the user has configured a conversational agent
     When the user starts a new Workdash session
-    Then the dashboard is above the conversational agent in the work directory, prompted to help manage Workdash projects using its CLI and control skill
+    Then the dashboard appears above the configured conversational agent in the work directory, ready to help manage Workdash projects
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S029
-  Scenario: Reattach without starting another conversational agent
-    Given a Workdash session already exists with a legacy shell pane
+  Scenario: Restore the assistant when reattaching to a session with a legacy shell
+    Given a Workdash session already exists with a running dashboard and a legacy shell pane but no assistant pane
     When the user opens Workdash again
-    Then Workdash reuses the existing session without launching a conversational agent
+    Then the existing dashboard remains running above a new `workdash assistant` pane using the configured conversational agent in the `dashboard` tab
+    And the legacy shell remains running with its work in the `user` tab
+
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S030
+  Scenario: Return to a complete dashboard from another tab
+    Given a Workdash session has a running `workdash tui` pane and a running `workdash assistant` pane containing the user's work
+    When the user runs `workdash` from another tab in the same terminal
+    Then that terminal focuses the same running `workdash tui` pane above the same running `workdash assistant` pane
+    And the assistant still holds the user's work
+
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S031
+  Scenario: Return to a cleaned-up dashboard
+    Given a Workdash session has exited panes titled `workdash tui` and `workdash assistant`
+    And the session has other running panes containing the user's work
+    And the user is in another tab
+    When the user opens Workdash again
+    Then the returning terminal focuses the dashboard with the exited panes closed and the other running panes moved to the `user` tab
+    And the moved panes remain running without losing their work
+    And the `dashboard` tab presents a running `workdash tui` pane above a running `workdash assistant` pane using the configured conversational agent
+    And the returning terminal stays attached to the session
+
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S032
+  Scenario: Preserve work layouts when cleaning up the dashboard
+    Given a Workdash session has group and item layouts with running panes containing the user's work and an extra shell in the `dashboard` tab
+    When the user opens Workdash again
+    Then the `dashboard` tab presents a running `workdash tui` pane above a running `workdash assistant` pane
+    And the extra shell remains running with its work in the `user` tab
+    And the group and item layouts and their running panes remain unchanged

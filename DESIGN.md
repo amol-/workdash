@@ -47,15 +47,13 @@ that a person or the coding agent can resolve.
   If a foreign server holds the port, the new dashboard's bind fails with the
   usual in-use guidance.
 - `WORKDASH_HOST` is always set by Workdash for the Zellij sessions it creates
-  (in its own environment before `execvp(zellij ...)`), so the Zellij server and
-  every pane inherit the resolved address. That environment variable is how panes
-  find the dashboard they belong to.
-- A plain `workdash --host HOST[:PORT]` start behaves like setting `WORKDASH_HOST`:
-  the server binds there. Because the address is then propagated as
-  `WORKDASH_HOST`, a plain-start `--host` is IPv4-only, exactly like
-  `WORKDASH_HOST` (DNS hostnames remain available to client-command `--host` and
-  extra listeners). Giving both `--host` and `WORKDASH_HOST` for the interactive
-  start is a clear error.
+  so the Zellij server and every pane inherit the resolved address. That
+  environment variable is how panes find the dashboard they belong to.
+- A plain `workdash --host HOST[:PORT]` start selects the server's IPv4 bind
+  address like `WORKDASH_HOST`; giving both is an error. Workdash-created sessions
+  use the inherited address. In a foreign Zellij session without `WORKDASH_HOST`,
+  `--host` sets the dashboard address without changing the environment of other
+  panes. DNS hostnames remain available to client-command `--host` and extra listeners.
 
 Workdash is designed for localhost, LAN, or Tailscale use only. Its control API
 is never called through an internet proxy: requests to a loopback address bypass

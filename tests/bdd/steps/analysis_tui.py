@@ -18,7 +18,7 @@ from textual.widgets import DataTable, Markdown, OptionList, Static
 
 from pane_launch_fake import install_pane_launch
 from view_fake import fake_gh_view_run
-from workdash import dashboard_record, launcher, view, workdash
+from workdash import launcher, view, workdash
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.httpserver import app as control_app
@@ -171,7 +171,7 @@ def _offline_github():
     'the user opens the saved analysis with "a" twice and chooses a coding agent with "c"',
     target_fixture="coding_status",
 )
-def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline_github):
+def _code_from_saved_analysis(analysis_dashboard, monkeypatch, offline_github):
     backend = analysis_dashboard["backend"]
     config = backend.config
     issue = analysis_dashboard["issue"]
@@ -193,7 +193,6 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
         workdash.WorkdashCommands, "_load_config_and_backend", lambda _: (config, backend)
     )
     monkeypatch.setattr(control_app, "WorkdashControlServer", MagicMock())
-    monkeypatch.setattr(dashboard_record, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-main")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8766")
     with patch.object(WorkdashApp, "run", lambda app, **_: asyncio.run(open_saved_analysis(app))):

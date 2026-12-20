@@ -39,7 +39,7 @@ from workdash.control.httpserver.app import WorkdashControlServer
 from workdash.control.session import WorkdashSession
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.workdash import _print_work_items, _print_work_items_result
-from zellij_pane_launch import mark_pane_started, pane_launch
+from zellij_pane_launch import mark_pane_started, pane_launch, stub_zellij_attach
 
 
 @pytest.fixture(autouse=True)
@@ -990,7 +990,7 @@ def test_list_prints_included_suffix_by_item_id(
         included=included,
     )
 
-    _print_work_items_result(control_module._work_items_payload([item], {}))
+    _print_work_items_result(control_module._work_items_payload([item], {}, ("127.0.0.1", 8765)))
 
     assert capsys.readouterr().out.startswith(f"{label:7} owner/repo#{item_id} ")
 
@@ -1177,7 +1177,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
         ),
     )
     launch = MagicMock(side_effect=SystemExit(0))
-    monkeypatch.setattr(launcher.os, "execvp", launch)
+    monkeypatch.setattr(launcher.os, "execvpe", launch)
 
     monkeypatch.setenv("PATH", str(tmp_path))
     assert workdash_module.main([]) == 1
@@ -1193,7 +1193,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
 
     load.assert_called_once_with()
     launch.assert_called_once()
-    executable, argv = launch.call_args.args
+    executable, argv, _env = launch.call_args.args
     Path(argv[2]).unlink()
     assert executable == argv[0] == str(local_zellij)
     assert argv[1] == "--layout"
@@ -1437,7 +1437,7 @@ def test_main_rejects_invalid_commands_before_zellij_wrapping(
     monkeypatch.setattr(workdash_module, "load_config", lambda: config)
     execvp = MagicMock()
     backend = MagicMock()
-    monkeypatch.setattr(os, "execvp", execvp)
+    monkeypatch.setattr(os, "execvpe", execvp)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", backend)
 
     assert workdash_module.main([]) == 1
@@ -2547,7 +2547,7 @@ def test_main_outside_zellij_replaces_process_with_zellij(
 ) -> None:
     wrapper_calls: list[object] = []
 
-    def fake_wrapper(argv, preflight):
+    def fake_wrapper(argv, preflight, *, bind_address):
         assert preflight()
         wrapper_calls.append(argv)
         raise SystemExit(0)
@@ -2614,7 +2614,9 @@ def test_main_outside_zellij_checks_gh_before_replacing_process(
     monkeypatch.setattr(
         workdash_module.launcher.zellij,
         "exec_zellij_wrapped_workdash",
-        lambda argv, preflight: wrapper_calls.append(argv) if preflight() else None,
+        lambda argv, preflight, *, bind_address: (
+            wrapper_calls.append(argv) if preflight() else None
+        ),
     )
 
     exit_code = workdash_module.main([])
@@ -2674,12 +2676,16 @@ def startup_zellij(monkeypatch):
         workdash_module.WorkdashApp, "run", lambda *args, **kwargs: pytest.fail("dashboard started")
     )
     execvp = MagicMock(side_effect=SystemExit(0))
-    monkeypatch.setattr(launcher.os, "execvp", execvp)
+    monkeypatch.setattr(launcher.os, "execvpe", execvp)
     sessions = MagicMock(return_value="workdash-9999 [Created now]\n")
 
     def run(command, **kwargs):
-        assert command == ["/usr/bin/zellij", "list-sessions", "--no-formatting"]
-        return subprocess.CompletedProcess(command, 0, sessions(), "")
+        if command == ["/usr/bin/zellij", "list-sessions", "--no-formatting"]:
+            return subprocess.CompletedProcess(command, 0, sessions(), "")
+        if "--block-until-exit" in command:
+            return subprocess.CompletedProcess(command, 40, "", "")
+        assert command[3:5] in (["action", "go-to-tab-by-id"], ["action", "focus-pane-id"])
+        return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(launcher.subprocess, "run", run)
     return sessions, execvp
@@ -2719,6 +2725,21 @@ def test_main_attaches_to_running_dashboard_without_usable_config(
 
     probe = MagicMock(return_value="workdash-9999")
     monkeypatch.setattr(client_module, "probe_dashboard_session", probe)
+    monkeypatch.setattr(
+        workdash_module.launcher.zellij,
+        "load_zellij_panes",
+        lambda session: [
+            {"id": 1, "title": "workdash tui", "tab_name": "dashboard", "tab_id": 0},
+            {
+                "id": 2,
+                "title": "workdash assistant",
+                "tab_name": "dashboard",
+                "tab_id": 0,
+                "pane_y": 12,
+            },
+        ],
+    )
+    attach = stub_zellij_attach(monkeypatch, subprocess.run)
     wizard = MagicMock()
     auth = MagicMock()
     monkeypatch.setattr(workdash_module, "configure", wizard)
@@ -2729,9 +2750,8 @@ def test_main_attaches_to_running_dashboard_without_usable_config(
 
     assert exit_info.value.code == 0
     probe.assert_called_once_with("127.0.0.1:9999")
-    execvp.assert_called_once_with(
-        "/usr/bin/zellij", ["/usr/bin/zellij", "attach", "workdash-9999"]
-    )
+    attach.assert_called_once_with(["/usr/bin/zellij", "attach", "workdash-9999"])
+    execvp.assert_not_called()
     wizard.assert_not_called()
     auth.assert_not_called()
     captured = capsys.readouterr()
@@ -2859,6 +2879,7 @@ def test_main_runs_first_time_setup_when_it_cannot_attach(
         monkeypatch.setenv("ZELLIJ", "0")
         monkeypatch.setenv("ZELLIJ_SESSION_NAME", "current")
         monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
+        sessions.return_value = "current [Created now]\n"
     if local_session == "missing":
         sessions.return_value = ""
     elif local_session == "exited":
@@ -2882,7 +2903,6 @@ def test_main_runs_first_time_setup_when_it_cannot_attach(
         probe.assert_called_once_with("127.0.0.1:9999")
     else:
         probe.assert_not_called()
-    assert sessions.call_count == int(location == "outside")
     execvp.assert_not_called()
 
 
@@ -3486,21 +3506,19 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("failing", [False, True])
-def test_interactive_records_the_serving_dashboard_for_its_session(monkeypatch, failing) -> None:
+def test_interactive_serves_and_stops_the_control_api(monkeypatch, failing) -> None:
     import socket
     from unittest.mock import MagicMock
-
-    from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
-    monkeypatch.setattr(control_module, "SERVER_PORT", port)
+    address = f"127.0.0.1:{port}"
+    monkeypatch.setenv("WORKDASH_HOST", address)
     monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda session: [])
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
-    monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
     backend = MagicMock()
     backend.load_items.return_value = ([], {})
     monkeypatch.setattr(
@@ -3508,15 +3526,13 @@ def test_interactive_records_the_serving_dashboard_for_its_session(monkeypatch, 
         "_load_config_and_backend",
         lambda self: (_VALID_CONFIG, backend),
     )
-    recorded = []
 
     class FakeApp:
         def __init__(self, **kwargs) -> None:
             pass
 
         def run(self, *, mouse) -> None:
-            recorded.append(DashboardRecords().load("project"))
-            assert client_module.WorkdashControlClient().request("info")["session"] == "project"
+            assert probe_dashboard_session(address) == "project"
             if failing:
                 raise RuntimeError("dashboard crashed")
 
@@ -3527,73 +3543,7 @@ def test_interactive_records_the_serving_dashboard_for_its_session(monkeypatch, 
     else:
         assert workdash_module.WorkdashCommands().interactive() == 0
 
-    assert recorded == [
-        DashboardRecord(
-            session="project", pid=os.getpid(), address=f"127.0.0.1:{port}", pane_id="3"
-        )
-    ]
-    assert DashboardRecords().load("project") is None
-
-
-def test_a_failed_record_write_stops_the_dashboard_server(monkeypatch, tmp_path) -> None:
-    import socket
-    from unittest.mock import MagicMock
-
-    with socket.socket() as free:
-        free.bind(("127.0.0.1", 0))
-        port = free.getsockname()[1]
-    monkeypatch.setattr(control_module, "SERVER_PORT", port)
-    monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
-    unwritable = tmp_path / "record-file"
-    unwritable.write_text("")
-    monkeypatch.setattr("workdash.dashboard_record.SESSIONS_DIR", unwritable / "sessions")
-    monkeypatch.setenv("ZELLIJ", "1")
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
-    backend = MagicMock()
-    backend.load_items.return_value = ([], {})
-    monkeypatch.setattr(
-        workdash_module.WorkdashCommands,
-        "_load_config_and_backend",
-        lambda self: (_VALID_CONFIG, backend),
-    )
-    monkeypatch.setattr(workdash_module, "WorkdashApp", MagicMock())
-
-    with pytest.raises(OSError):
-        workdash_module.WorkdashCommands().interactive()
-
-    with socket.socket() as replacement:
-        replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        replacement.bind(("127.0.0.1", port))
-
-
-def test_interactive_leaves_another_process_dashboard_record_alone(monkeypatch) -> None:
-    from unittest.mock import MagicMock
-
-    from workdash.dashboard_record import DashboardRecord, DashboardRecords
-
-    other = DashboardRecord(session="project", pid=os.getppid(), address="127.0.0.1:9999")
-    backend = MagicMock()
-    backend.load_items.return_value = ([], {})
-    monkeypatch.setattr(
-        workdash_module.WorkdashCommands,
-        "_load_config_and_backend",
-        lambda self: (_VALID_CONFIG, backend),
-    )
-    monkeypatch.setenv("ZELLIJ", "1")
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
-
-    class FakeApp:
-        def __init__(self, **kwargs) -> None:
-            pass
-
-        def run(self, *, mouse) -> None:
-            DashboardRecords().save(other)
-
-    monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
-
-    assert workdash_module.WorkdashCommands().interactive() == 0
-
-    assert DashboardRecords().load("project") == other
+    assert probe_dashboard_session(address) is None
 
 
 def test_the_next_start_probes_the_address_and_attaches_to_the_derived_session(
@@ -3601,8 +3551,6 @@ def test_the_next_start_probes_the_address_and_attaches_to_the_derived_session(
 ) -> None:
     import socket
     from unittest.mock import MagicMock
-
-    from workdash.dashboard_record import DashboardRecords
 
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
@@ -3613,7 +3561,20 @@ def test_the_next_start_probes_the_address_and_attaches_to_the_derived_session(
     monkeypatch.setattr(client_module, "probe_dashboard_session", probe_dashboard_session)
     monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     launched = workdash_module.launcher
-    monkeypatch.setattr(launched.zellij, "load_zellij_panes", lambda pane_session: [])
+    monkeypatch.setattr(
+        launched.zellij,
+        "load_zellij_panes",
+        lambda pane_session: [
+            {"id": 1, "title": "workdash tui", "tab_name": "dashboard", "tab_id": 0},
+            {
+                "id": 2,
+                "title": "workdash assistant",
+                "tab_name": "dashboard",
+                "tab_id": 0,
+                "pane_y": 12,
+            },
+        ],
+    )
     monkeypatch.setattr(launched, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
     calls = []
 
@@ -3621,13 +3582,7 @@ def test_the_next_start_probes_the_address_and_attaches_to_the_derived_session(
         calls.append(command)
         return subprocess.CompletedProcess(command, 0, f"{session} [Created now]\n", "")
 
-    monkeypatch.setattr(launched.subprocess, "run", run)
-    execs = []
-    monkeypatch.setattr(
-        launched.os,
-        "execvp",
-        lambda file, command: execs.append((file, command)) or (_ for _ in ()).throw(SystemExit(0)),
-    )
+    attach = stub_zellij_attach(monkeypatch, run)
     pauses = []
     monkeypatch.setattr(launched.time, "sleep", lambda seconds: pauses.append(seconds))
     monkeypatch.setenv("ZELLIJ", "1")
@@ -3655,15 +3610,16 @@ def test_the_next_start_probes_the_address_and_attaches_to_the_derived_session(
 
     assert "options are ignored" in capsys.readouterr().out
     assert pauses == [1]
-    assert execs == [("/usr/bin/zellij", ["/usr/bin/zellij", "attach", session])]
+    attach.assert_called_once_with(["/usr/bin/zellij", "attach", session])
     assert not any("new-pane" in command for command in calls)
-    assert DashboardRecords().load(session) is None
 
 
 @pytest.mark.parametrize("config_missing", [False, True], ids=["configured", "config-moved-aside"])
 def test_main_inside_zellij_leaves_a_running_dashboard_alone(
-    monkeypatch, capsys, config_missing
+    monkeypatch, capsys, startup_zellij, config_missing
 ) -> None:
+    sessions, execvp = startup_zellij
+    sessions.return_value = "project [Created now]\n"
     config_path = workdash_module.CONFIG_PATH
     if config_missing:
         config_path.unlink()
@@ -3671,34 +3627,43 @@ def test_main_inside_zellij_leaves_a_running_dashboard_alone(
     wizard = MagicMock()
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", auth)
     monkeypatch.setattr(workdash_module, "configure", wizard)
-    monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
     monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
     probe = MagicMock(return_value="project")
     monkeypatch.setattr(client_module, "probe_dashboard_session", probe)
-    monkeypatch.setattr(
-        workdash_module.launcher.zellij,
-        "name_dashboard_pane",
-        lambda session, pane: pytest.fail("a running dashboard keeps its pane name"),
-    )
-    monkeypatch.setattr(
-        workdash_module, "WorkdashApp", lambda **kwargs: pytest.fail("the dashboard must not start")
-    )
+    run = subprocess.run
 
-    monkeypatch.setattr(
-        workdash_module.launcher.zellij,
-        "exec_zellij_wrapped_workdash",
-        lambda *args, **kwargs: pytest.fail("inside Zellij, do not wrap or attach"),
-    )
+    def list_panes(command, **kwargs):
+        if command[3:5] == ["action", "list-panes"]:
+            assert command[1:3] == ["--session", "project"]
+            panes = [
+                {"id": 1, "title": "workdash tui", "tab_name": "dashboard", "tab_id": 0},
+                {
+                    "id": 2,
+                    "title": "workdash assistant",
+                    "tab_name": "dashboard",
+                    "tab_id": 0,
+                    "pane_y": 12,
+                },
+            ]
+            return subprocess.CompletedProcess(command, 0, json.dumps(panes), "")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", list_panes)
+    attach = MagicMock(side_effect=AssertionError("must not attach another client"))
+    monkeypatch.setattr(subprocess, "Popen", attach)
 
     assert workdash_module.main(["--refresh"]) == 0
-    assert "options are ignored" in capsys.readouterr().out
     probe.assert_called_once_with("127.0.0.1:9999")
+    attach.assert_not_called()
+    execvp.assert_not_called()
     wizard.assert_not_called()
+    auth.assert_not_called()
+    captured = capsys.readouterr()
+    assert "new options are ignored" in captured.out
+    assert not captured.err
     if config_missing:
-        auth.assert_not_called()
         assert not config_path.exists()
 
 
@@ -3775,12 +3740,12 @@ def test_format_short_item_label_shortens_urls_and_ids():
     assert control_module.format_short_item_label("owner/repo") == "owner/repo"
 
 
-def test_main_plain_start_with_host_sets_workdash_host(monkeypatch, capsys):
+def test_main_plain_start_passes_explicit_bind_address_to_launcher(monkeypatch):
     wrapper_calls = []
 
-    def fake_wrapper(argv, preflight):
+    def fake_wrapper(argv, preflight, *, bind_address):
         assert preflight()
-        wrapper_calls.append((list(argv), os.environ.get("WORKDASH_HOST")))
+        wrapper_calls.append((list(argv), bind_address))
         raise SystemExit(0)
 
     monkeypatch.delenv("ZELLIJ", raising=False)
@@ -3795,7 +3760,8 @@ def test_main_plain_start_with_host_sets_workdash_host(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         workdash_module.main(["--host", "127.0.0.1:9876"])
 
-    assert wrapper_calls == [(["--host", "127.0.0.1:9876"], "127.0.0.1:9876")]
+    assert wrapper_calls == [(["--host", "127.0.0.1:9876"], ("127.0.0.1", 9876))]
+    assert "WORKDASH_HOST" not in os.environ
 
 
 def test_main_plain_start_rejects_host_together_with_workdash_host(monkeypatch, capsys):
@@ -3809,6 +3775,18 @@ def test_main_plain_start_rejects_host_together_with_workdash_host(monkeypatch, 
     captured = capsys.readouterr()
     assert "--host" in captured.err
     assert "WORKDASH_HOST" in captured.err
+
+
+def test_main_workdash_session_does_not_override_its_start_address(monkeypatch, capsys):
+    monkeypatch.setenv("ZELLIJ", "0")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-9999")
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+    with pytest.raises(SystemExit) as error:
+        workdash_module.main(["--host", "127.0.0.1:9876"])
+
+    assert error.value.code == 2
+    assert "inherited WORKDASH_HOST" in capsys.readouterr().err
 
 
 def test_main_plain_start_host_is_ipv4_only_like_workdash_host(monkeypatch, capsys):

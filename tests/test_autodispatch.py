@@ -2649,9 +2649,8 @@ def test_server_start_reports_an_unusable_log_path(monkeypatch, tmp_path):
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory")
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", blocker / "workdash.log")
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     with pytest.raises(RuntimeError, match="workdash.log"):
-        WorkdashControlServer(MagicMock()).start()
+        WorkdashControlServer(MagicMock(bind_address=("127.0.0.1", 0))).start()
 
 
 def test_started_server_logs_to_the_server_log_path_until_it_stops(monkeypatch, tmp_path):
@@ -2661,8 +2660,7 @@ def test_started_server_logs_to_the_server_log_path_until_it_stops(monkeypatch, 
 
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
-    server = WorkdashControlServer(MagicMock())
+    server = WorkdashControlServer(MagicMock(bind_address=("127.0.0.1", 0)))
     server.start()
     handler = server._log_handler
     logging.getLogger("workdash.autodispatch").info("started")
@@ -2681,17 +2679,13 @@ def test_failed_second_server_preserves_running_server_log(monkeypatch, tmp_path
 
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
-    first = WorkdashControlServer(MagicMock())
+    first = WorkdashControlServer(MagicMock(bind_address=("127.0.0.1", 0)))
     first.start()
     try:
         port = first._httpds[0].server_address[1]
-        monkeypatch.setattr(
-            "workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", port)
-        )
         logging.getLogger("workdash.autodispatch").info("first server event")
         with pytest.raises(RuntimeError, match="Cannot bind"):
-            WorkdashControlServer(MagicMock()).start()
+            WorkdashControlServer(MagicMock(bind_address=("127.0.0.1", port))).start()
         assert "first server event" in log.read_text()
         logging.getLogger("workdash.autodispatch").info("later server event")
         assert "later server event" in log.read_text()
@@ -2707,8 +2701,7 @@ def test_server_log_keeps_earlier_runs(monkeypatch, tmp_path):
     log = tmp_path / "workdash.log"
     log.write_text("earlier run\n")
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
-    server = WorkdashControlServer(MagicMock())
+    server = WorkdashControlServer(MagicMock(bind_address=("127.0.0.1", 0)))
     server.start()
     try:
         logging.getLogger("workdash.autodispatch").info("current run")
@@ -2725,10 +2718,9 @@ def test_server_log_records_autoclose_decisions(monkeypatch, tmp_path):
 
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     autoclose = logging.getLogger("workdash.autoclose")
     level = autoclose.level
-    server = WorkdashControlServer(MagicMock())
+    server = WorkdashControlServer(MagicMock(bind_address=("127.0.0.1", 0)))
     server.start()
     try:
         assert autoclose.level == logging.INFO
@@ -2743,13 +2735,13 @@ def test_server_log_records_background_dispatch_failure_without_raw_details(monk
     from workdash.control.httpserver.app import WorkdashControlServer
 
     log = tmp_path / "workdash.log"
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     session = WorkdashSession(
         config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
         backend=MagicMock(),
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
+        bind_address=("127.0.0.1", 0),
     )
 
     def fail_dispatch(**_kwargs):
@@ -2783,13 +2775,13 @@ def test_server_log_records_request_failures(monkeypatch, tmp_path):
 
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     session = WorkdashSession(
         config=WorkdashConfig(),
         backend=MagicMock(),
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        bind_address=("127.0.0.1", 0),
     )
     autodispatch_level = logging.getLogger("workdash.autodispatch").level
     server = WorkdashControlServer(session)
@@ -5045,8 +5037,7 @@ def test_branch_lookup_failure_reaches_server_log(monkeypatch, tmp_path):
     github.ruleset_checks[("owner/repo", "main")] = "unreadable"
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
-    server = WorkdashControlServer(MagicMock())
+    server = WorkdashControlServer(MagicMock(bind_address=("127.0.0.1", 0)))
     server.start()
     try:
         GitHubClient()._required_checks("owner/repo", "main")

@@ -91,7 +91,6 @@ impl ZellijPlugin for MovePanesPlugin {
     }
 
     fn render(&mut self, _rows: usize, _cols: usize) {
-        self.write_status();
         print_text(format!("workdash_move_panes:{}", self.status()).into());
     }
 }
