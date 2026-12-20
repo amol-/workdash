@@ -170,11 +170,6 @@ class AnalyzeDialog(ModalScreen[AnalyzeChoice | None]):
             width: 100%;
         }
         """
-    BINDINGS = [
-        ("a", "perform_analysis", "Perform"),
-        ("v", "view_analysis", "View"),
-        ("escape", "cancel", "Cancel"),
-    ]
 
     def __init__(
         self,
@@ -231,29 +226,30 @@ class AnalyzeDialog(ModalScreen[AnalyzeChoice | None]):
                     )
                 yield Static("  (Esc) Back", classes="analyze-line", markup=False)
 
-    async def action_perform_analysis(self) -> None:
+    async def on_key(self, event) -> None:
+        # Handle every key on the dialog's own pump so keys apply in arrival
+        # order: a digit batched with "a" must see the new level, not the stale one.
         if self._level == 1:
-            self._level = 2
-            await self.recompose()
-
-    def action_view_analysis(self) -> None:
-        if self._level == 1 and self._item.analyzed_at is not None:
-            self.dismiss(AnalyzeChoice(kind="view"))
-
-    async def action_cancel(self) -> None:
-        if self._level == 2:
-            self._level = 1
-            await self.recompose()
-        else:
-            self.dismiss(None)
-
-    def on_key(self, event) -> None:
-        if self._level != 2:
+            if event.key == "a":
+                event.stop()
+                self._level = 2
+                await self.recompose()
+            elif event.key == "v":
+                event.stop()
+                if self._item.analyzed_at is not None:
+                    self.dismiss(AnalyzeChoice(kind="view"))
+            elif event.key == "escape":
+                event.stop()
+                self.dismiss(None)
             return
         choice = self._choices_by_key.get(event.key)
         if choice is not None:
             event.stop()
             self.dismiss(AnalyzeChoice(kind="perform", agent=choice.agent))
+        elif event.key == "escape":
+            event.stop()
+            self._level = 1
+            await self.recompose()
 
 
 class CodeDialog(ModalScreen[str | None]):
@@ -1139,11 +1135,13 @@ class WorkdashApp(App[None]):
         """Execute the analysis action chosen in the analyze dialog."""
 
         viewing = choice.kind == "view"
-        agent = "cached" if viewing else choice.agent
-        tool_label = (
-            "cached" if viewing else self._choice_tool_label(self._analyze_choices, choice.agent)
-        )
-        busy_message = "Loading analysis..." if viewing else f"Analyzing with {tool_label}..."
+        if viewing:
+            agent = "cached"
+            busy_message = "Loading analysis..."
+        else:
+            agent = choice.agent
+            tool_label = self._choice_tool_label(self._analyze_choices, choice.agent)
+            busy_message = f"Analyzing with {tool_label}..."
         try:
             analysis_path = await self.run_with_busy_screen(
                 message=busy_message,

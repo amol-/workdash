@@ -13,6 +13,7 @@ import pytest
 pytest.importorskip("textual")
 
 from rich.text import Text
+from textual import events
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Input, Static, TextArea
 from webob import Request
@@ -1642,6 +1643,45 @@ def test_analyze_dialog_dismisses_with_a_typed_choice() -> None:
             await pilot.press("2")
             await wait_for_ui(lambda: results)
         assert results == [AnalyzeChoice(kind="perform", agent="codex")]
+
+    asyncio.run(run_smoke())
+
+
+def test_analyze_dialog_keeps_back_to_back_keys_in_arrival_order() -> None:
+    """A digit arriving in the same input batch as "a" still runs that agent."""
+
+    work_item = WorkItem(
+        kind=WorkItemKind.TRACKED_ISSUE,
+        item_type=WorkItemType.ISSUE,
+        repo="owner/repo",
+        number=11,
+        title="Fix parser",
+        created_at=datetime(2026, 2, 20, tzinfo=UTC),
+        updated_at=datetime(2026, 2, 20, tzinfo=UTC),
+        url="https://example.com/issues/11",
+    )
+    analyze_calls: list[tuple[WorkItem, str]] = []
+    app = WorkdashApp(
+        work_items=[work_item],
+        analyze_callback=lambda item, tool: analyze_calls.append((item, tool)),
+        analyze_choices=_DEFAULT_TUI_CONFIG.tui_analyze_choices(),
+        now_utc=datetime(2026, 2, 26, tzinfo=UTC),
+    )
+
+    async def run_smoke() -> None:
+        async with app.run_test() as pilot:
+            await _open_analyze_menu(pilot, app)
+            # Post "a" and "1" back-to-back, as a fast typist or a paste delivers
+            # them, with no idle wait between the two keys.
+            app.post_message(events.Key("a", "a"))
+            app.post_message(events.Key("1", "1"))
+            await wait_for_ui(lambda: analyze_calls)
+            # Let the analysis flow settle before the app tears down.
+            status = app.query_one("#status-footer", Static)
+            await wait_for_ui(
+                lambda: status.render().plain == "Analyzed issue owner/repo#11 with claude."
+            )
+        assert analyze_calls == [(work_item, "claude")]
 
     asyncio.run(run_smoke())
 
