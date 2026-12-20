@@ -318,7 +318,11 @@ def seed_dashboard_item(work_items: list[WorkItem], scenario_state: dict[str, An
 
 
 def ensure_api_session(
-    scenario_state: dict[str, Any], work_items: list[WorkItem], tmp_path: Path
+    scenario_state: dict[str, Any],
+    work_items: list[WorkItem],
+    tmp_path: Path,
+    *,
+    primary_address: tuple[str, int] = ("127.0.0.1", 18765),
 ) -> WorkdashSession:
     session = scenario_state.get("api_session")
     if session is not None:
@@ -332,6 +336,7 @@ def ensure_api_session(
         work_items=list(work_items),
         suggestion_markers=compute_suggestion_markers(list(work_items)),
         zellij_session=scenario_state.get("zellij_session", "workdash-main"),
+        primary_address=primary_address,
     )
     scenario_state["api_session"] = session
     scenario_state["api_backend"] = backend

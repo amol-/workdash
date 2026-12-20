@@ -1233,11 +1233,12 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
     monkeypatch.setattr(launcher_module.os, "execvp", fake_execvp)
     monkeypatch.setattr(launcher_module.sys, "argv", ["/usr/local/bin/workdash"])
     monkeypatch.setenv("SHELL", "/opt/homebrew/bin/nu")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
+        launcher_module.zellij.exec_zellij_wrapped_workdash(
+            ["--refresh"], lambda: startup_config, control_address=("127.0.0.1", 8765)
+        )
 
     assert launcher_module.os.environ["WORKDASH_HOST"] == "127.0.0.1:8765"
     assert exec_calls == [
@@ -1306,11 +1307,12 @@ def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
         ["/repo/src/workdash/__main__.py"],
     )
     monkeypatch.setattr(launcher_module.sys, "executable", "/usr/bin/python3.12")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
+        launcher_module.zellij.exec_zellij_wrapped_workdash(
+            ["--refresh"], lambda: startup_config, control_address=("127.0.0.1", 8765)
+        )
 
     with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
         layout = layout_file.read()
@@ -1346,11 +1348,12 @@ def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
     )
     monkeypatch.setattr(launcher_module.sys, "executable", "/usr/bin/python3.12")
     monkeypatch.setenv("SHELL", "/bin/bash")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
     with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
+        launcher_module.zellij.exec_zellij_wrapped_workdash(
+            ["--refresh"], lambda: startup_config, control_address=("127.0.0.1", 8765)
+        )
 
     with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
         layout = layout_file.read()
@@ -1362,7 +1365,6 @@ def test_exec_zellij_wrapped_workdash_reports_exec_failure(
     monkeypatch: pytest.MonkeyPatch,
     startup_config,
 ) -> None:
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr(
         shutil,
         "which",
@@ -1378,7 +1380,9 @@ def test_exec_zellij_wrapped_workdash_reports_exec_failure(
     )
 
     with pytest.raises(RuntimeError, match="failed to start zellij: permission denied"):
-        launcher_module.zellij.exec_zellij_wrapped_workdash([], lambda: startup_config)
+        launcher_module.zellij.exec_zellij_wrapped_workdash(
+            [], lambda: startup_config, control_address=("127.0.0.1", 8765)
+        )
 
 
 def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
@@ -1387,7 +1391,7 @@ def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
     monkeypatch.setattr(shutil, "which", lambda cmd: None)
 
     with pytest.raises(RuntimeError, match="zellij is not installed or not configured"):
-        launcher_module.zellij.exec_zellij_wrapped_workdash([])
+        launcher_module.zellij.exec_zellij_wrapped_workdash([], control_address=("127.0.0.1", 8765))
 
 
 def _existing_session_start(
@@ -1417,7 +1421,6 @@ def _existing_session_start(
             return pane_snapshots[-1]
 
     exec_calls: list[list[str]] = []
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
     monkeypatch.setattr(
         shutil, "which", lambda command: "/usr/bin/zellij" if command == "zellij" else None
     )
@@ -1438,7 +1441,9 @@ def _existing_session_start(
 
     monkeypatch.setattr(launcher_module.os, "execvp", fake_execvp)
     with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash([], lambda: WorkdashConfig())
+        launcher_module.zellij.exec_zellij_wrapped_workdash(
+            [], lambda: WorkdashConfig(), control_address=("127.0.0.1", 8765)
+        )
     assert exec_calls == [["/usr/bin/zellij", "attach", "workdash-8765"]]
     assert len(launched) == 1 and launched[0]["name"] == "workdash tui"
     return commands, launched
@@ -2767,6 +2772,7 @@ def test_workdash_pane_listing_and_lookup_ignore_plugins(monkeypatch):
         "renamed",
         "missing",
         "old",
+        "address_only",
         "no_record",
         "lookup_failure",
         "failure",
@@ -2779,9 +2785,15 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
     session = "workdash-9999"
     records = DashboardRecords()
     if case != "no_record":
-        records.save(DashboardRecord(session, 42, "127.0.0.1:9999", None if case == "old" else "3"))
+        records.save(
+            DashboardRecord(
+                session,
+                None if case == "address_only" else 42,
+                "127.0.0.1:9999",
+                None if case == "old" else "3",
+            )
+        )
     monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
     monkeypatch.setattr(
         "workdash.control.client.probe_dashboard_session",
         lambda address: session if address == "127.0.0.1:9999" else None,
@@ -2834,18 +2846,18 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
     monkeypatch.setattr(launcher_module.os, "execvp", execvp)
     with pytest.raises(SystemExit):
         launcher_module.zellij.exec_zellij_wrapped_workdash(
-            [], preflight=lambda: pytest.fail("preflight")
+            [], preflight=lambda: pytest.fail("preflight"), control_address=("127.0.0.1", 9999)
         )
     actions = [
         command for command in commands if "action" in command and "list-clients" not in command
     ]
-    if case in ("old", "no_record"):
+    if case in ("old", "address_only", "no_record"):
         popen.assert_not_called()
         execvp.assert_called_once_with("zellij", ["zellij", "attach", session])
     else:
         popen.assert_called_once_with(["zellij", "attach", session])
         execvp.assert_not_called()
-    if case in ("missing", "old", "no_record", "lookup_failure"):
+    if case in ("missing", "old", "address_only", "no_record", "lookup_failure"):
         assert not actions
     else:
         assert actions == [

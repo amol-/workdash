@@ -711,7 +711,11 @@ def _dashboard_on_custom_address(scenario_state, work_items, tmp_path, monkeypat
         port = probe.getsockname()[1]
     monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
     seed_dashboard_item(work_items, scenario_state)
-    server = WorkdashControlServer(ensure_api_session(scenario_state, work_items, tmp_path))
+    server = WorkdashControlServer(
+        ensure_api_session(
+            scenario_state, work_items, tmp_path, primary_address=("127.0.0.1", port)
+        ),
+    )
     server.start()
     request.addfinalizer(server.stop)
 
@@ -1181,6 +1185,7 @@ def _autodispatch_stops(
         work_items=work_items,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.prepare_autodispatch = MagicMock()
     session.dispatch_once = MagicMock(

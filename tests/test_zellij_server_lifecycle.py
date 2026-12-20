@@ -5,18 +5,14 @@ resurrection, so each runs against its own private socket dir instead of the
 session-wide shared server used by the rest of the suite.
 """
 
-import fcntl
 import json
 import os
-import pty
 import shlex
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -717,7 +713,8 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    name = _session_name_for_address(f"127.0.0.1:{port}")
+    address = f"127.0.0.1:{port}"
+    name = _session_name_for_address(address)
     config = tmp_path / "config.kdl"
     config.write_text(
         ZELLIJ_TEST_CONFIG
@@ -725,13 +722,12 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
     )
     with _private_socket_dir() as sockets:
         env = os.environ.copy()
-        for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
+        for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "WORKDASH_HOST"):
             env.pop(key, None)
         env.update(
             TERM="xterm-256color",
             HOME=_temporary_home(tmp_path),
             SHELL="/bin/sh",
-            WORKDASH_HOST=f"127.0.0.1:{port}",
             ZELLIJ_SOCKET_DIR=sockets,
             ZELLIJ_CONFIG_FILE=str(config),
             XDG_CACHE_HOME=str(tmp_path / "cache"),
@@ -741,12 +737,8 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
         clients = []
         previously_owned = {}
 
-        def start(command):
-            pid, fd = pty.fork()
-            if pid == 0:
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-                os.execve(command[0], command, env)
-            clients.append((pid, fd))
+        def start():
+            clients.append(_start_dashboard_terminal(script, env, "--host", address))
 
         def run(*args):
             return subprocess.run([zellij, *args], env=env, capture_output=True, text=True)
@@ -768,8 +760,8 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
             pytest.fail(f"session did not exit: {sessions}")
 
         try:
-            start([str(script)])
-            client = WorkdashControlClient(f"127.0.0.1:{port}")
+            start()
+            client = WorkdashControlClient(address)
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 try:
@@ -825,7 +817,7 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
                 time.sleep(0.1)
             else:
                 pytest.fail("original dashboard did not stop")
-            start([str(script)])
+            start()
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 try:
@@ -856,7 +848,7 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
                     "write-chars",
                     "--pane-id",
                     pane_id,
-                    "echo preserved > preserved.txt",
+                    'printf "%s\\n" "${WORKDASH_HOST:-<unset>}" > preserved.txt',
                 ).returncode
                 == 0
             )
@@ -869,7 +861,7 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
             deadline = time.monotonic() + 10
             while not (tmp_path / "preserved.txt").exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
-            assert (tmp_path / "preserved.txt").read_text().strip() == "preserved"
+            assert (tmp_path / "preserved.txt").read_text().strip() == address
             assert (
                 run("--session", name, "action", "new-tab", "--name", "later-work").returncode == 0
             )
@@ -893,7 +885,7 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
             else:
                 pytest.fail(f"live tab was not serialized: {tabs!r}\ncached layouts: {layouts!r}")
             stop_for_resurrection()
-            start([str(script)])
+            start()
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 try:

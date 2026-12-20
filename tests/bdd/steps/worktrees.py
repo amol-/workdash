@@ -397,6 +397,7 @@ def _make_session(item, tmp_path, monkeypatch):
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     return config, session
 

@@ -199,10 +199,14 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
     )
     monkeypatch.setattr(control_app, "WorkdashControlServer", MagicMock())
     monkeypatch.setattr(dashboard_record, "SESSIONS_DIR", tmp_path / "sessions")
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-main")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8766")
     with patch.object(WorkdashApp, "run", lambda app, **_: asyncio.run(open_saved_analysis(app))):
-        assert workdash.WorkdashCommands().interactive() == 0
+        assert (
+            workdash.WorkdashCommands().interactive(
+                control_address=("127.0.0.1", 8766), zellij_session="workdash-main"
+            )
+            == 0
+        )
 
     dashboard_address = "127.0.0.1:8766"
 
@@ -212,7 +216,7 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
         if request.selector == "/api/v0/info":
             result = {"session": "workdash-main"}
         elif request.selector == "/api/v0/show_config":
-            result = show_config_payload(config)
+            result = show_config_payload(config, address=("127.0.0.1", 8766))
         else:
             assert request.selector == "/api/v0/code"
             assert json.loads(request.data) == {"target": issue["url"], "agent": "studio"}
@@ -428,6 +432,7 @@ async def _analysis_menu(dashboard):
         work_items=items,
         suggestion_markers={},
         zellij_session=zellij_session,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(
         work_items=items,

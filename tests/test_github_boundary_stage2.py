@@ -50,7 +50,9 @@ def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):
         "preload_config",
         lambda self: setattr(self, "_config", WorkdashConfig()) or self._config,
     )
-    monkeypatch.setattr(app, "_should_wrap_interactive_start", lambda options: False)
+    monkeypatch.setenv("ZELLIJ", "1")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     seen = []
     monkeypatch.setattr(
         app.WorkdashCommands,

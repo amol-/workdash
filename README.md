@@ -79,11 +79,11 @@ It leaves existing executables alone and installs missing `gh` and the pinned Ze
 workdash
 ```
 
-launches the dashboard in a persistent Zellij session named after its control
-address port (`workdash-8765` by default, `workdash-<port>` with a custom
-`WORKDASH_HOST` or `--host HOST[:PORT]`, which behaves like `WORKDASH_HOST` on a
-plain start and cannot be combined with it). Each row is an issue or pull
-request; one row is marked `*` as the suggested next pick. Keys:
+From outside Zellij, this launches the dashboard in `workdash-8765` by default.
+Use either `--host HOST[:PORT]` or `WORKDASH_HOST` to select another control address.
+Inside Zellij, the dashboard requires the address inherited from its launcher.
+
+Each row is an issue or pull request; one row is marked `*` as the suggested next pick. Keys:
 
 | Key | Action |
 | --- | --- |
@@ -126,8 +126,7 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash view DOCUMENT [--target ITEM]` | Read a document — a GitHub item, local file, or URL — in the built-in viewer, and launch work on the item it is about. |
 
 Global flags: `--configure` (rerun the setup wizard), `--host HOST[:PORT]`
-(also accepted by a plain `workdash` start, where it selects where the server
-binds like `WORKDASH_HOST`), `--debug`, `--version`.
+(launch outside Zellij or override the address for a client command), `--debug`, `--version`.
 
 ### Reading a document
 

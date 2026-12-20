@@ -51,6 +51,7 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
         work_items=work_items,
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     session.git = MagicMock()
     session.git.worktree_proves_item.side_effect = lambda path, candidate: (

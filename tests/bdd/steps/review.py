@@ -79,6 +79,7 @@ def review_state(monkeypatch, tmp_path):
         work_items=[pr],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
     state = {

@@ -1,4 +1,4 @@
-"""Per-session record of the running Workdash dashboard."""
+"""Persisted Workdash addresses and dashboard identity by Zellij session."""
 
 from __future__ import annotations
 
@@ -18,12 +18,16 @@ _SCHEMA_VERSION = 1
 
 @dataclass(frozen=True)
 class DashboardRecord:
-    """Dashboard recorded as running for one Zellij session."""
+    """The session address, recorded by the launcher and updated by the dashboard."""
 
     session: str
-    pid: int
+    pid: int | None
     address: str
     pane_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.pid is None and self.pane_id is not None:
+            object.__setattr__(self, "pane_id", None)
 
 
 class DashboardRecords:
@@ -48,7 +52,7 @@ class DashboardRecords:
             return None
         pid = dashboard.get("pid")
         address = dashboard.get("address")
-        if not isinstance(pid, int) or pid <= 0:
+        if pid is not None and (not isinstance(pid, int) or pid <= 0):
             return None
         if not isinstance(address, str) or not address:
             return None
@@ -87,9 +91,12 @@ class DashboardRecords:
                 os.unlink(temporary_path)
             raise
 
-    def remove(self, session: str) -> None:
-        with contextlib.suppress(OSError):
-            self._path(session).unlink()
+    def clear_owned_identity(self, session: str, *, pid: int) -> None:
+        """Keep the reserved address but clear identity if still owned by ``pid``."""
+
+        record = self.load(session)
+        if record is not None and record.pid == pid:
+            self.save(DashboardRecord(session=session, pid=None, address=record.address))
 
     def _path(self, session: str) -> Path:
         return SESSIONS_DIR / f"{quote(session, safe='')}.json"

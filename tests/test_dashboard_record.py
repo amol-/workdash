@@ -49,15 +49,6 @@ def test_a_malformed_record_loads_as_no_record(document) -> None:
     assert dashboard_record.DashboardRecords().load("project") is None
 
 
-def test_removing_a_record_leaves_no_record_and_forgives_a_missing_one() -> None:
-    records = dashboard_record.DashboardRecords()
-    records.save(dashboard_record.DashboardRecord(session="project", pid=42, address="a:1"))
-    records.remove("project")
-    records.remove("project")
-
-    assert records.load("project") is None
-
-
 def test_session_names_that_differ_only_in_separators_keep_their_own_records() -> None:
     records = dashboard_record.DashboardRecords()
     records.save(dashboard_record.DashboardRecord(session="foo", pid=1, address="a:1"))

@@ -21,7 +21,59 @@ from test_zellij_integration import (
     live_zellij_session,
     running_dashboard_return,
 )
+from workdash import workdash as cli
 from workdash.config import AgentConfig, WorkdashConfig, save_config
+
+
+@given("the user is in a Zellij session without a Workdash address")
+def _in_zellij_without_workdash_address(monkeypatch):
+    monkeypatch.setenv("ZELLIJ", "1")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "personal")
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+
+
+@given(parsers.parse('the user is in a Workdash agent shell with address "{address}"'))
+def _in_workdash_agent_shell(monkeypatch, address):
+    monkeypatch.setenv("ZELLIJ", "1")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", f"workdash-{address.split(':')[1]}")
+    monkeypatch.setenv("WORKDASH_HOST", address)
+    monkeypatch.setattr(cli, "WorkdashCommands", lambda **kw: pytest.fail("unexpected startup"))
+
+
+@when(
+    parsers.parse("the user runs `workdash --host {address}` in that shell"),
+    target_fixture="startup_result",
+)
+def _start_from_agent_shell_with_host(capsys, address):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--host", address])
+    return error.value.code, capsys.readouterr().err
+
+
+@then(
+    "Workdash refuses, names both addresses, and explains that the session address is already fixed"
+)
+def _reports_agent_shell_address_conflict(startup_result):
+    status, error = startup_result
+    assert status == 2
+    assert "--host '127.0.0.1:9001'" in error
+    assert "WORKDASH_HOST='127.0.0.1:9000'" in error
+    assert "already fixes the session address" in error
+
+
+@when("the user tries to open the dashboard there with `workdash`", target_fixture="startup_result")
+def _start_without_workdash_address(capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main([])
+    return error.value.code, capsys.readouterr().err
+
+
+@then("Workdash tells the user to select an address by running `workdash` outside Zellij")
+@then("Workdash refuses and tells the user to run `workdash` outside Zellij")
+def _launcher_guidance(startup_result):
+    status, error = startup_result
+    assert status == 2
+    assert "run 'workdash' outside Zellij" in error
 
 
 @given("the GitHub CLI is installed but not authenticated")
@@ -29,6 +81,12 @@ def _gh_unauthenticated(scenario_state):
     scenario_state["gh_unauthenticated"] = True
 
 
+@given(
+    parsers.parse(
+        'the user is in a Zellij session with a Workdash address and has a tracked issue titled "{title}"'
+    ),
+    target_fixture="startup_pane",
+)
 @given(
     parsers.parse('the user has a tracked issue titled "{title}"'), target_fixture="startup_pane"
 )
@@ -256,8 +314,7 @@ def _dashboard_at_selected_address(tmp_path):
     target_fixture="second_dashboard",
 )
 def _start_second_dashboard_on_free_address(address_recovery):
-    *_, start_second, verify_both = address_recovery
-    return start_second()
+    return address_recovery["start_second_on_free_address"]()
 
 
 @then(
@@ -265,8 +322,7 @@ def _start_second_dashboard_on_free_address(address_recovery):
     "and the original session at the selected address"
 )
 def _both_dashboards_are_listed(address_recovery, second_dashboard):
-    *_, verify_both = address_recovery
-    verify_both(second_dashboard)
+    address_recovery["verify_both_dashboards"](second_dashboard)
 
 
 @when(
@@ -274,15 +330,105 @@ def _both_dashboards_are_listed(address_recovery, second_dashboard):
     target_fixture="host_conflict",
 )
 def _host_flag_while_env_is_set(address_recovery):
-    _, conflict_with_host_flag, *_ = address_recovery
-    return conflict_with_host_flag()
+    return address_recovery["conflict_with_host_flag"]()
 
 
-@then("Workdash exits with an error that `--host` and `WORKDASH_HOST` cannot be combined")
-def _host_env_conflict_is_reported(host_conflict):
-    assert host_conflict.returncode == 2
-    assert "--host" in host_conflict.stderr
-    assert "WORKDASH_HOST" in host_conflict.stderr
+@then(
+    "Workdash exits with a usage error naming both addresses and explaining that "
+    "`WORKDASH_HOST` already fixes the session address"
+)
+def _host_env_conflict_is_reported(address_recovery, host_conflict):
+    selected_address = address_recovery["original_address"]
+    requested_address, result = host_conflict
+    assert result.returncode == 2
+    assert selected_address in result.stderr
+    assert requested_address in result.stderr
+    assert "already fixes the session address" in result.stderr
+
+
+@when(
+    "the user runs `workdash --host` from another terminal with a different host on the same port",
+    target_fixture="same_port_conflict",
+)
+def _launch_on_same_port(address_recovery):
+    return address_recovery["conflict_with_same_port"]()
+
+
+@then("Workdash refuses, names both addresses, and leaves the original dashboard running")
+def _same_port_conflict_is_reported(address_recovery, same_port_conflict):
+    original_address = address_recovery["original_address"]
+    requested_address, refusal, original = same_port_conflict
+    assert original.returncode == 0, original.stderr
+    assert refusal.returncode == 1, refusal.stderr
+    assert original_address in refusal.stderr
+    assert requested_address in refusal.stderr
+
+
+@when(
+    "the user presses `q` in the dashboard and retries the same launch",
+    target_fixture="stopped_dashboard_conflict",
+)
+def _quit_and_retry_on_same_port(address_recovery):
+    return address_recovery["retry_same_port_after_quit"]()
+
+
+@when(
+    "the user presses `q` and reruns `workdash` inside the session with a different `WORKDASH_HOST`",
+    target_fixture="stopped_dashboard_conflict",
+)
+def _quit_and_retry_inside_zellij(address_recovery):
+    return address_recovery["retry_same_port_after_quit"](inside=True)
+
+
+@then("Workdash refuses, names both addresses, and leaves the existing panes unchanged")
+@then("Workdash still refuses, names both addresses, and leaves the existing panes unchanged")
+def _stopped_dashboard_conflict_is_reported(address_recovery, stopped_dashboard_conflict):
+    original_address = address_recovery["original_address"]
+    requested_address, refusal, original, before, after = stopped_dashboard_conflict
+    assert refusal.returncode == 1, refusal.stderr
+    assert original_address in refusal.stderr
+    assert requested_address in refusal.stderr
+    assert original.returncode != 0, original.stdout
+    assert before == after
+
+
+@given(
+    "a dashboard in another Zellij session is serving the selected address",
+    target_fixture="foreign_dashboard",
+)
+def _foreign_dashboard(monkeypatch, tmp_path):
+    address, owner = _free_dashboard_address(), "other-session"
+    monkeypatch.setenv("WORKDASH_HOST", address)
+    monkeypatch.setattr(cli, "CONFIG_PATH", tmp_path / "missing-config.json")
+    monkeypatch.setattr(cli.launcher, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setattr(
+        cli.launcher.subprocess,
+        "run",
+        lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""),
+    )
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session",
+        lambda target: owner if target == address else None,
+    )
+    monkeypatch.setattr(cli, "_run_configure", lambda **kw: pytest.fail("unexpected setup"))
+    return address, owner
+
+
+@when(
+    "the user launches Workdash at the selected address from outside Zellij",
+    target_fixture="startup_result",
+)
+def _launch_at_served_address(foreign_dashboard, capsys):
+    return cli.main([]), capsys.readouterr().err
+
+
+@then("Workdash refuses and names the session already serving the address")
+def _foreign_owner_is_reported(foreign_dashboard, startup_result):
+    status, error = startup_result
+    address, owner = foreign_dashboard
+    assert status == 1
+    assert address in error
+    assert owner in error
 
 
 @then(

@@ -298,7 +298,6 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: str(zellij))
     monkeypatch.setattr(launcher, "_dashboard_session_at", lambda address: None)
     monkeypatch.setenv("SHELL", "/bin/sh")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
 
     class Launched(Exception):
         pass
@@ -319,7 +318,9 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
 
     monkeypatch.setattr(launcher.os, "execvp", launch_zellij)
     with pytest.raises(Launched):
-        launcher.Zellij.exec_zellij_wrapped_workdash([], lambda: load_config(path).require_valid())
+        launcher.Zellij.exec_zellij_wrapped_workdash(
+            [], lambda: load_config(path).require_valid(), control_address=("127.0.0.1", 8765)
+        )
     recorded = json.loads(output.read_text())
     assert recorded["cwd"] == str(workdir)
     assert "conversational interface to Workdash" in recorded["prompt"]

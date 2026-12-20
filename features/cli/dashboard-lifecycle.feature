@@ -40,7 +40,21 @@ Feature: Start and reopen a persistent dashboard
   Scenario: Refuse to combine `--host` with `WORKDASH_HOST`
     Given the dashboard is running at the selected address
     When the user runs `workdash --host` with a free port while `WORKDASH_HOST` is set
-    Then Workdash exits with an error that `--host` and `WORKDASH_HOST` cannot be combined
+    Then Workdash exits with a usage error naming both addresses and explaining that `WORKDASH_HOST` already fixes the session address
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S030
+  Scenario: Refuse to start a dashboard at an address served by another session
+    Given a dashboard in another Zellij session is serving the selected address
+    When the user launches Workdash at the selected address from outside Zellij
+    Then Workdash refuses and names the session already serving the address
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S031
+  Scenario: Keep a running dashboard when a new launch requests the same port on another host
+    Given the dashboard is running at the selected address
+    When the user runs `workdash --host` from another terminal with a different host on the same port
+    Then Workdash refuses, names both addresses, and leaves the original dashboard running
+    When the user presses `q` in the dashboard and retries the same launch
+    Then Workdash still refuses, names both addresses, and leaves the existing panes unchanged
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S028
   Scenario: Start a conversational agent in a new dashboard session
