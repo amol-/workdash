@@ -164,9 +164,9 @@ def validate_capture(name, cast):
             "Checking the README link and the example",
         ),
         "analyze-dialog": (
-            "(a) Open analysis",
-            "(1) Analyze with claude",
-            "(2) Analyze with codex",
+            "(v) View current analysis",
+            "(a) Perform issue analysis",
+            "(Esc) Cancel",
         ),
         "analysis-viewer": (
             "Contributor handoff",

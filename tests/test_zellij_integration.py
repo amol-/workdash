@@ -2217,9 +2217,11 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
-@pytest.mark.parametrize("choice", ["a", "1"])
+@pytest.mark.parametrize(
+    ("keys", "prefer_cache"), [(["v"], True), (["a", "1"], False)], ids=["view", "perform"]
+)
 @pytest.mark.parametrize("repeat", range(2))
-def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, choice, repeat):
+def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, keys, prefer_cache, repeat):
     import socket
 
     sockets = _shared_socket_dir()
@@ -2306,11 +2308,12 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, choice, repe
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             screen = action("dump-screen").stdout
-            if "Open analysis" in screen:
+            if "View current analysis" in screen:
                 break
             time.sleep(0.1)
-        assert "Open analysis" in screen
-        assert action("write-chars", choice).returncode == 0
+        assert "View current analysis" in screen
+        for key in keys:
+            assert action("write-chars", key).returncode == 0
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             screen = action("dump-screen").stdout
@@ -2318,7 +2321,7 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, choice, repe
                 break
             time.sleep(0.1)
         assert "Dashboard analysis" in screen
-        assert (tmp_path / "choice").read_text() == str(choice == "a")
+        assert (tmp_path / "choice").read_text() == str(prefer_cache)
         assert (tmp_path / "host").read_text() == env["WORKDASH_HOST"]
         assert action("write-chars", "q").returncode == 0
         deadline = time.monotonic() + 10

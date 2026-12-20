@@ -595,11 +595,11 @@ def test_capture_world_dashboard_legend(tmp_path, monkeypatch):
             "✓✓PR 51 RV 52 TD 7 IS 44 IS 42 Coordinate workspace rollout",
             "native sub-issue title highlight",
         ),
-        ("analyze-dialog", "(1) Analyze with claude", "(a) Open analysis"),
+        ("analyze-dialog", "(a) Perform issue analysis", "(v) View current analysis"),
         ("viewer", "Make it easier to pick up work together. Comments (0)", "Acceptance criteria"),
         (
             "analyze-dialog",
-            "(1) Analyze with claude (a) Open analysis \ue0b0",
+            "(a) Perform issue analysis \ue0b0",
             "unsupported terminal glyphs",
         ),
     ],
