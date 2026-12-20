@@ -1974,8 +1974,12 @@ def test_reattach_warns_but_preserves_extra_panes_when_user_tab_id_diverges(
         lifecycle["approve_move"](fd)
         lifecycle["wait_for"](
             lambda: lifecycle["client_output"].get(fd, b""),
-            lambda output: b"Warning: Dashboard cleanup skipped:" in output,
-            "returning client did not receive the cleanup warning",
+            lambda output: any(
+                b"Warning: Dashboard cleanup skipped:" in line
+                and b"Zellij tab ID differs from its position" in line
+                for line in output.splitlines()
+            ),
+            "returning client did not receive a cleanup warning about the tab ID/position mismatch",
         )
         lifecycle["wait_for"](
             lifecycle["focused_clients"],

@@ -9,11 +9,13 @@ Feature: Start and reopen a persistent dashboard
   and keeps the returning terminal attached. It still restores a missing
   assistant when it can split the dashboard without affecting the extra panes.
 
-  An alternate address on the same port reopens a running Workdash session
-  without moving its dashboard or starting another dashboard. Workdash refuses
-  to start another dashboard if it cannot tell whether the previous one is
-  still running. If the dashboard is still loading its initial work items,
-  Workdash reports that startup is in progress rather than opening a second one.
+  When starting at an alternate address on the same port, Workdash reuses the
+  running dashboard without replacing it if it can locate it. It may move panes
+  to restore the dashboard layout. If it cannot record the dashboard address,
+  Workdash warns that reuse at another address is not guaranteed. It refuses to
+  start another dashboard if it cannot tell whether the previous one is still
+  running. If the dashboard is still loading its initial work items, Workdash
+  reports that startup is in progress rather than opening a second one.
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S008
   @id:F-STARTUP-ZELLIJ-WRAPPER-S011
