@@ -719,6 +719,7 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
     config.write_text(
         ZELLIJ_TEST_CONFIG
         + "session_serialization false\ndisable_session_metadata true\nserialization_interval 1\n"
+        + f'env {{ WORKDASH_HOST "127.0.0.2:{port}"; WORKDASH_TEST_SENTINEL "from-config"; }}\n'
     )
     with _private_socket_dir() as sockets:
         env = os.environ.copy()
@@ -741,7 +742,9 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
             clients.append(_start_dashboard_terminal(script, env, "--host", address))
 
         def run(*args):
-            return subprocess.run([zellij, *args], env=env, capture_output=True, text=True)
+            return subprocess.run(
+                [zellij, *args], env=env, capture_output=True, text=True, timeout=10
+            )
 
         def stop_for_resurrection():
             previously_owned.update(
@@ -829,6 +832,24 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
                 pytest.fail("resurrected dashboard did not start")
             assert info["session"] == name
             assert client.request("list")["items"] == []
+            pane_env = tmp_path / "pane-env"
+            pane_info = tmp_path / "pane-info"
+            result = run(
+                "--session",
+                name,
+                "action",
+                "new-pane",
+                "--block-until-exit",
+                "--close-on-exit",
+                "--",
+                "/bin/sh",
+                "-c",
+                f'printf "%s\\n" "$WORKDASH_HOST" "$WORKDASH_TEST_SENTINEL" > {shlex.quote(str(pane_env))}; '
+                f"exec {shlex.quote(str(script))} info > {shlex.quote(str(pane_info))} 2>&1",
+            )
+            assert pane_env.read_text().splitlines() == [address, "from-config"]
+            assert result.returncode == 0, pane_info.read_text()
+            assert f"Session: {name}" in pane_info.read_text().splitlines()
             panes = json.loads(
                 run("--session", name, "action", "list-panes", "--json", "--all").stdout
             )
@@ -848,7 +869,8 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
                     "write-chars",
                     "--pane-id",
                     pane_id,
-                    'printf "%s\\n" "${WORKDASH_HOST:-<unset>}" > preserved.txt',
+                    'printf "%s\\n" "$WORKDASH_HOST" "$WORKDASH_TEST_SENTINEL" > preserved.tmp '
+                    "&& mv preserved.tmp preserved.txt",
                 ).returncode
                 == 0
             )
@@ -861,7 +883,7 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
             deadline = time.monotonic() + 10
             while not (tmp_path / "preserved.txt").exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
-            assert (tmp_path / "preserved.txt").read_text().strip() == address
+            assert (tmp_path / "preserved.txt").read_text().splitlines() == [address, "from-config"]
             assert (
                 run("--session", name, "action", "new-tab", "--name", "later-work").returncode == 0
             )

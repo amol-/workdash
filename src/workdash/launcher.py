@@ -1,5 +1,6 @@
 """External launcher helpers."""
 
+import hashlib
 import html
 import json
 import os
@@ -7,13 +8,14 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1570,6 +1572,7 @@ class Zellij:
     ) -> None:
         if exited:
             try:
+                Zellij._set_recovered_session_address(zellij, session_name, address)
                 # Attach's boolean options can toggle twice; layout options override config.
                 subprocess.run(
                     [
@@ -1585,8 +1588,10 @@ class Zellij:
                     capture_output=True,
                     text=True,
                 )
-            except OSError as error:
-                raise RuntimeError(f"Failed to recover Zellij session: {error}") from error
+            except (OSError, sqlite3.Error) as error:
+                raise RuntimeError(
+                    f"Failed to recover Zellij session {session_name!r}: {error}"
+                ) from error
             except subprocess.CalledProcessError as error:
                 details = (error.stderr or "").strip() or (error.stdout or "").strip()
                 raise RuntimeError(
@@ -1643,6 +1648,50 @@ class Zellij:
             raise RuntimeError(
                 f"Failed to start dashboard in Zellij: {details or error.returncode}"
             ) from error
+
+    @staticmethod
+    def _set_recovered_session_address(zellij: str, session_name: str, address: str) -> None:
+        output = subprocess.run(
+            [zellij, "setup", "--check"], check=True, capture_output=True, text=True
+        ).stdout
+        for line in output.splitlines():
+            if line.startswith("[CACHE DIR]: "):
+                cache = line.removeprefix("[CACHE DIR]: ")
+                break
+        else:
+            raise RuntimeError(f"Cannot locate the Zellij cache to recover {session_name!r}.")
+
+        contract = "contract_version_1"
+        cache_dir = Path(cache) / contract
+        index = cache_dir / "session_index.sqlite"
+        if (socket_dir := os.environ.get("ZELLIJ_SOCKET_DIR")) is not None:
+            # Zellij gives each non-default socket directory its own index.
+            socket_path = os.path.join(socket_dir, contract)
+            suffix = hashlib.sha256(os.fsencode(socket_path)).digest()[:6].hex()
+            index = cache_dir / f"session_index-{suffix}.sqlite"
+        session_id = session_name
+        if index.is_file():
+            with closing(sqlite3.connect(f"{index.as_uri()}?mode=ro", uri=True)) as db:
+                row = db.execute(
+                    "SELECT id FROM sessions WHERE name = ?", (session_name,)
+                ).fetchone()
+                if row and row[0]:
+                    session_id = row[0]
+
+        # The recovered server reads the saved layout, not the attach layout's env.
+        layout = cache_dir / "session_info" / session_id / "session-layout.kdl"
+        override = f"env {{ WORKDASH_HOST {_quote_kdl_string(address)}; }}\n"
+        saved = layout.read_text(encoding="utf-8")
+        if not saved.startswith(override):
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=layout.parent, delete=False
+            ) as patched:
+                try:
+                    patched.write(override + saved)
+                    patched.close()
+                    os.replace(patched.name, layout)
+                finally:
+                    Path(patched.name).unlink(missing_ok=True)
 
     @staticmethod
     def _attach_and_focus_dashboard(zellij: str, session_name: str, command: list[str]) -> None:

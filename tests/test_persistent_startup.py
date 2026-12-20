@@ -54,6 +54,7 @@ def test_exited_session_recovery_failure_does_not_create_a_new_session(
     calls = []
     DashboardRecords().register_dashboard(DashboardRecord(SESSION, None, ADDRESS))
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(launcher.Zellij, "_set_recovered_session_address", lambda *args: None)
 
     def run(command, **kwargs):
         calls.append(command)
@@ -91,6 +92,7 @@ def test_existing_session_restarts_dashboard_in_its_tab(
     )
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(sys, "argv", ["workdash"])
+    monkeypatch.setattr(launcher.Zellij, "_set_recovered_session_address", lambda *args: None)
 
     pane_reads = 0
 

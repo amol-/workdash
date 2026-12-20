@@ -1,6 +1,9 @@
 @feature:F-CLI-DASHBOARD-LIFECYCLE
 Feature: Start and reopen a persistent dashboard
 
+  After reopening an exited session at its original address, the user can run
+  `workdash info` from a new pane without specifying an address again.
+
   Scenario: Keep the dashboard and agent running when the first terminal closes
     Given the user configured Zellij to quit when a terminal closes
     When the user starts a new Workdash session
