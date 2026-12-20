@@ -9,9 +9,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from workdash import launcher
+from workdash import config, launcher
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.session import WorkdashControlError
+from workdash.dashboard_address import DashboardAddressHint
 from zellij_pane_launch import mark_pane_started, pane_launch, stub_zellij_attach
 
 ADDRESS = "127.0.0.1:9432"
@@ -163,7 +164,11 @@ def test_dashboard_serving_the_derived_session_at_the_start_address_is_focused(
 ):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(launcher, "recorded_dashboard_address", lambda session: hint)
+    monkeypatch.setattr(
+        launcher,
+        "recorded_dashboard_address",
+        lambda session: DashboardAddressHint(hint, os.getpid()) if hint else None,
+    )
     panes = [
         {"id": 1, "title": "workdash tui", "tab_name": "user", "tab_id": 0},
         {"id": 2, "title": "renamed dashboard", "tab_name": "dashboard", "tab_id": 1},
@@ -272,14 +277,19 @@ def test_older_dashboard_can_be_reopened_without_changing_its_layout(
     assert "Dashboard reconciliation skipped" in capsys.readouterr().err
 
 
-def test_a_refused_recorded_address_does_not_prevent_startup(
-    monkeypatch, no_dashboard_at_address, startup_config
+@pytest.mark.parametrize("hint_response", [None, ("other", "terminal_10")])
+def test_a_dead_recorded_process_does_not_prevent_startup(
+    monkeypatch, no_dashboard_at_address, startup_config, tmp_path, hint_response
 ):
     calls = []
     panes = []
     hint = "127.0.0.1:9433"
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr(launcher, "recorded_dashboard_address", lambda session: hint)
+    monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "config.json")
+    (tmp_path / "sessions").mkdir()
+    (tmp_path / "sessions" / f"{SESSION}.address").write_text(f"{hint}\n1234\n")
+    kill = MagicMock(side_effect=ProcessLookupError)
+    monkeypatch.setattr(os, "kill", kill)
 
     def run(command, **kwargs):
         calls.append(command)
@@ -298,13 +308,14 @@ def test_a_refused_recorded_address_does_not_prevent_startup(
 
     attach = stub_zellij_attach(monkeypatch, run)
     probe = MagicMock(
-        side_effect=lambda address: None if address == hint else ("other", "terminal_9")
+        side_effect=lambda address: hint_response if address == hint else ("other", "terminal_9")
     )
     monkeypatch.setattr("workdash.control.client.probe_dashboard_session", probe)
 
     with pytest.raises(SystemExit):
         launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
     assert [call.args[0] for call in probe.call_args_list] == [ADDRESS, hint]
+    kill.assert_called_once_with(1234, 0)
     # The foreign responder at the selected address is not reused.
     assert any("new-tab" in command and "--refresh" in command for command in calls)
     attach.assert_called_once_with(["/zellij", "attach", SESSION])
@@ -358,7 +369,11 @@ def test_ambiguous_recorded_address_without_a_match_stops_startup(
 ):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     hint = "127.0.0.1:9433"
-    monkeypatch.setattr(launcher, "recorded_dashboard_address", lambda session: hint)
+    monkeypatch.setattr(
+        launcher,
+        "recorded_dashboard_address",
+        lambda session: DashboardAddressHint(hint, os.getpid()),
+    )
     run = MagicMock(
         return_value=subprocess.CompletedProcess([], 0, f"{SESSION} [Created now]\n", "")
     )

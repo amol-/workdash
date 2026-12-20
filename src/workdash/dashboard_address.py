@@ -5,27 +5,47 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
 from . import config
 
 
-def recorded_dashboard_address(session: str) -> str | None:
-    """Return a candidate address; the caller must still check the live server."""
+@dataclass(frozen=True)
+class DashboardAddressHint:
+    """A candidate address and its publisher, not proof of a serving dashboard."""
+
+    address: str
+    pid: int
+
+    def process_is_alive(self) -> bool:
+        if self.pid <= 0:
+            return False
+        try:
+            os.kill(self.pid, 0)
+        except (ProcessLookupError, OverflowError):
+            return False
+        except PermissionError:
+            return True
+        return True
+
+
+def recorded_dashboard_address(session: str) -> DashboardAddressHint | None:
+    """Read the hint; only HTTP can identify the serving session and TUI."""
     from .control.session import server_address
 
     try:
-        address = _address_file(session).read_text(encoding="utf-8").strip()
+        address, pid = _address_file(session).read_text(encoding="utf-8").split()
         host, port = server_address(address, bind=True)
+        return DashboardAddressHint(f"{host}:{port}", int(pid))
     except (OSError, ValueError):
         return None
-    return f"{host}:{port}"
 
 
 @contextmanager
 def publish_dashboard_address(session: str | None, host: str, port: int) -> Iterator[None]:
-    """Leave a best-effort address hint while the dashboard is running."""
+    """Leave a best-effort address hint while the dashboard starts and runs."""
     if not session or not os.getenv("ZELLIJ_PANE_ID"):
         yield
         return
@@ -36,7 +56,7 @@ def publish_dashboard_address(session: str | None, host: str, port: int) -> Iter
         descriptor, temporary = tempfile.mkstemp(dir=path.parent)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as staged:
-                staged.write(f"{host}:{port}\n")
+                staged.write(f"{host}:{port}\n{os.getpid()}\n")
             os.replace(temporary, path)
         finally:
             with suppress(OSError):

@@ -44,9 +44,10 @@ that a person or the coding agent can resolve.
   `probe_dashboard_session`. If the address does not identify the derived session,
   Workdash also tries the recorded address for that active session, if available.
   A matching HTTP response reuses the dashboard. If neither address confirms
-  the session and a recorded address may still have a listener, Workdash
-  reports the ambiguity instead of starting another dashboard. Otherwise
-  Workdash starts the dashboard in the existing `workdash-<port>` session
+  the session and the process that recorded its address is still alive, Workdash
+  reports startup in progress or an inconclusive probe instead of starting
+  another dashboard. A dead recorded process does not prevent a restart.
+  Otherwise Workdash starts the dashboard in the existing `workdash-<port>` session
   (including EXITED resurrection) or creates the session via the generated layout.
   If a foreign server holds the port, the new dashboard's bind fails with the
   usual in-use guidance.

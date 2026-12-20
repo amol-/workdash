@@ -649,6 +649,17 @@ class WorkdashCommands:
     def interactive(self, *, bind_address: tuple[str, int] | None = None) -> int:
         """Start the interactive dashboard and JSON server."""
 
+        zellij_session = os.getenv("ZELLIJ_SESSION_NAME")
+        if os.getenv("ZELLIJ") and not zellij_session:
+            print(
+                "Error: Cannot determine the current Zellij session.", file=sys.stderr, flush=True
+            )
+            return 1
+        address = bind_address or server_address()
+        with publish_dashboard_address(zellij_session, *address):
+            return self._run_dashboard(zellij_session, address)
+
+    def _run_dashboard(self, zellij_session: str | None, bind_address: tuple[str, int]) -> int:
         loaded = self._load_config_and_backend()
         if loaded is None:
             return 1
@@ -657,12 +668,6 @@ class WorkdashCommands:
         work_items, suggestion_markers = backend.load_items(
             progress_callback=lambda message: print(message, flush=True)
         )
-        zellij_session = os.getenv("ZELLIJ_SESSION_NAME")
-        if os.getenv("ZELLIJ") and not zellij_session:
-            print(
-                "Error: Cannot determine the current Zellij session.", file=sys.stderr, flush=True
-            )
-            return 1
         session = WorkdashSession(
             config=config,
             backend=backend,
@@ -760,9 +765,8 @@ class WorkdashCommands:
             print(f"Error: {error}", file=sys.stderr, flush=True)
             return 1
         try:
-            with publish_dashboard_address(zellij_session, *session.bind_address):
-                # Keyboard-only dashboard: preserve native terminal mouse behavior.
-                app.run(mouse=False)
+            # Keyboard-only dashboard: preserve native terminal mouse behavior.
+            app.run(mouse=False)
         finally:
             control_server.stop()
         return 0

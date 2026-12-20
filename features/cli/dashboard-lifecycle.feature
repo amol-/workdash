@@ -12,7 +12,8 @@ Feature: Start and reopen a persistent dashboard
   An alternate address on the same port reopens a running Workdash session
   without moving its dashboard or starting another dashboard. Workdash refuses
   to start another dashboard if it cannot tell whether the previous one is
-  still running.
+  still running. If the dashboard is still loading its initial work items,
+  Workdash reports that startup is in progress rather than opening a second one.
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S008
   @id:F-STARTUP-ZELLIJ-WRAPPER-S011

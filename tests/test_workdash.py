@@ -3575,7 +3575,8 @@ def test_interactive_serves_the_dashboard_even_without_an_address_hint(
     running = []
 
     def run_dashboard(app, *, mouse):
-        running.append((probe_dashboard_session(address), recorded_dashboard_address("project")))
+        hint = recorded_dashboard_address("project")
+        running.append((probe_dashboard_session(address), hint.address if hint else None))
 
     monkeypatch.setattr(workdash_module.WorkdashApp, "run", run_dashboard)
 
@@ -3592,6 +3593,47 @@ def test_interactive_serves_the_dashboard_even_without_an_address_hint(
         assert "rerun at a different address may not reuse" in stderr
     else:
         assert warning not in stderr
+
+
+def test_rerun_at_a_different_address_during_initial_load_does_not_start_a_dashboard(
+    monkeypatch, capsys, tmp_path, startup_zellij
+):
+    sessions, execvp = startup_zellij
+    sessions.return_value = "project [Created now]\n"
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+    monkeypatch.setenv("ZELLIJ", "1")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
+    monkeypatch.setenv("ZELLIJ_PANE_ID", "2")
+    probe = MagicMock(wraps=probe_dashboard_session)
+    monkeypatch.setattr(client_module, "probe_dashboard_session", probe)
+    auth = MagicMock(return_value="A rerun must not reach GitHub preflight.")
+    monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", auth)
+    monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
+    monkeypatch.setattr(workdash_module.WorkdashApp, "run", MagicMock())
+    backend = MagicMock()
+    monkeypatch.setattr(workdash_module, "WorkdashBackend", lambda **kwargs: backend)
+
+    with socket.socket() as first, socket.socket() as second:
+        first.bind(("127.0.0.1", 0))
+        second.bind(("127.0.0.1", 0))
+        host, port = first.getsockname()
+        original_address = f"{host}:{port}"
+        new_address = f"127.0.0.1:{second.getsockname()[1]}"
+
+        def load_items(**kwargs):
+            assert workdash_module.main(["--host", new_address]) == 1
+            message = capsys.readouterr().err
+            assert "startup is in progress" in message
+            assert original_address in message
+            return [], {}
+
+        backend.load_items.side_effect = load_items
+        assert workdash_module.WorkdashCommands().interactive(bind_address=(host, port)) == 0
+
+    assert [call.args[0] for call in probe.call_args_list] == [original_address, new_address]
+    auth.assert_not_called()
+    execvp.assert_not_called()
 
 
 def test_the_next_start_probes_the_address_and_attaches_to_the_derived_session(

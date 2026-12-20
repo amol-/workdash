@@ -1013,11 +1013,12 @@ class Zellij:
         if attach_only and sessions.get(session_name, True):
             return False
         reuse_pane_id = None
-        hint = (
+        recorded = (
             recorded_dashboard_address(session_name)
             if current_session or sessions.get(session_name) is False
             else None
         )
+        hint = recorded.address if recorded else None
         candidates = (address,)
         if hint and hint != address:
             candidates = (hint, address) if current_session else (address, hint)
@@ -1060,11 +1061,16 @@ class Zellij:
             address = candidate
             break
         else:
-            if hint_problem:
+            if recorded and recorded.process_is_alive():
+                if hint_problem:
+                    raise RuntimeError(
+                        f"Cannot confirm a dashboard for Zellij session {session_name} at its "
+                        f"recorded address {hint}. {hint_problem} Retry in a moment, or restart "
+                        "the dashboard in this session if it is stuck."
+                    )
                 raise RuntimeError(
-                    f"Cannot confirm a dashboard for Zellij session {session_name} at its "
-                    f"recorded address {hint}. {hint_problem} Retry in a moment, or restart "
-                    "the dashboard in this session if it is stuck."
+                    f"Workdash startup is in progress in Zellij session {session_name} "
+                    f"at {hint}. Retry in a moment."
                 )
         if attach_only and reuse_pane_id is None:
             return False
