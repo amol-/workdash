@@ -83,6 +83,9 @@ class _AutodispatchSession:
         self.ended: float | None = None
         self.status = self.Status.RUNNING
         self.current_item: str | None = None
+        # The issue whose pull request this session waits on for CI; unlike
+        # current_item it stays visible while the session holds no pane.
+        self.awaiting_item: str | None = None
         self.pane: tuple[str, str] | None = None
         self.selected_group: str | None = group
         self.stage = "checking"
@@ -112,6 +115,7 @@ class _AutodispatchSession:
                 "started_at": self.started_at,
                 "elapsed_seconds": int((self.ended or time.monotonic()) - self.started),
                 "current_item": self.current_item,
+                "awaiting_item": self.awaiting_item,
                 "pane_id": self.pane[1] if self.pane else None,
                 "scope_is_current_item": bool(
                     self.current_item
@@ -158,25 +162,23 @@ class _AutodispatchSession:
         if scope_issue is None:
             return None
         active_items = {
-            str(entry["current_item"])
+            str(item)
             for entry in self.owner.autodispatch_sessions()
             if entry.get("status") in {"running", "blocked", "queued"}
-            and entry.get("current_item")
             and str(entry["id"]) != self.id
+            for item in (entry.get("current_item"), entry.get("awaiting_item"))
+            if item
         }
         if not active_items:
             return None
         github = self.owner.backend.github_client
 
         # An open descendant being worked on by another session holds the scope's turn.
-        try:
-            tree = github.resolve_issue_scope(
-                scope_issue.repo,
-                scope_issue.number,
-                todo_repository=self.owner.config.todo_repository,
-            )
-        except RuntimeError:
-            tree = []
+        tree = github.resolve_issue_scope(
+            scope_issue.repo,
+            scope_issue.number,
+            todo_repository=self.owner.config.todo_repository,
+        )
         for entry in tree[1:]:
             if entry.is_open and format_work_item_id(entry.item) in active_items:
                 return format_work_item_id(entry.item)
@@ -185,10 +187,7 @@ class _AutodispatchSession:
         blocked_issue = result.get("blocked_issue")
         if not blocked_issue:
             return None
-        try:
-            blockers = github.open_issue_blockers(*blocked_issue)
-        except RuntimeError:
-            return None
+        blockers = github.open_issue_blockers(*blocked_issue)
         for ref in blockers:
             parsed = parse_item_target(ref)
             if parsed is None:
@@ -409,18 +408,18 @@ class _AutodispatchSession:
                             if self.stop_event.is_set():
                                 return
                             self.queued_polls += 1
+                            self.queued_behind = queued_behind
                             if self.queued_polls > _QUEUED_POLL_LIMIT:
                                 logger.info(
                                     "Session %s gave up waiting behind %s",
                                     self.id,
-                                    self.queued_behind,
+                                    queued_behind,
                                 )
-                                self.outcome = f"gave up waiting behind {self.queued_behind}"
+                                self.outcome = f"gave up waiting behind {queued_behind}"
                                 self.status = self.Status.FINISHED
                                 self.ended = time.monotonic()
                                 self.initial_check.set()
                                 return
-                            self.queued_behind = queued_behind
                             self.status = self.Status.QUEUED
                             self.stage = "queued"
                             self.initial_check.set()
@@ -444,6 +443,7 @@ class _AutodispatchSession:
                         self.outcome = outcome
                         self.status = self.Status.FINISHED
                         self.current_item = None
+                        self.queued_behind = None
                         self.ended = time.monotonic()
                         self.initial_check.set()
                         return
@@ -451,6 +451,8 @@ class _AutodispatchSession:
                         logger.info("Session %s leaving queue", self.id)
                         self.status = self.Status.RUNNING
                         self.queued_behind = None
+                    # In-flight visibility hands off from awaiting_item to current_item.
+                    self.awaiting_item = None
                     self.current_item = str(result["item_id"])
                     skipped = result["status"] in {"already_running", "nothing_to_do"}
                     if skipped:
@@ -905,6 +907,8 @@ class _AutodispatchSession:
             self._awaiting_observed_ci = True
         if resume and resume.state == "OPEN" and resume.head_writable and resume.head_sha:
             issue_id = format_work_item_id(issue.item)
+            if awaiting_ci:
+                self.awaiting_item = issue_id
             group = self.group or _default_group(resume.item)
             check_launch = partial(before_launch, issue_id)
             approved = resume.review_decision == "APPROVED"

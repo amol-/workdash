@@ -251,6 +251,41 @@ def test_shared_checkout_agent_shows_known_items_and_blocked_status(monkeypatch,
     assert session.backend.github_client.mock_calls == []
 
 
+@pytest.mark.parametrize("format", ["markdown", "telegram", "json"])
+def test_queued_session_included_in_autodispatch_section(monkeypatch, tmp_path, format):
+    session = WorkdashSession(
+        config=replace(make_valid_config(), workdir=str(tmp_path)),
+        backend=SimpleNamespace(github_client=MagicMock()),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="test",
+    )
+    monkeypatch.setattr(
+        session,
+        "autodispatch_sessions",
+        lambda: [
+            {
+                "status": "queued",
+                "scope": "owner/repo#ISSUE-1",
+                "queued_behind": "owner/repo#ISSUE-2",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
+    )
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *args, **kwargs: None
+    )
+    result = session.birdview(top=5, format=format)
+    if format == "json":
+        assert result["autodispatch"]["items"][0]["status"] == "queued"
+        assert result["autodispatch"]["items"][0]["queued_behind"] == "owner/repo#ISSUE-2"
+    else:
+        assert "queued" in result["text"]
+    assert session.backend.github_client.mock_calls == []
+
+
 def test_same_pane_title_in_different_checkouts_stays_unknown(monkeypatch, tmp_path):
     issue = make_work_item(url="https://github.com/owner/repo/issues/1")
     pr = replace(issue, number=2, item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR)

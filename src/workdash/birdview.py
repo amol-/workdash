@@ -37,7 +37,7 @@ def birdview(session, *, top: int, format: str) -> dict:
     sessions = [
         entry
         for entry in info["autodispatch_sessions"]
-        if entry["status"] in ("running", "blocked")
+        if entry["status"] in ("running", "blocked", "queued")
     ]
     for entry in sessions:
         target = issues.get(session._scope_identity(entry.get("scope") or ""))
