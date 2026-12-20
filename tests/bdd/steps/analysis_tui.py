@@ -32,6 +32,8 @@ from workdash.included_items import IncludedItemsStore
 from workdash.tui.app import AnalyzeDialog, WorkdashApp
 from workdash.view import Document, _MarkdownApp
 
+from .common import analyze_dialog_lines
+
 
 @pytest.fixture
 def analysis_dashboard(tmp_path, monkeypatch):
@@ -185,7 +187,9 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
 
     async def open_saved_analysis(app):
         async with app.run_test() as pilot:
-            await pilot.press("a", "v")
+            await pilot.press("a")
+            await _wait_for(pilot, lambda: analyze_dialog_lines(app))
+            await pilot.press("v")
             await _wait_for(pilot, lambda: bool(viewer_args))
 
     monkeypatch.setattr(launcher.zellij, "open_viewer", open_viewer)
@@ -402,21 +406,29 @@ async def _use_analysis_menu(dashboard, keys, *, expect_agent=False, go_back=Fal
                 ),
             )
         await pilot.press("a")
+        await _wait_for(pilot, lambda: analyze_dialog_lines(app))
         assert isinstance(app.screen, AnalyzeDialog)
-        dashboard["menu"] = "\n".join(
-            line.render().plain for line in app.screen.query(".analyze-line")
-        )
+        dashboard["menu"] = "\n".join(analyze_dialog_lines(app))
+        level = 1
         for key in keys:
             await pilot.press(key)
+            if key == "a" and level == 1:
+                level = 2
+                await _wait_for(
+                    pilot,
+                    lambda: any("(Esc) Back" in line for line in analyze_dialog_lines(app)),
+                )
+            elif key == "escape" and level == 2:
+                level = 1
+                await _wait_for(
+                    pilot,
+                    lambda: any("(Esc) Cancel" in line for line in analyze_dialog_lines(app)),
+                )
             if go_back and key == "escape" and "menu_after_back" not in dashboard:
                 assert isinstance(app.screen, AnalyzeDialog)
-                dashboard["menu_after_back"] = "\n".join(
-                    line.render().plain for line in app.screen.query(".analyze-line")
-                )
-        if go_back:
-            dashboard["table_focused"] = table.has_focus
-            return
-        if keys == ["escape"]:
+                dashboard["menu_after_back"] = "\n".join(analyze_dialog_lines(app))
+        if go_back or keys == ["escape"]:
+            await _wait_for(pilot, lambda: not isinstance(app.screen, AnalyzeDialog))
             dashboard["table_focused"] = table.has_focus
             return
         if expect_agent:

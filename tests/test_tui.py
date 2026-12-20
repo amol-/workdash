@@ -20,7 +20,7 @@ from webob import Request
 import workdash.control.session as control_module
 import workdash.launcher as launcher_module
 import workdash.tui.app as tui_module
-from bdd.steps.common import wait_for_ui
+from bdd.steps.common import analyze_dialog_lines, wait_for_ui
 from conftest import stub_session_dispatch
 from workdash.autodispatch import AutodispatchCompletion
 from workdash.backend import IncludeResult
@@ -915,7 +915,9 @@ def test_workdash_app_keybindings_invoke_callbacks_for_selected_row(
             await pilot.pause()
 
             # Press "a" to open the AnalyzeDialog, "a" for perform, then "1" for Claude
-            await pilot.press("a", "a", "1")
+            await _open_analyze_menu(pilot, app)
+            await _choose_perform_analysis(pilot, app)
+            await pilot.press("1")
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
             await pilot.press("c", "2", "n")
@@ -1179,7 +1181,9 @@ def test_workdash_app_footer_shows_success_status_for_actions(
             assert footer.render().plain == "Refreshed 1 item(s)."
 
             # Press "a" to open AnalyzeDialog, "a" for perform, then "1" to choose Claude
-            await pilot.press("a", "a", "1")
+            await _open_analyze_menu(pilot, app)
+            await _choose_perform_analysis(pilot, app)
+            await pilot.press("1")
             assert footer.render().plain == "Analyzed pr owner/repo#22 with claude."
 
             # Press "c" to open CodeDialog, then "2" to choose Codex
@@ -1236,7 +1240,9 @@ def test_workdash_app_analyze_opens_markdown_file(
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
             # Press "a" to open AnalyzeDialog, "a" for perform, then "2" to choose Codex
-            await pilot.press("a", "a", "2")
+            await _open_analyze_menu(pilot, app)
+            await _choose_perform_analysis(pilot, app)
+            await pilot.press("2")
             assert opened_paths == ["/tmp/analyses/owner_repo_ISSUE11.md"]
             await pilot.press("q")
 
@@ -1277,7 +1283,8 @@ def test_workdash_app_analyze_runs_without_blocking_ui_loop(
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
             # Press "a" to open the dialog, "a" for perform, then "1" to trigger analysis
-            await pilot.press("a", "a")
+            await _open_analyze_menu(pilot, app)
+            await _choose_perform_analysis(pilot, app)
             analyze_press = asyncio.create_task(pilot.press("1"))
             while not analyze_started.is_set():
                 await pilot.pause()
@@ -1381,6 +1388,22 @@ async def _wait_for_footer(footer: Static, expected: str, pilot) -> None:
     assert footer.render().plain == expected
 
 
+async def _open_analyze_menu(pilot, app: WorkdashApp) -> None:
+    """Press "a" and wait for the analyze dialog's action level to render.
+
+    pilot.press returns on a heuristic idle, so the async dialog open can still
+    be in flight; sending the next key before the render lands can misdeliver it.
+    """
+    await pilot.press("a")
+    await wait_for_ui(lambda: analyze_dialog_lines(app))
+
+
+async def _choose_perform_analysis(pilot, app: WorkdashApp) -> None:
+    """Press "a" on the action level and wait for the agent level to render."""
+    await pilot.press("a")
+    await wait_for_ui(lambda: any("(Esc) Back" in line for line in analyze_dialog_lines(app)))
+
+
 @pytest.mark.parametrize("cached", [False, True])
 def test_analyze_dialog_lists_agent_choices_in_configuration_order(cached):
     item = _search_work_items()[0]
@@ -1403,9 +1426,9 @@ def test_analyze_dialog_lists_agent_choices_in_configuration_order(cached):
 
     async def exercise():
         async with app.run_test() as pilot:
-            await pilot.press("a")
+            await _open_analyze_menu(pilot, app)
             assert isinstance(app.screen, AnalyzeDialog)
-            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            lines = analyze_dialog_lines(app)
             assert lines[0] == "Analyze"
             assert "  (a) Perform issue analysis" in lines
             if cached:
@@ -1413,8 +1436,8 @@ def test_analyze_dialog_lists_agent_choices_in_configuration_order(cached):
             else:
                 assert not any("View current analysis" in line for line in lines)
             # Level 2 lists the agents numbered from 1 in configuration order.
-            await pilot.press("a")
-            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            await _choose_perform_analysis(pilot, app)
+            lines = analyze_dialog_lines(app)
             assert lines == [
                 "Perform issue analysis with:",
                 "  (1) pi",
@@ -1423,9 +1446,12 @@ def test_analyze_dialog_lists_agent_choices_in_configuration_order(cached):
             ]
             # Esc at level 2 returns to the actions; a second Esc closes the dialog.
             await pilot.press("escape")
+            await wait_for_ui(
+                lambda: any("(Esc) Cancel" in line for line in analyze_dialog_lines(app))
+            )
             assert isinstance(app.screen, AnalyzeDialog)
             await pilot.press("escape")
-            assert not isinstance(app.screen, AnalyzeDialog)
+            await wait_for_ui(lambda: not isinstance(app.screen, AnalyzeDialog))
             analyze.assert_not_called()
 
     asyncio.run(exercise())
@@ -1455,11 +1481,11 @@ def test_analyze_dialog_shows_nine_agents_and_cached_analysis_without_scrolling(
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            await pilot.press("a")
+            await _open_analyze_menu(pilot, app)
             assert isinstance(app.screen, AnalyzeDialog)
             lines = [str(line.render()) for line in app.screen.query(".analyze-line")]
             assert "  (v) View current analysis [2d old]" in lines
-            await pilot.press("a")
+            await _choose_perform_analysis(pilot, app)
             lines = [str(line.render()) for line in app.screen.query(".analyze-line")]
             assert lines[-2:] == ["  (9) agent9", "  (Esc) Back"]
             assert app.screen.query_one("#analyze-shell").max_scroll_y == 0
@@ -1502,11 +1528,11 @@ def test_analyze_dialog_says_pr_for_pull_request_items() -> None:
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            await pilot.press("a")
-            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            await _open_analyze_menu(pilot, app)
+            lines = analyze_dialog_lines(app)
             assert "  (a) Perform PR analysis" in lines
-            await pilot.press("a")
-            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            await _choose_perform_analysis(pilot, app)
+            lines = analyze_dialog_lines(app)
             assert lines[0] == "Perform PR analysis with:"
             await pilot.press("escape", "escape")
 
@@ -1540,8 +1566,8 @@ def test_analyze_dialog_view_opens_the_cached_analysis_without_running_an_agent(
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            await pilot.press("a")
-            lines = [line.render().plain for line in app.screen.query(".analyze-line")]
+            await _open_analyze_menu(pilot, app)
+            lines = analyze_dialog_lines(app)
             assert "  (v) View current analysis [3h old]" in lines
             await pilot.press("v")
             await _wait_for_footer(
@@ -1580,10 +1606,12 @@ def test_analyze_dialog_view_key_does_nothing_without_a_cached_analysis() -> Non
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            await pilot.press("a", "v")
+            await _open_analyze_menu(pilot, app)
+            await pilot.press("v")
             assert isinstance(app.screen, AnalyzeDialog)
-            analyze.assert_not_called()
             await pilot.press("escape")
+            await wait_for_ui(lambda: not isinstance(app.screen, AnalyzeDialog))
+            analyze.assert_not_called()
 
     asyncio.run(run_smoke())
 
@@ -1610,8 +1638,9 @@ def test_analyze_dialog_dismisses_with_a_typed_choice() -> None:
         results = []
         async with app.run_test() as pilot:
             await app.push_screen(dialog, callback=results.append)
-            await pilot.press("a", "2")
-            await pilot.pause()
+            await _choose_perform_analysis(pilot, app)
+            await pilot.press("2")
+            await wait_for_ui(lambda: results)
         assert results == [AnalyzeChoice(kind="perform", agent="codex")]
 
     asyncio.run(run_smoke())
@@ -1947,18 +1976,19 @@ def test_workdash_app_uses_only_configured_tui_agent_choices(
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            await pilot.press("a")
+            await _open_analyze_menu(pilot, app)
             assert isinstance(app.screen, AnalyzeDialog)
             # Digits do nothing on the action level.
             await pilot.press("2")
             assert analyze_calls == []
             assert isinstance(app.screen, AnalyzeDialog)
-            await pilot.press("a")
+            await _choose_perform_analysis(pilot, app)
             # Only agent 1 (codex) is configured, so key 2 chooses nothing.
             await pilot.press("2")
             assert analyze_calls == []
             assert isinstance(app.screen, AnalyzeDialog)
             await pilot.press("1")
+            await wait_for_ui(lambda: analyze_calls)
             assert analyze_calls == [(work_item, "codex")]
 
             await pilot.press("c")
@@ -2014,7 +2044,9 @@ def test_workdash_app_reports_shared_analysis_failure_without_opening_viewer() -
         async with app.run_test() as pilot:
             footer = app.query_one("#status-footer", Static)
 
-            await pilot.press("a", "a", "1")
+            await _open_analyze_menu(pilot, app)
+            await _choose_perform_analysis(pilot, app)
+            await pilot.press("1")
             await _wait_for_footer(
                 footer,
                 "Analyze failed: Invalid configured analysis command for agent 'claude'",
@@ -2064,7 +2096,9 @@ def test_analysis_viewer_receives_the_items_launch_target(todo_target, number, e
 
     async def run_smoke() -> None:
         async with app.run_test() as pilot:
-            await pilot.press("a", "a", "1")
+            await _open_analyze_menu(pilot, app)
+            await _choose_perform_analysis(pilot, app)
+            await pilot.press("1")
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 f"Analyzed issue {repo}#{number} with claude.",
@@ -3266,7 +3300,9 @@ def test_workdash_app_analyze_keeps_the_active_search_filter() -> None:
 
             # A fresh analysis re-renders the table to show the new suggestion
             # markers, but it does not change the loaded list, so the filter stays.
-            await pilot.press("a", "a", "1")
+            await _open_analyze_menu(pilot, app)
+            await _choose_perform_analysis(pilot, app)
+            await pilot.press("1")
             await _wait_for_footer(
                 app.query_one("#status-footer", Static),
                 "Analyzed issue owner/repo#11 with claude.",

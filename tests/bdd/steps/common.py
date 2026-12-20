@@ -146,6 +146,15 @@ async def wait_for_ui(predicate: Callable[[], bool]) -> None:
             await asyncio.sleep(0.02)
 
 
+def analyze_dialog_lines(app) -> list[str]:
+    """Rendered analyze-dialog lines, or [] when the dialog is not the active screen."""
+    from workdash.tui.app import AnalyzeDialog
+
+    if not isinstance(app.screen, AnalyzeDialog):
+        return []
+    return [line.render().plain for line in app.screen.query(".analyze-line")]
+
+
 def run_app(
     *,
     work_items: list[WorkItem],
