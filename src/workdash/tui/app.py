@@ -6,8 +6,9 @@ import asyncio
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -133,8 +134,27 @@ class BusyScreen(ModalScreen[None]):
             yield Static(self._message, id="busy-message", markup=False)
 
 
-class AnalyzeDialog(ModalScreen[str | None]):
-    """Modal dialog for choosing an analysis action."""
+@dataclass(frozen=True)
+class AnalyzeChoice:
+    """The analysis action chosen in the analyze dialog."""
+
+    kind: Literal["view", "perform"]
+    agent: str | None = None  # None for "view"
+
+
+def format_analysis_age(age: timedelta) -> str:
+    """Format a cached analysis age compactly: <1h, 3h, 2d, 11d."""
+
+    hours = int(age.total_seconds() // 3600)
+    if hours < 1:
+        return "<1h"
+    if hours < 24:
+        return f"{hours}h"
+    return f"{age.days}d"
+
+
+class AnalyzeDialog(ModalScreen[AnalyzeChoice | None]):
+    """Two-level modal menu: pick an analysis action, then an agent."""
 
     DEFAULT_CSS = """
         #analyze-shell {
@@ -150,10 +170,6 @@ class AnalyzeDialog(ModalScreen[str | None]):
             width: 100%;
         }
         """
-    BINDINGS = [
-        ("a", "open_analysis", "Open"),
-        ("escape", "cancel", "Cancel"),
-    ]
 
     def __init__(
         self,
@@ -167,39 +183,73 @@ class AnalyzeDialog(ModalScreen[str | None]):
         self._now_utc = now_utc
         self._choices = tuple(choices)
         self._choices_by_key = {choice.key: choice for choice in self._choices}
+        self._level = 1
+
+    @property
+    def _item_kind(self) -> str:
+        return "PR" if self._item.item_type is WorkItemType.PR else "issue"
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="analyze-shell"):
-            if self._item.analyzed_at is not None:
-                age_days = max(0, (self._now_utc - self._item.analyzed_at).days)
+            if self._level == 1:
+                yield Static("Analyze", classes="analyze-line")
+                if self._item.analyzed_at is not None:
+                    age = format_analysis_age(self._now_utc - self._item.analyzed_at)
+                    yield Static(
+                        f"  (v) View current analysis [{age} old]",
+                        classes="analyze-line",
+                        markup=False,
+                    )
                 yield Static(
-                    f"Last analyzed: {age_days}d ago",
+                    f"  (a) Perform {self._item_kind} analysis",
                     classes="analyze-line",
+                    markup=False,
                 )
-                yield Static("")
-                yield Static("(a) Open analysis", classes="analyze-line")
+                yield Static("  (Esc) Cancel", classes="analyze-line", markup=False)
             else:
-                yield Static("No previous analysis.", classes="analyze-line")
-            yield Static("")
-            for choice in self._choices:
-                yield Static(f"({choice.key}) {choice.label}", classes="analyze-line", markup=False)
-            if not self._choices:
-                yield Static("No analysis agents configured.", classes="analyze-line")
-            yield Static("")
-            yield Static("(Esc) Cancel", classes="analyze-line")
+                yield Static(
+                    f"Perform {self._item_kind} analysis with:",
+                    classes="analyze-line",
+                    markup=False,
+                )
+                for choice in self._choices:
+                    yield Static(
+                        f"  ({choice.key}) {choice.agent}",
+                        classes="analyze-line",
+                        markup=False,
+                    )
+                if not self._choices:
+                    yield Static(
+                        "  No analysis agents configured.",
+                        classes="analyze-line",
+                        markup=False,
+                    )
+                yield Static("  (Esc) Back", classes="analyze-line", markup=False)
 
-    def action_open_analysis(self) -> None:
-        if self._item.analyzed_at is not None:
-            self.dismiss("cached")
-
-    def on_key(self, event) -> None:
+    async def on_key(self, event) -> None:
+        # Handle every key on the dialog's own pump so keys apply in arrival
+        # order: a digit batched with "a" must see the new level, not the stale one.
+        if self._level == 1:
+            if event.key == "a":
+                event.stop()
+                self._level = 2
+                await self.recompose()
+            elif event.key == "v":
+                event.stop()
+                if self._item.analyzed_at is not None:
+                    self.dismiss(AnalyzeChoice(kind="view"))
+            elif event.key == "escape":
+                event.stop()
+                self.dismiss(None)
+            return
         choice = self._choices_by_key.get(event.key)
         if choice is not None:
             event.stop()
-            self.dismiss(choice.agent)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
+            self.dismiss(AnalyzeChoice(kind="perform", agent=choice.agent))
+        elif event.key == "escape":
+            event.stop()
+            self._level = 1
+            await self.recompose()
 
 
 class CodeDialog(ModalScreen[str | None]):
@@ -1067,7 +1117,7 @@ class WorkdashApp(App[None]):
             choices=self._analyze_choices,
         )
 
-        def _on_dialog_result(choice: str | None) -> None:
+        def _on_dialog_result(choice: AnalyzeChoice | None) -> None:
             if choice is not None:
                 self.run_after_dialog(lambda: self._perform_analysis(selected_item, choice))
 
@@ -1081,23 +1131,23 @@ class WorkdashApp(App[None]):
             return None
         return session.analysis_url(item)
 
-    async def _perform_analysis(self, item: WorkItem, choice: str) -> None:
-        """Execute analysis after the user picks a tool from the dialog."""
+    async def _perform_analysis(self, item: WorkItem, choice: AnalyzeChoice) -> None:
+        """Execute the analysis action chosen in the analyze dialog."""
 
-        tool_label = (
-            "cached"
-            if choice == "cached"
-            else self._choice_tool_label(self._analyze_choices, choice)
-        )
-        busy_message = (
-            "Loading analysis..." if choice == "cached" else f"Analyzing with {tool_label}..."
-        )
+        viewing = choice.kind == "view"
+        if viewing:
+            agent = "cached"
+            busy_message = "Loading analysis..."
+        else:
+            agent = choice.agent
+            tool_label = self._choice_tool_label(self._analyze_choices, choice.agent)
+            busy_message = f"Analyzing with {tool_label}..."
         try:
             analysis_path = await self.run_with_busy_screen(
                 message=busy_message,
-                callback=lambda c=choice: self._analyze_callback(item, c),
+                callback=lambda: self._analyze_callback(item, agent),
             )
-            if choice != "cached":
+            if not viewing:
                 self._sync_table()
         except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors
             self.update_status(f"Analyze failed: {error}")
@@ -1114,7 +1164,7 @@ class WorkdashApp(App[None]):
                 self.notify(f"Failed to open analysis: {error}", severity="error", timeout=10)
                 return
         item_label = f"{item.item_type.value} {item.repo}#{item.number}"
-        if choice == "cached":
+        if viewing:
             self.update_status(f"Opened analysis for {item_label}.")
         else:
             self.update_status(f"Analyzed {item_label} with {tool_label}.")

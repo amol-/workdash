@@ -90,7 +90,7 @@ request; one row is marked `*` as the suggested next pick. Keys:
 | `/` | Filter the list by type, repo, or title (e.g. `IS 42`); press again to clear. |
 | `v` | View menu for the selected item: `v` reads it as Markdown in a pane, `o` opens its GitHub URL in your viewer. |
 | `r` | Refresh the list from GitHub. |
-| `a` | Analyze the selected item with a configured agent; the result opens in the analysis viewer (cached while the item is unchanged). |
+| `a` | Analyze menu for the selected item: `v` reopens the cached analysis when one exists, `a` then a number runs a fresh analysis with that agent; the result opens in the analysis viewer. |
 | `c` | Code menu: launch a coding agent in the item's dedicated worktree, or choose a terminal or an autonomous review. |
 | `e` | Edit menu: open a configured editor (or a branch diff) on the item's worktree. |
 | `d` | Start an autodispatch session on the selected issue: the agent implements it, reviews the resulting PR, and loops until done. On a todo (TD) row, close the todo instead. While a session is selected in the progress section, `m` toggles its automerge. |

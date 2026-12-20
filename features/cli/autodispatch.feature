@@ -249,3 +249,30 @@ Feature: Run and monitor autodispatch from the command line
     Then the pull request is merged but the dependent issue is not started while its blocker remains open before the wait times out
     When GitHub closes the merged pull request's issue
     Then `workdash info` shows the dependent issue developing
+
+  @id:F-AUTODISPATCH-S060
+  Scenario: Queue a start while another session works on a sub-issue
+    Given another autodispatch session is working on `owner/repo#ISSUE-2`, a sub-issue of `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then `workdash info` shows the session queued behind `owner/repo#ISSUE-2`
+    When the other session finishes work on `owner/repo#ISSUE-2`
+    Then `workdash info` shows the session developing `owner/repo#ISSUE-1`
+
+  @id:F-AUTODISPATCH-S061
+  Scenario: A queued session gives up when the other session never finishes
+    Given another autodispatch session is stuck working on `owner/repo#ISSUE-2`, a sub-issue of `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then `workdash info` shows the session queued behind `owner/repo#ISSUE-2`
+    And `workdash info` reports the session gave up waiting behind `owner/repo#ISSUE-2`
+
+  @id:F-AUTODISPATCH-S064
+  Scenario: Queue a start while another session works on a sub-issue's blocker
+    Given another autodispatch session is working on `owner/repo#ISSUE-77`, which blocks `owner/repo#ISSUE-2`, a sub-issue of `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then `workdash info` shows the session queued behind `owner/repo#ISSUE-77`
+
+  @id:F-AUTODISPATCH-S065
+  Scenario: Show the worked item while a session re-checks readiness
+    Given an autodispatch session developing `owner/repo#ISSUE-1`
+    When the agent pane exits and the next readiness check is slow
+    Then `workdash info` shows the session still on `owner/repo#ISSUE-1` while checking

@@ -1946,7 +1946,7 @@ class WorkdashSession:
         with self._autodispatch_lock:
             entry = self._autodispatch[session_id]
             with entry.lock:
-                if entry.status != entry.Status.RUNNING:
+                if entry.status not in {entry.Status.RUNNING, entry.Status.QUEUED}:
                     raise RuntimeError("Autodispatch session is no longer running.")
                 entry.automerge = not entry.automerge
                 return entry.automerge

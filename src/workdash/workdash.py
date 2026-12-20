@@ -1589,6 +1589,8 @@ def _print_pane_info(info: dict[str, object]) -> None:
             f"stage={entry['stage']}{reason} iteration={entry['iteration']} "
             f"elapsed={entry['elapsed_seconds']}s"
         )
+        if entry.get("queued_behind"):
+            print(f"  behind {entry['queued_behind']}")
         if entry.get("error"):
             print(f"  Error: {entry['error']}")
         if entry.get("outcome"):

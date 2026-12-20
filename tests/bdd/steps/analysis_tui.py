@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import urllib.request
+from contextlib import asynccontextmanager
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -31,6 +32,8 @@ from workdash.github_client import GitHubClient
 from workdash.included_items import IncludedItemsStore
 from workdash.tui.app import AnalyzeDialog, WorkdashApp
 from workdash.view import Document, _MarkdownApp
+
+from .common import analyze_dialog_lines
 
 
 @pytest.fixture
@@ -168,7 +171,7 @@ def _offline_github():
 
 
 @when(
-    'the user opens the saved analysis with "a" twice and chooses a coding agent with "c"',
+    'the user opens the saved analysis with "a" then "v" and chooses a coding agent with "c"',
     target_fixture="coding_status",
 )
 def _code_from_saved_analysis(analysis_dashboard, monkeypatch, offline_github):
@@ -185,7 +188,9 @@ def _code_from_saved_analysis(analysis_dashboard, monkeypatch, offline_github):
 
     async def open_saved_analysis(app):
         async with app.run_test() as pilot:
-            await pilot.press("a", "a")
+            await pilot.press("a")
+            await _wait_for(pilot, lambda: analyze_dialog_lines(app))
+            await pilot.press("v")
             await _wait_for(pilot, lambda: bool(viewer_args))
 
     monkeypatch.setattr(launcher.zellij, "open_viewer", open_viewer)
@@ -259,22 +264,71 @@ def _viewer_format(analysis_dashboard, format):
     )
 
 
-@when('the user presses "a" and then "1" to analyze with pi')
+@when('the user presses "a", chooses "a" to perform an analysis, and then "1" to analyze with pi')
 @when(
-    'the user refreshes with "r", opens the analysis menu with "a", and presses "1" to analyze with pi'
+    'the user refreshes with "r", opens the analysis menu with "a", chooses "a", and presses "1" to analyze with pi'
 )
 def _fresh_analysis(analysis_dashboard):
-    asyncio.run(_use_analysis_menu(analysis_dashboard, "1"))
+    async def drive():
+        async with _analysis_menu(analysis_dashboard) as (pilot, app, _):
+            await pilot.press("a")
+            await _wait_for(
+                pilot, lambda: any("(Esc) Back" in line for line in analyze_dialog_lines(app))
+            )
+            await pilot.press("1")
+            try:
+                await _wait_for(pilot, analysis_dashboard["agent_started"].is_set)
+                analysis_dashboard["progress"] = (
+                    app.screen.query_one("#busy-message", Static).render().plain
+                )
+            finally:
+                analysis_dashboard["release"].set()
+            await _wait_for(pilot, analysis_dashboard["displayed"].is_file)
+
+    asyncio.run(drive())
 
 
-@when('the user presses "a" to open the analysis menu and "a" again to open the saved analysis')
+@when('the user presses "a" to open the analysis menu and "v" to view the saved analysis')
 def _reopen_analysis(analysis_dashboard):
-    asyncio.run(_use_analysis_menu(analysis_dashboard, "a"))
+    async def drive():
+        async with _analysis_menu(analysis_dashboard) as (pilot, app, _):
+            await pilot.press("v")
+            await _wait_for(pilot, analysis_dashboard["displayed"].is_file)
+
+    asyncio.run(drive())
 
 
 @when('the user presses "a" and then Esc in the analysis menu')
 def _cancel_analysis(analysis_dashboard):
-    asyncio.run(_use_analysis_menu(analysis_dashboard, "escape"))
+    async def drive():
+        async with _analysis_menu(analysis_dashboard) as (pilot, app, table):
+            await pilot.press("escape")
+            await _wait_for(pilot, lambda: not isinstance(app.screen, AnalyzeDialog))
+            analysis_dashboard["table_focused"] = table.has_focus
+
+    asyncio.run(drive())
+
+
+@when(
+    'the user opens the analysis menu with "a", chooses "a" to perform an analysis, and presses Esc twice'
+)
+def _back_from_agent_list(analysis_dashboard):
+    async def drive():
+        async with _analysis_menu(analysis_dashboard) as (pilot, app, table):
+            await pilot.press("a")
+            await _wait_for(
+                pilot, lambda: any("(Esc) Back" in line for line in analyze_dialog_lines(app))
+            )
+            await pilot.press("escape")
+            await _wait_for(
+                pilot, lambda: any("(Esc) Cancel" in line for line in analyze_dialog_lines(app))
+            )
+            analysis_dashboard["menu_after_back"] = "\n".join(analyze_dialog_lines(app))
+            await pilot.press("escape")
+            await _wait_for(pilot, lambda: not isinstance(app.screen, AnalyzeDialog))
+            analysis_dashboard["table_focused"] = table.has_focus
+
+    asyncio.run(drive())
 
 
 @then("the user is back at the work table without opening an analysis")
@@ -298,8 +352,15 @@ def _opened_fresh(analysis_dashboard):
 @then("the menu offers to open the saved analysis or run a fresh one")
 def _menu_offers_saved_and_fresh_analysis(analysis_dashboard):
     menu = analysis_dashboard["menu"]
-    assert "Open analysis" in menu
-    assert "Analyze with pi" in menu
+    assert "View current analysis" in menu
+    assert "Perform issue analysis" in menu
+
+
+@then("the menu returns to the analysis actions after the first Esc")
+def _menu_returned_to_actions(analysis_dashboard):
+    menu = analysis_dashboard["menu_after_back"]
+    assert "Perform issue analysis" in menu
+    assert "Perform issue analysis with:" not in menu
 
 
 @then("the configured viewer opens the saved analysis without running the agent")
@@ -316,7 +377,7 @@ def _opened_saved(analysis_dashboard):
 
 @then("the menu does not offer the previous analysis")
 def _old_analysis_unavailable(analysis_dashboard):
-    assert "Open analysis" not in analysis_dashboard["menu"]
+    assert "View current analysis" not in analysis_dashboard["menu"]
 
 
 @then("the configured viewer opens the updated analysis")
@@ -352,7 +413,10 @@ def _selection_copied(clipboard):
     assert any(call.args == ("\x1b]52;c;Q29weSB0aGlz\a",) for call in terminal_writes)
 
 
-async def _use_analysis_menu(dashboard, choice):
+@asynccontextmanager
+async def _analysis_menu(dashboard):
+    """Run the dashboard with the analyze menu open on the selected item."""
+
     backend = dashboard["backend"]
     items = dashboard["items"]
     viewer = backend.config.analysis_viewer
@@ -387,21 +451,10 @@ async def _use_analysis_menu(dashboard, choice):
                 ),
             )
         await pilot.press("a")
+        await _wait_for(pilot, lambda: analyze_dialog_lines(app))
         assert isinstance(app.screen, AnalyzeDialog)
-        dashboard["menu"] = "\n".join(
-            line.render().plain for line in app.screen.query(".analyze-line")
-        )
-        await pilot.press(choice)
-        if choice == "escape":
-            dashboard["table_focused"] = table.has_focus
-            return
-        if choice == "1":
-            try:
-                await _wait_for(pilot, dashboard["agent_started"].is_set)
-                dashboard["progress"] = app.screen.query_one("#busy-message", Static).render().plain
-            finally:
-                dashboard["release"].set()
-        await _wait_for(pilot, dashboard["displayed"].is_file)
+        dashboard["menu"] = "\n".join(analyze_dialog_lines(app))
+        yield pilot, app, table
 
 
 async def _wait_for(pilot, condition):
