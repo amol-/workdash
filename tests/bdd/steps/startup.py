@@ -20,12 +20,15 @@ from test_zellij_integration import (
     _temporary_home,
     _wait_for_initial_pty_output,
     dashboard_address_recovery,
+    dashboard_in_existing_session,
     dashboard_restart,
     is_vertical_tiled_split,
     live_zellij_session,
     running_dashboard_return,
 )
 from workdash.config import AgentConfig, WorkdashConfig, save_config
+from workdash.control.client import WorkdashControlClient
+from workdash.control.session import WorkdashControlError
 
 
 @given("the GitHub CLI is installed but not authenticated")
@@ -394,6 +397,110 @@ def _both_dashboards_are_listed(address_recovery, second_dashboard):
     verify_both(second_dashboard)
 
 
+@given(
+    "the user started Workdash with `--host` in an existing Zellij session and the assistant pane is closed",
+    target_fixture="dashboard_before_rerun",
+)
+def _dashboard_without_assistant(tmp_path):
+    if not shutil.which("zellij"):
+        pytest.skip("Zellij is not installed")
+    other_address = _free_dashboard_address()
+    with dashboard_in_existing_session(tmp_path, "custom", default_address=other_address) as (
+        action,
+        name,
+        address,
+        tui,
+        assistant,
+    ):
+        tui_id = f"terminal_{tui['id']}"
+        shell_id = next(
+            f"terminal_{pane['id']}"
+            for pane in json.loads(action("list-panes", "--json", "--all"))
+            if pane["tab_id"] != tui["tab_id"] and not pane["is_plugin"]
+        )
+        action("rename-pane", "-p", tui_id, "renamed live dashboard")
+        action("rename-pane", "-p", shell_id, "workdash tui")
+        action("close-pane", "-p", f"terminal_{assistant['id']}")
+        yield action, name, address, tui_id, shell_id, other_address
+
+
+@when(
+    parsers.parse(
+        "the user reruns Workdash with a different address using `{option}` in the same session"
+    ),
+    target_fixture="requested_address",
+)
+def _rerun_at_another_address(dashboard_before_rerun, tmp_path, option):
+    action, _, address, _, shell_id, other_address = dashboard_before_rerun
+    (tmp_path / "check-info").touch()
+    assert other_address != address
+    command = (
+        f"WORKDASH_HOST={other_address} workdash"
+        if option == "WORKDASH_HOST"
+        else f"workdash --host {other_address}"
+    )
+    action("write-chars", "--pane-id", shell_id, command)
+    action("send-keys", "--pane-id", shell_id, "Enter")
+    return other_address
+
+
+@then("the original dashboard remains running at its original address above a new assistant pane")
+def _dashboard_reused_at_original_address(dashboard_before_rerun, requested_address):
+    action, name, address, tui_id, shell_id, _ = dashboard_before_rerun
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        panes = {
+            f"terminal_{pane['id']}": pane
+            for pane in json.loads(action("list-panes", "--json", "--all"))
+            if not pane["is_plugin"]
+        }
+        tui = panes.get(tui_id)
+        assistant = next((p for p in panes.values() if p["title"] == "workdash assistant"), None)
+        if tui and assistant and is_vertical_tiled_split(tui, assistant):
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the original dashboard was not restored above the assistant")
+    assert tui["tab_name"] == "dashboard"
+    assert panes[shell_id]["tab_id"] != tui["tab_id"]
+    assert not panes[shell_id]["exited"]
+    assert WorkdashControlClient(address).request("info")["session"] == name
+    with pytest.raises(WorkdashControlError) as error:
+        WorkdashControlClient(requested_address).request("info", timeout=2)
+    assert error.value.code == "server_unreachable"
+
+
+@then("`workdash info` in the new assistant pane reaches the original dashboard without `--host`")
+def _replacement_assistant_reaches_original_dashboard(dashboard_before_rerun, tmp_path):
+    action, name, address, _, shell_id, _ = dashboard_before_rerun
+    assistant_info = tmp_path / "assistant-info"
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if (
+            assistant_info.exists()
+            and f"Session: {name}" in assistant_info.read_text().splitlines()
+        ):
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the restored assistant could not reach the running dashboard")
+    assert (tmp_path / "assistant-host").read_text() == address
+    action(
+        "write-chars",
+        "--pane-id",
+        shell_id,
+        'printf "ORIGINAL_HOST:%s\\n" "${WORKDASH_HOST-unset}"',
+    )
+    action("send-keys", "--pane-id", shell_id, "Enter")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if "ORIGINAL_HOST:unset" in action("dump-screen", "--pane-id", shell_id):
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the sibling shell did not retain an unset WORKDASH_HOST")
+
+
 @when(
     "the user runs `workdash --host` with a free port while `WORKDASH_HOST` is set",
     target_fixture="host_conflict",
@@ -520,7 +627,7 @@ def _shell_kept_its_work(lifecycle, shell, draft):
 
 
 @given(
-    "a Workdash session has a running `workdash tui` pane and a running `workdash assistant` pane containing the user's work",
+    "Workdash created the `dashboard` tab and it has a running `workdash tui` pane and a running `workdash assistant` pane containing the user's work",
     target_fixture="complete_session",
 )
 def _complete_session(dashboard_lifecycle):
@@ -530,12 +637,18 @@ def _complete_session(dashboard_lifecycle):
 
 
 @when(
-    "the user runs `workdash` from another tab in the same terminal",
+    "the user maximizes the dashboard and runs `workdash` from another tab in the same terminal",
     target_fixture="returning_input",
 )
 def _return_to_same_dashboard(dashboard_lifecycle, complete_session):
-    fd, _, agent = complete_session
+    fd, dashboard, agent = complete_session
     dashboard_lifecycle["action"]("focus-pane-id", agent)
+    dashboard_lifecycle["action"]("toggle-fullscreen", "--pane-id", dashboard)
+    dashboard_lifecycle["wait_for"](
+        dashboard_lifecycle["panes"],
+        lambda panes: panes[dashboard]["is_fullscreen"],
+        "dashboard did not fill its tab",
+    )
     shell = dashboard_lifecycle["switch_to_other_tab"]()
     ((client, focused),) = dashboard_lifecycle["focused_clients"]().items()
     assert focused == shell

@@ -304,9 +304,9 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
     zellij.write_text("#!/bin/sh\nexit 0\n")
     zellij.chmod(0o755)
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: str(zellij))
-    monkeypatch.setattr(launcher, "_dashboard_session_at", lambda address: None)
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
     monkeypatch.setenv("SHELL", "/bin/sh")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9432")
 
     class Launched(Exception):
         pass

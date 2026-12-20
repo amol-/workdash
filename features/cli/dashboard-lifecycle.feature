@@ -1,6 +1,19 @@
 @feature:F-CLI-DASHBOARD-LIFECYCLE
 Feature: Start and reopen a persistent dashboard
 
+  Workdash restores the vertical split in dashboards it creates. If Zellij
+  cannot safely restore that split, Workdash warns and keeps the returning
+  terminal attached without replacing either running pane.
+
+  If extra panes cannot be moved, Workdash warns, leaves those panes in place,
+  and keeps the returning terminal attached. It still restores a missing
+  assistant when it can split the dashboard without affecting the extra panes.
+
+  An alternate address on the same port reopens a running Workdash session
+  without moving its dashboard or starting another dashboard. Workdash refuses
+  to start another dashboard if it cannot tell whether the previous one is
+  still running.
+
   @id:F-STARTUP-ZELLIJ-WRAPPER-S008
   @id:F-STARTUP-ZELLIJ-WRAPPER-S011
   Scenario: Restart the dashboard while preserving the conversational agent pane
@@ -36,6 +49,18 @@ Feature: Start and reopen a persistent dashboard
     When the user sets `WORKDASH_HOST` to a free address and reruns `workdash` from another terminal
     Then `workdash info` reports the session named after the new port at the new address and the original session at the selected address
 
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S033
+  Scenario Outline: Restore the assistant without changing the address of a running dashboard
+    Given the user started Workdash with `--host` in an existing Zellij session and the assistant pane is closed
+    When the user reruns Workdash with a different address using `<address option>` in the same session
+    Then the original dashboard remains running at its original address above a new assistant pane
+    And `workdash info` in the new assistant pane reaches the original dashboard without `--host`
+
+    Examples:
+      | address option |
+      | --host         |
+      | WORKDASH_HOST  |
+
   @id:F-STARTUP-ZELLIJ-WRAPPER-S026
   Scenario: Refuse to combine `--host` with `WORKDASH_HOST`
     Given the dashboard is running at the selected address
@@ -56,9 +81,9 @@ Feature: Start and reopen a persistent dashboard
     And the legacy shell remains running with its work in the `user` tab
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S030
-  Scenario: Return to a complete dashboard from another tab
-    Given a Workdash session has a running `workdash tui` pane and a running `workdash assistant` pane containing the user's work
-    When the user runs `workdash` from another tab in the same terminal
+  Scenario: Return to the dashboard split after maximizing the dashboard
+    Given Workdash created the `dashboard` tab and it has a running `workdash tui` pane and a running `workdash assistant` pane containing the user's work
+    When the user maximizes the dashboard and runs `workdash` from another tab in the same terminal
     Then that terminal focuses the same running `workdash tui` pane above the same running `workdash assistant` pane
     And the assistant still holds the user's work
 

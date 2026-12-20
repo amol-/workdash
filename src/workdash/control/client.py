@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -38,13 +39,22 @@ class WorkdashControlClient:
 
     def dashboard_session(self, *, timeout: float | None = None) -> str:
         """Ask the dashboard at this address which Zellij session it serves."""
-        session = self.request("info", {"panes": "none"}, timeout=timeout).get("session")
+        session, _ = self.dashboard_identity(timeout=timeout)
+        return session
+
+    def dashboard_identity(self, *, timeout: float | None = None) -> tuple[str, str | None]:
+        """Return the dashboard's session and its terminal pane ID, if reported and valid."""
+        result = self.request("info", {"panes": "none"}, timeout=timeout)
+        session = result.get("session")
         if not isinstance(session, str) or not session:
             raise WorkdashControlError(
                 "invalid_response",
                 f"Workdash server at {self._address} did not report a Zellij session.",
             )
-        return session
+        pane_id = result.get("dashboard_pane_id")
+        if not isinstance(pane_id, str) or not re.fullmatch(r"terminal_[0-9]+", pane_id):
+            pane_id = None
+        return session, pane_id
 
     def start_autodispatch(
         self,
@@ -72,8 +82,8 @@ class WorkdashControlClient:
         return result
 
 
-def probe_dashboard_session(address: str) -> str | None:
-    """Ask the server at ``address`` which Zellij session its dashboard serves.
+def probe_dashboard_session(address: str) -> tuple[str, str | None] | None:
+    """Ask the server at ``address`` for its Zellij session and dashboard pane.
 
     ``None`` means nothing listens at that address. An answer that is not a Workdash
     dashboard, or no answer at all, raises ``WorkdashControlError`` so callers never
@@ -85,7 +95,7 @@ def probe_dashboard_session(address: str) -> str | None:
     client = WorkdashControlClient(address)
     for attempt in range(1, _DASHBOARD_PROBE_ATTEMPTS + 1):
         try:
-            return client.dashboard_session(timeout=_DASHBOARD_PROBE_TIMEOUT_SECONDS)
+            return client.dashboard_identity(timeout=_DASHBOARD_PROBE_TIMEOUT_SECONDS)
         except WorkdashControlError as error:
             if error.code == "server_unreachable":
                 return None

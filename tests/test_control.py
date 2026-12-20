@@ -3919,6 +3919,25 @@ def test_client_names_selected_host_when_unreachable(monkeypatch) -> None:
     assert error.value.__cause__ is failure
 
 
+@pytest.mark.parametrize(
+    ("reported_pane", "expected_pane"),
+    [("terminal_3", "terminal_3"), ("plugin_3", None), ("terminal_3\n", None), (None, None)],
+)
+def test_probe_decodes_only_terminal_dashboard_pane_ids(monkeypatch, reported_pane, expected_pane):
+    address = "dashboard.lan:9432"
+    reply = MagicMock()
+    reply.geturl.return_value = f"http://{address}/api/v0/info"
+    reply.read.return_value = json.dumps(
+        {"ok": True, "result": {"session": "project", "dashboard_pane_id": reported_pane}}
+    ).encode()
+    monkeypatch.setattr(
+        client_module.urllib.request, "urlopen", lambda *a, **kw: nullcontext(reply)
+    )
+
+    assert probe_dashboard_session(address) == ("project", expected_pane)
+    assert client_module.WorkdashControlClient(address).dashboard_session(timeout=1) == "project"
+
+
 def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None:
     import socket
 
@@ -3954,7 +3973,7 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
     server.start()
     try:
         with session._lock:
-            assert probe_dashboard_session(f"127.0.0.1:{port}") == "project"
+            assert probe_dashboard_session(f"127.0.0.1:{port}") == ("project", None)
         request = opened[0]
         assert request.get_method() == "POST"
         assert request.full_url == f"http://127.0.0.1:{port}/api/v0/info"
@@ -8922,6 +8941,7 @@ def test_pane_api_reports_zellij_failure(monkeypatch, endpoint, zellij_action):
 
 def test_info_without_panes_identifies_dashboard_without_listing(monkeypatch):
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.2:9876")
+    monkeypatch.setenv("ZELLIJ_PANE_ID", "7")
     session = WorkdashSession(
         config=WorkdashConfig(),
         backend=MagicMock(),
@@ -8942,6 +8962,7 @@ def test_info_without_panes_identifies_dashboard_without_listing(monkeypatch):
     assert response.status_int == 200
     assert response.json["result"] == {
         "session": "project",
+        "dashboard_pane_id": "terminal_7",
         "version": version("workdash"),
         "addresses": ["127.0.0.2:9876", "127.0.0.3:9876"],
     }

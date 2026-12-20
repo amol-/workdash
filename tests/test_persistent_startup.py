@@ -91,7 +91,11 @@ def test_exited_session_restarts_dashboard_in_its_tab(
                 title = options[options.index("--name") + 1]
                 pane_id = 24 if title == "workdash tui" else 25
                 if title == "workdash tui":
-                    assert pane_launch(command)[1] == ["workdash", "--persistent-pane", "--refresh"]
+                    assert pane_launch(command)[1] == [
+                        "workdash",
+                        "--persistent-pane",
+                        "--refresh",
+                    ]
                 mark_pane_started(command, str(pane_id))
                 panes[f"terminal_{pane_id}"] = {
                     "id": pane_id,
@@ -119,14 +123,50 @@ def test_exited_session_restarts_dashboard_in_its_tab(
     attach.assert_called_once_with(["/zellij", "attach", SESSION])
 
 
-@pytest.mark.parametrize("current_session", [None, SESSION], ids=["attach", "same-session"])
+@pytest.mark.parametrize(
+    ("current_session", "hint", "hint_result", "swap_layout_unsupported"),
+    [
+        (None, None, None, False),
+        (None, None, None, True),
+        (SESSION, None, None, False),
+        (
+            SESSION,
+            "127.0.0.1:9433",
+            WorkdashControlError("server_unresponsive", "The hinted server did not answer."),
+            False,
+        ),
+        (
+            SESSION,
+            "127.0.0.1:9433",
+            WorkdashControlError("version_mismatch", "Restart the running dashboard."),
+            False,
+        ),
+        (SESSION, "127.0.0.1:9433", ("other", "terminal_9"), False),
+    ],
+    ids=[
+        "attach",
+        "unsupported-swap-layout",
+        "same-session",
+        "unusable-hint",
+        "version-mismatch-hint",
+        "different-session-hint",
+    ],
+)
 def test_dashboard_serving_the_derived_session_at_the_start_address_is_focused(
-    monkeypatch, capsys, no_dashboard_at_address, current_session
+    monkeypatch,
+    capsys,
+    no_dashboard_at_address,
+    current_session,
+    hint,
+    hint_result,
+    swap_layout_unsupported,
 ):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(launcher, "recorded_dashboard_address", lambda session: hint)
     panes = [
-        {"id": 2, "title": "workdash tui", "tab_name": "dashboard", "tab_id": 1},
+        {"id": 1, "title": "workdash tui", "tab_name": "user", "tab_id": 0},
+        {"id": 2, "title": "renamed dashboard", "tab_name": "dashboard", "tab_id": 1},
         {
             "id": 3,
             "title": "workdash assistant",
@@ -135,6 +175,9 @@ def test_dashboard_serving_the_derived_session_at_the_start_address_is_focused(
             "pane_y": 20,
         },
     ]
+    if swap_layout_unsupported:
+        panes[1]["pane_y"] = 40
+    focused = []
 
     def run(command, **kwargs):
         if command[1] == "list-sessions":
@@ -142,9 +185,19 @@ def test_dashboard_serving_the_derived_session_at_the_start_address_is_focused(
         else:
             assert command[:4] == ["/zellij", "--session", SESSION, "action"]
             action = command[4]
+            if swap_layout_unsupported:
+                if action == "apply-tiled-swap-layout":
+                    raise subprocess.CalledProcessError(
+                        2, command, stderr="unknown action: apply-tiled-swap-layout"
+                    )
+                if action == "toggle-pane-embed-or-floating":
+                    assert command[5:] == ["--pane-id", "terminal_3"]
+                    assistant = panes[2]
+                    assistant["is_floating"] = not assistant.get("is_floating", False)
+                    return subprocess.CompletedProcess(command, 0, "", "")
             assert action in ("list-panes", "go-to-tab-by-id", "focus-pane-id"), command
             if action == "focus-pane-id":
-                assert command[5:] == ["terminal_2"]
+                focused.append(command[5:])
                 if current_session:
                     raise subprocess.CalledProcessError(
                         1, command, stderr="Pane Terminal(2) is already focused"
@@ -153,7 +206,18 @@ def test_dashboard_serving_the_derived_session_at_the_start_address_is_focused(
         return subprocess.CompletedProcess(command, 0, output, "")
 
     attach = stub_zellij_attach(monkeypatch, run)
-    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: SESSION)
+    probes = []
+
+    def probe(address):
+        probes.append(address)
+        if address == hint:
+            if isinstance(hint_result, WorkdashControlError):
+                raise hint_result
+            return hint_result
+        assert address == ADDRESS
+        return SESSION, "terminal_2"
+
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", probe)
     preflight = MagicMock(side_effect=AssertionError("must not require GitHub authentication"))
     if current_session:
         assert launcher.zellij.exec_zellij_wrapped_workdash(
@@ -161,18 +225,61 @@ def test_dashboard_serving_the_derived_session_at_the_start_address_is_focused(
         )
         attach.assert_not_called()
     else:
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as result:
             launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"], preflight)
+        assert result.value.code == 0
         attach.assert_called_once_with(["/zellij", "attach", SESSION])
-    assert "options are ignored" in capsys.readouterr().out
+        attach.return_value.terminate.assert_not_called()
+    assert probes == ([hint, ADDRESS] if hint else [ADDRESS])
+    assert focused == [["terminal_2"]]
+    output = capsys.readouterr()
+    assert "options are ignored" in output.out
+    if swap_layout_unsupported:
+        assert "Warning: TUI is not above the assistant" in output.err
+        assert "unknown action: apply-tiled-swap-layout" in output.err
 
 
-def test_a_dashboard_serving_a_foreign_session_is_not_attached(
+@pytest.mark.parametrize("current_session", [None, SESSION], ids=["attach", "same-session"])
+@pytest.mark.parametrize("attach_only", [True, False])
+def test_older_dashboard_can_be_reopened_without_changing_its_layout(
+    monkeypatch, capsys, no_dashboard_at_address, current_session, attach_only
+):
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(launcher, "recorded_dashboard_address", lambda session: None)
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address: (SESSION, None)
+    )
+
+    def list_sessions(command, **kwargs):
+        assert command == ["/zellij", "list-sessions", "--no-formatting"]
+        return subprocess.CompletedProcess(command, 0, f"{SESSION} [Created now]\n", "")
+
+    monkeypatch.setattr(launcher.subprocess, "run", list_sessions)
+    native_attach = MagicMock(side_effect=SystemExit(0))
+    monkeypatch.setattr(launcher.os, "execvp", native_attach)
+    preflight = MagicMock(side_effect=AssertionError("must not start another dashboard"))
+    if current_session:
+        assert launcher.zellij.exec_zellij_wrapped_workdash(
+            [], preflight, current_session=current_session, attach_only=attach_only
+        )
+        native_attach.assert_not_called()
+    else:
+        with pytest.raises(SystemExit) as result:
+            launcher.zellij.exec_zellij_wrapped_workdash([], preflight, attach_only=attach_only)
+        assert result.value.code == 0
+        native_attach.assert_called_once_with("/zellij", ["/zellij", "attach", SESSION])
+    assert "Dashboard reconciliation skipped" in capsys.readouterr().err
+
+
+def test_a_refused_recorded_address_does_not_prevent_startup(
     monkeypatch, no_dashboard_at_address, startup_config
 ):
     calls = []
     panes = []
+    hint = "127.0.0.1:9433"
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(launcher, "recorded_dashboard_address", lambda session: hint)
 
     def run(command, **kwargs):
         calls.append(command)
@@ -190,11 +297,15 @@ def test_a_dashboard_serving_a_foreign_session_is_not_attached(
         return subprocess.CompletedProcess(command, 0, output, "")
 
     attach = stub_zellij_attach(monkeypatch, run)
-    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: "other")
+    probe = MagicMock(
+        side_effect=lambda address: None if address == hint else ("other", "terminal_9")
+    )
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", probe)
 
     with pytest.raises(SystemExit):
         launcher.zellij.exec_zellij_wrapped_workdash(["--refresh"], lambda: startup_config)
-    # The normal start flow ran: the dashboard tab/pane was created, then we attached.
+    assert [call.args[0] for call in probe.call_args_list] == [ADDRESS, hint]
+    # The foreign responder at the selected address is not reused.
     assert any("new-tab" in command and "--refresh" in command for command in calls)
     attach.assert_called_once_with(["/zellij", "attach", SESSION])
 
@@ -221,6 +332,127 @@ def test_an_address_that_does_not_answer_stops_startup(monkeypatch, no_dashboard
 
     assert calls == [["/zellij", "list-sessions", "--no-formatting"]]
     attach.assert_not_called()
+
+
+@pytest.mark.parametrize("current_session", [SESSION, None], ids=["inside", "outside"])
+@pytest.mark.parametrize(
+    "hint_result",
+    [
+        WorkdashControlError("server_unresponsive", "The server did not answer."),
+        WorkdashControlError("version_mismatch", "Restart the running Workdash dashboard."),
+        ("other", "terminal_9"),
+    ],
+    ids=["busy", "version-mismatch", "foreign-dashboard"],
+)
+def test_ambiguous_recorded_address_without_a_match_stops_startup(
+    monkeypatch, no_dashboard_at_address, current_session, hint_result
+):
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    hint = "127.0.0.1:9433"
+    monkeypatch.setattr(launcher, "recorded_dashboard_address", lambda session: hint)
+    run = MagicMock(
+        return_value=subprocess.CompletedProcess([], 0, f"{SESSION} [Created now]\n", "")
+    )
+    attach = stub_zellij_attach(monkeypatch, run)
+    probe = MagicMock(side_effect=[hint_result, None] if current_session else [None, hint_result])
+    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", probe)
+    preflight = MagicMock(return_value=None)
+
+    with pytest.raises(RuntimeError, match=r"recorded address 127\.0\.0\.1:9433") as error:
+        launcher.zellij.exec_zellij_wrapped_workdash([], preflight, current_session=current_session)
+
+    message = str(error.value).lower()
+    assert "retry" in message and "restart" in message
+    assert "restart the running workdash dashboard" not in message
+    assert [call.args[0] for call in probe.call_args_list] == (
+        [hint, ADDRESS] if current_session else [ADDRESS, hint]
+    )
+    run.assert_called_once_with(
+        ["/zellij", "list-sessions", "--no-formatting"], capture_output=True, text=True, check=True
+    )
+    preflight.assert_not_called()
+    attach.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("extra_is_floating", "failure"),
+    [
+        (True, None),
+        (True, "no room"),
+        (False, None),
+        (True, "invalid config"),
+        (None, "invalid config"),
+    ],
+    ids=["safe-split", "launch-fails", "cannot-split", "optional-config", "required-config"],
+)
+def test_attach_preserves_client_when_assistant_restoration_is_optional(
+    monkeypatch, capsys, no_dashboard_at_address, startup_config, extra_is_floating, failure
+):
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
+    load_config = MagicMock(return_value=startup_config)
+    if failure == "invalid config":
+        load_config.side_effect = RuntimeError(failure)
+    monkeypatch.setattr("workdash.config.load_config", load_config)
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address: (SESSION, "terminal_8")
+    )
+    move = MagicMock(side_effect=RuntimeError("permission denied"))
+    monkeypatch.setattr(launcher.zellij, "move_live_panes_to_group_tab", move)
+    panes = [
+        {"id": 8, "title": "workdash tui", "tab_name": "dashboard", "tab_id": 0},
+        {
+            "id": 9,
+            "title": "draft",
+            "tab_name": "dashboard",
+            "tab_id": 0,
+            "is_floating": extra_is_floating,
+        },
+    ]
+    if extra_is_floating is None:
+        panes.pop()
+    actions = []
+
+    def run(command, **kwargs):
+        output = ""
+        if command[1] == "list-sessions":
+            output = f"{SESSION} [Created now]\n"
+        else:
+            action, *options = command[4:]
+            actions.append(action)
+            if action == "list-panes":
+                output = json.dumps(panes)
+            elif action == "new-pane":
+                assert actions[-2] == "focus-pane-id"
+                assert options[options.index("--direction") + 1] == "down"
+                if failure == "no room":
+                    raise subprocess.CalledProcessError(1, command, output="", stderr="no room")
+                mark_pane_started(command, "10")
+            else:
+                assert [action, *options] in (
+                    ["go-to-tab-by-id", "0"],
+                    ["focus-pane-id", "terminal_8"],
+                )
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    attach = stub_zellij_attach(monkeypatch, run)
+    if extra_is_floating is None:
+        with pytest.raises(RuntimeError, match="invalid config"):
+            launcher.zellij.exec_zellij_wrapped_workdash([])
+        attach.return_value.terminate.assert_called_once()
+        return
+
+    with pytest.raises(SystemExit) as result:
+        launcher.zellij.exec_zellij_wrapped_workdash([])
+
+    assert result.value.code == 0
+    assert actions[-2:] == ["go-to-tab-by-id", "focus-pane-id"]
+    assert ("new-pane" in actions) == (extra_is_floating and failure != "invalid config")
+    attach.return_value.terminate.assert_not_called()
+    warning = capsys.readouterr().err
+    assert "Dashboard cleanup skipped" in warning
+    if failure:
+        assert failure in warning
 
 
 @pytest.mark.parametrize("existing_tab", [False, True], ids=["missing-tab", "plugin-tab"])
@@ -269,11 +501,17 @@ def test_start_restores_dashboard_with_new_options(
                     (status_dir / "status").write_text("permission_granted")
                 output = "plugin_1\n"
             elif action in ("new-tab", "new-pane"):
-                assert pane_launch(command)[1] == ["workdash", "--persistent-pane", "--refresh"]
+                assert pane_launch(command)[1] == [
+                    "workdash",
+                    "--persistent-pane",
+                    "--refresh",
+                ]
                 mark_pane_started(command, "6")
                 if action == "new-tab":
-                    assert not existing_tab and "dashboard" in options
-                    title = "workdash"
+                    layout = options[options.index("--layout-string") + 1]
+                    assert not existing_tab and 'tab name="dashboard"' in layout
+                    assert 'pane name="workdash tui"' in layout
+                    title = "workdash tui"
                     output = "17\n"
                 else:
                     assert existing_tab and options[options.index("--tab-id") + 1] == "17"
@@ -284,9 +522,6 @@ def test_start_restores_dashboard_with_new_options(
                     "tab_name": "dashboard",
                     "tab_id": 17,
                 }
-            elif action == "rename-pane":
-                assert options[0] == "-p"
-                panes[options[1]]["title"] = options[2]
             elif action == "close-pane":
                 assert options == ["-p", "plugin_1"]
             elif action == "focus-pane-id":
@@ -426,7 +661,9 @@ def test_attach_reports_failures_and_only_cleans_up_its_own_client(
     monkeypatch, no_dashboard_at_address, stage
 ):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: SESSION)
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address: (SESSION, "terminal_8")
+    )
     monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
     prefix = ["/zellij", "--session", SESSION, "action"]
     list_clients = [*prefix, "list-clients"]
@@ -497,9 +734,89 @@ def test_attach_reports_failures_and_only_cleans_up_its_own_client(
     )
 
 
+@pytest.mark.parametrize(
+    ("fullscreen_id", "toggle_fails", "cleanup_refused"),
+    [(1, False, True), (2, False, True), (3, False, True), (1, True, True), (1, True, False)],
+    ids=["tui", "assistant", "user-pane", "optional-fullscreen", "required-fullscreen"],
+)
+def test_attach_restores_fullscreen_without_reordering_after_cleanup_refusal(
+    monkeypatch, capsys, no_dashboard_at_address, fullscreen_id, toggle_fails, cleanup_refused
+):
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address: (SESSION, "terminal_1")
+    )
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
+    focused = []
+    panes = [
+        {"id": 1, "title": "workdash tui", "tab_name": "dashboard", "tab_id": 0},
+        {
+            "id": 2,
+            "title": "workdash assistant",
+            "tab_name": "dashboard",
+            "tab_id": 0,
+            "pane_x": 40,
+        },
+        {"id": 3, "title": "draft", "tab_name": "dashboard", "tab_id": 0, "pane_x": 80},
+    ]
+    fullscreen_pane = panes[fullscreen_id - 1]
+    fullscreen_pane["is_fullscreen"] = True
+
+    def run(command, **kwargs):
+        if command[1] == "list-sessions":
+            output = f"{SESSION} [Created now]\n"
+        elif command[4] == "list-panes":
+            output = json.dumps(panes)
+        else:
+            if command[4] == "toggle-fullscreen":
+                assert command[5:] == ["--pane-id", f"terminal_{fullscreen_id}"]
+                assert fullscreen_id != 3 and fullscreen_pane["is_fullscreen"]
+                if toggle_fails:
+                    raise subprocess.CalledProcessError(
+                        1, command, output="", stderr="fullscreen unavailable"
+                    )
+                fullscreen_pane["is_fullscreen"] = False
+            elif command[4] == "focus-pane-id":
+                focused.append(command[5])
+            else:
+                assert command[4] == "go-to-tab-by-id", command
+            output = ""
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    move = MagicMock(
+        side_effect=RuntimeError("Zellij permission was refused; panes were not moved.")
+    )
+    if cleanup_refused:
+        monkeypatch.setattr(launcher.zellij, "move_live_panes_to_group_tab", move)
+    else:
+        panes.pop()
+    attach = stub_zellij_attach(monkeypatch, run)
+    if not cleanup_refused:
+        with pytest.raises(RuntimeError, match="fullscreen unavailable"):
+            launcher.zellij.exec_zellij_wrapped_workdash([])
+        attach.return_value.terminate.assert_called_once()
+        assert not focused
+        return
+
+    with pytest.raises(SystemExit) as result:
+        launcher.zellij.exec_zellij_wrapped_workdash([])
+
+    assert result.value.code == 0
+    assert focused == ["terminal_1"]
+    assert move.call_args.args == (SESSION, ["terminal_3"], "user")
+    assert fullscreen_pane["is_fullscreen"] == (fullscreen_id == 3 or toggle_fails)
+    attach.return_value.terminate.assert_not_called()
+    warning = capsys.readouterr().err
+    assert "Dashboard cleanup skipped" in warning
+    if toggle_fails:
+        assert "fullscreen unavailable" in warning
+
+
 def test_attach_reports_missing_tui_when_server_is_running(monkeypatch, no_dashboard_at_address):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: SESSION)
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address: (SESSION, "terminal_1")
+    )
 
     def run(command, **kwargs):
         if command[1] == "list-sessions":
@@ -527,7 +844,9 @@ def test_attach_moves_and_renames_legacy_assistant(monkeypatch, no_dashboard_at_
         "terminal_3": {"id": 3, "title": "work", "tab_name": "project", "tab_id": 3},
     }
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: SESSION)
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address: (SESSION, "terminal_1")
+    )
     monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
 
     def run(command, **kwargs):
@@ -595,7 +914,9 @@ def test_attach_restores_displaced_tui_and_recreates_assistant(
     focused_pane = "terminal_2"
     focused_tab = 3
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: SESSION)
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address: (SESSION, "terminal_1")
+    )
     monkeypatch.setattr("workdash.config.load_config", lambda: startup_config)
     monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
 

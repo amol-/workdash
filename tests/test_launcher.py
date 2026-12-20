@@ -2573,7 +2573,9 @@ def test_attach_focuses_selected_dashboard_after_client_joins(monkeypatch, case)
     session = "workdash-9999"
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
     monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
-    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: session)
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session", lambda address: (session, "terminal_3")
+    )
     monkeypatch.setattr(launcher_module.time, "sleep", lambda _: None)
     client = MagicMock()
     client.wait.return_value = 0

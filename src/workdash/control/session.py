@@ -196,6 +196,10 @@ class WorkdashSession:
         self.work_items = list(work_items)
         self.suggestion_markers = dict(suggestion_markers)
         self.zellij_session = zellij_session
+        pane_id = os.environ.get("ZELLIJ_PANE_ID", "")
+        self._dashboard_pane_id = (
+            f"terminal_{pane_id}" if pane_id.isascii() and pane_id.isdecimal() else None
+        )
         self.version = version("workdash")
         self.bind_address = bind_address or server_address()
         host, port = self.bind_address
@@ -271,6 +275,7 @@ class WorkdashSession:
         if panes == "none":
             return {
                 "session": self.zellij_session,
+                "dashboard_pane_id": self._dashboard_pane_id,
                 "addresses": self.addresses,
                 "version": self.version,
             }

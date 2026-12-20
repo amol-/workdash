@@ -34,26 +34,36 @@ that a person or the coding agent can resolve.
 
 ## Session and host rules
 
-- The Zellij session name of a Workdash dashboard is a function of the control
-  address alone: `session_name_for_address(host, port)` returns `workdash-<port>`
-  (`workdash-8765` for the default address). Workdash only ever attaches to a
-  session with its own derived name; a server answering at the resolved address
+- Workdash names the Zellij sessions it creates using only the control address:
+  `session_name_for_address(host, port)` returns `workdash-<port>`
+  (`workdash-8765` for the default address). From outside Zellij, Workdash only
+  attaches to a session with its derived name; a server answering at the resolved address
   with a different session name is foreign and is never attached to, and no
   name-similarity heuristics are used.
-- Discovery on rerun probes the resolved address with `probe_dashboard_session`.
-  An answer matching the derived name attaches to that session; any other answer,
-  or none, runs the normal start flow (attaching to the existing `workdash-<port>`
-  session including EXITED resurrection, or creating it via the generated layout).
+- From outside Zellij, discovery on rerun probes the resolved address with
+  `probe_dashboard_session`. If the address does not identify the derived session,
+  Workdash also tries the recorded address for that active session, if available.
+  A matching HTTP response reuses the dashboard. If neither address confirms
+  the session and a recorded address may still have a listener, Workdash
+  reports the ambiguity instead of starting another dashboard. Otherwise
+  Workdash starts the dashboard in the existing `workdash-<port>` session
+  (including EXITED resurrection) or creates the session via the generated layout.
   If a foreign server holds the port, the new dashboard's bind fails with the
   usual in-use guidance.
+- Inside Zellij, a rerun reuses the dashboard already serving the current session,
+  even if a different address was requested. Workdash probes the recorded
+  address first, then applies the same rule if neither address confirms the
+  session.
 - `WORKDASH_HOST` is always set by Workdash for the Zellij sessions it creates
   so the Zellij server and every pane inherit the resolved address. That
   environment variable is how panes find the dashboard they belong to.
 - A plain `workdash --host HOST[:PORT]` start selects the server's IPv4 bind
   address like `WORKDASH_HOST`; giving both is an error. Workdash-created sessions
-  use the inherited address. In a foreign Zellij session without `WORKDASH_HOST`,
-  `--host` sets the dashboard address without changing the environment of other
-  panes. DNS hostnames remain available to client-command `--host` and extra listeners.
+  use the inherited address. In a foreign Zellij session, Workdash passes the
+  effective bind address to the TUI as an argument so quitting into a shell
+  does not change its environment. A new assistant receives the effective
+  address without changing the environment of unrelated panes.
+  DNS hostnames remain available to client-command `--host` and extra listeners.
 
 Workdash is designed for localhost, LAN, or Tailscale use only. Its control API
 is never called through an internet proxy: requests to a loopback address bypass
