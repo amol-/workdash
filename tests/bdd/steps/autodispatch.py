@@ -2425,3 +2425,54 @@ def session_working_on_descendant_blocker(autodispatch_state, monkeypatch, item,
     session._autodispatch[blocker.id] = blocker
     autodispatch_state["blocker"] = blocker
     _install_cli(monkeypatch, session)
+
+
+# ----- F-AUTODISPATCH-S065: the worked item stays visible while re-checking -----
+
+
+@given(parsers.parse("an autodispatch session developing `{item}`"))
+def session_developing_item(autodispatch_state, monkeypatch, item):
+    session = autodispatch_state["session"]
+    session.config.workdir = None
+    _install_cli(monkeypatch, session)
+    session.start_autodispatch(scope="owner/repo")
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["stage"] == "developing"
+            and entry["current_item"] == item
+        )
+    )
+
+
+@when("the agent pane exits and the next readiness check is slow")
+def pane_exits_into_slow_recheck(autodispatch_state, monkeypatch, request):
+    session = autodispatch_state["session"]
+    entered = threading.Event()
+    release = threading.Event()
+    request.addfinalizer(release.set)
+    autodispatch_state["release_recheck"] = release
+    fixture_dispatch = session.dispatch_once
+
+    def slow_dispatch(**kwargs):
+        if not entered.is_set():
+            # Hold the re-check open so the checking phase is observable.
+            entered.set()
+            assert release.wait(5)
+        return fixture_dispatch(**kwargs)
+
+    monkeypatch.setattr(session, "dispatch_once", slow_dispatch)
+    autodispatch_state["panes"].clear()
+    assert entered.wait(2)
+
+
+@then(parsers.parse("`workdash info` shows the session still on `{item}` while checking"))
+def info_shows_item_while_checking(autodispatch_state, capsys, item):
+    session = autodispatch_state["session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["stage"] == "checking")
+    assert session.autodispatch_sessions()[0]["current_item"] == item
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    output = capsys.readouterr().out
+    short = control_module.format_short_item_label(item)
+    assert f"item={short} stage=checking" in output
+    autodispatch_state["release_recheck"].set()

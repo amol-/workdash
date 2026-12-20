@@ -270,3 +270,9 @@ Feature: Run and monitor autodispatch from the command line
     Given another autodispatch session is working on `owner/repo#ISSUE-77`, which blocks `owner/repo#ISSUE-2`, a sub-issue of `owner/repo#ISSUE-1`
     When the user runs `workdash autodispatch owner/repo#ISSUE-1`
     Then `workdash info` shows the session queued behind `owner/repo#ISSUE-77`
+
+  @id:F-AUTODISPATCH-S065
+  Scenario: Show the worked item while a session re-checks readiness
+    Given an autodispatch session developing `owner/repo#ISSUE-1`
+    When the agent pane exits and the next readiness check is slow
+    Then `workdash info` shows the session still on `owner/repo#ISSUE-1` while checking
