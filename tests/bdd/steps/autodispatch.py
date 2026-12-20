@@ -83,8 +83,8 @@ def autodispatch_state(monkeypatch):
     session.stop_autodispatch_sessions()
 
 
-def wait_for(predicate):
-    deadline = time.monotonic() + 2
+def wait_for(predicate, timeout=2):
+    deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline
         time.sleep(0.01)
@@ -2206,3 +2206,273 @@ def only_new_session_for_target(autodispatch_state):
 def other_target_still_listed(autodispatch_state):
     after = autodispatch_state["progress_after"]
     assert autodispatch_state["other_session_id"][:20] in after
+
+
+# ----- F-AUTODISPATCH-S060..S063: sessions queued behind in-flight work -----
+
+
+def _open_issue_state(item, **overrides):
+    from workdash.work_state import IssueWorkState
+
+    return replace(
+        IssueWorkState(
+            item=item,
+            is_open=True,
+            has_sub_issues=False,
+            has_open_descendants=False,
+            blocked=False,
+            open_pull_requests=(),
+            merged_pull_requests=(),
+        ),
+        **overrides,
+    )
+
+
+def _queue_behind_subissue(autodispatch_state, monkeypatch, *, scope, item):
+    """Make `scope` report no ready task while a synthetic session works on `item`."""
+    from workdash.autodispatch import _AutodispatchSession
+
+    session = autodispatch_state["session"]
+    repo, number, _, _ = control_module.parse_item_target(scope)
+    child_repo, child_number, _, _ = control_module.parse_item_target(item)
+    parent = make_work_item(repo=repo, number=number)
+    parent_state = _open_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
+    child_state = _open_issue_state(make_work_item(repo=child_repo, number=child_number))
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: parent_state)
+    session.backend.github_client.resolve_issue_scope.return_value = [parent_state, child_state]
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    # A generous budget keeps the queue alive until the scenario ends it.
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
+    blocker = _AutodispatchSession(session, item, None, "pi")
+    blocker.status = blocker.Status.RUNNING
+    blocker.current_item = item
+    session._autodispatch[blocker.id] = blocker
+    autodispatch_state["blocker"] = blocker
+    autodispatch_state["queued_item_id"] = control_module.format_work_item_id(parent)
+    return session
+
+
+@given(
+    parsers.parse("another autodispatch session is working on `{item}`, a sub-issue of `{scope}`")
+)
+def session_working_on_subissue(autodispatch_state, monkeypatch, item, scope):
+    session = _queue_behind_subissue(autodispatch_state, monkeypatch, scope=scope, item=item)
+    _install_cli(monkeypatch, session)
+
+
+@given(
+    parsers.parse(
+        "another autodispatch session is stuck working on `{item}`, a sub-issue of `{scope}`"
+    )
+)
+def stuck_session_working_on_subissue(autodispatch_state, monkeypatch, item, scope):
+    session = _queue_behind_subissue(autodispatch_state, monkeypatch, scope=scope, item=item)
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 100)
+    _install_cli(monkeypatch, session)
+
+
+@then(parsers.parse("`workdash info` shows the session queued behind `{item}`"))
+def info_shows_queued_behind(autodispatch_state, capsys, item):
+    def observed():
+        capsys.readouterr()
+        assert main(["info"]) == 0
+        output = capsys.readouterr().out
+        return (
+            any(
+                line.startswith("Autodispatch ") and " queued " in line
+                for line in output.splitlines()
+            )
+            and f"behind {item}" in output
+        )
+
+    # Retry the whole observation so a single slow `info` run cannot land after
+    # a short queue window has already ended.
+    wait_for(observed)
+
+
+@when(parsers.parse("the other session finishes work on `{item}`"))
+def finish_in_flight_subissue(autodispatch_state, monkeypatch, item):
+    session = autodispatch_state["session"]
+    blocker = autodispatch_state["blocker"]
+    panes = autodispatch_state["panes"]
+
+    def dispatch(**kwargs):
+        pane_number = 100 + len(panes)
+        pane = f"terminal_{pane_number}"
+        panes.append({"id": pane_number, "title": pane})
+        return {
+            "status": "launched",
+            "item_id": autodispatch_state["queued_item_id"],
+            "pane_id": pane,
+            "session": "workdash",
+        }
+
+    # Install the launching dispatch before retiring the blocker, so a poll
+    # either sees the old dispatch next to an active blocker (stays queued) or
+    # the new dispatch (launches, skipping the queue branch) — never the old
+    # dispatch next to a finished blocker, which would finish the session.
+    monkeypatch.setattr(session, "dispatch_once", MagicMock(side_effect=dispatch))
+    blocker.status = blocker.Status.FINISHED
+    blocker.current_item = None
+
+
+@then(parsers.parse("`workdash info` shows the session developing `{item}`"))
+def info_shows_session_developing(autodispatch_state, capsys, item):
+    session = autodispatch_state["session"]
+    wait_for(
+        lambda: any(
+            entry["status"] == "running" and entry["stage"] == "developing"
+            for entry in session.autodispatch_sessions()
+        )
+    )
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    output = capsys.readouterr().out
+    scope = control_module.format_short_item_label(item)
+    assert f"scope={scope} stage=developing" in output
+
+
+@then(parsers.parse("`workdash info` reports the session gave up waiting behind `{item}`"))
+def info_reports_gave_up_waiting(autodispatch_state, capsys, item):
+    session = autodispatch_state["session"]
+    wait_for(
+        lambda: any(
+            entry["status"] == "finished" and entry.get("outcome")
+            for entry in session.autodispatch_sessions()
+        ),
+        # The widened poll budget makes the give-up take over a second.
+        timeout=10,
+    )
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    assert f"gave up waiting behind {item}" in capsys.readouterr().out
+
+
+@given("a queued autodispatch session visible in dashboard progress")
+def queued_session_in_progress(autodispatch_state):
+    from workdash.autodispatch import _AutodispatchSession
+
+    session = autodispatch_state["session"]
+    queued = _AutodispatchSession(session, "owner/repo#ISSUE-1", None, "pi")
+    queued.status = queued.Status.QUEUED
+    queued.stage = "queued"
+    queued.queued_behind = "owner/repo#ISSUE-2"
+    session._autodispatch[queued.id] = queued
+
+
+@then("the progress row shows the session queued with its scope and the item it waits behind")
+def queued_progress_row(autodispatch_state, scenario_state):
+    session = autodispatch_state["session"]
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await wait_for_ui(lambda: "queued" in progress.render().plain)
+        scenario_state["queued_progress"] = progress.render().plain
+
+    run_app(work_items=[], session=session, interactions=interact)
+    row = scenario_state["queued_progress"]
+    assert "queued" in row
+    assert "scope: owner/repo#1" in row
+    assert "behind owner/repo#2" in row
+
+
+@when("the user presses Shift+Tab and s to stop the queued session")
+def stop_queued_session(autodispatch_state, scenario_state):
+    session = autodispatch_state["session"]
+
+    async def stop(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        assert "queued" in progress.render().plain
+        await pilot.press("shift+tab", "s")
+        scenario_state["progress_visible"] = app.query_one("#autodispatch-scroll").display
+
+    run_app(work_items=[], session=session, interactions=stop)
+
+
+@given(
+    parsers.parse(
+        "another autodispatch session is working on `{item}`, which blocks `{child}`, "
+        "a sub-issue of `{scope}`"
+    )
+)
+def session_working_on_descendant_blocker(autodispatch_state, monkeypatch, item, child, scope):
+    from workdash.autodispatch import _AutodispatchSession
+
+    session = autodispatch_state["session"]
+    repo, number, _, _ = control_module.parse_item_target(scope)
+    child_repo, child_number, _, _ = control_module.parse_item_target(child)
+    blocker_repo, blocker_number, _, _ = control_module.parse_item_target(item)
+    parent = make_work_item(repo=repo, number=number)
+    parent_state = _open_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
+    child_state = _open_issue_state(
+        make_work_item(repo=child_repo, number=child_number), blocked=True
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: parent_state)
+    session.backend.github_client.resolve_issue_scope.return_value = [parent_state, child_state]
+    session.backend.github_client.open_issue_blockers.return_value = [
+        f"{blocker_repo}#{blocker_number}"
+    ]
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    # A generous budget keeps the queue alive until the scenario ends it.
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
+    blocker = _AutodispatchSession(session, item, None, "pi")
+    blocker.status = blocker.Status.RUNNING
+    blocker.current_item = item
+    session._autodispatch[blocker.id] = blocker
+    autodispatch_state["blocker"] = blocker
+    _install_cli(monkeypatch, session)
+
+
+# ----- F-AUTODISPATCH-S065: the worked item stays visible while re-checking -----
+
+
+@given(parsers.parse("an autodispatch session developing `{item}`"))
+def session_developing_item(autodispatch_state, monkeypatch, item):
+    session = autodispatch_state["session"]
+    session.config.workdir = None
+    _install_cli(monkeypatch, session)
+    session.start_autodispatch(scope="owner/repo")
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["stage"] == "developing"
+            and entry["current_item"] == item
+        )
+    )
+
+
+@when("the agent pane exits and the next readiness check is slow")
+def pane_exits_into_slow_recheck(autodispatch_state, monkeypatch, request):
+    session = autodispatch_state["session"]
+    entered = threading.Event()
+    release = threading.Event()
+    request.addfinalizer(release.set)
+    autodispatch_state["release_recheck"] = release
+    fixture_dispatch = session.dispatch_once
+
+    def slow_dispatch(**kwargs):
+        if not entered.is_set():
+            # Hold the re-check open so the checking phase is observable.
+            entered.set()
+            assert release.wait(5)
+        return fixture_dispatch(**kwargs)
+
+    monkeypatch.setattr(session, "dispatch_once", slow_dispatch)
+    autodispatch_state["panes"].clear()
+    assert entered.wait(2)
+
+
+@then(parsers.parse("`workdash info` shows the session still on `{item}` while checking"))
+def info_shows_item_while_checking(autodispatch_state, capsys, item):
+    session = autodispatch_state["session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["stage"] == "checking")
+    assert session.autodispatch_sessions()[0]["current_item"] == item
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    output = capsys.readouterr().out
+    short = control_module.format_short_item_label(item)
+    assert f"item={short} stage=checking" in output
+    autodispatch_state["release_recheck"].set()

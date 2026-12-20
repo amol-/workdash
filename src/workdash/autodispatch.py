@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _AUTODISPATCH_POLL_SECONDS = 30.0
+# A queued session gives up after this many polls on the normal interval.
+_QUEUED_POLL_LIMIT = 40
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class _AutodispatchSession:
 
     class Status(StrEnum):
         RUNNING = "running"
+        QUEUED = "queued"
         STOPPED = "stopped"
         FINISHED = "finished"
         FAILED = "failed"
@@ -80,6 +83,9 @@ class _AutodispatchSession:
         self.ended: float | None = None
         self.status = self.Status.RUNNING
         self.current_item: str | None = None
+        # The issue whose pull request this session waits on for CI; unlike
+        # current_item it stays visible while the session holds no pane.
+        self.awaiting_item: str | None = None
         self.pane: tuple[str, str] | None = None
         self.selected_group: str | None = group
         self.stage = "checking"
@@ -87,6 +93,8 @@ class _AutodispatchSession:
         self.iteration = 0
         self.error: str | None = None
         self.outcome: str | None = None
+        self.queued_behind: str | None = None
+        self.queued_polls = 0
         self.ci_confirmation = CIConfirmation()
         self.ci_no_checks_head = None
         self.initial_check = threading.Event()
@@ -107,6 +115,7 @@ class _AutodispatchSession:
                 "started_at": self.started_at,
                 "elapsed_seconds": int((self.ended or time.monotonic()) - self.started),
                 "current_item": self.current_item,
+                "awaiting_item": self.awaiting_item,
                 "pane_id": self.pane[1] if self.pane else None,
                 "scope_is_current_item": bool(
                     self.current_item
@@ -123,6 +132,7 @@ class _AutodispatchSession:
                 "error": self.error
                 or (self.owner.autoclose.blocked_reason(*self.pane) if blocked else None),
                 "outcome": self.outcome,
+                "queued_behind": self.queued_behind,
                 "dismissed": self.dismissed,
                 "initial_check_complete": self.initial_check.is_set(),
             }
@@ -133,10 +143,59 @@ class _AutodispatchSession:
                 self.owner.autoclose.stop_blocked(*self.pane)
             self.stop_event.set()
             self.initial_check.set()
-            if self.status == self.Status.RUNNING:
+            if self.status in {self.Status.RUNNING, self.Status.QUEUED}:
                 self.status = self.Status.STOPPED
                 self.ended = time.monotonic()
                 self.owner.completed_autodispatch_item(self.current_item)
+
+    def _in_flight_blocker(self, scope_issue: WorkItem | None) -> str | None:
+        """Return the identifier of in-flight work blocking this scope, or None.
+
+        In-flight work is an open descendant, or an open blocker of the scope or
+        of an open descendant, being worked on by another active autodispatch
+        session. An item blocked only by an open issue with no active work
+        returns None, so the session finishes normally.
+        """
+        from .control.session import format_work_item_id, parse_item_target
+
+        if scope_issue is None:
+            return None
+        active_items = {
+            str(item)
+            for entry in self.owner.autodispatch_sessions()
+            if entry.get("status") in {"running", "blocked", "queued"}
+            and str(entry["id"]) != self.id
+            for item in (entry.get("current_item"), entry.get("awaiting_item"))
+            if item
+        }
+        if not active_items:
+            return None
+        github = self.owner.backend.github_client
+        tree = github.resolve_issue_scope(
+            scope_issue.repo,
+            scope_issue.number,
+            todo_repository=self.owner.config.todo_repository,
+        )
+        for index, entry in enumerate(tree):
+            if not entry.is_open:
+                continue
+            item_id = format_work_item_id(entry.item)
+            if index and item_id in active_items:
+                # An open descendant worked on by another session holds the scope's turn.
+                return item_id
+            if not entry.blocked:
+                continue
+            # An open blocker of the scope or of an open descendant, worked on by
+            # another session, holds the scope's turn.
+            for ref in github.open_issue_blockers(entry.item.repo, entry.item.number):
+                parsed = parse_item_target(ref)
+                if parsed is None:
+                    continue
+                repo, number, _, _ = parsed
+                blocker_id = f"{repo}#ISSUE-{number}"
+                if blocker_id in active_items:
+                    return blocker_id
+        return None
 
     def _development_revealed_dependencies(self, result: dict[str, object]) -> bool:
         """True when the worked issue gained open sub-issues or blockers during development.
@@ -253,7 +312,9 @@ class _AutodispatchSession:
                     self.iteration += 1
                     self.stage = "checking"
                     self.owner.completed_autodispatch_item(self.current_item)
-                    self.current_item = None
+                    # Keep current_item advertised across the checking phase: the
+                    # session is still working on it until the next dispatch replaces
+                    # it, and queued sessions read it as in-flight work.
                     self.pane = None
                     self.launch_reason = None
                 self._diagnostic_stage = "dispatch"
@@ -324,7 +385,13 @@ class _AutodispatchSession:
                     if scope_issue is not None:
                         pending_pr = resumed.pr.item
                     result = resumed.result
-                if result["status"] == "no_ready_task" and self._awaiting_observed_ci:
+                # A session still queued behind in-flight work adopts no CI wait:
+                # the queue accounting below spends its poll budget on this result.
+                if (
+                    result["status"] == "no_ready_task"
+                    and self._awaiting_observed_ci
+                    and self.status != self.Status.QUEUED
+                ):
                     self.initial_check.set()
                     if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
                         return
@@ -341,6 +408,54 @@ class _AutodispatchSession:
                     blockers = github.open_issue_blockers(*blocked_issue)
                     if blockers:
                         outcome = f"blocked by {blockers[0]}"
+                if result["status"] == "no_ready_task" and not self.stop_event.is_set():
+                    queued_behind = self._in_flight_blocker(scope_issue)
+                    if queued_behind is None and self.status == self.Status.QUEUED:
+                        # The in-flight blocker cleared: rejoin the ordinary path so
+                        # the CI wait or finish decision applies as for a fresh start.
+                        with self.lock:
+                            if self.stop_event.is_set():
+                                return
+                            logger.info("Session %s leaving queue", self.id)
+                            self.status = self.Status.RUNNING
+                            self.queued_behind = None
+                            self.queued_polls = 0
+                        if self._awaiting_observed_ci:
+                            # The next poll takes the ordinary CI wait as a running session.
+                            continue
+                    if queued_behind is not None:
+                        with self.lock:
+                            if self.stop_event.is_set():
+                                return
+                            # A queued session holds no in-flight work of its own.
+                            self.current_item = None
+                            self.awaiting_item = None
+                            self.queued_polls += 1
+                            self.queued_behind = queued_behind
+                            if self.queued_polls > _QUEUED_POLL_LIMIT:
+                                logger.info(
+                                    "Session %s gave up waiting behind %s",
+                                    self.id,
+                                    queued_behind,
+                                )
+                                self.outcome = f"gave up waiting behind {queued_behind}"
+                                self.status = self.Status.FINISHED
+                                self.ended = time.monotonic()
+                                self.initial_check.set()
+                                return
+                            self.status = self.Status.QUEUED
+                            self.stage = "queued"
+                            self.initial_check.set()
+                        logger.info(
+                            "Session %s queued behind %s (poll %d/%d)",
+                            self.id,
+                            queued_behind,
+                            self.queued_polls,
+                            _QUEUED_POLL_LIMIT,
+                        )
+                        if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
+                            return
+                        continue
                 with self.lock:
                     if self.stop_event.is_set():
                         if result["status"] == "launched":
@@ -351,9 +466,18 @@ class _AutodispatchSession:
                         self.outcome = outcome
                         self.status = self.Status.FINISHED
                         self.current_item = None
+                        self.awaiting_item = None
+                        self.queued_behind = None
                         self.ended = time.monotonic()
                         self.initial_check.set()
                         return
+                    if self.status == self.Status.QUEUED:
+                        logger.info("Session %s leaving queue", self.id)
+                        self.status = self.Status.RUNNING
+                        self.queued_behind = None
+                        self.queued_polls = 0
+                    # In-flight visibility hands off from awaiting_item to current_item.
+                    self.awaiting_item = None
                     self.current_item = str(result["item_id"])
                     skipped = result["status"] in {"already_running", "nothing_to_do"}
                     if skipped:
@@ -808,6 +932,9 @@ class _AutodispatchSession:
             self._awaiting_observed_ci = True
         if resume and resume.state == "OPEN" and resume.head_writable and resume.head_sha:
             issue_id = format_work_item_id(issue.item)
+            # A queued session holds no in-flight work, so it advertises none.
+            if awaiting_ci and self.status != self.Status.QUEUED:
+                self.awaiting_item = issue_id
             group = self.group or _default_group(resume.item)
             check_launch = partial(before_launch, issue_id)
             approved = resume.review_decision == "APPROVED"

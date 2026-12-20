@@ -138,3 +138,14 @@ Feature: Control autodispatch from the dashboard
     When the user starts autodispatch again on the same target from the dashboard
     Then the progress list shows only the new session for that target
     And a finished session for a different target is still listed
+
+  @id:F-AUTODISPATCH-S062
+  Scenario: See a queued session in dashboard progress
+    Given a queued autodispatch session visible in dashboard progress
+    Then the progress row shows the session queued with its scope and the item it waits behind
+
+  @id:F-AUTODISPATCH-S063
+  Scenario: Stop a queued session from the dashboard
+    Given a queued autodispatch session visible in dashboard progress
+    When the user presses Shift+Tab and s to stop the queued session
+    Then the session disappears from progress
