@@ -252,6 +252,27 @@ def _before_first_launch(tmp_path):
         yield from dashboard_restart(tmp_path, sockets)
 
 
+@given(
+    "the user configured Zellij to quit when a terminal closes",
+    target_fixture="dashboard_lifecycle",
+)
+def _with_quit_on_terminal_close(tmp_path):
+    if not shutil.which("zellij"):
+        pytest.skip("Zellij is not installed")
+    with _shared_socket_dir() as sockets:
+        yield from dashboard_restart(tmp_path, sockets, quit_on_close=True)
+
+
+@when("the first terminal closes unexpectedly")
+def _close_first_terminal(dashboard_lifecycle, original_panes):
+    dashboard_lifecycle["close_first_terminal"](original_panes)
+
+
+@then("the dashboard is still serving its address and the original agent pane is still open")
+def _verify_dashboard_and_panes_survived(dashboard_lifecycle, original_panes):
+    dashboard_lifecycle["verify_dashboard_and_panes_survived"](original_panes)
+
+
 @when("the user starts a new Workdash session", target_fixture="original_panes")
 @when("the user launches `workdash` from the terminal", target_fixture="original_panes")
 def _launch_dashboard(dashboard_lifecycle):
@@ -390,6 +411,44 @@ def _stopped_dashboard_conflict_is_reported(address_recovery, stopped_dashboard_
     assert requested_address in refusal.stderr
     assert original.returncode != 0, original.stdout
     assert before == after
+
+
+@given(
+    "the dashboard quit before the upgrade, leaving its panes open without a remembered session address",
+    target_fixture="legacy_dashboard",
+)
+def _quit_unrecorded_dashboard(address_recovery):
+    return address_recovery["quit_legacy_dashboard"]()
+
+
+@then(
+    "Workdash refuses, names the session, and tells the user to reopen it from a pane that inherited `WORKDASH_HOST`"
+)
+def _unknown_address_is_reported(address_recovery, same_port_conflict):
+    _, refusal, original = same_port_conflict
+    assert refusal.returncode == 1, refusal.stderr
+    assert address_recovery["session"] in refusal.stderr
+    assert "Run 'workdash'" in refusal.stderr
+    assert "pane in that session that inherited WORKDASH_HOST" in refusal.stderr
+    assert original.returncode != 0, original.stdout
+
+
+@then("the existing panes remain unchanged")
+def _legacy_panes_are_unchanged(address_recovery, legacy_dashboard):
+    _, before = legacy_dashboard
+    assert address_recovery["terminal_panes"]() == before
+
+
+@when("the user runs `workdash` in a pane that inherited the address")
+def _reopen_legacy_dashboard(address_recovery, legacy_dashboard):
+    dashboard, _ = legacy_dashboard
+    address_recovery["reopen_from_dashboard_shell"](dashboard)
+
+
+@then("the dashboard serves the original address and preserves the other panes")
+def _legacy_dashboard_is_recovered(address_recovery, legacy_dashboard):
+    _, before = legacy_dashboard
+    address_recovery["verify_reopened_dashboard_shell"](before)
 
 
 @given(

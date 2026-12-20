@@ -23,7 +23,7 @@ import nh3
 
 from .agent_context import render_github_context
 from .config import LOCAL_BIN_PATH, WorkdashConfig
-from .dashboard_record import DashboardRecord, DashboardRecords
+from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
@@ -344,23 +344,19 @@ def dashboard_is_running(session: str, *, control_address: tuple[str, int]) -> b
     """Check whether a dashboard serves the selected address, rejecting ownership conflicts."""
 
     host, port = control_address
-    return _dashboard_serves_session(f"{host}:{port}", session, session_exists=True)
+    address = f"{host}:{port}"
+    dashboard_running = _dashboard_serves_session(address, session)
+    DashboardRecords().check_address(session, address)
+    return dashboard_running
 
 
-def _dashboard_serves_session(address: str, session: str, *, session_exists: bool) -> bool:
+def _dashboard_serves_session(address: str, session: str) -> bool:
     reported = _dashboard_session_at(address)
     if reported is not None and reported != session:
         raise RuntimeError(
             f"Zellij session {reported!r} already has a Workdash dashboard at {address}. "
             "Stop it or launch Workdash at a different address."
         )
-    if session_exists:
-        record = DashboardRecords().load(session)
-        if record is not None and record.address != address:
-            raise RuntimeError(
-                f"Zellij session {session!r} already uses Workdash address "
-                f"{record.address}; cannot launch it at {address}."
-            )
     return reported == session
 
 
@@ -989,139 +985,59 @@ class Zellij:
             }
 
         records = DashboardRecords()
-        sessions = list_sessions()
-        session_exists = session_name in sessions
-        dashboard_running = _dashboard_serves_session(
-            address, session_name, session_exists=session_exists
-        )
-        if attach_only and (not dashboard_running or sessions.get(session_name, True)):
+        exited = list_sessions().get(session_name)
+        dashboard_running = _dashboard_serves_session(address, session_name)
+        session_exists = exited is not None
+        if session_exists:
+            records.check_address(session_name, address)
+        if attach_only and (not dashboard_running or exited is not False):
             return
+        command = [zellij, "attach", session_name]
         if not dashboard_running:
-            previous_record = None if session_exists else records.load(session_name)
             config = preflight()
             if config is None:
                 return
-            # Preflight may outlast the session or another dashboard's startup.
-            sessions = list_sessions()
-            dashboard_running = _dashboard_serves_session(
-                address, session_name, session_exists=session_name in sessions
-            )
-            if not dashboard_running and not session_exists:
-                if session_name in sessions:
-                    raise RuntimeError(
-                        f"Zellij session {session_name!r} appeared during startup. Retry Workdash."
-                    )
-                # A launcher can reserve an address before Zellij lists its session.
-                record = records.load(session_name)
-                previous_address = previous_record.address if previous_record else None
-                if record is not None and record.address not in (address, previous_address):
-                    raise RuntimeError(
-                        f"Zellij session {session_name!r} reserved Workdash address "
-                        f"{record.address} during startup; cannot launch it at {address}. "
-                        "Retry Workdash."
-                    )
+            try:
+                with records.startup_claim(session_name) as discard_stale_record:
+                    exited = list_sessions().get(session_name)
+                    dashboard_running = _dashboard_serves_session(address, session_name)
+                    if exited is not None:
+                        records.check_address(
+                            session_name, address, require_known=not dashboard_running
+                        )
+                    if not dashboard_running:
+                        if exited is None:
+                            # Only the TUI knows the address the new session inherited.
+                            discard_stale_record()
+                            Zellij._create_dashboard_session(
+                                zellij, session_name, address, workdash_command, config
+                            )
+                            if list_sessions().get(session_name, True):
+                                raise RuntimeError(
+                                    f"Zellij session {session_name!r} did not start."
+                                )
+                            command.extend(["options", "--on-force-close", "detach"])
+                        elif not session_exists:
+                            raise RuntimeError(
+                                f"Zellij session {session_name!r} appeared during startup. Retry Workdash."
+                            )
+                        else:
+                            Zellij._restart_dashboard_pane(
+                                zellij,
+                                session_name,
+                                address,
+                                workdash_command,
+                                exited=exited,
+                            )
+            except OSError as error:
+                raise RuntimeError(
+                    f"Failed to start Workdash for {session_name!r}: {error}"
+                ) from error
 
         if dashboard_running:
             print("Workdash is already running; new options are ignored. Attaching...", flush=True)
             time.sleep(1)
-            command = [zellij, "attach", session_name]
             Zellij._attach_and_focus_dashboard(zellij, session_name, command)
-        elif session_name in sessions:
-            if sessions[session_name]:
-                try:
-                    # Attach's boolean options can toggle twice; layout options override config.
-                    subprocess.run(
-                        [
-                            zellij,
-                            "--layout-string",
-                            "session_serialization true\ndisable_session_metadata false\nlayout {}",
-                            "attach",
-                            "-b",
-                            session_name,
-                        ],
-                        env={**os.environ, "WORKDASH_HOST": address},
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                except OSError as error:
-                    raise RuntimeError(f"Failed to recover Zellij session: {error}") from error
-                except subprocess.CalledProcessError as error:
-                    details = (error.stderr or "").strip() or (error.stdout or "").strip()
-                    raise RuntimeError(
-                        f"Failed to recover Zellij session: {details or error.returncode}"
-                    ) from error
-            panes = Zellij.load_zellij_panes(session_name)
-            prefix = [zellij, "--session", session_name, "action"]
-            try:
-                # No dashboard is serving this session; replace its stale TUI pane.
-                stale_closed = False
-                for pane in panes:
-                    if (
-                        pane.get("tab_name") == "dashboard"
-                        and pane.get("title") == "workdash tui"
-                        and pane.get("is_plugin") is not True
-                    ):
-                        stale_id = _format_zellij_pane_id(pane.get("id"))
-                        if stale_id is not None:
-                            Zellij.close_zellij_pane(session_name, stale_id)
-                            stale_closed = True
-                # Closing a tab's last pane destroys the tab, so after a close the
-                # dashboard tab must be re-resolved from fresh panes, re-creating it
-                # if the close removed it.
-                if stale_closed:
-                    panes = Zellij.load_zellij_panes(session_name)
-                tab = next(
-                    (pane.get("tab_id") for pane in panes if pane.get("tab_name") == "dashboard"),
-                    None,
-                )
-                if tab is None:
-                    tab = subprocess.run(
-                        [*prefix, "new-tab", "--name", "dashboard"],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    ).stdout.strip()
-                pane_id = _launch_zellij_pane(
-                    [
-                        "env",
-                        f"WORKDASH_HOST={address}",
-                        *workdash_command,
-                    ],
-                    context="Failed to start dashboard in Zellij",
-                    zellij_session=session_name,
-                    tab_id=tab,
-                    name="workdash tui",
-                )
-                if pane_id is None:
-                    raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
-            except OSError as error:
-                raise RuntimeError(f"Failed to start dashboard in Zellij: {error}") from error
-            except subprocess.CalledProcessError as error:
-                details = (error.stderr or "").strip() or (error.stdout or "").strip()
-                raise RuntimeError(
-                    f"Failed to start dashboard in Zellij: {details or error.returncode}"
-                ) from error
-            command = [zellij, "attach", session_name]
-        else:
-            layout_path = _write_zellij_startup_layout(
-                workdash_command,
-                session_name=session_name,
-                agent_command=config.code_agent_launch_command_tokens(config.conversational_agent),
-                workdir=config.workdir,
-            )
-            try:
-                # The other panes keep this address even if the TUI fails to start.
-                records.save(DashboardRecord(session_name, None, address))
-            except OSError as error:
-                with suppress(OSError):
-                    Path(layout_path).unlink()
-                raise RuntimeError(
-                    f"Failed to record Workdash address for {session_name!r}: {error}"
-                ) from error
-            command = [zellij, "--layout", layout_path]
-        # The Zellij server and every pane inherit the resolved address, which is how
-        # panes find the dashboard they belong to.
         os.environ["WORKDASH_HOST"] = address
         try:
             os.execvp(zellij, command)
@@ -1606,6 +1522,124 @@ class Zellij:
                 f"{context}: Zellij approved plugin permission, but panes were not moved "
                 f"to tab {group!r}."
             )
+
+    @staticmethod
+    def _create_dashboard_session(
+        zellij: str,
+        session_name: str,
+        address: str,
+        workdash_command: list[str],
+        config: WorkdashConfig,
+    ) -> None:
+        layout_path = _write_zellij_startup_layout(
+            workdash_command,
+            session_name=session_name,
+            agent_command=config.code_agent_launch_command_tokens(config.conversational_agent),
+            workdir=config.workdir,
+        )
+        try:
+            # The detached server can read the private layout after this command returns.
+            subprocess.run(
+                [zellij, "--layout", layout_path, "attach", "-b", session_name],
+                env={**os.environ, "WORKDASH_HOST": address},
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            with suppress(OSError):
+                Path(layout_path).unlink()
+            if isinstance(error, OSError):
+                raise
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise RuntimeError(
+                    f"Timed out starting Zellij session {session_name!r}."
+                ) from error
+            details = (error.stderr or "").strip() or (error.stdout or "").strip()
+            raise RuntimeError(
+                f"Failed to start Zellij session {session_name!r}: {details or error.returncode}"
+            ) from error
+
+    @staticmethod
+    def _restart_dashboard_pane(
+        zellij: str, session_name: str, address: str, workdash_command: list[str], *, exited: bool
+    ) -> None:
+        if exited:
+            try:
+                # Attach's boolean options can toggle twice; layout options override config.
+                subprocess.run(
+                    [
+                        zellij,
+                        "--layout-string",
+                        "session_serialization true\ndisable_session_metadata false\nlayout {}",
+                        "attach",
+                        "-b",
+                        session_name,
+                    ],
+                    env={**os.environ, "WORKDASH_HOST": address},
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except OSError as error:
+                raise RuntimeError(f"Failed to recover Zellij session: {error}") from error
+            except subprocess.CalledProcessError as error:
+                details = (error.stderr or "").strip() or (error.stdout or "").strip()
+                raise RuntimeError(
+                    f"Failed to recover Zellij session: {details or error.returncode}"
+                ) from error
+        panes = Zellij.load_zellij_panes(session_name)
+        prefix = [zellij, "--session", session_name, "action"]
+        try:
+            # No dashboard is serving this session; replace its stale TUI pane.
+            stale_closed = False
+            for pane in panes:
+                if (
+                    pane.get("tab_name") == "dashboard"
+                    and pane.get("title") == "workdash tui"
+                    and pane.get("is_plugin") is not True
+                ):
+                    stale_id = _format_zellij_pane_id(pane.get("id"))
+                    if stale_id is not None:
+                        Zellij.close_zellij_pane(session_name, stale_id)
+                        stale_closed = True
+            # Closing a tab's last pane destroys the tab, so after a close the
+            # dashboard tab must be re-resolved from fresh panes, re-creating it
+            # if the close removed it.
+            if stale_closed:
+                panes = Zellij.load_zellij_panes(session_name)
+            tab = next(
+                (pane.get("tab_id") for pane in panes if pane.get("tab_name") == "dashboard"),
+                None,
+            )
+            if tab is None:
+                tab = subprocess.run(
+                    [*prefix, "new-tab", "--name", "dashboard"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+            pane_id = _launch_zellij_pane(
+                [
+                    "env",
+                    f"WORKDASH_HOST={address}",
+                    *workdash_command,
+                ],
+                context="Failed to start dashboard in Zellij",
+                zellij_session=session_name,
+                tab_id=tab,
+                name="workdash tui",
+            )
+            if pane_id is None:
+                raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
+        except OSError as error:
+            raise RuntimeError(f"Failed to start dashboard in Zellij: {error}") from error
+        except subprocess.CalledProcessError as error:
+            details = (error.stderr or "").strip() or (error.stdout or "").strip()
+            raise RuntimeError(
+                f"Failed to start dashboard in Zellij: {details or error.returncode}"
+            ) from error
 
     @staticmethod
     def _attach_and_focus_dashboard(zellij: str, session_name: str, command: list[str]) -> None:

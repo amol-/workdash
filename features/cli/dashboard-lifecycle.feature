@@ -1,6 +1,12 @@
 @feature:F-CLI-DASHBOARD-LIFECYCLE
 Feature: Start and reopen a persistent dashboard
 
+  Scenario: Keep the dashboard and agent running when the first terminal closes
+    Given the user configured Zellij to quit when a terminal closes
+    When the user starts a new Workdash session
+    And the first terminal closes unexpectedly
+    Then the dashboard is still serving its address and the original agent pane is still open
+
   @id:F-STARTUP-ZELLIJ-WRAPPER-S008
   @id:F-STARTUP-ZELLIJ-WRAPPER-S011
   Scenario: Restart the dashboard while preserving the conversational agent pane
@@ -55,6 +61,15 @@ Feature: Start and reopen a persistent dashboard
     Then Workdash refuses, names both addresses, and leaves the original dashboard running
     When the user presses `q` in the dashboard and retries the same launch
     Then Workdash still refuses, names both addresses, and leaves the existing panes unchanged
+
+  Scenario: Reopen a dashboard from its original session after upgrading
+    Given the dashboard is running at the selected address
+    And the dashboard quit before the upgrade, leaving its panes open without a remembered session address
+    When the user runs `workdash --host` from another terminal with a different host on the same port
+    Then Workdash refuses, names the session, and tells the user to reopen it from a pane that inherited `WORKDASH_HOST`
+    And the existing panes remain unchanged
+    When the user runs `workdash` in a pane that inherited the address
+    Then the dashboard serves the original address and preserves the other panes
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S028
   Scenario: Start a conversational agent in a new dashboard session

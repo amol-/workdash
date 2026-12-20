@@ -1211,14 +1211,32 @@ def startup_config(tmp_path):
     )
 
 
-def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
+@pytest.fixture
+def detached_startup(monkeypatch):
+    layout = []
+
+    def run(command, **kwargs):
+        if command[1] == "--layout":
+            assert command[3:] == ["attach", "-b", "workdash-8765"]
+            assert kwargs["env"]["WORKDASH_HOST"] == "127.0.0.1:8765"
+            path = Path(command[2])
+            layout.append(path.read_text(encoding="utf-8"))
+            path.unlink()
+        else:
+            assert command[1:] == ["list-sessions", "--no-formatting"]
+        listing = "workdash-8765 [Created now]\n" if layout else ""
+        return subprocess.CompletedProcess(command, 0, listing, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return layout
+
+
+def test_exec_zellij_wrapped_workdash_creates_layout_then_attaches(
     monkeypatch: pytest.MonkeyPatch,
     startup_config,
+    detached_startup,
 ) -> None:
     exec_calls: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(
-        subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
-    )
 
     def fake_which(command: str) -> str | None:
         if command == "zellij":
@@ -1244,15 +1262,10 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
     assert exec_calls == [
         (
             "/usr/bin/zellij",
-            [
-                "/usr/bin/zellij",
-                "--layout",
-                exec_calls[0][1][2],
-            ],
+            ["/usr/bin/zellij", "attach", "workdash-8765", "options", "--on-force-close", "detach"],
         )
     ]
-    with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
-        layout = layout_file.read()
+    [layout] = detached_startup
     assert 'session_name "workdash-8765"' in layout
     assert 'on_force_close "detach"' in layout
     assert "session_serialization true" in layout
@@ -1284,11 +1297,9 @@ def test_exec_zellij_wrapped_workdash_replaces_process_with_layout(
 def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
     monkeypatch: pytest.MonkeyPatch,
     startup_config,
+    detached_startup,
 ) -> None:
     exec_calls: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(
-        subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
-    )
 
     monkeypatch.setattr(
         shutil,
@@ -1314,8 +1325,7 @@ def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
             ["--refresh"], lambda: startup_config, control_address=("127.0.0.1", 8765)
         )
 
-    with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
-        layout = layout_file.read()
+    [layout] = detached_startup
     assert 'tab name="dashboard"' in layout
     assert 'pane name="workdash tui" command="/usr/bin/python3.12"' in layout
     assert 'args "-m" "workdash" "--persistent-pane" "--refresh"' in layout
@@ -1325,11 +1335,9 @@ def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
 def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
     monkeypatch: pytest.MonkeyPatch,
     startup_config,
+    detached_startup,
 ) -> None:
     exec_calls: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(
-        subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
-    )
 
     monkeypatch.setattr(
         shutil,
@@ -1355,8 +1363,7 @@ def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
             ["--refresh"], lambda: startup_config, control_address=("127.0.0.1", 8765)
         )
 
-    with open(exec_calls[0][1][2], encoding="utf-8") as layout_file:
-        layout = layout_file.read()
+    [layout] = detached_startup
     assert 'pane name="workdash tui" command="/usr/bin/python3.12"' in layout
     assert 'args "-m" "workdash" "--persistent-pane" "--refresh"' in layout
 
@@ -1364,14 +1371,12 @@ def test_exec_zellij_wrapped_workdash_preserves_workdash_module_invocation(
 def test_exec_zellij_wrapped_workdash_reports_exec_failure(
     monkeypatch: pytest.MonkeyPatch,
     startup_config,
+    detached_startup,
 ) -> None:
     monkeypatch.setattr(
         shutil,
         "which",
         lambda command: "/usr/bin/zellij" if command == "zellij" else None,
-    )
-    monkeypatch.setattr(
-        subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
     )
     monkeypatch.setattr(
         launcher_module.os,
@@ -1402,6 +1407,9 @@ def _existing_session_start(
     Each entry of pane_snapshots is returned by one pane listing; the last entry
     repeats. Returns the recorded commands and the _launch_zellij_pane kwargs.
     """
+    from workdash.dashboard_record import DashboardRecord, DashboardRecords
+
+    DashboardRecords().register_dashboard(DashboardRecord("workdash-8765", None, "127.0.0.1:8765"))
     commands: list[list] = []
 
     def fake_run(command, **kwargs):
@@ -2785,7 +2793,7 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
     session = "workdash-9999"
     records = DashboardRecords()
     if case != "no_record":
-        records.save(
+        records.register_dashboard(
             DashboardRecord(
                 session,
                 None if case == "address_only" else 42,
@@ -2870,7 +2878,7 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, case):
 def test_attach_waits_for_delayed_client_before_focusing(monkeypatch, attaches):
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
-    DashboardRecords().save(DashboardRecord("project", 42, "a:1", "3"))
+    DashboardRecords().register_dashboard(DashboardRecord("project", 42, "a:1", "3"))
     monkeypatch.setattr(launcher_module, "_read_zellij_panes", lambda _: [{"id": 3, "tab_id": 0}])
     monkeypatch.setattr(launcher_module.time, "sleep", lambda _: None)
     client = MagicMock()
@@ -2904,7 +2912,7 @@ def test_attach_waits_for_delayed_client_before_focusing(monkeypatch, attaches):
 def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
-    DashboardRecords().save(DashboardRecord("project", 42, "a:1", "3"))
+    DashboardRecords().register_dashboard(DashboardRecord("project", 42, "a:1", "3"))
     monkeypatch.setattr(
         launcher_module,
         "_read_zellij_panes",

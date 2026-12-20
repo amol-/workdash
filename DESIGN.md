@@ -47,11 +47,14 @@ falls back to a default address.
 - `session_name_for_address(host, port)` derives the exact session name
   `workdash-<port>`. The launcher probes the chosen address and attaches to a
   dashboard reporting that name. If another session answers, refuse and name
-  the owner. If none answers, reuse the derived session (including EXITED
-  recovery) or create it with the startup layout. If that session already has
-  a recorded dashboard address, refuse a different address and name both,
-  even after the dashboard quits. The record preserves the address inherited
-  by the other panes; it never chooses an address or authorizes attachment.
+  the owner. If none answers and the derived session does not exist, create
+  it with the startup layout. Restart an existing session (including EXITED
+  recovery) from outside Zellij only if its recorded address matches. If the
+  addresses differ, refuse and name both. If the address is unknown, refuse
+  and tell the user to run `workdash` from a pane in that session that already
+  inherited `WORKDASH_HOST`. The TUI records that inherited address; if it
+  never registers, the address stays unknown. The record never chooses an
+  address or authorizes attachment.
 - The launcher sets `WORKDASH_HOST` in the environment of the Zellij session it
   creates or resurrects. The TUI reads that address and does not accept
   `--host`. The assistant, extra panes, and future tools running in the session

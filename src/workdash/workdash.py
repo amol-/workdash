@@ -656,14 +656,18 @@ class WorkdashCommands:
             return 1
         records = DashboardRecords()
         try:
-            records.save(
-                DashboardRecord(
-                    session=zellij_session,
-                    pid=os.getpid(),
-                    address=f"{control_address[0]}:{control_address[1]}",
-                    pane_id=os.environ.get("ZELLIJ_PANE_ID"),
+            try:
+                records.register_dashboard(
+                    DashboardRecord(
+                        session=zellij_session,
+                        pid=os.getpid(),
+                        address=f"{control_address[0]}:{control_address[1]}",
+                        pane_id=os.environ.get("ZELLIJ_PANE_ID"),
+                    )
                 )
-            )
+            except RuntimeError as error:
+                print(f"Error: {error}", file=sys.stderr, flush=True)
+                return 1
             # Keyboard-only dashboard: preserve native terminal mouse behavior.
             app.run(mouse=False)
         finally:

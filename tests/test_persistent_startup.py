@@ -4,7 +4,9 @@ import os
 import socket
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
@@ -29,10 +31,28 @@ def no_dashboard_at_address(monkeypatch):
     monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
 
+@pytest.mark.parametrize("exited", [False, True], ids=["active", "exited"])
+def test_unrecorded_session_cannot_be_restarted_from_outside(monkeypatch, startup_config, exited):
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    listing = f"{SESSION} [Created now]" + (" (EXITED)" if exited else "")
+
+    def run(command, **kwargs):
+        assert command == ["/zellij", "list-sessions", "--no-formatting"]
+        return subprocess.CompletedProcess(command, 0, listing, "")
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match=f"{SESSION}.*pane.*WORKDASH_HOST"):
+        launcher.zellij.exec_zellij_wrapped_workdash(
+            [], lambda: startup_config, control_address=("127.0.0.2", CONTROL_ADDRESS[1])
+        )
+    assert DashboardRecords().load(SESSION) is None
+
+
 def test_exited_session_recovery_failure_does_not_create_a_new_session(
     monkeypatch, no_dashboard_at_address
 ):
     calls = []
+    DashboardRecords().register_dashboard(DashboardRecord(SESSION, None, ADDRESS))
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
 
     def run(command, **kwargs):
@@ -66,7 +86,9 @@ def test_existing_session_restarts_dashboard_in_its_tab(
 ):
     calls = []
     attaches = []
-    DashboardRecords().save(DashboardRecord(SESSION, _finished_process_pid(), ADDRESS))
+    DashboardRecords().register_dashboard(
+        DashboardRecord(SESSION, _finished_process_pid(), ADDRESS)
+    )
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(sys, "argv", ["workdash"])
 
@@ -175,7 +197,9 @@ def test_a_foreign_dashboard_prevents_session_recovery(monkeypatch):
         server.start()
         host, port = server._httpds[0].server_address
         address = f"{host}:{port}"
-        DashboardRecords().save(DashboardRecord(f"workdash-{port}", None, f"127.0.0.2:{port}"))
+        DashboardRecords().register_dashboard(
+            DashboardRecord(f"workdash-{port}", None, f"127.0.0.2:{port}")
+        )
         monkeypatch.setattr(control_client, "probe_dashboard_session", probe_dashboard_session)
         monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
 
@@ -220,6 +244,8 @@ def test_dashboard_starts_during_preflight(
         host, port = reserved.getsockname()
         address = f"{host}:{port}"
         session = f"workdash-{port}"
+        if session_exists:
+            DashboardRecords().register_dashboard(DashboardRecord(session, None, address))
         owner = "other-session" if foreign else session
         server = WorkdashControlServer(
             WorkdashSession(
@@ -278,36 +304,13 @@ def test_dashboard_starts_during_preflight(
             server.stop()
 
 
-def test_restart_refuses_a_conflicting_address_reserved_during_preflight(
-    monkeypatch, no_dashboard_at_address
-):
-    recorded_address = "127.0.0.2:9432"
-    record = DashboardRecord(SESSION, None, recorded_address)
-    records = DashboardRecords()
-
-    def list_sessions(command, **kwargs):
-        assert command == ["/zellij", "list-sessions", "--no-formatting"]
-        return subprocess.CompletedProcess(command, 0, f"{SESSION} [Created now]\n", "")
-
-    def preflight():
-        records.save(record)
-        return WorkdashConfig()
-
-    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr(launcher.subprocess, "run", list_sessions)
-    monkeypatch.setattr(
-        launcher.Zellij, "load_zellij_panes", lambda _: pytest.fail("unexpected pane inspection")
-    )
-    with pytest.raises(RuntimeError, match=f"{SESSION}.*{recorded_address}.*{ADDRESS}"):
-        launcher.zellij.exec_zellij_wrapped_workdash([], preflight, control_address=CONTROL_ADDRESS)
-    assert records.load(SESSION) == record
-
-
 def test_an_address_that_does_not_answer_starts_nothing_and_keeps_the_record(
     monkeypatch, no_dashboard_at_address
 ):
     calls = []
-    DashboardRecords().save(DashboardRecord(session=SESSION, pid=os.getpid(), address=ADDRESS))
+    DashboardRecords().register_dashboard(
+        DashboardRecord(session=SESSION, pid=os.getpid(), address=ADDRESS)
+    )
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(launcher.Zellij, "load_zellij_panes", lambda session: [])
     monkeypatch.setattr(
@@ -333,7 +336,7 @@ def test_an_address_that_does_not_answer_starts_nothing_and_keeps_the_record(
 
 
 def test_address_only_record_does_not_count_as_a_running_dashboard(monkeypatch):
-    DashboardRecords().save(DashboardRecord(SESSION, None, ADDRESS))
+    DashboardRecords().register_dashboard(DashboardRecord(SESSION, None, ADDRESS))
 
     def probe(address):
         assert address == ADDRESS
@@ -352,7 +355,7 @@ def _finished_process_pid() -> int:
 def test_an_exited_session_refuses_a_different_recorded_address(monkeypatch):
     recorded_address = "127.0.0.2:9432"
     record = DashboardRecord(SESSION, _finished_process_pid(), recorded_address)
-    DashboardRecords().save(record)
+    DashboardRecords().register_dashboard(record)
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
 
     def list_sessions(command, **kwargs):
@@ -377,6 +380,7 @@ def test_a_pane_named_like_a_dashboard_does_not_count_as_a_running_one(
     monkeypatch, no_dashboard_at_address
 ):
     calls = []
+    DashboardRecords().register_dashboard(DashboardRecord(SESSION, None, ADDRESS))
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(
         launcher.Zellij,
@@ -411,6 +415,7 @@ def test_a_pane_named_like_a_dashboard_does_not_count_as_a_running_one(
 
 def test_missing_dashboard_tab_is_created_with_new_options(monkeypatch, no_dashboard_at_address):
     calls = []
+    DashboardRecords().register_dashboard(DashboardRecord(SESSION, None, ADDRESS))
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(
         launcher.Zellij,
@@ -439,6 +444,7 @@ def test_missing_dashboard_tab_is_created_with_new_options(monkeypatch, no_dashb
 
 def test_existing_plugin_only_dashboard_tab_is_reused(monkeypatch, no_dashboard_at_address):
     calls = []
+    DashboardRecords().register_dashboard(DashboardRecord(SESSION, None, ADDRESS))
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(
         launcher.Zellij,
@@ -474,6 +480,7 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(
     monkeypatch, no_dashboard_at_address
 ):
     calls = []
+    DashboardRecords().register_dashboard(DashboardRecord(SESSION, None, ADDRESS))
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(launcher, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
     monkeypatch.setattr(
@@ -516,69 +523,43 @@ def startup_config(tmp_path):
     )
 
 
-def test_first_launch_that_leaves_only_the_agent_refuses_a_different_address(
+def test_first_launch_that_leaves_only_the_agent_requires_inherited_pane_recovery(
     monkeypatch, no_dashboard_at_address, startup_config
 ):
     session_address = None
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
 
-    def list_sessions(command, **kwargs):
+    def run(command, **kwargs):
+        nonlocal session_address
+        if command[1] == "--layout":
+            # The assistant inherited the address, but the TUI failed before saving its record.
+            Path(command[2]).unlink()
+            session_address = kwargs["env"]["WORKDASH_HOST"]
+            return subprocess.CompletedProcess(command, 0, "", "")
         assert command == ["/zellij", "list-sessions", "--no-formatting"]
         listing = f"{SESSION} [Created now]\n" if session_address else ""
         return subprocess.CompletedProcess(command, 0, listing, "")
 
-    def start_layout(file, args):
-        nonlocal session_address
-        assert file == "/zellij" and args[:2] == ["/zellij", "--layout"]
-        Path(args[2]).unlink()
-        # The assistant inherited the address, but the TUI failed before saving its record.
-        session_address = os.environ["WORKDASH_HOST"]
-        raise SystemExit(0)
-
-    monkeypatch.setattr(launcher.subprocess, "run", list_sessions)
-    monkeypatch.setattr(launcher.os, "execvp", start_layout)
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(launcher.os, "execvp", lambda *args: (_ for _ in ()).throw(SystemExit()))
     with pytest.raises(SystemExit):
         launcher.zellij.exec_zellij_wrapped_workdash(
             [], lambda: startup_config, control_address=CONTROL_ADDRESS
         )
 
-    other_host = "127.0.0.2"
-    port = CONTROL_ADDRESS[1]
-    with pytest.raises(RuntimeError, match=f"{SESSION}.*{session_address}.*{other_host}:{port}"):
+    with pytest.raises(RuntimeError, match=f"{SESSION}.*pane.*WORKDASH_HOST"):
         launcher.zellij.exec_zellij_wrapped_workdash(
-            [],
-            lambda: pytest.fail("unexpected startup preflight"),
-            control_address=(other_host, port),
+            [], lambda: startup_config, control_address=CONTROL_ADDRESS
         )
+    assert DashboardRecords().load(SESSION) is None
 
 
-@pytest.mark.parametrize(
-    "recorded_address, listed_after_preflight, previous_address",
-    [
-        (ADDRESS, True, None),
-        ("127.0.0.2:9432", True, None),
-        ("127.0.0.2:9432", False, None),
-        ("127.0.0.2:9432", False, "127.0.0.3:9432"),
-    ],
-    ids=[
-        "same-address-listed",
-        "different-address-listed",
-        "new-reservation",
-        "changed-reservation",
-    ],
-)
-def test_first_launch_does_not_replace_a_competing_launch_during_preflight(
-    monkeypatch,
-    no_dashboard_at_address,
-    startup_config,
-    recorded_address,
-    listed_after_preflight,
-    previous_address,
+@pytest.mark.parametrize("recorded_address", [ADDRESS, "127.0.0.2:9432"])
+def test_first_launch_does_not_replace_a_session_that_appears_during_preflight(
+    monkeypatch, no_dashboard_at_address, startup_config, recorded_address
 ):
     record = DashboardRecord(SESSION, None, recorded_address)
     records = DashboardRecords()
-    if previous_address is not None:
-        records.save(DashboardRecord(SESSION, None, previous_address))
     session_exists = False
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
 
@@ -589,12 +570,11 @@ def test_first_launch_does_not_replace_a_competing_launch_during_preflight(
 
     def preflight():
         nonlocal session_exists
-        records.save(record)
-        session_exists = listed_after_preflight
+        records.register_dashboard(record)
+        session_exists = True
         return startup_config
 
     def execvp(file, command):
-        Path(command[2]).unlink()
         pytest.fail(f"Unexpected launch with record {records.load(SESSION)}")
 
     monkeypatch.setattr(launcher.subprocess, "run", list_sessions)
@@ -609,6 +589,86 @@ def test_first_launch_does_not_replace_a_competing_launch_during_preflight(
     assert records.load(SESSION) == record
 
 
+@pytest.mark.parametrize("pause_at", ["final-observation", "detached-handoff"])
+def test_losing_launcher_is_refused_before_the_winning_session_is_visible(
+    monkeypatch, startup_config, pause_at
+):
+    winner_paused = Event()
+    finish_startup = Event()
+    session_address = None
+    attachments = []
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(launcher.Zellij, "load_zellij_panes", lambda session: [])
+    winning_probes = 0
+
+    def pause_winner():
+        winner_paused.set()
+        assert finish_startup.wait(5), "losing launcher did not return while startup was paused"
+
+    def probe(address):
+        nonlocal winning_probes
+        observed_session = SESSION if address == session_address else None
+        if address == ADDRESS:
+            winning_probes += 1
+            if pause_at == "final-observation" and winning_probes == 2:
+                pause_winner()
+        return observed_session
+
+    monkeypatch.setattr(control_client, "probe_dashboard_session", probe)
+
+    def run(command, **kwargs):
+        nonlocal session_address
+        if "--layout" in command:
+            Path(command[2]).unlink()
+            assert kwargs["env"]["WORKDASH_HOST"] == ADDRESS, (
+                "the losing launcher started a session"
+            )
+            if pause_at == "detached-handoff":
+                pause_winner()
+            session_address = ADDRESS
+            return subprocess.CompletedProcess(command, 0, "", "")
+        assert command == ["/zellij", "list-sessions", "--no-formatting"]
+        listing = f"{SESSION} [Created now]\n" if session_address else ""
+        return subprocess.CompletedProcess(command, 0, listing, "")
+
+    def execvp(file, command):
+        attachments.append(command)
+        raise SystemExit(0)
+
+    def launch(address):
+        launcher.zellij.exec_zellij_wrapped_workdash(
+            [], lambda: startup_config, control_address=address
+        )
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(launcher.os, "execvp", execvp)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        winning_launch = pool.submit(launch, CONTROL_ADDRESS)
+        try:
+            assert winner_paused.wait(5), f"first launcher did not reach {pause_at}"
+            with pytest.raises(RuntimeError, match=f"{SESSION}.*already starting.*Retry Workdash"):
+                launch(("127.0.0.2", CONTROL_ADDRESS[1]))
+            assert session_address is None
+            assert DashboardRecords().load(SESSION) is None
+        finally:
+            finish_startup.set()
+        with pytest.raises(SystemExit):
+            winning_launch.result(timeout=5)
+
+    records = DashboardRecords()
+    assert records.load(SESSION) is None
+    dashboard = DashboardRecord(SESSION, os.getpid(), session_address)
+    records.register_dashboard(dashboard)
+    with pytest.raises(SystemExit):
+        launch(CONTROL_ADDRESS)
+    assert attachments == [
+        ["/zellij", "attach", SESSION, "options", "--on-force-close", "detach"],
+        ["/zellij", "attach", SESSION],
+    ]
+    assert records.load(SESSION) == dashboard
+
+
 @pytest.mark.parametrize(
     "inherited, host_flag, port",
     [(None, None, 8765), (ADDRESS, None, 9432), (None, "127.0.0.2:9777", 9777)],
@@ -620,7 +680,9 @@ def test_main_passes_selected_address_to_zellij(
     address = host_flag or f"127.0.0.1:{port}"
     session_name = f"workdash-{port}"
     records = DashboardRecords()
-    records.save(DashboardRecord(session_name, _finished_process_pid(), f"127.0.0.3:{port}"))
+    records.register_dashboard(
+        DashboardRecord(session_name, _finished_process_pid(), f"127.0.0.3:{port}")
+    )
     if inherited is None:
         monkeypatch.delenv("WORKDASH_HOST", raising=False)
     else:
@@ -638,22 +700,29 @@ def test_main_passes_selected_address_to_zellij(
         assert os.environ.get("WORKDASH_HOST") == inherited
         return None
 
-    def run(command, **kw):
-        assert command == ["/zellij", "list-sessions", "--no-formatting"]
-        return subprocess.CompletedProcess(command, 0, "", "")
+    created = False
 
-    def execvp(file, args):
-        layout_path = Path(args[2])
-        try:
-            assert file == "/zellij" and args[:2] == ["/zellij", "--layout"]
-            assert os.environ["WORKDASH_HOST"] == address
-            assert records.load(session_name) == DashboardRecord(session_name, None, address)
-            layout = layout_path.read_text(encoding="utf-8")
+    def run(command, **kw):
+        nonlocal created
+        if command[1] == "--layout":
+            assert command[3:] == ["attach", "-b", session_name]
+            assert kw["env"]["WORKDASH_HOST"] == address
+            assert records.load(session_name) is None
+            path = Path(command[2])
+            layout = path.read_text(encoding="utf-8")
+            path.unlink()
             assert f'session_name "workdash-{port}"' in layout
             assert 'args "--persistent-pane" "--refresh"' in layout
             assert "--host" not in layout
-        finally:
-            layout_path.unlink()
+            created = True
+            return subprocess.CompletedProcess(command, 0, "", "")
+        assert command == ["/zellij", "list-sessions", "--no-formatting"]
+        listing = f"{session_name} [Created now]\n" if created else ""
+        return subprocess.CompletedProcess(command, 0, listing, "")
+
+    def execvp(file, args):
+        assert file == "/zellij"
+        assert args == ["/zellij", "attach", session_name, "options", "--on-force-close", "detach"]
         raise SystemExit(0)
 
     monkeypatch.setattr("workdash.control.client.probe_dashboard_session", probe)

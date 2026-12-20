@@ -596,6 +596,7 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
         "TERM": "xterm-256color",
         "WORKDASH_HOST": _free_dashboard_address(),
         "ZELLIJ_SOCKET_DIR": sockets.name,
+        "ZELLIJ_CONFIG_FILE": str(zellij_config),
         **{
             f"XDG_{name.upper()}_HOME": str(tmp_path / name) for name in ("config", "cache", "data")
         },

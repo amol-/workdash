@@ -1163,19 +1163,26 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
     repaired = replace(_VALID_CONFIG, open_command="/bin/sh")
     save_config(replace(repaired, analysis_viewer=None), path)
     local_zellij = tmp_path / "bin" / "zellij"
+    session_marker = tmp_path / "session"
     gh = tmp_path / "gh"
     gh.write_text('#!/bin/sh\n[ "$*" = "auth status" ]\n')
     gh.chmod(0o755)
 
     def install_zellij():
         local_zellij.parent.mkdir()
-        local_zellij.write_text('#!/bin/sh\n[ "$*" = "list-sessions --no-formatting" ]\n')
+        local_zellij.write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            f'--layout) : > "{session_marker}"; /bin/rm "$2" ;;\n'
+            f'list-sessions) if [ -f "{session_marker}" ]; then '
+            'echo "workdash-9432 [Created now]"; fi ;;\n'
+            "*) exit 1 ;;\nesac\n"
+        )
         local_zellij.chmod(0o755)
         return str(local_zellij)
 
     launcher = workdash_module.launcher
     monkeypatch.setattr(launcher, "_WORKDASH_LOCAL_BIN", local_zellij.parent)
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9432")
     load = MagicMock(wraps=partial(load_config, path))
     monkeypatch.setattr(workdash_module, "load_config", load)
     monkeypatch.setattr(
@@ -1206,9 +1213,9 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
     load.assert_called_once_with()
     launch.assert_called_once()
     executable, argv = launch.call_args.args
-    Path(argv[2]).unlink()
+    assert session_marker.exists()
     assert executable == argv[0] == str(local_zellij)
-    assert argv[1] == "--layout"
+    assert argv[1:] == ["attach", "workdash-9432", "options", "--on-force-close", "detach"]
 
 
 def test_main_runs_configuration_when_the_config_file_is_missing(
@@ -2855,7 +2862,7 @@ def test_main_refuses_an_address_served_by_a_foreign_session(
         recorded_address = "127.0.0.1:9998"
         monkeypatch.setenv("ZELLIJ", "1")
         monkeypatch.setenv("ZELLIJ_SESSION_NAME", current_session)
-        DashboardRecords().save(
+        DashboardRecords().register_dashboard(
             DashboardRecord(session=current_session, pid=os.getpid(), address=recorded_address)
         )
         owners[recorded_address] = current_session
@@ -3592,7 +3599,7 @@ def test_interactive_records_the_serving_dashboard_for_its_session(monkeypatch, 
     monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
     monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
-    DashboardRecords().save(DashboardRecord("project", None, f"127.0.0.1:{port}"))
+    DashboardRecords().register_dashboard(DashboardRecord("project", None, f"127.0.0.1:{port}"))
     backend = MagicMock()
     backend.load_items.return_value = ([], {})
     monkeypatch.setattr(
@@ -3664,41 +3671,6 @@ def test_a_failed_record_write_stops_the_dashboard_server(monkeypatch, tmp_path)
     with socket.socket() as replacement:
         replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         replacement.bind(("127.0.0.1", port))
-
-
-def test_interactive_leaves_another_process_dashboard_record_alone(monkeypatch) -> None:
-    from unittest.mock import MagicMock
-
-    from workdash.dashboard_record import DashboardRecord, DashboardRecords
-
-    other = DashboardRecord(
-        session="project", pid=os.getppid(), address="127.0.0.1:9999", pane_id="4"
-    )
-    backend = MagicMock()
-    backend.load_items.return_value = ([], {})
-    monkeypatch.setattr(
-        workdash_module.WorkdashCommands,
-        "_load_config_and_backend",
-        lambda self: (_VALID_CONFIG, backend),
-    )
-
-    class FakeApp:
-        def __init__(self, **kwargs) -> None:
-            pass
-
-        def run(self, *, mouse) -> None:
-            DashboardRecords().save(other)
-
-    monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
-
-    assert (
-        workdash_module.WorkdashCommands().interactive(
-            control_address=("127.0.0.1", 0), zellij_session="project"
-        )
-        == 0
-    )
-
-    assert DashboardRecords().load("project") == other
 
 
 def test_the_next_start_probes_the_address_and_attaches_to_the_derived_session(
@@ -3793,7 +3765,7 @@ def test_main_inside_zellij_leaves_a_running_dashboard_alone(
     record = None
     if serving_address != chosen_address:
         record = DashboardRecord("project", os.getpid(), serving_address)
-        DashboardRecords().save(record)
+        DashboardRecords().register_dashboard(record)
     probe = MagicMock(side_effect={serving_address: "project"}.get)
     monkeypatch.setattr(client_module, "probe_dashboard_session", probe)
     monkeypatch.setattr(
