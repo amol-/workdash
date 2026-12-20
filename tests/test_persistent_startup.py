@@ -182,6 +182,7 @@ def test_a_dashboard_serving_a_foreign_session_is_not_attached(
             output = json.dumps(panes)
         elif "new-tab" in command:
             panes.append({"id": 17, "title": "workdash tui", "tab_name": "dashboard", "tab_id": 17})
+            mark_pane_started(command, "17")
             output = "17\n"
         else:
             mark_pane_started(command, "18")
@@ -240,6 +241,7 @@ def test_start_restores_dashboard_with_new_options(
         panes["plugin_4"] = {"id": 4, "is_plugin": True, "tab_name": "dashboard", "tab_id": 17}
     focused = None
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(sys, "argv", ["workdash"])
     monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
 
     def run(command, **kwargs):
@@ -267,7 +269,8 @@ def test_start_restores_dashboard_with_new_options(
                     (status_dir / "status").write_text("permission_granted")
                 output = "plugin_1\n"
             elif action in ("new-tab", "new-pane"):
-                assert "--refresh" in options
+                assert pane_launch(command)[1] == ["workdash", "--persistent-pane", "--refresh"]
+                mark_pane_started(command, "6")
                 if action == "new-tab":
                     assert not existing_tab and "dashboard" in options
                     title = "workdash"
@@ -275,7 +278,6 @@ def test_start_restores_dashboard_with_new_options(
                 else:
                     assert existing_tab and options[options.index("--tab-id") + 1] == "17"
                     title = options[options.index("--name") + 1]
-                    mark_pane_started(command, "6")
                 panes["terminal_6"] = {
                     "id": 6,
                     "title": title,
@@ -309,37 +311,42 @@ def test_start_restores_dashboard_with_new_options(
     assert focused == "terminal_6"
 
 
+@pytest.mark.parametrize("existing_tab", [False, True], ids=["missing-tab", "plugin-tab"])
 def test_a_dashboard_launch_that_never_starts_reports_the_failure(
-    monkeypatch, no_dashboard_at_address, startup_config
+    monkeypatch, no_dashboard_at_address, startup_config, existing_tab
 ):
-    calls = []
+    panes = [{"id": 4, "is_plugin": True, "tab_name": "dashboard", "tab_id": 3}]
+    if not existing_tab:
+        panes.clear()
+    commands = []
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(launcher, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
 
     def run(command, **kwargs):
-        calls.append(command)
+        commands.append(command)
         if "list-sessions" in command:
             output = f"{SESSION} [Created now]\n"
         elif "list-panes" in command:
-            output = json.dumps(
-                [{"id": 4, "is_plugin": True, "tab_name": "dashboard", "tab_id": 3}]
-            )
+            output = json.dumps(panes)
+        elif "new-tab" in command:
+            # The tab and a listed terminal do not prove the TUI command ran.
+            panes.append({"id": 5, "title": "sh", "tab_name": "dashboard", "tab_id": 3})
+            output = "3\n"
+        elif "rename-pane" in command:
+            pytest.fail("Renamed a pane that never confirmed startup")
         else:
             output = ""
         return subprocess.CompletedProcess(command, 0, output, "")
 
     stub_zellij_attach(monkeypatch, run)
-    monkeypatch.setattr(
-        launcher.os,
-        "execvpe",
-        lambda *args: pytest.fail("attached to a dashboard that never started"),
-    )
-
     with pytest.raises(
         RuntimeError, match="Failed to start dashboard in Zellij: the pane never ran"
     ):
         launcher.zellij.exec_zellij_wrapped_workdash([], lambda: startup_config)
-    assert any("new-pane" in command for command in calls)
+    if existing_tab:
+        assert any("new-pane" in command for command in commands)
+    else:
+        assert sum("new-tab" in command for command in commands) == 1
 
 
 @pytest.fixture

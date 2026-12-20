@@ -462,6 +462,7 @@ def _launch_zellij_pane(
     cwd: str | None = None,
     name: str | None = None,
     tab_id: object = None,
+    new_tab_name: str | None = None,
     direction: str | None = None,
     floating: bool = False,
     blocking: bool = False,
@@ -492,19 +493,25 @@ def _launch_zellij_pane(
                     '[ -f "$cmd" ] && [ -x "$cmd" ] && break; done; '
                 )
             preflight += '[ -f "$cmd" ] && [ -x "$cmd" ] || claim=missing; '
+        if new_tab_name is not None:
+            action = ["new-tab", "--name", new_tab_name]
+        else:
+            action = [
+                "new-pane",
+                *(
+                    ["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"]
+                    if floating
+                    else []
+                ),
+                *(["--tab-id", str(tab_id)] if tab_id is not None else []),
+                *(["--direction", direction] if direction else []),
+                *(["--name", name] if name is not None else []),
+            ]
         argv = [
             zellij,
             *session_args,
             "action",
-            "new-pane",
-            *(
-                ["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"]
-                if floating
-                else []
-            ),
-            *(["--tab-id", str(tab_id)] if tab_id is not None else []),
-            *(["--direction", direction] if direction else []),
-            *(["--name", name] if name is not None else []),
+            *action,
             *(["--cwd", cwd] if cwd is not None else []),
             "--close-on-exit",
             *(["--block-until-exit"] if blocking else []),
@@ -520,8 +527,10 @@ def _launch_zellij_pane(
         ]
         last_timeout = None
         prefix = f"{context}: " if context else ""
+        # A tab can be created even if its initial pane never claims startup.
+        attempts = 1 if new_tab_name is not None else _ZELLIJ_PANE_LAUNCH_ATTEMPTS
         try:
-            for attempt in range(_ZELLIJ_PANE_LAUNCH_ATTEMPTS):
+            for attempt in range(attempts):
                 marker = claim_dir / f"pane-{attempt}"
                 launch_argv = [*argv, str(marker), checked_executable or "", *command]
                 error = None
@@ -1537,59 +1546,36 @@ class Zellij:
         dashboard_command: list[str],
         panes: list[dict[str, object]],
     ) -> tuple[str, object]:
-        prefix = [zellij, "--session", session_name, "action"]
-        try:
-            tab = next(
-                (pane.get("tab_id") for pane in panes if pane.get("tab_name") == "dashboard"),
-                None,
+        tab = next(
+            (pane.get("tab_id") for pane in panes if pane.get("tab_name") == "dashboard"), None
+        )
+        pane_id = _launch_zellij_pane(
+            dashboard_command,
+            context="Failed to start dashboard in Zellij",
+            zellij_session=session_name,
+            tab_id=tab,
+            new_tab_name="dashboard" if tab is None else None,
+            name="workdash tui",
+        )
+        if pane_id is None:
+            raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
+        if tab is None:
+            pane = find_zellij_pane(self.load_zellij_panes(session_name), pane_id)
+            if pane is None or (tab := pane.get("tab_id")) is None:
+                raise RuntimeError("Failed to find the newly started dashboard pane in Zellij")
+            _run_launch_command(
+                [
+                    zellij,
+                    "--session",
+                    session_name,
+                    "action",
+                    "rename-pane",
+                    "-p",
+                    pane_id,
+                    "workdash tui",
+                ],
+                context="Failed to name dashboard pane",
             )
-            if tab is None:
-                tab = subprocess.run(
-                    [
-                        *prefix,
-                        "new-tab",
-                        "--name",
-                        "dashboard",
-                        "--close-on-exit",
-                        "--",
-                        *dashboard_command,
-                    ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
-                pane = next(
-                    (
-                        pane
-                        for pane in self.load_zellij_panes(session_name)
-                        if str(pane.get("tab_id")) == tab and is_live_zellij_pane(pane)
-                    ),
-                    None,
-                )
-                if pane is None:
-                    raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
-                pane_id = f"terminal_{pane['id']}"
-                _run_launch_command(
-                    [*prefix, "rename-pane", "-p", pane_id, "workdash tui"],
-                    context="Failed to name dashboard pane",
-                )
-            else:
-                pane_id = _launch_zellij_pane(
-                    dashboard_command,
-                    context="Failed to start dashboard in Zellij",
-                    zellij_session=session_name,
-                    tab_id=tab,
-                    name="workdash tui",
-                )
-                if pane_id is None:
-                    raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
-        except OSError as error:
-            raise RuntimeError(f"Failed to start dashboard in Zellij: {error}") from error
-        except subprocess.CalledProcessError as error:
-            details = (error.stderr or "").strip() or (error.stdout or "").strip()
-            raise RuntimeError(
-                f"Failed to start dashboard in Zellij: {details or error.returncode}"
-            ) from error
         return pane_id, tab
 
     def _reconcile_dashboard(

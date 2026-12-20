@@ -1764,6 +1764,28 @@ def test_reattach_to_new_session_preserves_agent_without_relaunching(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_restart_creates_missing_dashboard_tab_without_moving_panes(tmp_path):
+    with _shared_socket_dir() as sockets, dashboard_restart(tmp_path, sockets) as lifecycle:
+        _, dashboard, agent = lifecycle["launch_dashboard"]()
+        lifecycle["wait_for_screen"](dashboard, "Loaded 0 item(s).")
+        tab_id = lifecycle["panes"]()[dashboard]["tab_id"]
+        other = lifecycle["switch_to_other_tab"]()
+        lifecycle["type_in"](dashboard, "q")
+        lifecycle["wait_for_screen"](dashboard, "Ctrl+Q")
+        lifecycle["action"]("close-tab", "--tab-id", str(tab_id))
+        lifecycle["wait_for"](
+            lifecycle["panes"], lambda panes: panes.keys() == {other}, "dashboard tab did not close"
+        )
+
+        lifecycle["start"]("--debug")
+        reopened, assistant = lifecycle["dashboard_split"]()
+        lifecycle["filter_items"](reopened)
+        assert reopened != dashboard and assistant != agent
+        assert lifecycle["panes"]().keys() == {other, reopened, assistant}
+        assert lifecycle["panes"]()[other]["tab_name"] == "other"
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
 @pytest.mark.parametrize("layout", ["inverted", "side-by-side", "floating", "assistant", "tui"])
 def test_reattach_restores_rearranged_dashboard(tmp_path, layout):
     with _shared_socket_dir() as sockets, dashboard_restart(tmp_path, sockets) as lifecycle:
@@ -2646,9 +2668,17 @@ def running_dashboard_return(
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
-@pytest.mark.parametrize("attempt", range(2))
+@pytest.mark.parametrize("stale_terminal_size", [False, True])
 @pytest.mark.parametrize("duplicate_tab", [False, True])
-def test_attach_running_dashboard_focuses_its_pane(tmp_path, attempt, duplicate_tab):
+def test_attach_running_dashboard_focuses_its_pane(
+    tmp_path, monkeypatch, stale_terminal_size, duplicate_tab
+):
+    if stale_terminal_size:
+        monkeypatch.setenv("COLUMNS", "80")
+        monkeypatch.setenv("LINES", "24")
+    else:
+        monkeypatch.delenv("COLUMNS", raising=False)
+        monkeypatch.delenv("LINES", raising=False)
     with running_dashboard_return(tmp_path, duplicate_tab=duplicate_tab) as dashboard:
         dashboard["attach"]()
         dashboard["verify_focus_and_input"]()

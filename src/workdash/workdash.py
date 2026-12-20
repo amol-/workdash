@@ -670,6 +670,10 @@ class WorkdashCommands:
             zellij_session=zellij_session,
             bind_address=bind_address,
         )
+        if zellij_session:
+            # Textual must size the dashboard to its pane, not the parent terminal.
+            os.environ.pop("COLUMNS", None)
+            os.environ.pop("LINES", None)
         app = WorkdashApp(
             work_items=session.work_items,
             suggestion_markers=session.suggestion_markers,
