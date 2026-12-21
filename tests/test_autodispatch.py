@@ -3944,9 +3944,7 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
     assert entry.status == "finished", entry.error
     assert reviewed == [(old_head, "old change"), (new_head, "new change")]
     client.merge_pull_request.assert_called_once_with("owner/repo", 2, new_head)
-    assert (artifact_checkout[0] / ".pytest_cache" / "data").read_text() == "keep"
-    git(clone, "worktree", "remove", "--force", str(artifact_checkout[0]))
-    artifact_checkout[0].parent.rmdir()
+    assert not artifact_checkout[0].parent.exists()
     if force_push:
         worktree = workdir / "owner_repo_2"
         assert git(worktree, "rev-parse", "HEAD") == local_heads[0]

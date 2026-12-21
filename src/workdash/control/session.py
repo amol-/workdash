@@ -876,30 +876,22 @@ class WorkdashSession:
 
                     def cleanup_review_checkout():
                         try:
-                            if self.git.has_unpublished_work(review_cwd, state.head_sha):
-                                raise RuntimeError("Checkout contains unpublished work.")
-                            status = subprocess.run(
-                                ["git", "status", "--porcelain", "--ignored"],
-                                cwd=review_cwd,
-                                check=True,
-                                capture_output=True,
-                                text=True,
-                            )
-                            if status.stdout:
-                                logger.info("Review checkout preserved at %s", review_cwd)
-                                return
                             subprocess.run(
-                                ["git", "worktree", "remove", review_cwd],
+                                ["git", "worktree", "remove", "--force", review_cwd],
                                 cwd=cwd,
                                 check=True,
                                 capture_output=True,
                                 text=True,
                             )
-                        except Exception as error:
-                            raise RuntimeError(
-                                f"Review checkout preserved for recovery at {review_cwd}: {error}"
-                            ) from error
-                        os.rmdir(directory)
+                            os.rmdir(directory)
+                        except (subprocess.CalledProcessError, OSError) as error:
+                            # A leftover temporary checkout must not fail an already
+                            # delivered review or mask a review error.
+                            logger.warning(
+                                "Could not clean up review checkout at %s: %s",
+                                review_cwd,
+                                safe_error(error),
+                            )
 
                     stack.callback(cleanup_review_checkout)
                     result = review_pull_request(
@@ -915,10 +907,6 @@ class WorkdashSession:
                         stop_event=stop_event,
                     )
                     result["agent"] = selected
-                    if self.git.has_unpublished_work(review_cwd, state.head_sha):
-                        raise RuntimeError(
-                            "Review worktree has unpublished work or does not match the pull request head."
-                        )
                     result["head_sha"] = state.head_sha
             except BaseException as error:
                 with self._review_lock:
