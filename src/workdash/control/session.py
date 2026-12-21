@@ -65,7 +65,13 @@ from ..repo_worktree import (
 )
 from ..review import review_pull_request
 from ..work_instruction import NOTHING_TO_DO, autostart_briefing
-from ..work_state import IssueWorkState, PullRequestWorkState, ReadyWork, ScopedReadyWork
+from ..work_state import (
+    IssueWorkState,
+    PullRequestWorkState,
+    ReadyWork,
+    ScopedReadyWork,
+    WorkAction,
+)
 
 logger = logging.getLogger("workdash.control")
 
@@ -204,6 +210,8 @@ class WorkdashSession:
         self._todo_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
         self._unconfirmed_launches: dict[str, float] = {}
+        # Workdash item ID -> how many implement actions have been dispatched for it.
+        self._implement_rounds: dict[str, int] = {}
         self._git = GitHelper()
         self.autoclose = AutocloseSupervisor(
             config=config,
@@ -1120,6 +1128,13 @@ class WorkdashSession:
                     or analysis_item.repo.lower() == self.config.todo_repository.lower()
                 )
             )
+            # Count the implement actions dispatched for this work item; from the
+            # third review round the briefing suggests a simpler approach.
+            review_round = 0
+            if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
+                key = format_work_item_id(item)
+                review_round = self._implement_rounds.get(key, 0) + 1
+                self._implement_rounds[key] = review_round
             prompt = prepare_launch_agent_prompt(
                 item,
                 repo_path,
@@ -1143,6 +1158,7 @@ class WorkdashSession:
                     and launch_reason == "implement"
                 ),
                 item_id=item_id,
+                review_round=review_round,
             )
             return self._launch_coding_pane(
                 item,

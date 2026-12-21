@@ -735,6 +735,7 @@ def build_launch_agent_prompt(
     decompose: bool = False,
     item_id: str = "",
     default_branch: str | None = None,
+    review_round: int = 0,
 ) -> str:
     """Build the launch prompt for a coding agent.
 
@@ -749,6 +750,9 @@ def build_launch_agent_prompt(
         sub-issues.
     :param str item_id: The work item sub-issues are created for; only read when
         ``decompose`` is set.
+    :param int review_round: How many implement actions Workdash has dispatched for
+        this work item, counting this one. From the third round the address_review
+        briefing suggests simplifying the approach, increasingly so as it grows.
     """
 
     if not isinstance(repo_path, str) or not repo_path.strip():
@@ -799,6 +803,7 @@ def build_launch_agent_prompt(
         "item_id": item_id,
         "github_context": context,
         "default_branch": default_branch,
+        "review_round": review_round,
     }
     # The action paragraph's url is the url of the work, which is the item's own.
     values.update(work_prompt_fields(work) if work is not None else {})
@@ -819,6 +824,7 @@ def prepare_launch_agent_prompt(
     todo: bool = False,
     decompose: bool = False,
     item_id: str = "",
+    review_round: int = 0,
 ) -> str:
     """Collect GitHub context and return the launch prompt text for a coding agent."""
 
@@ -846,6 +852,7 @@ def prepare_launch_agent_prompt(
         todo=todo,
         decompose=decompose,
         item_id=item_id,
+        review_round=review_round,
     )
 
 

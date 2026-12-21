@@ -276,3 +276,23 @@ Feature: Run and monitor autodispatch from the command line
     Given an autodispatch session developing `owner/repo#ISSUE-1`
     When the agent pane exits and the next readiness check is slow
     Then `workdash info` shows the session still on `owner/repo#ISSUE-1` while checking
+
+  @id:F-AUTODISPATCH-S066
+  Scenario: Escalate the simplification suggestion over repeated review rounds
+    Given issue `owner/repo#ISSUE-1` has a pull request with changes requested
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then a coding agent is asked to address the review feedback
+    And the latest briefing names no review round
+    When the agent requests re-review and exits
+    And the Workdash review passes
+    And a reviewer requests changes again
+    Then the latest briefing names no review round
+    When the agent requests re-review and exits
+    And a reviewer requests changes again
+    Then the latest briefing says this is review round 3
+    When the agent requests re-review and exits
+    And a reviewer requests changes again
+    Then the latest briefing says this is review round 4
+    When the agent requests re-review and exits
+    And a reviewer requests changes again
+    Then the latest briefing urges a simpler direction in review round 5

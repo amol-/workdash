@@ -345,12 +345,15 @@ def autostart(
     *,
     analysis_path=None,
     decompose: bool = False,
+    review_round: int = 0,
 ) -> str:
     """The prompt an autostarted session starts with, as ``Control.code`` builds it.
 
     :param bool decompose: Also brief the agent to split its issue into sub-issues,
         which only ``dispatch_once`` asks for. Only an issue that is being implemented
         can be split, so review, waiting and pull request briefings never carry it.
+    :param int review_round: The implement-action dispatch count the server hands the
+        prompt builder for this work item.
     """
 
     # The sub-issue parent and the todo note are resolved before the briefing can
@@ -383,6 +386,7 @@ def autostart(
         ),
         decompose=decompose and item.item_type == WorkItemType.ISSUE and action == "implement",
         item_id=item_id,
+        review_round=review_round,
     )
 
 
@@ -405,6 +409,12 @@ PROMPTS = {
     "autostart_review_pr": lambda: autostart(REVIEW_PR, None),
     "autostart_address_review_pr": lambda: autostart(
         AUTHORED_PR, ADDRESS_REVIEW_STATE, decompose=True
+    ),
+    "autostart_address_review_pr_round3": lambda: autostart(
+        AUTHORED_PR, ADDRESS_REVIEW_STATE, decompose=True, review_round=3
+    ),
+    "autostart_address_review_pr_round5": lambda: autostart(
+        AUTHORED_PR, ADDRESS_REVIEW_STATE, decompose=True, review_round=5
     ),
     "autostart_fix_ci_pr": lambda: autostart(AUTHORED_PR, FIX_CI_STATE, decompose=True),
     "autostart_fix_merge_conflicts_pr": lambda: autostart(
