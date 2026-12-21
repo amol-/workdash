@@ -1457,3 +1457,48 @@ def test_insert_after_switching_files_targets_selected_file(tmp_path: Path) -> N
             )
 
     asyncio.run(run())
+
+
+def test_branchdiff_shows_a_message_and_blocks_line_edits_for_a_binary_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    text_file = tmp_path / "notes.txt"
+    text_file.write_text("old\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=tmp_path, check=True)
+    text_file.write_text("new\n")
+    binary = tmp_path / "blob.wasm"
+    binary.write_bytes(b"\x00asm\x99\x98\xff")
+
+    notifications: list[str] = []
+    monkeypatch.setattr(
+        branchdiff.BranchDiffScreen,
+        "notify",
+        lambda self, message, **kwargs: notifications.append(str(message)),
+    )
+
+    async def run() -> None:
+        app = branchdiff.BranchDiffApp(["notes.txt", "blob.wasm"], tmp_path, "main")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.press("k")
+            await pilot.pause()
+            screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+            assert "Diff not available for binary files" in screen, screen
+            await pilot.press("i")
+            await pilot.press("e")
+            await pilot.press("d")
+            assert binary.read_bytes() == b"\x00asm\x99\x98\xff"
+            await pilot.press("j")
+            await pilot.pause()
+            assert app.screen.query_one("#diff-view", DiffView).code_modified == "new\n"
+
+    asyncio.run(run())
+    assert notifications == [
+        "Cannot edit a binary file",
+        "Cannot edit a binary file",
+        "Could not delete line: blob.wasm is a binary file",
+    ]

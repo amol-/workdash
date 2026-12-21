@@ -39,7 +39,7 @@ from textual_diff_view._diff_view import LineAnnotations
 
 from . import launcher
 from .branchinfo import BranchContext
-from .git import GitHelper
+from .git import BinaryFileError, GitHelper
 from .github_client import GitHubClient
 from .models import ci_status_symbol
 
@@ -400,6 +400,11 @@ class BranchDiffScreen(Screen[None], inherit_bindings=False):
         if not path.is_file():
             self.notify("The selected file is not in the working tree", severity="error")
             return
+        try:
+            self._get_file_diff_cached(filepath)
+        except BinaryFileError:
+            self.notify("Cannot edit a binary file", severity="error")
+            return
         text = ""
         if replace:
             displayed = self._get_file_diff_cached(filepath)[1].splitlines()
@@ -544,9 +549,9 @@ class BranchDiffScreen(Screen[None], inherit_bindings=False):
     def _read_checked_lines(self, path: Path) -> tuple[str, list[str]]:
         if path.is_symlink():
             raise ValueError("Cannot edit a symlink")
+        displayed = self._get_file_diff_cached(self._files[self._selected_index])[1]
         with path.open("r", encoding="utf-8", newline="") as file:
             content = file.read()
-        displayed = self._get_file_diff_cached(self._files[self._selected_index])[1]
         if content.replace("\r\n", "\n").replace("\r", "\n") != displayed:
             raise ValueError("File changed since the diff was displayed; refresh and try again")
         return content, content.splitlines(keepends=True)
@@ -629,11 +634,6 @@ class BranchDiffScreen(Screen[None], inherit_bindings=False):
             self.notify(f"Could not delete line: {error}", severity="error")
             return
         await self.action_refresh_diff(edit_position=edit_position)
-
-    # TODO(EVO-002): Handle binary files and encoding errors gracefully
-    # Why: Some files cannot be displayed as text (binary, encoding issues).
-    # Done: get_file_diff handles FileNotFoundError and UnicodeDecodeError by returning empty strings.
-    # Non-Goals: Do not add file type detection or conversion - just skip unreadable files.
 
     def _scroll_diff_horizontally(self, delta: int) -> None:
         diff_view = self._diff_view()
@@ -759,7 +759,10 @@ class BranchDiffScreen(Screen[None], inherit_bindings=False):
             return Static(id="diff-view")
 
         filepath = self._files[index]
-        old_content, new_content = self._get_file_diff_cached(filepath)
+        try:
+            old_content, new_content = self._get_file_diff_cached(filepath)
+        except BinaryFileError:
+            return Static("Diff not available for binary files", id="diff-view")
 
         return WorkdashDiffView(
             filepath,

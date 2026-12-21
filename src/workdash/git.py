@@ -9,6 +9,13 @@ from urllib.parse import urlsplit
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 
 
+class BinaryFileError(ValueError):
+    """Raised when a file's content is binary, so no text diff is available."""
+
+    def __init__(self, filepath: str) -> None:
+        super().__init__(f"{filepath} is a binary file")
+
+
 class GitHelper:
     """Git operations for Workdash. All Git interactions must go through this object."""
 
@@ -327,6 +334,8 @@ class GitHelper:
                 return result.stdout
             except subprocess.CalledProcessError:
                 return ""
+            except UnicodeDecodeError:
+                raise BinaryFileError(filepath) from None
 
         finally:
             os.chdir(original_cwd)
@@ -340,7 +349,7 @@ class GitHelper:
         file_path = repo_path / filepath
         try:
             new_content = file_path.read_text(encoding="utf-8")
-        except (FileNotFoundError, UnicodeDecodeError):
+        except FileNotFoundError:
             try:
                 result = subprocess.run(
                     ["git", "show", f":{filepath}"],
@@ -351,7 +360,14 @@ class GitHelper:
                 new_content = result.stdout
             except subprocess.CalledProcessError:
                 new_content = ""
+            except UnicodeDecodeError:
+                raise BinaryFileError(filepath) from None
+        except UnicodeDecodeError:
+            raise BinaryFileError(filepath) from None
 
+        # Git treats content with NUL bytes as binary even when it decodes as UTF-8.
+        if "\x00" in old_content or "\x00" in new_content:
+            raise BinaryFileError(filepath)
         return old_content, new_content
 
     def worktree_proves_item(
