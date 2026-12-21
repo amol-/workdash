@@ -131,7 +131,11 @@ def format_item_kind_hint(repo: str, number: int, item_type: WorkItemType) -> st
 
 
 def server_address(value: str | None = None, *, bind: bool = False) -> tuple[str, int]:
-    """Resolve a control address, applying the environment default when omitted."""
+    """Resolve HOST[:PORT], defaulting to WORKDASH_HOST or the built-in address.
+
+    WORKDASH_HOST must be IPv4. An explicit client --host may also be a DNS
+    name. A server bind always requires non-wildcard IPv4, regardless of source.
+    """
     label = "WORKDASH_HOST" if value is None else "--host"
     ipv4_only = value is None or bind
     value = os.environ.get("WORKDASH_HOST", SERVER_HOST) if value is None else value
@@ -192,6 +196,8 @@ class WorkdashSession:
         suggestion_markers: SuggestionMarkers,
         zellij_session: str | None,
         primary_address: tuple[str, int],
+        zellij_session_id: str | None = None,
+        zellij_socket_namespace: str | None = None,
         items_changed_callback: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
@@ -199,6 +205,8 @@ class WorkdashSession:
         self.work_items = list(work_items)
         self.suggestion_markers = dict(suggestion_markers)
         self.zellij_session = zellij_session
+        self._zellij_session_id = zellij_session_id
+        self._zellij_socket_namespace = zellij_socket_namespace
         self.version = version("workdash")
         self.primary_address = primary_address
         self.listeners = config.listener_addresses()
@@ -276,6 +284,9 @@ class WorkdashSession:
             primary_host, port = self.primary_address
             return {
                 "session": self.zellij_session,
+                "session_id": self._zellij_session_id,
+                "socket_namespace": self._zellij_socket_namespace,
+                "primary_address": f"{primary_host}:{port}",
                 "addresses": [
                     f"{host}:{port}"
                     for host in dict.fromkeys([primary_host, *(host for host, _ in self.listeners)])

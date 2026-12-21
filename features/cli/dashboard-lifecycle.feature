@@ -1,9 +1,53 @@
 @feature:F-CLI-DASHBOARD-LIFECYCLE
 Feature: Start and reopen a persistent dashboard
 
-  After reopening an exited session at its original address, the user can run
-  `workdash info` from a new pane without specifying an address again.
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
+  Scenario: Use the CLI in a new pane after reopening an exited session
+    Given a Workdash Zellij session has exited and Workdash knows its original address
+    When the user reopens Workdash at that address and runs `workdash info` in a new pane without specifying an address
+    Then `workdash info` reports the reopened session
+    And the saved work tab and its command are still available
 
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S037 @private_zellij_server
+  Scenario: Recover an exited session whose address Workdash does not know
+    Given an exited Workdash Zellij session has no known original address
+    When the user tries to reopen that session with `workdash --host`
+    Then Workdash refuses, leaves the session exited, and explains how to restore it at its original address or delete it to start fresh
+    When the user restores the session with Zellij using the original address
+    Then the saved work tab and its command are still available
+    When the user tries to start Workdash at a different address from a restored pane
+    Then Workdash refuses to start at the different address
+    When the user starts Workdash from the restored work tab and runs `workdash info` in a new pane without specifying an address
+    Then `workdash info` reports the reopened session
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S038 @private_zellij_server
+  Scenario: Remove a reserved address setting before opening Workdash
+    Given the user's Zellij configuration sets "WORKDASH_HOST"
+    When the user starts Workdash from outside Zellij
+    Then Workdash refuses and tells the user to remove the variable from the Zellij configuration
+    When the user removes the setting and starts Workdash again
+    Then the dashboard serves the selected address
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S039 @private_zellij_server
+  Scenario Outline: Keep the same Zellij socket directory in the dashboard and the launching terminal
+    Given the user's Zellij configuration sets "<setting>" so panes would use a different Zellij socket directory than the launching terminal
+    When the user starts Workdash from outside Zellij
+    Then Workdash refuses and tells the user to set the socket directory in the launching terminal
+    When the user removes the setting and starts Workdash again
+    Then the dashboard serves the selected address
+
+    Examples:
+      | setting           |
+      | ZELLIJ_SOCKET_DIR |
+      | XDG_RUNTIME_DIR   |
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S033
+  Scenario: Get upgrade instructions when the installed Zellij is too old
+    Given the user has Zellij 0.45.1
+    When the user runs `workdash` from outside Zellij
+    Then Workdash refuses to launch and tells the user to update to Zellij 0.46.1 or later
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S034
   Scenario: Keep the dashboard and agent running when the first terminal closes
     Given the user configured Zellij to quit when a terminal closes
     When the user starts a new Workdash session
@@ -47,8 +91,8 @@ Feature: Start and reopen a persistent dashboard
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S026
   Scenario: Refuse to combine `--host` with `WORKDASH_HOST`
-    Given the dashboard is running at the selected address
-    When the user runs `workdash --host` with a free port while `WORKDASH_HOST` is set
+    Given the user has `WORKDASH_HOST` set to "127.0.0.1:9000" outside Zellij
+    When the user runs `workdash --host 127.0.0.1:9001`
     Then Workdash exits with a usage error naming both addresses and explaining that `WORKDASH_HOST` already fixes the session address
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S030
@@ -58,19 +102,20 @@ Feature: Start and reopen a persistent dashboard
     Then Workdash refuses and names the session already serving the address
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S031
-  Scenario: Keep a running dashboard when a new launch requests the same port on another host
-    Given the dashboard is running at the selected address
+  Scenario: Use a secondary listener for commands, not to reopen the dashboard
+    Given the dashboard is running with a secondary listener on the same port
+    Then `workdash info` can reach the dashboard through the secondary listener
     When the user runs `workdash --host` from another terminal with a different host on the same port
     Then Workdash refuses, names both addresses, and leaves the original dashboard running
     When the user presses `q` in the dashboard and retries the same launch
     Then Workdash still refuses, names both addresses, and leaves the existing panes unchanged
 
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S035
   Scenario: Reopen a dashboard from its original session after upgrading
     Given the dashboard is running at the selected address
-    And the dashboard quit before the upgrade, leaving its panes open without a remembered session address
+    And the user quit Workdash 0.7.0 before upgrading, leaving its panes open
     When the user runs `workdash --host` from another terminal with a different host on the same port
-    Then Workdash refuses, names the session, and tells the user to reopen it from a pane that inherited `WORKDASH_HOST`
-    And the existing panes remain unchanged
+    Then Workdash leaves the panes unchanged and tells the user to reopen it from a pane that inherited `WORKDASH_HOST`
     When the user runs `workdash` in a pane that inherited the address
     Then the dashboard serves the original address and preserves the other panes
 

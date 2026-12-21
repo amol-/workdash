@@ -10,9 +10,9 @@ full coding session in a dedicated worktree.
 ![workdash screenshot](site/img/dashboard.gif)
 
 Linux and macOS (not tested on Windows). Requires Python `>=3.12`, an
-authenticated [`gh`](https://cli.github.com/), `zellij`, a viewer command for
-opening links, and at least one agent CLI tool (for example `claude`, `codex`,
-`pi`, or `vibe`).
+authenticated [`gh`](https://cli.github.com/), [Zellij](https://zellij.dev/) `>=0.46.1`,
+a viewer command for opening links, and at least one agent CLI tool (for example
+`claude`, `codex`, `pi`, or `vibe`).
 
 ## Installing workdash
 
@@ -80,8 +80,12 @@ workdash
 ```
 
 From outside Zellij, this launches the dashboard in `workdash-8765` by default.
-Use either `--host HOST[:PORT]` or `WORKDASH_HOST` to select another control address.
+To bind another non-wildcard IPv4 address, use `--host HOST[:PORT]` or `WORKDASH_HOST`, not both.
 Inside Zellij, the dashboard requires the address inherited from its launcher.
+
+Do not set `WORKDASH_HOST` or `WORKDASH_SESSION_ADDRESS` in the Zellij config or default layout.
+If you customize Zellij's socket directory, export the setting in the launching terminal, not in the pane configuration.
+Changing these settings through a live Zellij configuration reload is unsupported.
 
 Each row is an issue or pull request; one row is marked `*` as the suggested next pick. Keys:
 

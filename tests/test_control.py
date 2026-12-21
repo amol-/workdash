@@ -3683,7 +3683,10 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, t
             assert client.request("info", {"panes": "none"}) == {
                 "session": "project",
                 "version": version("workdash"),
+                "primary_address": f"{hosts[0]}:{port}",
                 "addresses": [f"{address}:{port}" for address in hosts],
+                "session_id": None,
+                "socket_namespace": None,
             }
         list_workdash_panes.assert_not_called()
         create_todo.assert_not_called()
@@ -3981,6 +3984,8 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
+        zellij_session_id="test-instance",
+        zellij_socket_namespace="test-namespace",
         primary_address=("127.0.0.1", port),
     )
     server = app_module.WorkdashControlServer(session)
@@ -4002,7 +4007,12 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
     server.start()
     try:
         with session._lock:
-            assert probe_dashboard_session(f"127.0.0.1:{port}") == "project"
+            assert probe_dashboard_session(f"127.0.0.1:{port}") == {
+                "session": "project",
+                "session_id": "test-instance",
+                "socket_namespace": "test-namespace",
+                "primary_address": f"127.0.0.1:{port}",
+            }
         request = opened[0]
         assert request.get_method() == "POST"
         assert request.full_url == f"http://127.0.0.1:{port}/api/v0/info"

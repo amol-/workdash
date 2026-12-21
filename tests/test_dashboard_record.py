@@ -1,47 +1,107 @@
 """Per-session dashboard records."""
 
 import json
+import os
+import sys
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from workdash import dashboard_record
+from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
 
-def test_a_saved_record_answers_for_its_session_only() -> None:
-    records = dashboard_record.DashboardRecords()
-    records.register_dashboard(
-        dashboard_record.DashboardRecord(session="work/dash", pid=42, address="a:1")
+@pytest.fixture(autouse=True)
+def _default_socket_namespace(monkeypatch):
+    monkeypatch.delenv("ZELLIJ_SOCKET_DIR", raising=False)
+    monkeypatch.delenv("TMPDIR", raising=False)
+    if sys.platform == "linux":
+        monkeypatch.setenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux runtime socket selection")
+def test_tmp_socket_keeps_its_address_when_user_runtime_directory_appears(monkeypatch):
+    runtime = Path(f"/run/user/{os.getuid()}")
+    is_dir = Path.is_dir
+    runtime_exists = False
+    monkeypatch.setattr(
+        Path, "is_dir", lambda path: runtime_exists if path == runtime else is_dir(path)
     )
 
-    assert records.load("work/dash") == dashboard_record.DashboardRecord(
-        session="work/dash", pid=42, address="a:1"
+    saved = DashboardRecord("project", None, "127.0.0.1:9432")
+    records = DashboardRecords(environ={})
+    with records.dashboard_registration(saved, previous=None):
+        pass
+
+    runtime_exists = True
+    assert DashboardRecords(environ={}).load(saved.session) == saved
+    assert (
+        DashboardRecords(environ={"ZELLIJ_SOCKET_DIR": f"/tmp/zellij-{os.getuid()}"}).load(
+            saved.session
+        )
+        == saved
+    )
+    assert DashboardRecords(environ={"XDG_RUNTIME_DIR": str(runtime)}).load(saved.session) is None
+
+
+def test_the_store_publishes_the_approved_address_without_consulting_the_environment(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("WORKDASH_SESSION_ADDRESS", "other:1")
+    records = DashboardRecords()
+    with records.dashboard_registration(
+        DashboardRecord("work/dash", os.getpid(), "a:1"), previous=None
+    ):
+        pass
+
+    assert records.load("work/dash") == DashboardRecord(
+        session="work/dash", pid=None, address="a:1"
     )
     assert records.load("work_dash") is None
     assert (dashboard_record.SESSIONS_DIR / "work%2Fdash.json").exists()
 
 
-def test_registering_a_dashboard_at_another_address_preserves_the_existing_record() -> None:
-    records = dashboard_record.DashboardRecords()
-    original = dashboard_record.DashboardRecord("project", 42, "127.0.0.1:9432", "3")
-    records.register_dashboard(original)
+def test_changed_record_cannot_be_overwritten_or_cleared() -> None:
+    records = DashboardRecords()
+    with records.dashboard_registration(
+        DashboardRecord("project", os.getpid(), "127.0.0.1:9432", "3"), previous=None
+    ):
+        original = records.load("project")
+        registration = records.dashboard_registration(original, previous=original)
+        path = dashboard_record.SESSIONS_DIR / "project.json"
+        raw = json.loads(path.read_text())
+        raw["dashboard"]["pane_id"] = "4"
+        path.write_text(json.dumps(raw))
 
-    with pytest.raises(RuntimeError, match="already uses Workdash address"):
-        records.register_dashboard(
-            dashboard_record.DashboardRecord("project", 43, "127.0.0.2:9432", "4")
-        )
+        with (
+            pytest.raises(RuntimeError, match="address record.*changed under you; retry"),
+            registration,
+        ):
+            pytest.fail("overwrote a changed record")
+    assert records.load("project") == DashboardRecord(
+        "project", original.pid, original.address, "4"
+    )
 
-    assert records.load("project") == original
 
+@pytest.mark.parametrize("unlink_fails", [False, True], ids=["removed", "denied"])
+def test_discarding_an_unchanged_record_preserves_unlink_errors(monkeypatch, unlink_fails) -> None:
+    records = DashboardRecords()
+    stale = DashboardRecord("project", None, "127.0.0.1:9432")
+    with records.dashboard_registration(stale, previous=None):
+        pass
 
-def test_clearing_identity_by_stale_pid_preserves_the_current_dashboard() -> None:
-    records = dashboard_record.DashboardRecords()
-    records.register_dashboard(dashboard_record.DashboardRecord("project", 42, "a:1", "3"))
-    replacement = dashboard_record.DashboardRecord("project", 43, "a:1", "4")
-    records.register_dashboard(replacement)
-
-    records.clear_owned_identity("project", pid=42)
-
-    assert records.load("project") == replacement
+    if unlink_fails:
+        error = PermissionError("permission denied")
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", Mock(side_effect=error))
+            with pytest.raises(RuntimeError, match="stale Workdash address record.*project") as exc:
+                records.discard_if_unchanged(stale.session, stale)
+        assert exc.value.__cause__ is error
+        assert records.load("project") == stale
+    else:
+        records.discard_if_unchanged(stale.session, stale)
+        assert records.load("project") is None
 
 
 @pytest.mark.parametrize(
@@ -72,34 +132,29 @@ def test_a_malformed_record_loads_as_no_record(document) -> None:
     dashboard_record.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     (dashboard_record.SESSIONS_DIR / "project.json").write_text(document, encoding="utf-8")
 
-    assert dashboard_record.DashboardRecords().load("project") is None
+    assert DashboardRecords().load("project") is None
 
 
 def test_session_names_that_differ_only_in_separators_keep_their_own_records() -> None:
-    records = dashboard_record.DashboardRecords()
-    records.register_dashboard(
-        dashboard_record.DashboardRecord(session="foo", pid=1, address="a:1")
-    )
-    records.register_dashboard(
-        dashboard_record.DashboardRecord(session="foo-", pid=2, address="a:2")
-    )
-
-    assert records.load("foo") == dashboard_record.DashboardRecord(
-        session="foo", pid=1, address="a:1"
-    )
-    assert records.load("foo-") == dashboard_record.DashboardRecord(
-        session="foo-", pid=2, address="a:2"
-    )
+    records = DashboardRecords()
+    with (
+        records.dashboard_registration(DashboardRecord("foo", os.getpid(), "a:1"), previous=None),
+        records.dashboard_registration(DashboardRecord("foo-", os.getpid(), "a:2"), previous=None),
+    ):
+        assert records.load("foo") == DashboardRecord(session="foo", pid=os.getpid(), address="a:1")
+        assert records.load("foo-") == DashboardRecord(
+            session="foo-", pid=os.getpid(), address="a:2"
+        )
 
 
 def test_pane_id_round_trips_and_old_records_remain_usable():
-    records = dashboard_record.DashboardRecords()
-    records.register_dashboard(
-        dashboard_record.DashboardRecord(session="project", pid=42, address="a:1", pane_id="3")
-    )
-    assert records.load("project").pane_id == "3"
-    path = dashboard_record.SESSIONS_DIR / "project.json"
-    raw = json.loads(path.read_text())
-    del raw["dashboard"]["pane_id"]
-    path.write_text(json.dumps(raw))
-    assert records.load("project").pane_id is None
+    records = DashboardRecords()
+    with records.dashboard_registration(
+        DashboardRecord("project", os.getpid(), "a:1", "3"), previous=None
+    ):
+        assert records.load("project").pane_id == "3"
+        path = dashboard_record.SESSIONS_DIR / "project.json"
+        raw = json.loads(path.read_text())
+        del raw["dashboard"]["pane_id"]
+        path.write_text(json.dumps(raw))
+        assert records.load("project").pane_id is None

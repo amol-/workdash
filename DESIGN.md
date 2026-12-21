@@ -34,36 +34,48 @@ that a person or the coding agent can resolve.
 
 ## Session and host rules
 
-**Workdash supports the TUI only in Zellij sessions created or recovered by
-its launcher.** Hand-created sessions are not supported. The TUI uses the
-inherited `WORKDASH_HOST` and does not independently verify who created the
-session or set the variable. Without a session address, the TUI refuses to
-start and tells the user to run `workdash` outside Zellij. It never guesses or
-falls back to a default address.
+**The Workdash TUI is intended for Zellij sessions created or recovered by its
+launcher (Zellij 0.46.1 or later).** Hand-created sessions are not supported.
+The TUI requires `WORKDASH_HOST` and the session name must match its port;
+otherwise, start Workdash outside Zellij.
 
-- The launcher chooses the control address once: use `--host HOST[:PORT]` or
-  `WORKDASH_HOST` (both require a non-wildcard IPv4 address), or default to
-  `127.0.0.1:8765`. Providing both explicit inputs is a usage error.
-- `session_name_for_address(host, port)` derives the exact session name
-  `workdash-<port>`. The launcher probes the chosen address and attaches to a
-  dashboard reporting that name. If another session answers, refuse and name
-  the owner. If none answers and the derived session does not exist, create
-  it with the startup layout. Restart an existing session (including EXITED
-  recovery) from outside Zellij only if its recorded address matches. If the
-  addresses differ, refuse and name both. If the address is unknown, refuse
-  and tell the user to run `workdash` from a pane in that session that already
-  inherited `WORKDASH_HOST`. The TUI records that inherited address; if it
-  never registers, the address stays unknown. The record never chooses an
-  address or authorizes attachment.
-- The launcher sets `WORKDASH_HOST` in the environment of the Zellij session it
-  creates or resurrects. The TUI reads that address and does not accept
-  `--host`. The assistant, extra panes, and future tools running in the session
-  inherit the same address; they must not guess or default to another one. The
-  TUI refuses to start at an address that differs from the session's recorded
-  address, even after the dashboard quits.
-- Client commands are independent of session ownership. A client `--host` can
-  target any server (including a DNS hostname), overriding `WORKDASH_HOST` for
-  that invocation only.
+- The launcher chooses the address once from `--host HOST[:PORT]`,
+  `WORKDASH_HOST`, or the default `127.0.0.1:8765`. Both explicit inputs are a
+  usage error, and server addresses must be non-wildcard IPv4.
+- The launcher sets `WORKDASH_HOST` for the TUI, assistant and future panes.
+  The TUI never accepts `--host` or guesses. The session environment fixes the
+  original address before any pane starts, including during resurrection.
+  Zellij config and the default layout must not set `WORKDASH_HOST` or
+  `WORKDASH_SESSION_ADDRESS`, including on reload. Custom socket settings
+  belong in the launching terminal's environment: Workdash refuses Zellij config
+  that would put its panes in a different socket namespace. Changing the socket
+  namespace through a live config reload is unsupported. Workdash restores the
+  saved layout instead of applying Zellij's configured default layout. Recovery
+  still uses the real Zellij config, including its session serialization settings.
+- The session is named `workdash-<port>`. An API answer permits attachment
+  only when it serves that live local Zellij instance and the requested address
+  is its primary address. If another session answers, Workdash refuses and
+  identifies it. Secondary listeners are for client commands, not attachment.
+- Workdash remembers the address after the dashboard quits. Records are
+  scoped to the Zellij socket directory; on Linux, only the canonical
+  `/run/user/<uid>/zellij` socket directory uses unscoped records. Old unscoped
+  records cannot identify sessions using the Linux `/tmp` fallback; recover
+  those sessions as if no record exists. The launcher can only restart an
+  existing session at its recorded address. A legacy session with no record
+  or original-address marker can still reopen from a running pane that
+  inherited `WORKDASH_HOST`.
+  This fallback accepts the matching name and address; it cannot tell such a
+  legacy session from a hand-created session with the same name and setting.
+  To restore an exited session without a record, run
+  `zellij --layout-string 'layout {}' attach <session>` with both
+  `WORKDASH_HOST` and `WORKDASH_SESSION_ADDRESS` set to the original address in
+  the command's environment, using a Zellij config without conflicting address or
+  socket settings. Both variables accept `HOST[:PORT]`. Alternatively, delete the
+  saved session and start fresh.
+- Concurrent dashboard restarts are not coordinated. A launcher refuses if it
+  observes a changed address record, but does not reconcile duplicate tabs.
+- Client commands may target any server. Their `--host` overrides
+  `WORKDASH_HOST` only for that invocation.
 
 Workdash is designed for localhost, LAN, or Tailscale use only. Its control API
 is never called through an internet proxy: requests to a loopback address bypass

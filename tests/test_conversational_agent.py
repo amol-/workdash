@@ -42,7 +42,6 @@ def test_new_session_layout_launches_agent_with_prompt_in_workdir(tmp_path, monk
         _write_zellij_startup_layout(
             ["workdash"],
             session_name="workdash-1",
-            address="127.0.0.1:1",
             agent_command=["agent", "--flag"],
             workdir=str(tmp_path),
         )
@@ -77,7 +76,6 @@ def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
         _write_zellij_startup_layout(
             ["workdash"],
             session_name="workdash-1",
-            address="127.0.0.1:1",
             agent_command=shlex.split(f'API_KEY="hello world" {shlex.quote(str(agent))}'),
             workdir=str(tmp_path / "it's $(false)"),
         )
@@ -295,13 +293,14 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
     )
     assert load_config(path).require_valid().conversational_agent == "second"
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr(launcher, "_dashboard_session_at", lambda address: None)
     monkeypatch.setenv("SHELL", "/bin/sh")
     run = subprocess.run
 
     def launch_zellij(args, **kwargs):
         if args[0] != "/zellij":
             return run(args, **kwargs)
+        if args[1:] == ["--version"]:
+            return subprocess.CompletedProcess(args, 0, "zellij 0.46.1\n", "")
         if args[1] == "--layout":
             layout = Path(args[2])
             try:
@@ -315,6 +314,8 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
             finally:
                 layout.unlink()
             return subprocess.CompletedProcess(args, 0, "", "")
+        if "list-panes" in args:
+            return subprocess.CompletedProcess(args, 0, "[]", "")
         assert args[1:] == ["list-sessions", "--no-formatting"]
         listing = "workdash-9432 [Created now]\n" if output.exists() else ""
         return subprocess.CompletedProcess(args, 0, listing, "")

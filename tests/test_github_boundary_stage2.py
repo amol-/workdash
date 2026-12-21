@@ -38,6 +38,7 @@ def test_worktree_uses_supplied_client_for_github_clone(tmp_path, monkeypatch):
 def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):
     import workdash.workdash as app
     from workdash.config import WorkdashConfig
+    from workdash.control.httpserver import app as control_app
 
     config_path = tmp_path / "config.json"
     config_path.touch()
@@ -54,11 +55,14 @@ def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     seen = []
-    monkeypatch.setattr(
-        app.WorkdashCommands,
-        "interactive",
-        lambda self, **kwargs: seen.append(self._load_config_and_backend()[1].github_client) or 0,
-    )
+
+    def load_items(backend, *, progress_callback):
+        seen.append(backend.github_client)
+        return [], {}
+
+    monkeypatch.setattr(app.WorkdashBackend, "load_items", load_items)
+    monkeypatch.setattr(app, "WorkdashApp", MagicMock())
+    monkeypatch.setattr(control_app, "WorkdashControlServer", MagicMock())
 
     assert app.main([]) == 0
     client.check_authentication.assert_called_once()
