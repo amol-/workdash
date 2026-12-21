@@ -1568,6 +1568,33 @@ def test_list_recent_tracked_items_retries_on_transient_http_5xx(
     assert call_count == 2
 
 
+def test_list_recent_tracked_items_retries_error_connecting_to_api_github_com(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connectivity blip to api.github.com is transient: retry, then raise
+    TransientFetchError once retries are exhausted."""
+    call_count = 0
+
+    def fake_run(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=args[0],
+            stderr="error connecting to api.github.com",
+        )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("workdash.github_client.time.sleep", sleeps.append)
+
+    with pytest.raises(TransientFetchError, match="error connecting to api.github.com"):
+        GitHubClient().list_recent_tracked_items("user:owner")
+
+    assert call_count == 3
+    assert sleeps == [2.0, 2.0]
+
+
 def test_list_recent_tracked_items_waits_longer_for_a_secondary_rate_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1810,6 +1837,7 @@ def test_fetch_item_by_url_raises_transient_for_malformed_timestamp(
         ("stderr:HTTP 503: Service Unavailable", "transient"),
         ("stderr:API rate limit exceeded", "transient"),
         ("stderr:dial tcp: lookup api.github.com: no such host", "transient"),
+        ("stderr:error connecting to api.github.com", "transient"),
         ("missing_gh", "transient"),
         # Permanent-drop bucket: state != OPEN and permanent gh errors (e.g.
         # "could not resolve to a PullRequest" = 404) must return None so the

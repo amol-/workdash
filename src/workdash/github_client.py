@@ -307,6 +307,7 @@ _RATE_LIMIT_SUBSTRINGS = (
 _TRANSIENT_SUBSTRINGS = (
     *_RATE_LIMIT_SUBSTRINGS,
     "dial tcp",
+    "error connecting to api.github.com",
     "connection refused",
     "connection reset",
     "no such host",
