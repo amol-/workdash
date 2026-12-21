@@ -2514,3 +2514,70 @@ def info_shows_item_while_checking(autodispatch_state, capsys, item):
     short = control_module.format_short_item_label(item)
     assert f"item={short} stage=checking" in output
     autodispatch_state["release_recheck"].set()
+
+
+# ----- F-AUTODISPATCH-S067: the progress timer counts seconds on the current issue -----
+
+
+def _progress_row_elapsed_seconds(row: str) -> int:
+    match = re.search(r"(\d+)/(\d+)s", row)
+    assert match, row
+    return int(match.group(2))
+
+
+@given(
+    parsers.parse(
+        "an autodispatch session that has worked on `{item}` for two minutes in dashboard progress"
+    )
+)
+def session_worked_two_minutes(autodispatch_state, scenario_state, monkeypatch, item):
+    session = autodispatch_state["session"]
+    session.config.workdir = None
+    clock = {"now": 1000.0}
+    # A fake clock makes the two-minute wait instant and deterministic.
+    monkeypatch.setattr(
+        "workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock["now"])
+    )
+    session.start_autodispatch(scope="owner/repo")
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["stage"] == "developing"
+            and entry["current_item"] == item
+        )
+    )
+    clock["now"] += 120
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await wait_for_ui(lambda: "developing" in progress.render().plain)
+        scenario_state["aged_row"] = progress.render().plain
+
+    run_app(work_items=[], session=session, interactions=interact)
+    assert _progress_row_elapsed_seconds(scenario_state["aged_row"]) >= 100
+
+
+@when(parsers.parse("the session moves on to `{item}`"))
+def session_moves_on(autodispatch_state, item):
+    session = autodispatch_state["session"]
+    autodispatch_state["next_item"] = item
+    autodispatch_state["panes"].clear()
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["current_item"] == item
+            and entry["stage"] == "developing"
+        )
+    )
+
+
+@then("the progress timer restarts for the new issue")
+def progress_timer_restarts(autodispatch_state, scenario_state):
+    session = autodispatch_state["session"]
+    label = control_module.format_short_item_label(autodispatch_state["next_item"])
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await wait_for_ui(lambda: label in progress.render().plain)
+        scenario_state["restarted_row"] = progress.render().plain
+
+    run_app(work_items=[], session=session, interactions=interact)
+    assert _progress_row_elapsed_seconds(scenario_state["restarted_row"]) < 60

@@ -641,6 +641,48 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
         next(iter(session._autodispatch.values())).thread.join(timeout=3)
 
 
+def test_elapsed_time_tracks_the_current_item_and_total_duration(monkeypatch, autodispatch_state):
+    session = autodispatch_state["session"]
+    session.config.workdir = None
+    clock = [1000.0]
+    # A fake clock makes the elapsed-time assertions exact.
+    monkeypatch.setattr("workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    panes = autodispatch_state["panes"]
+    calls = []
+
+    def dispatch(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 3:
+            return {"status": "no_ready_task"}
+        pane = f"terminal_{len(calls)}"
+        panes.append({"id": len(calls), "title": pane})
+        return {
+            "status": "launched",
+            "item_id": "owner/repo#ISSUE-1",
+            "pane_id": pane,
+            "cwd": "/worktree",
+            "session": "workdash",
+        }
+
+    monkeypatch.setattr(session, "dispatch_once", dispatch)
+    stub_session_dispatch(monkeypatch, session)
+    session.start_autodispatch(scope="owner/repo")
+    wait_for(lambda: session.autodispatch_sessions()[0]["stage"] == "developing")
+    clock[0] += 120
+    panes.clear()
+    wait_for(
+        lambda: len(calls) == 2 and session.autodispatch_sessions()[0]["stage"] == "developing"
+    )
+    entry = session.autodispatch_sessions()[0]
+    assert entry["current_item"] == "owner/repo#ISSUE-1"
+    # Re-dispatching the same item must not restart the timer.
+    assert entry["elapsed_seconds"] >= 100
+    panes.clear()
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    # A finished session reports its total duration, not time on the last item.
+    assert session.autodispatch_sessions()[0]["elapsed_seconds"] == 120
+
+
 @pytest.mark.parametrize("group", [None, "team"])
 def test_checking_progress_before_first_launch(monkeypatch, group):
     session = WorkdashSession(

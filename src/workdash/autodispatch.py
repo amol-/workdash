@@ -80,6 +80,7 @@ class _AutodispatchSession:
         self.id = uuid.uuid4().hex
         self.started_at = datetime.now(UTC).isoformat()
         self.started = time.monotonic()
+        self.item_started = self.started
         self.ended: float | None = None
         self.status = self.Status.RUNNING
         self.current_item: str | None = None
@@ -113,7 +114,13 @@ class _AutodispatchSession:
                 "agent": self.agent,
                 "automerge": self.automerge,
                 "started_at": self.started_at,
-                "elapsed_seconds": int((self.ended or time.monotonic()) - self.started),
+                # Active sessions count from when the current item started (the
+                # stuck-on-same-issue signal); ended sessions report total duration.
+                "elapsed_seconds": (
+                    int(self.ended - self.started)
+                    if self.ended is not None
+                    else int(time.monotonic() - self.item_started)
+                ),
                 "current_item": self.current_item,
                 "awaiting_item": self.awaiting_item,
                 "pane_id": self.pane[1] if self.pane else None,
@@ -147,6 +154,12 @@ class _AutodispatchSession:
                 self.status = self.Status.STOPPED
                 self.ended = time.monotonic()
                 self.owner.completed_autodispatch_item(self.current_item)
+
+    def _set_current_item(self, item: str | None) -> None:
+        if item != self.current_item:
+            # Re-dispatching the same item keeps the timer running.
+            self.item_started = time.monotonic()
+        self.current_item = item
 
     def _in_flight_blocker(self, scope_issue: WorkItem | None) -> str | None:
         """Return the identifier of in-flight work blocking this scope, or None.
@@ -428,7 +441,7 @@ class _AutodispatchSession:
                             if self.stop_event.is_set():
                                 return
                             # A queued session holds no in-flight work of its own.
-                            self.current_item = None
+                            self._set_current_item(None)
                             self.awaiting_item = None
                             self.queued_polls += 1
                             self.queued_behind = queued_behind
@@ -465,7 +478,7 @@ class _AutodispatchSession:
                         logger.info("Session %s finished", self.id)
                         self.outcome = outcome
                         self.status = self.Status.FINISHED
-                        self.current_item = None
+                        self._set_current_item(None)
                         self.awaiting_item = None
                         self.queued_behind = None
                         self.ended = time.monotonic()
@@ -478,7 +491,7 @@ class _AutodispatchSession:
                         self.queued_polls = 0
                     # In-flight visibility hands off from awaiting_item to current_item.
                     self.awaiting_item = None
-                    self.current_item = str(result["item_id"])
+                    self._set_current_item(str(result["item_id"]))
                     skipped = result["status"] in {"already_running", "nothing_to_do"}
                     if skipped:
                         check_limit(self.current_item)
