@@ -51,6 +51,8 @@ def autodispatch_state(monkeypatch):
     monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
     calls = []
     panes = []
+    polled = threading.Event()
+    state = {"session": session, "calls": calls, "panes": panes, "polled": polled}
 
     def dispatch(*, scope, group, **_):
         calls.append((scope, group))
@@ -60,14 +62,12 @@ def autodispatch_state(monkeypatch):
         panes.append({"id": len(calls), "title": pane})
         return {
             "status": "launched",
-            "item_id": f"owner/repo#ISSUE-{len(calls)}",
+            "item_id": state.get("next_item", f"owner/repo#ISSUE-{len(calls)}"),
             "pane_id": pane,
             "cwd": "/worktree",
             "tab_name": group,
             "session": "workdash",
         }
-
-    polled = threading.Event()
 
     def load_panes(_):
         snapshot = list(panes)
@@ -79,7 +79,7 @@ def autodispatch_state(monkeypatch):
     stub_session_dispatch(monkeypatch, session)
     monkeypatch.setattr("workdash.autodispatch.launcher.zellij.load_zellij_panes", load_panes)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
-    yield {"session": session, "calls": calls, "panes": panes, "polled": polled}
+    yield state
     session.stop_autodispatch_sessions()
 
 
@@ -2538,6 +2538,7 @@ def session_worked_two_minutes(autodispatch_state, scenario_state, monkeypatch, 
     monkeypatch.setattr(
         "workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock["now"])
     )
+    autodispatch_state["next_item"] = item
     session.start_autodispatch(scope="owner/repo")
     wait_for(
         lambda: (

@@ -652,6 +652,8 @@ def test_elapsed_time_tracks_the_current_item_and_total_duration(monkeypatch, au
 
     def dispatch(**kwargs):
         calls.append(kwargs)
+        if len(calls) == 1:
+            clock[0] += 15
         if len(calls) == 3:
             return {"status": "no_ready_task"}
         pane = f"terminal_{len(calls)}"
@@ -676,11 +678,11 @@ def test_elapsed_time_tracks_the_current_item_and_total_duration(monkeypatch, au
     entry = session.autodispatch_sessions()[0]
     assert entry["current_item"] == "owner/repo#ISSUE-1"
     # Re-dispatching the same item must not restart the timer.
-    assert entry["elapsed_seconds"] >= 100
+    assert entry["elapsed_seconds"] == 120
     panes.clear()
     wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
     # A finished session reports its total duration, not time on the last item.
-    assert session.autodispatch_sessions()[0]["elapsed_seconds"] == 120
+    assert session.autodispatch_sessions()[0]["elapsed_seconds"] == 135
 
 
 @pytest.mark.parametrize("group", [None, "team"])
