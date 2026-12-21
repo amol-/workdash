@@ -307,11 +307,17 @@ def coding_agent_running(dashboard_dispatch, scenario_state, monkeypatch):
             {"id": 9, "title": "code_other"},
         ]
     )
+    closed = []
+    scenario_state["closed_panes"] = closed
 
     def close(_session, pane_id):
+        closed.append(pane_id)
         panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
 
     monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
+    supervised = []
+    scenario_state["supervised"] = supervised
+    monkeypatch.setattr(session.autoclose, "supervise", lambda **kw: supervised.append(kw))
     _install_cli(monkeypatch, session)
 
 
@@ -332,48 +338,6 @@ def issue_taken_over(scenario_state, capsys):
     assert {pane["id"] for pane in scenario_state["panes"]} == {9, 23}
 
 
-@given(
-    "a coding agent pane opens on the worktree of ready issue `owner/repo#ISSUE-1` "
-    "while autodispatch dispatches it"
-)
-def pane_opens_at_dispatch(dashboard_dispatch, scenario_state, monkeypatch):
-    session = scenario_state["dashboard_session"]
-    github = scenario_state["github"]
-    github.add_issue("owner/repo#1")
-    github.pull_requests.clear()
-    monkeypatch.setattr(
-        session.backend.github_client, "fetch_launch_context", lambda _: {"state": "OPEN"}
-    )
-    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
-    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
-    worktree = session.config.workdir / "owner_repo_9"
-    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **kw: str(worktree))
-    panes = scenario_state["panes"]
-    closed = []
-
-    def close(_session, pane_id):
-        closed.append(pane_id)
-        panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
-
-    monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
-    scenario_state["closed_panes"] = closed
-    supervised = []
-    monkeypatch.setattr(session.autoclose, "supervise", lambda **kw: supervised.append(kw))
-    scenario_state["supervised"] = supervised
-    original_select = session._select_coding_agent
-    opened = []
-
-    def select_and_open_pane(agent):
-        # The pane appears after the readiness check, just before the launch claim check.
-        if not opened:
-            opened.append(True)
-            panes.append({"id": 7, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
-        return original_select(agent)
-
-    monkeypatch.setattr(session, "_select_coding_agent", select_and_open_pane)
-    _install_cli(monkeypatch, session)
-
-
 @then("the existing coding pane closes and a new supervised pane develops the issue")
 def pane_replaced_at_dispatch(scenario_state, capsys):
     session = scenario_state["dashboard_session"]
@@ -384,7 +348,7 @@ def pane_replaced_at_dispatch(scenario_state, capsys):
         )
     )
     assert scenario_state["closed_panes"] == ["terminal_7"]
-    assert {pane["id"] for pane in scenario_state["panes"]} == {23}
+    assert {pane["id"] for pane in scenario_state["panes"]} == {9, 23}
     assert [call["pane_id"] for call in scenario_state["supervised"]] == ["terminal_23"]
     capsys.readouterr()
     assert main(["info"]) == 0

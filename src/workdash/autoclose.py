@@ -125,6 +125,11 @@ class AutocloseSupervisor:
             entry = self._panes.get((session, pane_id))
             return bool(entry and entry.blocked)
 
+    def is_supervised(self, session: str, pane_id: str) -> bool:
+        """Whether this server manages the pane; an unmanaged pane is orphaned."""
+        with self._lock:
+            return (session, pane_id) in self._panes
+
     def blocked_reason(self, session: str, pane_id: str) -> str | None:
         with self._lock:
             entry = self._panes.get((session, pane_id))

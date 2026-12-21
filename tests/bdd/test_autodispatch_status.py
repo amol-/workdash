@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from collections import Counter
+from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +27,21 @@ from workdash.tui.app import WorkdashApp
 
 from .steps.autodispatch import dashboard_dispatch  # noqa: F401
 from .steps.common import make_work_item, wait_for_ui
+
+
+def _claim_pane(session, pane, item):
+    """Register a listed pane as an active autoclose claim, as a confirmed launch would."""
+    from workdash.autoclose import AutocloseSupervisor
+
+    AutocloseSupervisor.supervise(
+        session.autoclose,
+        session=session.zellij_session,
+        pane_id=f"terminal_{pane['id']}",
+        pane_title=str(pane["title"]),
+        item=item,
+        repo_path=str(pane["pane_cwd"]),
+        launched_at=datetime.now(UTC),
+    )
 
 
 def _request_api(app, endpoint, payload):
@@ -180,6 +196,8 @@ def test_running_ready_descendant_is_not_reported_as_missing(scenario_state, mon
     scenario_state["panes"].append(
         {"id": 42, "title": "code_other_repo_4", "pane_cwd": str(worktree)}
     )
+    # The pane is another session's active claim, so the dispatch must respect it.
+    _claim_pane(session, scenario_state["panes"][-1], make_work_item(repo="other/repo", number=4))
     close_pane = Mock()
     monkeypatch.setattr("workdash.launcher.zellij.close_zellij_pane", close_pane)
     assert [work.item.number for work in session._ready("other/repo#3", True, panes=[]).items] == [
@@ -940,6 +958,12 @@ def test_resumed_repair_rechecks_pr_after_skipped_launch(
         pr["checks"][pr["head"]] = [check_run("tests")]
         if claim:
             panes.append({"id": 7, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+            # The pane is another session's active claim, so the resume must wait on it.
+            _claim_pane(
+                session,
+                panes[-1],
+                make_work_item(item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9),
+            )
             pr["review_decision"] = "APPROVED"
             repaired = github.pull_requests.pop("owner/repo#9")
             github.add_pull_request(
@@ -1018,6 +1042,12 @@ def _replace_waiting_pane(scenario_state, monkeypatch, pr, pane_id):
         assert [pane["id"] for pane in panes] == [claimed_id]
         if claimed_id == pane_id:
             panes[:] = [dict(panes[0], id=pane_id + 1)]
+            # The replacement pane is the same active claim under a new pane ID.
+            _claim_pane(
+                session,
+                panes[0],
+                make_work_item(item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9),
+            )
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")

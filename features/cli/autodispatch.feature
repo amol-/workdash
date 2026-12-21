@@ -298,7 +298,7 @@ Feature: Run and monitor autodispatch from the command line
     Then the latest briefing urges a simpler direction in review round 5
 
   @id:F-AUTODISPATCH-S067
-  Scenario: Autodispatch replaces a coding pane found on the target worktree at launch
-    Given a coding agent pane opens on the worktree of ready issue `owner/repo#ISSUE-1` while autodispatch dispatches it
+  Scenario: Repo-scoped autodispatch takes over from a coding agent already on the target worktree
+    Given a coding agent is already working on ready issue `owner/repo#ISSUE-1`
     When the user runs `workdash autodispatch owner/repo`
     Then the existing coding pane closes and a new supervised pane develops the issue

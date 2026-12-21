@@ -984,9 +984,11 @@ class WorkdashSession:
             from GitHub state and closing it when the work is done. Needs ``autostart``.
         :param bool decompose: Also brief the agent to decompose the issue it implements
             into GitHub sub-issues. Only autodispatch sets this; no client payload can.
-        :param bool take_over: Close an existing coding pane on the target worktree and
-            launch a supervised replacement instead of returning ``already_running``.
-            Only autodispatch sets this; no client payload can.
+        :param bool take_over: Take over orphaned coding panes on the target worktree —
+            panes no autoclose supervisor manages — by closing them under the launch
+            lock and launching a supervised replacement, instead of returning
+            ``already_running``. A supervised pane keeps its claim. Only autodispatch
+            sets this; no client payload can.
         """
 
         return self._code(
@@ -1038,17 +1040,19 @@ class WorkdashSession:
                 repo_path = existing_worktree_path(self.config.workdir, item, git=git)
                 if repo_path is None:
                     return None
-                claimed = self._claimed_launch(
+                return self._claimed_launch(
                     item_id, repo_path, self._live_panes(), autoclose=autoclose
                 )
-                if claimed is None or not take_over:
-                    return claimed
-                # A taking-over dispatch closes the unsupervised pane and launches a
-                # supervised replacement; the main-lock check below stays the safety net.
-                self._close_coding_panes([repo_path])
-                return None
 
-        if autostart and resumed is None and (claimed := existing_claim(item, item_id)) is not None:
+        # A taking-over dispatch skips this fast exit: it settles claims under the
+        # launch lock below, after the GitHub lookups, so closing an orphaned pane and
+        # launching its replacement stay one atomic step no lookup failure can split.
+        if (
+            autostart
+            and resumed is None
+            and not take_over
+            and (claimed := existing_claim(item, item_id)) is not None
+        ):
             return claimed
         analysis_item = (
             item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
@@ -1140,21 +1144,32 @@ class WorkdashSession:
                 observed_merges.append(
                     (key, frozenset((repo.lower(), number) for repo, number in merged))
                 )
+        # A resumed target arrives only from autodispatch's resumed launch, which always
+        # takes over orphaned panes; an explicit target takes them over when asked.
+        take_over_orphans = take_over or resumed is not None
         with self._lock:
             panes = self._live_panes()
             # Reuse a live agent before updating its checkout.
             if resumed:
                 selection = self._select_resumed_checkout(resumed)
                 for path in selection.claim_paths:
-                    if claimed := self._claimed_launch(item_id, path, panes, autoclose=autoclose):
+                    claimed, panes = self._claim_or_take_over(
+                        item_id, path, panes, autoclose=autoclose, take_over=take_over_orphans
+                    )
+                    if claimed is not None:
                         return claimed
                 repo_path = selection.prepare(github_client=self.backend.github_client)
             else:
                 repo_path = self._code_checkout_path(item, analysis_item, selected_head)
                 if repo_path is not None:
-                    if claimed := self._claimed_launch(
-                        item_id, repo_path, panes, autoclose=autoclose
-                    ):
+                    claimed, panes = self._claim_or_take_over(
+                        item_id,
+                        repo_path,
+                        panes,
+                        autoclose=autoclose,
+                        take_over=take_over_orphans,
+                    )
+                    if claimed is not None:
                         return claimed
                     verify_pr_checkout(repo_path, selected_head, git=self.git)
                 repo_path = ensure_worktree(
@@ -1165,7 +1180,9 @@ class WorkdashSession:
                     todo_repository=self.config.todo_repository,
                 )
                 verify_pr_checkout(repo_path, selected_head, git=self.git)
-            claimed = self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
+            claimed, panes = self._claim_or_take_over(
+                item_id, repo_path, panes, autoclose=autoclose, take_over=take_over_orphans
+            )
             if claimed is not None:
                 return claimed
             if before_launch is not None:
@@ -1362,7 +1379,11 @@ class WorkdashSession:
                 return no_launch, None
             if take_over:
                 self._close_coding_panes([checkout])
-            if claim := self._find_resumed_work_claim(item_id, selection.claim_paths):
+            # A resumed launch always takes over orphaned panes: nothing supervises
+            # them, so waiting on one never converges. Supervised panes stay claims.
+            if claim := self._find_resumed_work_claim(
+                item_id, selection.claim_paths, take_over=True
+            ):
                 return claim, None
             if not pr.reasons:
                 if not checkout.exists():
@@ -1456,13 +1477,16 @@ class WorkdashSession:
         )
 
     def _find_resumed_work_claim(
-        self, item_id: str, paths: tuple[Path, ...]
+        self, item_id: str, paths: tuple[Path, ...], *, take_over: bool = False
     ) -> dict[str, object] | None:
         """Check candidate checkouts using one pane listing, under the session lock."""
         if paths:
             panes = self._live_panes()
             for path in paths:
-                if claim := self._claimed_launch(item_id, path, panes, autoclose=True):
+                claim, panes = self._claim_or_take_over(
+                    item_id, path, panes, autoclose=True, take_over=take_over
+                )
+                if claim is not None:
                     return claim
         return None
 
@@ -1618,6 +1642,39 @@ class WorkdashSession:
             )
         return None
 
+    def _is_supervised_pane(self, pane: dict[str, object]) -> bool:
+        """Whether the autoclose supervisor actively manages this pane."""
+        pane_id = pane.get("id")
+        return isinstance(pane_id, int) and self.autoclose.is_supervised(
+            self.zellij_session, launcher._format_zellij_pane_id(pane_id)
+        )
+
+    def _claim_or_take_over(
+        self,
+        item_id: str,
+        repo_path: os.PathLike[str] | str,
+        panes: list[dict[str, object]],
+        *,
+        autoclose: bool,
+        take_over: bool,
+    ) -> tuple[dict[str, object] | None, list[dict[str, object]]]:
+        """Return the live claim on a worktree and the pane listing to keep using.
+
+        Called with the session lock held. With ``take_over``, claiming panes no
+        autoclose supervisor manages are orphaned — nothing will ever close them, so
+        waiting on one never converges: close them here so the launch below replaces
+        them, and refresh the listing. A supervised pane is an active claim and is
+        returned untouched.
+        """
+        claimed = self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
+        if claimed is None or not take_over:
+            return claimed, panes
+        claiming = _agent_panes_in_worktree(panes, repo_path)
+        if any(self._is_supervised_pane(pane) for pane in claiming):
+            return claimed, panes
+        self._close_coding_panes([repo_path])
+        return None, self._live_panes()
+
     def terminal(self, *, target: str, group: str | None = None) -> dict[str, object]:
         """Open a terminal for an explicit target."""
 
@@ -1669,8 +1726,14 @@ class WorkdashSession:
         include_shared_pr_issues: bool = False,
         automerge: bool | None = None,
         panes: Sequence[dict[str, object]] | None = None,
+        take_over: bool = False,
     ) -> ScopedReadyWork:
-        """Return the ready work of a scope; ``panes`` overrides the live panes that claim it."""
+        """Return the ready work of a scope; ``panes`` overrides the live panes that claim it.
+
+        With ``take_over``, work held only by orphaned panes — panes no autoclose
+        supervisor manages — stays ready: the dispatch takes those panes over at
+        launch instead of skipping the work. Supervised panes still hide their work.
+        """
 
         issue = None
         if scope == "todo":
@@ -1721,6 +1784,16 @@ class WorkdashSession:
                             self._claimed_launch(
                                 format_work_item_id(claim), path, panes, autoclose=False
                             )
+
+            def holds_claim(path) -> bool:
+                """Whether a live agent pane holds the claim on path and hides the work."""
+                claiming = _agent_panes_in_worktree(panes, path)
+                if take_over:
+                    # A taking-over dispatch closes orphaned panes at launch, so only
+                    # a supervised pane hides ready work from it.
+                    return any(self._is_supervised_pane(pane) for pane in claiming)
+                return bool(claiming)
+
             # An agent launch `code` has not confirmed yet holds its worktree too.
             unclaimed = [
                 work
@@ -1729,7 +1802,7 @@ class WorkdashSession:
                     (path := existing_worktree_path(self.config.workdir, claim, git=self.git))
                     is not None
                     and (
-                        _agent_panes_in_worktree(panes, path)
+                        holds_claim(path)
                         or self._unconfirmed_launches.get(_normalized_path(path), 0.0) > now
                     )
                     for claim in work.claims
@@ -2060,8 +2133,10 @@ class WorkdashSession:
 
         :param bool decompose: Brief the launched agent to decompose its issue into
             GitHub sub-issues. Only autodispatch sets this; no client payload can.
-        :param bool take_over: Close an existing coding pane on the target worktree and
-            launch a supervised replacement. Only autodispatch sets this; no client payload can.
+        :param bool take_over: Take over orphaned coding panes on the target worktree —
+            panes no autoclose supervisor manages — closing them under the launch lock
+            and launching a supervised replacement. Supervised panes keep their claim.
+            Only autodispatch sets this; no client payload can.
         """
         return self._dispatch_once(
             scope=scope,
@@ -2097,6 +2172,7 @@ class WorkdashSession:
             True,
             include_shared_pr_issues=True,
             automerge=automerge,
+            take_over=take_over,
         )
         candidates = readiness.items
         if exclude_item_id is not None:
@@ -2112,7 +2188,7 @@ class WorkdashSession:
         for candidate in candidates:
             candidate_id = format_work_item_id(candidate.item)
             had_pull_request = candidate.pull_request is not None
-            current = self._ready(candidate_id, True, automerge=automerge)
+            current = self._ready(candidate_id, True, automerge=automerge, take_over=take_over)
             candidate = next(
                 (work for work in current.items if format_work_item_id(work.item) == candidate_id),
                 None,
