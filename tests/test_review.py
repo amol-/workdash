@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import subprocess
 import sys
@@ -1513,6 +1514,27 @@ def test_failed_review_retries_without_reusing_stale_document(setup_review, monk
     assert delays == [1, 2]
     assert all(
         "pending review" in prompt and "existing review threads" in prompt for prompt in attempts
+    )
+
+
+def test_failed_review_attempts_are_logged(setup_review, monkeypatch, caplog):
+    session, _ = setup_review
+    attempts = []
+
+    def run(*, item, prompt, command_tokens, cwd):
+        attempts.append(prompt)
+        return "agent output without a completion document"
+
+    install_agent(monkeypatch, run)
+    with caplog.at_level(logging.WARNING, logger="workdash.review"):
+        with pytest.raises(RuntimeError, match="after 10 attempts"):
+            session.review(target="owner/repo#PR-2")
+    assert len(attempts) == 10
+    records = [record for record in caplog.records if record.name == "workdash.review"]
+    assert len(records) == 10
+    assert (
+        "Review attempt 1 for owner/repo#2 failed: completion document missing or empty"
+        in caplog.text
     )
 
 

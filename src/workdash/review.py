@@ -1,5 +1,6 @@
 """One-shot autonomous pull request reviews."""
 
+import logging
 import tempfile
 import threading
 import time
@@ -10,6 +11,8 @@ from .analyzer import Analyzer
 from .git import GitHelper
 from .models import WorkItem, WorkItemType
 from .prompt_templates import render_prompt
+
+logger = logging.getLogger(__name__)
 
 
 def review_pull_request(
@@ -85,6 +88,14 @@ def review_pull_request(
                 f"review outcome not confirmed: {content}"
                 if content
                 else "completion document missing or empty"
+            )
+            logger.warning(
+                "Review attempt %d for %s#%s failed: %s%s",
+                attempt + 1,
+                item.repo,
+                item.number,
+                failure,
+                f"; agent error: {last_error}" if last_error is not None else "",
             )
             if attempt < 9:
                 output = f"{output}\n\nCompletion document: {content}" if content else output

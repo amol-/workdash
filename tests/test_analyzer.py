@@ -1,10 +1,15 @@
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
+import psutil
 import pytest
 
 import workdash.analyzer as analyzer_module
@@ -525,6 +530,77 @@ def test_analyze_reports_a_pane_that_never_ran(
         match="Failed to generate analysis for issue owner/repo#42: the Zellij pane never ran",
     ):
         analyze(make_work_item(WorkItemType.ISSUE), ["codex", "exec"], cwd=tmp_path)
+
+
+def test_analyze_kills_the_orphaned_pane_when_its_zellij_client_exits_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_gh(monkeypatch, _issue_view)
+    install_user_shell(tmp_path, monkeypatch)
+    agent = install_agent(
+        tmp_path,
+        "import os, pathlib, time\n"
+        "pathlib.Path(__file__).parent.joinpath('agent.pid').write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+    )
+    closed = []
+    monkeypatch.setattr(
+        launcher.zellij,
+        "close_zellij_pane",
+        lambda session, pane_id: closed.append((session, pane_id)),
+    )
+    panes = []
+
+    def early_client_exit(
+        repo_path, command, *, context, work_action, zellij_session, group, pane_callback=None
+    ):
+        # The Zellij client dies right after the pane starts; the pane keeps running.
+        process = subprocess.Popen(command, cwd=repo_path, start_new_session=True)
+        panes.append(process)
+        pid_path = Path(re.search(r"echo \$\$ > (\S+);", command[2]).group(1))
+        agent_pid = tmp_path / "agent.pid"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (pid_path.exists() and agent_pid.exists()):
+            time.sleep(0.01)
+        assert pid_path.exists() and agent_pid.exists(), "the pane did not start"
+        return "terminal_77"
+
+    monkeypatch.setattr(launcher.zellij, "launch_pane_and_wait", early_client_exit)
+
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="Failed to generate analysis for issue owner/repo#42: the Zellij pane never ran",
+        ):
+            analyze(make_work_item(WorkItemType.ISSUE), agent, cwd=tmp_path)
+
+        # The retry must start from a clean slate: the pane is closed and no
+        # process of the orphaned pane's session is left running.
+        assert closed == [(ZELLIJ_SESSION, "terminal_77")]
+        assert panes[0].wait(timeout=5) is not None
+        sid = panes[0].pid
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            survivors = []
+            for process in psutil.process_iter():
+                try:
+                    if os.getsid(process.pid) == sid:
+                        survivors.append(process.pid)
+                except OSError:
+                    pass
+            if not survivors:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"orphaned pane processes survived the cleanup: {survivors}")
+    finally:
+        for process in panes:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        agent_pid = tmp_path / "agent.pid"
+        if agent_pid.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(agent_pid.read_text()), signal.SIGKILL)
 
 
 def test_analyze_runs_the_agent_through_the_user_shell_in_a_posix_pipeline(

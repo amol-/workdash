@@ -33,6 +33,8 @@ _LOGGED_LOGGERS = (
     "workdash.control",
     "workdash.autoclose",
     "workdash.github_client",
+    "workdash.launcher",
+    "workdash.review",
 )
 
 

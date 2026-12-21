@@ -5,10 +5,50 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+from contextlib import suppress
 from pathlib import Path
+
+import psutil
 
 from . import launcher
 from .models import WorkItem
+
+
+def _kill_pane_process_tree(pid_path: Path) -> None:
+    """Kill the process tree of a pane whose Zellij client exited early.
+
+    The pane writes its session leader's PID to ``pid_path`` before running its
+    command, and every process of the pane stays in that session — including
+    agents that job control moved into their own process group, which closing
+    the pane alone would leave running. Best effort: a pane that already
+    exited leaves nothing behind.
+    """
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    try:
+        sid = os.getsid(pid)
+    except ProcessLookupError:
+        # The leader is gone; its session keeps the leader's PID as its ID.
+        sid = pid
+    if sid != pid:
+        # The PID was reused by an unrelated process; it is not a pane leader.
+        return
+    processes = []
+    for process in psutil.process_iter():
+        try:
+            if os.getsid(process.pid) == sid:
+                processes.append(process)
+        except OSError:
+            continue
+    for process in processes:
+        with suppress(psutil.Error):
+            process.terminate()
+    _, alive = psutil.wait_procs(processes, timeout=3)
+    for process in alive:
+        with suppress(psutil.Error):
+            process.kill()
 
 
 class AgentExecution:
@@ -102,21 +142,25 @@ class AgentExecution:
             stdout_path = Path(temp_dir) / "stdout"
             stderr_path = Path(temp_dir) / "stderr"
             status_path = Path(temp_dir) / "status"
+            pid_path = Path(temp_dir) / "pid"
             # The agent runs under the user's $SHELL so aliases work, but the pipeline
             # around it needs a POSIX shell: fish and csh cannot parse brace groups.
             # The braces keep the agent's status out of the pipeline's status, tee's.
             # The pane's stdin is a terminal that never sends EOF, so an agent that
-            # reads stdin would hang; /dev/null makes it read EOF instead.
+            # reads stdin would hang; /dev/null makes it read EOF instead. The PID
+            # file records the pane's session leader, so an orphaned pane can be
+            # killed when its Zellij client exits early.
             agent_command = shlex.join(
                 [user_shell, "-ic", launcher.build_agent_command_line(command_tokens, prompt)]
             )
             shell_command = (
+                f"echo $$ > {shlex.quote(str(pid_path))}; "
                 f"{{ {agent_command} < /dev/null"
                 f" 2> {shlex.quote(str(stderr_path))};"
                 f" echo $? > {shlex.quote(str(status_path))}; }}"
                 f" | tee {shlex.quote(str(stdout_path))}"
             )
-            launcher.zellij.launch_pane_and_wait(
+            pane_id = launcher.zellij.launch_pane_and_wait(
                 cwd,
                 ["/bin/sh", "-c", shell_command],
                 context=context,
@@ -128,6 +172,13 @@ class AgentExecution:
             # Zellij can exit zero without running the pane at all, so the files the
             # pane writes are the proof that it ran.
             if not status_path.exists() or not stdout_path.exists():
+                # The pane never ran, or its Zellij client exited early while the
+                # pane kept running: kill the orphaned process tree and close the
+                # pane before raising, so a retry starts from a clean slate.
+                _kill_pane_process_tree(pid_path)
+                if pane_id:
+                    with suppress(RuntimeError):
+                        launcher.zellij.close_zellij_pane(zellij_session, pane_id)
                 raise RuntimeError(f"{context}: the Zellij pane never ran")
             exit_code = int(status_path.read_text(encoding="utf-8").strip())
             if exit_code != 0:

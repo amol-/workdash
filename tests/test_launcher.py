@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -2317,7 +2318,7 @@ def test_launch_pane_and_wait_blocks_on_the_pane_command(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    launcher_module.Zellij().launch_pane_and_wait(
+    pane_id = launcher_module.Zellij().launch_pane_and_wait(
         "/tmp/owner_repo_52",
         ["/bin/bash", "-ic", "agent"],
         context="Failed to generate analysis",
@@ -2326,6 +2327,7 @@ def test_launch_pane_and_wait_blocks_on_the_pane_command(
         group=None,
     )
 
+    assert pane_id == "terminal_5"
     assert [pane_launch(command) for command in commands] == [
         (
             [
@@ -2344,6 +2346,35 @@ def test_launch_pane_and_wait_blocks_on_the_pane_command(
             ["/bin/bash", "-ic", "agent"],
         )
     ]
+
+
+def test_launch_pane_and_wait_returns_the_pane_id_when_the_client_exits_early(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_blocking_zellij,
+    caplog,
+) -> None:
+    def fake_run(command, **kwargs):
+        mark_pane_started(command, "5")
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="client lost")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with caplog.at_level(logging.WARNING, logger="workdash.launcher"):
+        pane_id = launcher_module.Zellij().launch_pane_and_wait(
+            "/tmp/owner_repo_52",
+            ["/bin/bash", "-ic", "agent"],
+            context="Failed to generate analysis",
+            work_action="analyse",
+            zellij_session="workdash-main",
+            group=None,
+        )
+
+    # The pane started, so the caller can still clean it up with the returned ID.
+    assert pane_id == "terminal_5"
+    assert "the Zellij client for pane terminal_5 exited before the pane command finished" in (
+        caplog.text
+    )
+    assert "client lost" in caplog.text
 
 
 def test_launch_pane_and_wait_opens_the_requested_group_tab(

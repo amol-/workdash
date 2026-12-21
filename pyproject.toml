@@ -31,6 +31,7 @@ dependencies = [
   "kajiki>=1.0.3",
   "markdown>=3.6",
   "nh3>=0.3.0",
+  "psutil>=5.9",
   "TurboGears2>=2.5.0",
   "textual>=0.58",
   "textual-diff-view>=0.1.0",
