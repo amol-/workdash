@@ -641,6 +641,58 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
         next(iter(session._autodispatch.values())).thread.join(timeout=3)
 
 
+def test_elapsed_time_tracks_the_current_iteration_and_total_duration(
+    monkeypatch, autodispatch_state
+):
+    session = autodispatch_state["session"]
+    session.config.workdir = None
+    clock = [1000.0]
+    # A fake clock makes the elapsed-time assertions exact.
+    monkeypatch.setattr("workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    panes = autodispatch_state["panes"]
+    checks = []
+
+    def dispatch(**kwargs):
+        checks.append(session.autodispatch_sessions()[0])
+        if len(checks) == 3:
+            return {"status": "no_ready_task"}
+        clock[0] += 15
+        pane = f"terminal_{len(checks)}"
+        panes.append({"id": len(checks), "title": pane})
+        return {
+            "status": "launched",
+            "item_id": "owner/repo#ISSUE-1",
+            "pane_id": pane,
+            "cwd": "/worktree",
+            "session": "workdash",
+        }
+
+    monkeypatch.setattr(session, "dispatch_once", dispatch)
+    stub_session_dispatch(monkeypatch, session)
+    session.start_autodispatch(scope="owner/repo")
+    wait_for(lambda: session.autodispatch_sessions()[0]["stage"] == "developing")
+    clock[0] += 120
+    panes.clear()
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["iteration"] == 2
+            and entry["stage"] == "developing"
+        )
+    )
+    checking = checks[1]
+    assert (checking["iteration"], checking["stage"], checking["elapsed_seconds"]) == (
+        2,
+        "checking",
+        0,
+    )
+    entry = session.autodispatch_sessions()[0]
+    assert entry["current_item"] == "owner/repo#ISSUE-1"
+    assert entry["elapsed_seconds"] == 15
+    panes.clear()
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    assert session.autodispatch_sessions()[0]["elapsed_seconds"] == 150
+
+
 @pytest.mark.parametrize("group", [None, "team"])
 def test_checking_progress_before_first_launch(monkeypatch, group):
     session = WorkdashSession(

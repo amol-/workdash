@@ -51,6 +51,8 @@ def autodispatch_state(monkeypatch):
     monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
     calls = []
     panes = []
+    polled = threading.Event()
+    state = {"session": session, "calls": calls, "panes": panes, "polled": polled}
 
     def dispatch(*, scope, group, **_):
         calls.append((scope, group))
@@ -60,14 +62,12 @@ def autodispatch_state(monkeypatch):
         panes.append({"id": len(calls), "title": pane})
         return {
             "status": "launched",
-            "item_id": f"owner/repo#ISSUE-{len(calls)}",
+            "item_id": state.get("next_item", f"owner/repo#ISSUE-{len(calls)}"),
             "pane_id": pane,
             "cwd": "/worktree",
             "tab_name": group,
             "session": "workdash",
         }
-
-    polled = threading.Event()
 
     def load_panes(_):
         snapshot = list(panes)
@@ -79,7 +79,7 @@ def autodispatch_state(monkeypatch):
     stub_session_dispatch(monkeypatch, session)
     monkeypatch.setattr("workdash.autodispatch.launcher.zellij.load_zellij_panes", load_panes)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
-    yield {"session": session, "calls": calls, "panes": panes, "polled": polled}
+    yield state
     session.stop_autodispatch_sessions()
 
 
@@ -2514,3 +2514,64 @@ def info_shows_item_while_checking(autodispatch_state, capsys, item):
     short = control_module.format_short_item_label(item)
     assert f"item={short} stage=checking" in output
     autodispatch_state["release_recheck"].set()
+
+
+# ----- F-AUTODISPATCH-S067: the progress timer counts seconds in the current iteration -----
+
+
+@given(
+    parsers.parse(
+        "an autodispatch session that has worked on `{item}` for two minutes in dashboard progress"
+    )
+)
+def session_worked_two_minutes(autodispatch_state, monkeypatch, item):
+    session = autodispatch_state["session"]
+    session.config.workdir = None
+    clock = {"now": 1000.0}
+    # A fake clock makes the two-minute wait instant and deterministic.
+    monkeypatch.setattr(
+        "workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock["now"])
+    )
+    autodispatch_state["next_item"] = item
+    session.start_autodispatch(scope="owner/repo")
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["stage"] == "developing"
+            and entry["current_item"] == item
+        )
+    )
+    clock["now"] += 120
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await wait_for_ui(lambda: "developing" in progress.render().plain)
+        assert progress.render().plain.endswith("  1/120s")
+
+    run_app(work_items=[], session=session, interactions=interact)
+
+
+@when(parsers.parse("the session starts its next iteration on `{item}`"))
+def session_starts_next_iteration(autodispatch_state, item):
+    session = autodispatch_state["session"]
+    autodispatch_state["next_item"] = item
+    autodispatch_state["panes"].clear()
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["iteration"] == 2
+            and entry["current_item"] == item
+            and entry["stage"] == "developing"
+        )
+    )
+
+
+@then("dashboard progress shows `2/0s` for that issue")
+def progress_timer_restarts(autodispatch_state):
+    session = autodispatch_state["session"]
+    label = control_module.format_short_item_label(autodispatch_state["next_item"])
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await wait_for_ui(lambda: label in progress.render().plain)
+        assert progress.render().plain.endswith("  2/0s")
+
+    run_app(work_items=[], session=session, interactions=interact)

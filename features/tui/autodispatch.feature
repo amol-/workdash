@@ -149,3 +149,14 @@ Feature: Control autodispatch from the dashboard
     Given a queued autodispatch session visible in dashboard progress
     When the user presses Shift+Tab and s to stop the queued session
     Then the session disappears from progress
+
+  @id:F-AUTODISPATCH-S067
+  Scenario Outline: The progress timer counts seconds in the current iteration
+    Given an autodispatch session that has worked on `owner/repo#ISSUE-1` for two minutes in dashboard progress
+    When the session starts its next iteration on `<issue>`
+    Then dashboard progress shows `2/0s` for that issue
+
+    Examples:
+      | issue              |
+      | owner/repo#ISSUE-1 |
+      | owner/repo#ISSUE-2 |

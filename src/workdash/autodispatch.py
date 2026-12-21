@@ -80,6 +80,7 @@ class _AutodispatchSession:
         self.id = uuid.uuid4().hex
         self.started_at = datetime.now(UTC).isoformat()
         self.started = time.monotonic()
+        self.iteration_started = self.started
         self.ended: float | None = None
         self.status = self.Status.RUNNING
         self.current_item: str | None = None
@@ -113,7 +114,12 @@ class _AutodispatchSession:
                 "agent": self.agent,
                 "automerge": self.automerge,
                 "started_at": self.started_at,
-                "elapsed_seconds": int((self.ended or time.monotonic()) - self.started),
+                # Ended sessions report total duration rather than the last iteration.
+                "elapsed_seconds": (
+                    int(self.ended - self.started)
+                    if self.ended is not None
+                    else int(time.monotonic() - self.iteration_started)
+                ),
                 "current_item": self.current_item,
                 "awaiting_item": self.awaiting_item,
                 "pane_id": self.pane[1] if self.pane else None,
@@ -310,6 +316,7 @@ class _AutodispatchSession:
                 self._awaiting_observed_ci = False
                 with self.lock:
                     self.iteration += 1
+                    self.iteration_started = time.monotonic()
                     self.stage = "checking"
                     self.owner.completed_autodispatch_item(self.current_item)
                     # Keep current_item advertised across the checking phase: the
