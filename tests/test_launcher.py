@@ -1389,6 +1389,14 @@ def test_startup_checks_the_selected_zellij_config(
         attach.assert_not_called()
 
 
+def test_startup_refuses_a_non_string_socket_setting_in_the_zellij_config(monkeypatch, tmp_path):
+    config = tmp_path / "config.kdl"
+    config.write_text("env { ZELLIJ_SOCKET_DIR 42; }\n")
+    monkeypatch.setenv("ZELLIJ_CONFIG_FILE", str(config))
+    with pytest.raises(RuntimeError, match="Cannot check the Zellij configuration"):
+        launcher_module._require_unreserved_zellij_config()
+
+
 def test_exec_zellij_wrapped_workdash_preserves_module_invocation(
     monkeypatch: pytest.MonkeyPatch,
     startup_config,

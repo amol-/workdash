@@ -100,6 +100,19 @@ def _not_inside_zellij(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_zellij_config(tmp_path_factory, monkeypatch):
+    """Keep Zellij config discovery away from the developer's own configuration.
+
+    The file lives in the session base directory, not a test's tmp_path, so
+    tests that enumerate their tmp_path contents are unaffected.
+    """
+
+    config = tmp_path_factory.getbasetemp() / "zellij-config.kdl"
+    config.write_text("")
+    monkeypatch.setenv("ZELLIJ_CONFIG_FILE", str(config))
+
+
+@pytest.fixture(autouse=True)
 def _restore_workdash_host():
     """Restore WORKDASH_HOST around every test.
 

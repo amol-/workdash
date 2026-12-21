@@ -72,7 +72,10 @@ class DashboardRecords:
         try:
             yield
         finally:
-            self._clear(record)
+            # A failed cleanup must not crash the exiting dashboard; the stale
+            # record self-heals on the next launch.
+            with contextlib.suppress(OSError):
+                self._clear(record)
 
     def load(self, session: str) -> DashboardRecord | None:
         path = self._path(session)

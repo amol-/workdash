@@ -79,6 +79,14 @@ def test_changed_record_cannot_be_overwritten_or_cleared() -> None:
     )
 
 
+def test_a_failed_quit_time_cleanup_leaves_the_record_without_raising(monkeypatch) -> None:
+    records = DashboardRecords()
+    record = DashboardRecord("project", os.getpid(), "127.0.0.1:9432")
+    with records.dashboard_registration(record, previous=None):
+        monkeypatch.setattr(records, "_save", Mock(side_effect=PermissionError("denied")))
+    assert records.load("project") == record
+
+
 @pytest.mark.parametrize("unlink_fails", [False, True], ids=["removed", "denied"])
 def test_discarding_an_unchanged_record_preserves_unlink_errors(monkeypatch, unlink_fails) -> None:
     records = DashboardRecords()

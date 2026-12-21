@@ -23,7 +23,7 @@ import markdown
 import nh3
 
 from .agent_context import render_github_context
-from .config import LOCAL_BIN_PATH, WorkdashConfig
+from .config import LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
 from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
@@ -41,7 +41,8 @@ _WORKDASH_LOCAL_BIN = LOCAL_BIN_PATH
 _ZELLIJ_PANE_READ_ATTEMPTS = 6
 _ZELLIJ_PANE_READ_RETRY_SECONDS = 10.0
 _ZELLIJ_COMMAND_TIMEOUT_SECONDS = 10.0
-_MIN_ZELLIJ_VERSION = (0, 46, 1)
+# Derived from the pinned version so a pin bump raises the accepted minimum too.
+_MIN_ZELLIJ_VERSION = tuple(map(int, ZELLIJ_VERSION.split(".")))
 # A pane launch proves itself only once the pane writes its own ID, so a launch is
 # retried up to three times, waiting up to five seconds per attempt for that proof.
 _ZELLIJ_PANE_LAUNCH_ATTEMPTS = 3
@@ -503,14 +504,12 @@ def _require_unreserved_zellij_config() -> None:
             if variable.name not in {"ZELLIJ_SOCKET_DIR", "XDG_RUNTIME_DIR", "TMPDIR"}:
                 continue
             entry = next(iter(variable.args or variable.props.values()), None)
-            if isinstance(entry, kdl.Stringish | kdl.Binary | kdl.Octal | kdl.Hex):
-                socket_env[variable.name] = str(entry.value)
-            elif (
-                isinstance(entry, kdl.Decimal)
-                and not entry.exponent
-                and isinstance(entry.mantissa, int)
-            ):
-                socket_env[variable.name] = str(entry.mantissa)
+            if not isinstance(entry, kdl.Stringish):
+                raise RuntimeError(
+                    f"Cannot check the Zellij configuration: {variable.name} in {path} "
+                    "must be a quoted string."
+                )
+            socket_env[variable.name] = str(entry.value)
         override = socket_env.get("ZELLIJ_SOCKET_DIR")
         inherited = os.getenv("ZELLIJ_SOCKET_DIR")
         # Explicit paths must agree as spelled: Zellij uses them to resolve session names.
