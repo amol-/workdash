@@ -32,6 +32,136 @@ error that says what went wrong, which issue, PR, or checkout was affected, and
 what the user can do next if known. Do not add recovery logic for rare cases
 that a person or the coding agent can resolve.
 
+## Autodispatch state machine
+
+Autodispatch is a **converging loop**, not a fixed pipeline. Each iteration
+re-selects what work is ready and drives it toward completion. A pane
+disappearing ends a development pass; even a successful merge sends the session
+back to look for more work. The loop repeats until no work remains in scope.
+
+Two orthogonal dimensions describe a session:
+
+- **`stage`** — what the session is currently doing (checking, developing,
+  reviewing, waiting, awaiting_merge).
+- **`status`** — the session lifecycle (running, queued, finished, stopped,
+  failed). A session blocked by an unresponsive pane reports `blocked` as its
+  status while remaining in its current stage.
+
+```text
+start → checking
+           ├─ no ready work, CI pending → checking (poll)
+           ├─ another session holds needed work → queued → checking (poll)
+           ├─ no work left → [finished]
+           └─ work dispatched → developing
+                                  ├─ pane already existed → checking
+                                  ├─ new dependencies appeared → checking
+                                  └─ pane finished → review decision
+
+review decision
+           ├─ existing approval usable → merge check
+           └─ otherwise → reviewing → merge check (or back to checking)
+
+merge check
+           ├─ not ready → waiting → merge check (poll)
+           ├─ commit changed → repeat review
+           ├─ repairs needed → checking
+           └─ ready → merge → checking
+
+Any stage: stop → [stopped];  unhandled error → [failed]
+```
+
+### Stages
+
+- **`checking`** — select the next unit of work. Resume an existing PR if one
+  is actionable, otherwise dispatch a ready issue. If nothing is ready but CI
+  is still pending on work already in flight, wait and re-check. If another
+  session holds work this scope depends on, queue briefly and retry.
+- **`developing`** — a coding agent pane is active. The stage ends when the
+  pane closes. If the pane already existed before this session launched it,
+  the session returns to selection rather than proceeding to review. New
+  sub-issues or blockers discovered during development also return to selection.
+- **`reviewing`** — an agent reviews the pull request. Skipped when a usable
+  approval already exists. Without automerge, a completed review returns to
+  selection; with automerge it proceeds to the merge check.
+- **`waiting`** — the merge check passed conditionally (e.g. CI still
+  confirming) and the session pauses before retrying. Returns to the merge
+  check, not to selection.
+- **`awaiting_merge`** — readiness is confirmed and the merge is about to
+  happen. After merging, the session returns to selection.
+
+### Pane supervision
+
+Two independent mechanisms observe coding panes:
+
+- A **supervisor** (`AutocloseSupervisor` in `autoclose.py`) watches individual
+  panes. When a pane has been idle long enough and GitHub reports the work
+  finished, it closes the pane. When GitHub reports more work is needed, it
+  sends the agent a new instruction instead. A merged PR closes its pane
+  immediately. A pane that becomes unresponsive after repeated reminders is
+  marked blocked.
+- The **session** (`_AutodispatchSession` in `autodispatch.py`) polls Zellij to
+  detect when a pane it launched has disappeared. It requires the pane to be
+  absent across consecutive polls before treating it as finished, to tolerate
+  transient listing gaps.
+
+The supervisor decides *when a pane's work is done*; the session detects *that
+the pane is gone*. They operate independently — the session does not wait for a
+signal from the supervisor.
+
+### Work actions versus stages
+
+`WorkAction` (in `work_state.py`) describes what the work *needs*, not what the
+session is *doing*. A pull request's action is derived from its GitHub state:
+repairs take precedence over CI, which takes precedence over approval.
+
+| Work action | Meaning |
+| --- | --- |
+| `implement` | Issue has no PR yet; needs initial development. |
+| `address_review`, `fix_merge_conflicts`, `fix_ci` | PR needs repairs. Drives a developing pass or an idle-pane nudge. |
+| `awaiting_ci` | Checks are pending. No repair needed; the session waits. |
+| `awaiting_review` | No repairs, CI passing, no approval yet. Resume converts this to `review`. |
+| `awaiting_merge` | Approved and ready. The action alone does not trigger a merge; the session's merge check does. |
+| `merged`, `closed` | PR lifecycle ended. |
+
+### Corner cases and recovery
+
+The system handles exceptional situations by **converging back to a safe
+state** rather than attempting perfect detection:
+
+**Observation reliability.** Zellij listings and GitHub responses can be
+temporarily incomplete. The session requires repeated confirmation before
+treating a pane as gone. The supervisor rechecks pane identity and screen
+contents before acting. A single missed observation never triggers a
+transition.
+
+**Work discovered mid-flight.** New sub-issues, blockers, or review feedback
+appearing during development or merge send the session back to selection. The
+current pass is abandoned; the next iteration picks up the new work.
+
+**Concurrent modification.** If the PR head changes during review or merge,
+the affected pass repeats. If another pane is found working on the same PR,
+the session yields and returns to selection. If the head changes too many
+times, the session fails rather than looping forever.
+
+**Unresponsive panes.** A pane that stops producing output and ignores
+reminders is marked blocked. The session surfaces the blockage. User input on
+the pane clears the block.
+
+**Unpublished work.** If the worktree holds unpushed commits, the supervisor
+reminds the agent instead of closing the pane. Repeated reminders without
+resolution block the pane.
+
+**Supervision failures.** If GitHub or Zellij checks fail repeatedly, the
+supervisor backs off exponentially. Past the longest retry interval, the pane
+is declared stalled and left unsupervised.
+
+**Identity loss.** If a supervised pane no longer matches its registered
+session, ID, or title, the supervisor stops watching it without closing it.
+
+**Give-up conditions.** A session queued too long behind another session's
+work finishes with an explanatory outcome. An issue selected too many times
+consecutively raises an error.
+
 ## Session and host rules
 
 - The Zellij session name of a Workdash dashboard is a function of the control
