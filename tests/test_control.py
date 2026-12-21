@@ -2555,6 +2555,172 @@ def test_a_merged_pull_request_resets_the_rounds_of_a_reopened_issue(monkeypatch
     assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
 
 
+def test_an_unread_merge_lookup_keeps_a_co_owner_issue_out_of_the_shared_count(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1", "owner/repo#2"),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(3):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        panes.clear()
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3, "owner/repo#ISSUE-2": 3}
+
+    # The pull request merges; a successor carries the reopened issues' work.
+    github.pull_requests["owner/repo#51"]["state"] = "MERGED"
+    github.add_pull_request(
+        "owner/repo#52",
+        closes=("owner/repo#1", "owner/repo#2"),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+
+    # Issue #2's merge lookup fails: its stale pre-merge count takes no part in the number.
+    real_lookup = session.backend.github_client.merged_closing_pull_requests
+    failing = {"issue_2": True}
+
+    def lookup(repo, number):
+        if failing["issue_2"] and number == 2:
+            raise RuntimeError("GitHub unavailable")
+        return real_lookup(repo, number)
+
+    monkeypatch.setattr(session.backend.github_client, "merged_closing_pull_requests", lookup)
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "review round" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 1, "owner/repo#ISSUE-2": 3}
+    panes.clear()
+
+    # Once the lookup recovers, the stale count drops and the new attempt counts on.
+    failing["issue_2"] = False
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "review round" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2, "owner/repo#ISSUE-2": 2}
+    panes.clear()
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "This is review round 3 for this work item." in prompt
+    assert "seriously consider a simpler approach" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3, "owner/repo#ISSUE-2": 3}
+
+
+def test_dispatches_with_an_unread_merge_state_count_no_round(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    # A long-merged pull request from a previous attempt still references the issue.
+    github.add_pull_request("owner/repo#40", closes=("owner/repo#1",), state="MERGED")
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+
+    # Every merge lookup fails: the dispatches launch but count no round.
+    real_lookup = session.backend.github_client.merged_closing_pull_requests
+    failing = {"on": True}
+
+    def lookup(repo, number):
+        if failing["on"]:
+            raise RuntimeError("GitHub unavailable")
+        return real_lookup(repo, number)
+
+    monkeypatch.setattr(session.backend.github_client, "merged_closing_pull_requests", lookup)
+
+    for _ in range(3):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        assert "review round" not in _launched_prompt(launch_agent)
+        panes.clear()
+    assert session._implement_rounds == {}
+
+    # The lookup recovers: the historical merge pops nothing, and the count starts over.
+    failing["on"] = False
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    assert "review round" not in _launched_prompt(launch_agent)
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 1}
+    panes.clear()
+
+    for expected in (2, 3):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        assert session._implement_rounds == {"owner/repo#ISSUE-1": expected}
+        panes.clear()
+    prompt = _launched_prompt(launch_agent)
+    assert "This is review round 3 for this work item." in prompt
+
+
+def test_a_merge_past_the_first_reference_page_still_resets_the_count(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.page_size = 2
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    # Closed-unmerged references fill the first pages of the issue's history.
+    github.add_pull_request("owner/repo#40", closes=("owner/repo#1",), state="CLOSED")
+    github.add_pull_request("owner/repo#41", closes=("owner/repo#1",), state="CLOSED")
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(2):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        panes.clear()
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
+
+    # The pull request merges; its reference sits past the first page.
+    github.pull_requests["owner/repo#51"]["state"] = "MERGED"
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 1}
+    panes.clear()
+
+    # The reset happens once: the next dispatch counts on from the new attempt.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
+
+
 @pytest.mark.parametrize("autostart", [False, True])
 def test_code_on_a_live_agent_sends_nothing_and_reads_no_github_state_even_when_it_is_down(
     monkeypatch, tmp_path, autostart

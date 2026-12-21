@@ -1666,6 +1666,35 @@ class GitHubClient:
                     return None
                 after = json.dumps(connection["pageInfo"]["endCursor"])
 
+    def merged_closing_pull_requests(self, repo: str, number: int) -> tuple[tuple[str, int], ...]:
+        """Return every merged pull request that ever referenced the issue as closing.
+
+        The references accumulate over an issue's lifetime, so the connection is
+        paged through rather than read from one window.
+        """
+        owner, name = repo.split("/", 1)
+        subject = f"{repo}#{number}"
+        merged = []
+        after = "null"
+        while True:
+            query = (
+                f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
+                f"{{ issue(number: {number}) {{ closedByPullRequestsReferences(first: 100, after: {after}) "
+                "{ nodes { number state repository { nameWithOwner } } "
+                "pageInfo { hasNextPage endCursor } } } } }"
+            )
+            data = self._graphql(query, subject)
+            with _github_payload(subject):
+                connection = data["repository"]["issue"]["closedByPullRequestsReferences"]
+                merged.extend(
+                    (node["repository"]["nameWithOwner"], node["number"])
+                    for node in connection["nodes"]
+                    if node["state"] == "MERGED"
+                )
+                if not connection["pageInfo"]["hasNextPage"]:
+                    return tuple(merged)
+                after = json.dumps(connection["pageInfo"]["endCursor"])
+
     def linked_authored_open_pull_request_context(
         self, item: WorkItem, *, github_username: str
     ) -> dict[str, Any] | None:

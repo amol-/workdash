@@ -1094,10 +1094,11 @@ class WorkdashSession:
                 ) from error
 
         github_context = self.backend.github_client.fetch_launch_context(item)
-        # The issues carrying the work, whose round count this dispatch continues, and
-        # the closing pull requests observed merged on each: a merge outside the ones
-        # a count already accounts for ended the attempt it belongs to.
-        round_keys: tuple[str, ...] = ()
+        # The work items carrying the round count this dispatch continues. A pull
+        # request closing no issue counts under its own identity, which no merge can
+        # reset; an issue counts only when this dispatch read its merged closing pull
+        # requests, so a stale count never takes part in the shared number.
+        counting_keys: list[str] = []
         observed_merges: list[tuple[str, frozenset[tuple[str, int]]]] = []
         if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
             round_items = (
@@ -1107,25 +1108,20 @@ class WorkdashSession:
                 and work.linked_issues
                 else (item,)
             )
-            round_keys = tuple(format_work_item_id(issue) for issue in round_items)
-            for issue, key in zip(round_items, round_keys, strict=True):
+            for issue in round_items:
+                key = format_work_item_id(issue)
                 if issue.item_type != WorkItemType.ISSUE:
+                    counting_keys.append(key)
                     continue
                 try:
-                    scope = self.backend.github_client.resolve_issue_scope(
-                        issue.repo,
-                        issue.number,
-                        todo_repository=self.config.todo_repository,
-                    )[0]
+                    merged = self.backend.github_client.merged_closing_pull_requests(
+                        issue.repo, issue.number
+                    )
                 except RuntimeError:
                     continue
+                counting_keys.append(key)
                 observed_merges.append(
-                    (
-                        key,
-                        frozenset(
-                            (repo.lower(), number) for repo, number in scope.merged_pull_requests
-                        ),
-                    )
+                    (key, frozenset((repo.lower(), number) for repo, number in merged))
                 )
         with self._lock:
             panes = self._live_panes()
@@ -1171,13 +1167,17 @@ class WorkdashSession:
             # briefing suggests a simpler approach. A closing pull request that merged
             # ended the attempt the count belongs to, so a reopened issue starts over.
             review_round = 0
-            if round_keys:
+            if counting_keys:
                 for key, merged in observed_merges:
-                    if merged - self._round_merges.get(key, frozenset()):
+                    # A merge outside the recorded baseline ended the attempt the
+                    # count belongs to; with no baseline recorded, historical merges
+                    # must not pop a live count.
+                    if key in self._round_merges and merged - self._round_merges[key]:
                         self._implement_rounds.pop(key, None)
                     self._round_merges[key] = merged
                 review_round = (
-                    max((self._implement_rounds.get(key, 0) for key in round_keys), default=0) + 1
+                    max((self._implement_rounds.get(key, 0) for key in counting_keys), default=0)
+                    + 1
                 )
             prompt = prepare_launch_agent_prompt(
                 item,
@@ -1216,7 +1216,7 @@ class WorkdashSession:
             )
             if review_round:
                 # A launch that failed before reaching an agent is retried, not a round.
-                for key in round_keys:
+                for key in counting_keys:
                     self._implement_rounds[key] = review_round
             return launched
 
