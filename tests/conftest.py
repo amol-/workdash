@@ -315,7 +315,7 @@ def stub_session_dispatch(monkeypatch, session):
         method = session.dispatch_once
         if getattr(method, "__func__", None) is WorkdashSession.dispatch_once:
             return original(**kwargs)
-        for name in ("exclude_item_id", "resume_pull_request", "automerge"):
+        for name in ("exclude_item_id", "resume_pull_request", "automerge", "take_over"):
             kwargs.pop(name, None)
         return method(**kwargs)
 

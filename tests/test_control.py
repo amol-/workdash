@@ -5455,6 +5455,97 @@ def test_coding_shared_worktree_does_not_report_the_requested_agent(monkeypatch,
     launch.assert_called_once()
 
 
+def _take_over_session(monkeypatch, tmp_path):
+    """A coding session with one unsupervised pane already on the item worktree."""
+
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    worktree = tmp_path / "owner_repo_1"
+    panes = [{"id": 7, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)}]
+    session, worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    closed = []
+
+    def close(_session, pane_id):
+        closed.append(pane_id)
+        panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
+
+    monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
+    return session, worktree, panes, closed, launch_agent
+
+
+def test_code_take_over_closes_the_existing_pane_and_launches_a_supervised_replacement(
+    monkeypatch, tmp_path
+):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    supervise = MagicMock()
+    monkeypatch.setattr(session.autoclose, "supervise", supervise)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    assert supervise.call_args.kwargs["pane_id"] == result["pane_id"]
+    launch_agent.assert_called_once()
+
+
+def test_code_without_take_over_keeps_the_existing_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True)
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_7")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_pane_launched_while_reading_github(monkeypatch, tmp_path):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    def launch_context(_item):
+        # Another process opens a pane on the worktree during the GitHub lookups.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        return {}
+
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", launch_context)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == ["terminal_7"]
+    launch_agent.assert_not_called()
+
+
+def test_dispatch_once_forwards_take_over_to_the_launch(monkeypatch, tmp_path):
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _worktree, _ensure, _launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, []
+    )
+    code = MagicMock(
+        return_value={
+            "status": "launched",
+            "item_id": "owner/repo#ISSUE-1",
+            "pane_id": "terminal_30",
+            "session": "workdash-main",
+        }
+    )
+    monkeypatch.setattr(session, "code", code)
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "launched"
+    assert code.call_args.kwargs["take_over"] is True
+    session._dispatch_once(scope="owner/repo", agent="pi")
+    assert code.call_args.kwargs["take_over"] is False
+
+
 @pytest.mark.parametrize("autostart", [False, True])
 def test_coding_pr_ignores_removed_issue_link_without_changing_dashboard(
     monkeypatch, tmp_path, autostart

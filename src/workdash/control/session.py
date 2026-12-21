@@ -968,6 +968,7 @@ class WorkdashSession:
         group: str | None = None,
         autoclose: bool = False,
         decompose: bool = False,
+        take_over: bool = False,
         before_launch: Callable[[], None] | None = None,
         include_launch_reason: bool = False,
     ) -> dict[str, object]:
@@ -983,6 +984,9 @@ class WorkdashSession:
             from GitHub state and closing it when the work is done. Needs ``autostart``.
         :param bool decompose: Also brief the agent to decompose the issue it implements
             into GitHub sub-issues. Only autodispatch sets this; no client payload can.
+        :param bool take_over: Close an existing coding pane on the target worktree and
+            launch a supervised replacement instead of returning ``already_running``.
+            Only autodispatch sets this; no client payload can.
         """
 
         return self._code(
@@ -992,6 +996,7 @@ class WorkdashSession:
             group=group,
             autoclose=autoclose,
             decompose=decompose,
+            take_over=take_over,
             before_launch=before_launch,
             include_launch_reason=include_launch_reason,
         )
@@ -1005,6 +1010,7 @@ class WorkdashSession:
         group: str | None = None,
         autoclose: bool = False,
         decompose: bool = False,
+        take_over: bool = False,
         before_launch: Callable[[], None] | None = None,
         include_launch_reason: bool = False,
     ) -> dict[str, object]:
@@ -1032,9 +1038,15 @@ class WorkdashSession:
                 repo_path = existing_worktree_path(self.config.workdir, item, git=git)
                 if repo_path is None:
                     return None
-                return self._claimed_launch(
+                claimed = self._claimed_launch(
                     item_id, repo_path, self._live_panes(), autoclose=autoclose
                 )
+                if claimed is None or not take_over:
+                    return claimed
+                # A taking-over dispatch closes the unsupervised pane and launches a
+                # supervised replacement; the main-lock check below stays the safety net.
+                self._close_coding_panes([repo_path])
+                return None
 
         if autostart and resumed is None and (claimed := existing_claim(item, item_id)) is not None:
             return claimed
@@ -2042,11 +2054,14 @@ class WorkdashSession:
         on_ready: Callable[[], None] | None = None,
         decompose: bool = False,
         automerge: bool | None = None,
+        take_over: bool = False,
     ) -> dict[str, object]:
         """Launch at most one currently ready issue, in ready order.
 
         :param bool decompose: Brief the launched agent to decompose its issue into
             GitHub sub-issues. Only autodispatch sets this; no client payload can.
+        :param bool take_over: Close an existing coding pane on the target worktree and
+            launch a supervised replacement. Only autodispatch sets this; no client payload can.
         """
         return self._dispatch_once(
             scope=scope,
@@ -2056,6 +2071,7 @@ class WorkdashSession:
             on_ready=on_ready,
             decompose=decompose,
             automerge=automerge,
+            take_over=take_over,
         )
 
     def _dispatch_once(
@@ -2070,6 +2086,7 @@ class WorkdashSession:
         exclude_item_id: str | None = None,
         automerge: bool | None = None,
         resume_pull_request: Callable[[ReadyWork], dict[str, object] | None] | None = None,
+        take_over: bool = False,
     ) -> dict[str, object]:
         if group is not None and (not isinstance(group, str) or not group.strip()):
             raise WorkdashControlError(
@@ -2126,6 +2143,7 @@ class WorkdashSession:
                     autostart=True,
                     autoclose=True,
                     decompose=decompose,
+                    take_over=take_over,
                     include_launch_reason=True,
                     **(
                         {"before_launch": notify_before_launch} if before_launch or on_ready else {}
