@@ -365,8 +365,9 @@ class GitHelper:
         except UnicodeDecodeError:
             raise BinaryFileError(filepath) from None
 
-        # Git treats content with NUL bytes as binary even when it decodes as UTF-8.
-        if "\x00" in old_content or "\x00" in new_content:
+        # Git treats content with a NUL byte in its first 8000 bytes as binary,
+        # even when it decodes as UTF-8.
+        if "\x00" in old_content[:8000] or "\x00" in new_content[:8000]:
             raise BinaryFileError(filepath)
         return old_content, new_content
 

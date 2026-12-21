@@ -260,3 +260,13 @@ def test_get_file_diff_rejects_nul_bytes_that_decode_as_utf8(tmp_path: Path) -> 
 
     with pytest.raises(BinaryFileError):
         GitHelper().get_file_diff("blob.wasm", "main", tmp_path)
+
+
+def test_get_file_diff_allows_nul_bytes_beyond_git_binary_scan_window(tmp_path: Path) -> None:
+    commit_everything(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=tmp_path, check=True)
+    # Git only inspects the first 8000 bytes for NUL; a later NUL stays text.
+    (tmp_path / "notes.txt").write_bytes(b"a" * 9000 + b"\x00" + b"b" * 100)
+
+    old_content, new_content = GitHelper().get_file_diff("notes.txt", "main", tmp_path)
+    assert new_content == "a" * 9000 + "\x00" + "b" * 100
