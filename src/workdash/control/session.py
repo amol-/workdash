@@ -210,8 +210,8 @@ class WorkdashSession:
         self._todo_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
         self._unconfirmed_launches: dict[str, float] = {}
-        # Stable target item ID (an authored PR counts under its linked issue) -> how
-        # many implement actions have been dispatched for that work item.
+        # Work identity (the open pull request once one exists, else the issue) -> how
+        # many implement actions have been dispatched for that work.
         self._implement_rounds: dict[str, int] = {}
         self._git = GitHelper()
         self.autoclose = AutocloseSupervisor(
@@ -1129,13 +1129,26 @@ class WorkdashSession:
                     or analysis_item.repo.lower() == self.config.todo_repository.lower()
                 )
             )
-            # Count the implement actions dispatched for this work item under its
-            # stable target ID, so the issue and the pull request carrying its work
-            # share one count; from the third review round the briefing suggests a
+            # Count the implement actions dispatched for this work under the identity
+            # that stays stable while it moves between its issues and the pull request
+            # carrying them; from the third review round the briefing suggests a
             # simpler approach.
             review_round = 0
+            round_key = ""
+            absorbed_keys: tuple[str, ...] = ()
             if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
-                review_round = self._implement_rounds.get(item_id, 0) + 1
+                round_key = format_work_item_id(item)
+                if item.item_type == WorkItemType.PR and isinstance(work, PullRequestWorkState):
+                    # Rounds counted under the linked issues before the pull request
+                    # existed join its count, so co-owner issues share one round.
+                    absorbed_keys = tuple(
+                        format_work_item_id(issue) for issue in work.linked_issues
+                    )
+                review_round = (
+                    self._implement_rounds.get(round_key, 0)
+                    + sum(self._implement_rounds.get(key, 0) for key in absorbed_keys)
+                    + 1
+                )
             prompt = prepare_launch_agent_prompt(
                 item,
                 repo_path,
@@ -1173,7 +1186,9 @@ class WorkdashSession:
             )
             if review_round:
                 # A launch that failed before reaching an agent is retried, not a round.
-                self._implement_rounds[item_id] = review_round
+                for key in absorbed_keys:
+                    self._implement_rounds.pop(key, None)
+                self._implement_rounds[round_key] = review_round
             return launched
 
     def edit(self, *, target: str, editor: str | None = None) -> dict[str, object]:

@@ -2368,7 +2368,7 @@ def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
         panes.clear()
 
     # The issue and the pull request carrying its work share one round count.
-    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5}
+    assert session._implement_rounds == {"owner/repo#PR-51": 5}
     assert "review round" not in prompts[0]
     assert "review round" not in prompts[1]
     assert "This is review round 3 for this work item." in prompts[2]
@@ -2417,7 +2417,7 @@ def test_a_failed_launch_does_not_count_as_a_review_round(monkeypatch, tmp_path)
     with pytest.raises(control_module.WorkdashControlError) as error:
         session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
     assert error.value.code == "agent_exited"
-    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
+    assert session._implement_rounds == {"owner/repo#PR-51": 2}
     panes.clear()
     launch_agent.side_effect = side_effect
 
@@ -2427,7 +2427,51 @@ def test_a_failed_launch_does_not_count_as_a_review_round(monkeypatch, tmp_path)
     prompt = _launched_prompt(launch_agent)
     assert "This is review round 3 for this work item." in prompt
     assert "review round 4" not in prompt
-    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3}
+    assert session._implement_rounds == {"owner/repo#PR-51": 3}
+
+
+def test_review_rounds_share_one_count_across_the_issues_a_pull_request_closes(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    # One pull request closes both issues; dispatches alternate between the
+    # co-owner issues and the pull request itself.
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1", "owner/repo#2"),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    prompts = []
+    for target in (
+        "owner/repo#ISSUE-1",
+        "owner/repo#ISSUE-2",
+        "owner/repo#PR-51",
+        "owner/repo#ISSUE-2",
+        "owner/repo#PR-51",
+    ):
+        result = session.code(target=target, agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        prompts.append(_launched_prompt(launch_agent))
+        panes.clear()
+
+    assert session._implement_rounds == {"owner/repo#PR-51": 5}
+    assert "review round" not in prompts[0]
+    assert "review round" not in prompts[1]
+    assert "This is review round 3 for this work item." in prompts[2]
+    assert "This is review round 4 for this work item." in prompts[3]
+    assert "This is review round 5 for this work item." in prompts[4]
+    assert "seriously consider a simpler approach" in prompts[4]
 
 
 @pytest.mark.parametrize("autostart", [False, True])
