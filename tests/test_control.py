@@ -2379,6 +2379,57 @@ def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
     assert "seriously consider a simpler approach" in prompts[4]
 
 
+def test_a_failed_launch_does_not_count_as_a_review_round(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    # Two dispatches reach an agent: the implement and the first review round.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    panes.clear()
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    panes.clear()
+
+    # A dispatch whose agent exits right after launch fails and counts no round.
+    side_effect = launch_agent.side_effect
+    launch_agent.side_effect = lambda repo, *_args, **_kwargs: (
+        panes.append(
+            {"id": 8, "title": f"code_{Path(repo).name}", "pane_cwd": repo, "is_held": True}
+        )
+        or SimpleNamespace(
+            session=None, pane_id="terminal_8", pane_title=f"code_{Path(repo).name}", cwd=repo
+        )
+    )
+    with pytest.raises(control_module.WorkdashControlError) as error:
+        session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert error.value.code == "agent_exited"
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
+    panes.clear()
+    launch_agent.side_effect = side_effect
+
+    # The retry briefs the round the failed launch attempted, not the next one.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "This is review round 3 for this work item." in prompt
+    assert "review round 4" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3}
+
+
 @pytest.mark.parametrize("autostart", [False, True])
 def test_code_on_a_live_agent_sends_nothing_and_reads_no_github_state_even_when_it_is_down(
     monkeypatch, tmp_path, autostart

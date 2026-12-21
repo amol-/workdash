@@ -1136,7 +1136,6 @@ class WorkdashSession:
             review_round = 0
             if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
                 review_round = self._implement_rounds.get(item_id, 0) + 1
-                self._implement_rounds[item_id] = review_round
             prompt = prepare_launch_agent_prompt(
                 item,
                 repo_path,
@@ -1162,7 +1161,7 @@ class WorkdashSession:
                 item_id=item_id,
                 review_round=review_round,
             )
-            return self._launch_coding_pane(
+            launched = self._launch_coding_pane(
                 item,
                 item_id,
                 repo_path,
@@ -1172,6 +1171,10 @@ class WorkdashSession:
                 autoclose=autoclose,
                 launch_reason=launch_reason if autostart and include_launch_reason else None,
             )
+            if review_round:
+                # A launch that failed before reaching an agent is retried, not a round.
+                self._implement_rounds[item_id] = review_round
+            return launched
 
     def edit(self, *, target: str, editor: str | None = None) -> dict[str, object]:
         """Open a configured editor on an explicit target's worktree.
