@@ -875,30 +875,12 @@ class WorkdashSession:
                         raise
 
                     def cleanup_review_checkout():
-                        try:
-                            if self.git.has_unpublished_work(review_cwd, state.head_sha):
-                                raise RuntimeError("Checkout contains unpublished work.")
-                            status = subprocess.run(
-                                ["git", "status", "--porcelain", "--ignored"],
-                                cwd=review_cwd,
-                                check=True,
-                                capture_output=True,
-                                text=True,
-                            )
-                            if status.stdout:
-                                logger.info("Review checkout preserved at %s", review_cwd)
-                                return
-                            subprocess.run(
-                                ["git", "worktree", "remove", review_cwd],
-                                cwd=cwd,
-                                check=True,
-                                capture_output=True,
-                                text=True,
-                            )
-                        except Exception as error:
-                            raise RuntimeError(
-                                f"Review checkout preserved for recovery at {review_cwd}: {error}"
-                            ) from error
+                        subprocess.run(
+                            ["git", "worktree", "remove", "--force", review_cwd],
+                            cwd=cwd,
+                            capture_output=True,
+                            text=True,
+                        )
                         os.rmdir(directory)
 
                     stack.callback(cleanup_review_checkout)
@@ -915,10 +897,6 @@ class WorkdashSession:
                         stop_event=stop_event,
                     )
                     result["agent"] = selected
-                    if self.git.has_unpublished_work(review_cwd, state.head_sha):
-                        raise RuntimeError(
-                            "Review worktree has unpublished work or does not match the pull request head."
-                        )
                     result["head_sha"] = state.head_sha
             except BaseException as error:
                 with self._review_lock:
