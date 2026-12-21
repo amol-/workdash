@@ -889,7 +889,7 @@ class WorkdashSession:
                             logger.warning(
                                 "Could not remove review checkout at %s: %s",
                                 review_cwd,
-                                error.stderr.strip(),
+                                safe_error(error),
                             )
                             return
                         os.rmdir(directory)
