@@ -151,7 +151,12 @@ Feature: Control autodispatch from the dashboard
     Then the session disappears from progress
 
   @id:F-AUTODISPATCH-S067
-  Scenario: The progress timer counts seconds on the current issue
+  Scenario Outline: The progress timer counts seconds in the current iteration
     Given an autodispatch session that has worked on `owner/repo#ISSUE-1` for two minutes in dashboard progress
-    When the session moves on to `owner/repo#ISSUE-2`
-    Then the progress timer restarts for the new issue
+    When the session starts its next iteration on `<issue>`
+    Then dashboard progress shows `2/0s` for that issue
+
+    Examples:
+      | issue              |
+      | owner/repo#ISSUE-1 |
+      | owner/repo#ISSUE-2 |
