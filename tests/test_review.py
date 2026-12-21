@@ -388,6 +388,42 @@ def test_review_checkout_removal_failure_is_logged_and_preserves_the_review_resu
     checkout.parent.rmdir()
 
 
+@pytest.mark.parametrize("review_error", [False, True])
+def test_review_checkout_parent_dir_leftover_is_logged_and_preserves_the_review_result(
+    setup_review, monkeypatch, caplog, review_error
+):
+    session, path = setup_review
+    head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+    checkout = None
+
+    def review(*args, cwd, **kwargs):
+        nonlocal checkout
+        checkout = Path(cwd)
+        # A file outside checkout/ keeps the temp parent dir non-empty, so
+        # os.rmdir fails after the worktree removal succeeded.
+        (checkout.parent / "notes.md").write_text("note")
+        if review_error:
+            raise RuntimeError("review failed")
+        return {"status": "reviewed"}
+
+    monkeypatch.setattr(control, "review_pull_request", review)
+    caplog.set_level("WARNING", logger=control.logger.name)
+    if review_error:
+        with pytest.raises(RuntimeError, match="review failed"):
+            session.review(target="owner/repo#PR-2")
+    else:
+        assert session.review(target="owner/repo#PR-2")["head_sha"] == head
+    assert checkout is not None
+    assert not checkout.exists()
+    assert str(checkout) in caplog.text
+    worktrees = subprocess.check_output(
+        ["git", "-C", str(path), "worktree", "list", "--porcelain"], text=True
+    )
+    assert str(checkout) not in worktrees
+    (checkout.parent / "notes.md").unlink()
+    checkout.parent.rmdir()
+
+
 def test_issue_resolves_pr_and_retries_with_existing_threads(setup_review, monkeypatch):
     session, tmp_path = setup_review
     prompts = []

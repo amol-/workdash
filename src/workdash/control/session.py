@@ -883,16 +883,15 @@ class WorkdashSession:
                                 capture_output=True,
                                 text=True,
                             )
-                        except subprocess.CalledProcessError as error:
+                            os.rmdir(directory)
+                        except (subprocess.CalledProcessError, OSError) as error:
                             # A leftover temporary checkout must not fail an already
                             # delivered review or mask a review error.
                             logger.warning(
-                                "Could not remove review checkout at %s: %s",
+                                "Could not clean up review checkout at %s: %s",
                                 review_cwd,
                                 safe_error(error),
                             )
-                            return
-                        os.rmdir(directory)
 
                     stack.callback(cleanup_review_checkout)
                     result = review_pull_request(
