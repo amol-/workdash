@@ -1694,15 +1694,19 @@ class Zellij:
                 )
                 # A pane response confirms the detached server has read the layout.
                 deadline = time.monotonic() + _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS
+                last_error: RuntimeError | None = None
                 while (remaining := deadline - time.monotonic()) > 0:
                     try:
                         _read_zellij_panes(session_name, timeout=remaining)
                         return
-                    except RuntimeError:
+                    except RuntimeError as error:
+                        last_error = error
                         time.sleep(
                             max(0, min(deadline - time.monotonic(), _ZELLIJ_PANE_POLL_SECONDS))
                         )
-                raise RuntimeError(f"Zellij session {session_name!r} did not become ready.")
+                raise RuntimeError(
+                    f"Zellij session {session_name!r} did not become ready."
+                ) from last_error
             finally:
                 Path(layout_path).unlink(missing_ok=True)
         except OSError as error:

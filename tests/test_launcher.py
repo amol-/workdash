@@ -1299,18 +1299,20 @@ def test_exec_zellij_wrapped_workdash_creates_layout_then_attaches(
     monkeypatch.setenv("SHELL", "/opt/homebrew/bin/nu")
     monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
 
-    expected_exit = (
-        pytest.raises(SystemExit)
-        if startup_ready
-        else pytest.raises(
+    if startup_ready:
+        with pytest.raises(SystemExit):
+            launcher_module.zellij.exec_zellij_wrapped_workdash(
+                ["--refresh"], lambda: startup_config, control_address=("127.0.0.1", 8765)
+            )
+    else:
+        with pytest.raises(
             RuntimeError, match="Zellij session 'workdash-8765' did not become ready"
-        )
-    )
-    with expected_exit:
-        launcher_module.zellij.exec_zellij_wrapped_workdash(
-            ["--refresh"], lambda: startup_config, control_address=("127.0.0.1", 8765)
-        )
-    if not startup_ready:
+        ) as excinfo:
+            launcher_module.zellij.exec_zellij_wrapped_workdash(
+                ["--refresh"], lambda: startup_config, control_address=("127.0.0.1", 8765)
+            )
+        # The readiness timeout keeps the underlying Zellij failure as its cause.
+        assert "Failed to parse Zellij pane JSON" in str(excinfo.value.__cause__)
         assert not exec_calls
         return
 

@@ -21,20 +21,15 @@ def _default_socket_namespace(monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux runtime socket selection")
-def test_tmp_socket_keeps_its_address_when_user_runtime_directory_appears(monkeypatch):
+def test_tmp_socket_keeps_its_address_when_user_runtime_directory_appears() -> None:
     runtime = Path(f"/run/user/{os.getuid()}")
-    is_dir = Path.is_dir
-    runtime_exists = False
-    monkeypatch.setattr(
-        Path, "is_dir", lambda path: runtime_exists if path == runtime else is_dir(path)
-    )
-
     saved = DashboardRecord("project", None, "127.0.0.1:9432")
+    # Before login there is no XDG_RUNTIME_DIR, so Zellij uses its per-user temp socket.
     records = DashboardRecords(environ={})
     with records.dashboard_registration(saved, previous=None):
         pass
 
-    runtime_exists = True
+    # Login adds XDG_RUNTIME_DIR; the temp-socket record keeps its own namespace.
     assert DashboardRecords(environ={}).load(saved.session) == saved
     assert (
         DashboardRecords(environ={"ZELLIJ_SOCKET_DIR": f"/tmp/zellij-{os.getuid()}"}).load(

@@ -3738,6 +3738,40 @@ def test_tui_refuses_a_record_changed_during_startup(monkeypatch, capsys, during
         replacement.bind(("127.0.0.1", port))
 
 
+def test_a_failed_record_write_stops_the_dashboard_server(monkeypatch, tmp_path) -> None:
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    address = f"127.0.0.1:{port}"
+    session = f"workdash-{port}"
+    monkeypatch.setenv("ZELLIJ", "1")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", session)
+    monkeypatch.setenv("WORKDASH_HOST", address)
+    monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
+    unwritable = tmp_path / "record-file"
+    unwritable.write_text("")
+    monkeypatch.setattr("workdash.dashboard_record.SESSIONS_DIR", unwritable / "sessions")
+    monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
+    monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
+    backend = MagicMock()
+    backend.load_items.return_value = ([], {})
+    monkeypatch.setattr(
+        workdash_module.WorkdashCommands,
+        "_load_config_and_backend",
+        lambda self: (_VALID_CONFIG, backend),
+    )
+    app = MagicMock()
+    monkeypatch.setattr(workdash_module, "WorkdashApp", app)
+
+    with pytest.raises(OSError):
+        workdash_module.main([])
+
+    app.return_value.run.assert_not_called()
+    with socket.socket() as replacement:
+        replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        replacement.bind(("127.0.0.1", port))
+
+
 @pytest.mark.parametrize(
     "config_missing, address_source",
     [
