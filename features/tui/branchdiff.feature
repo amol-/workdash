@@ -58,6 +58,12 @@ Feature: Review and write changes in the branch diff viewer
     When I press Space then Down to select the indented line and press d
     Then that line is removed from the file and its successor is selected at the same screen row without a jump to the top
 
+  @id:F-BRANCHDIFF-S033
+  Scenario: Select a binary file
+    Given the diff viewer lists a changed text file and a binary file
+    When I select the binary file
+    Then I see a message that the diff is not available for binary files
+
   @id:F-BRANCHDIFF-S029
   Scenario: Page down and edit without losing my place
     Given the diff viewer is open on a file with many changed lines

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from workdash.git import GitHelper
+from workdash.git import BinaryFileError, GitHelper
 
 
 def commit_everything(tmp_path: Path, message: str = "initial") -> str:
@@ -232,3 +232,41 @@ def test_unpublished_generated_file_respects_repository_ignore_rules(tmp_path: P
     (tmp_path / "generated-output").mkdir()
     (tmp_path / "generated-output" / "cache.bin").write_text("unknown")
     assert GitHelper().has_unpublished_work(tmp_path, head_sha)
+
+
+def test_get_file_diff_rejects_binary_working_tree_content(tmp_path: Path) -> None:
+    commit_everything(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=tmp_path, check=True)
+    (tmp_path / "blob.wasm").write_bytes(b"\x00asm\x99\x98\xff")
+
+    with pytest.raises(BinaryFileError):
+        GitHelper().get_file_diff("blob.wasm", "main", tmp_path)
+
+
+def test_get_file_diff_rejects_binary_content_at_the_merge_base(tmp_path: Path) -> None:
+    (tmp_path / "blob.wasm").write_bytes(b"\x00asm\x99\x98")
+    commit_everything(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=tmp_path, check=True)
+    (tmp_path / "blob.wasm").write_bytes(b"\x00asm\x99\x98\xff")
+
+    with pytest.raises(BinaryFileError):
+        GitHelper().get_file_diff("blob.wasm", "main", tmp_path)
+
+
+def test_get_file_diff_rejects_nul_bytes_that_decode_as_utf8(tmp_path: Path) -> None:
+    commit_everything(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=tmp_path, check=True)
+    (tmp_path / "blob.wasm").write_bytes(b"\x00asm\x01\x02\x03")
+
+    with pytest.raises(BinaryFileError):
+        GitHelper().get_file_diff("blob.wasm", "main", tmp_path)
+
+
+def test_get_file_diff_allows_nul_bytes_beyond_git_binary_scan_window(tmp_path: Path) -> None:
+    commit_everything(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=tmp_path, check=True)
+    # Git only inspects the first 8000 bytes for NUL; a later NUL stays text.
+    (tmp_path / "notes.txt").write_bytes(b"a" * 9000 + b"\x00" + b"b" * 100)
+
+    old_content, new_content = GitHelper().get_file_diff("notes.txt", "main", tmp_path)
+    assert new_content == "a" * 9000 + "\x00" + "b" * 100
