@@ -2368,7 +2368,7 @@ def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
         panes.clear()
 
     # The issue and the pull request carrying its work share one round count.
-    assert session._implement_rounds == {"owner/repo#PR-51": 5}
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5}
     assert "review round" not in prompts[0]
     assert "review round" not in prompts[1]
     assert "This is review round 3 for this work item." in prompts[2]
@@ -2417,7 +2417,7 @@ def test_a_failed_launch_does_not_count_as_a_review_round(monkeypatch, tmp_path)
     with pytest.raises(control_module.WorkdashControlError) as error:
         session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
     assert error.value.code == "agent_exited"
-    assert session._implement_rounds == {"owner/repo#PR-51": 2}
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
     panes.clear()
     launch_agent.side_effect = side_effect
 
@@ -2427,7 +2427,7 @@ def test_a_failed_launch_does_not_count_as_a_review_round(monkeypatch, tmp_path)
     prompt = _launched_prompt(launch_agent)
     assert "This is review round 3 for this work item." in prompt
     assert "review round 4" not in prompt
-    assert session._implement_rounds == {"owner/repo#PR-51": 3}
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3}
 
 
 def test_review_rounds_share_one_count_across_the_issues_a_pull_request_closes(
@@ -2465,13 +2465,94 @@ def test_review_rounds_share_one_count_across_the_issues_a_pull_request_closes(
         prompts.append(_launched_prompt(launch_agent))
         panes.clear()
 
-    assert session._implement_rounds == {"owner/repo#PR-51": 5}
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5, "owner/repo#ISSUE-2": 5}
     assert "review round" not in prompts[0]
     assert "review round" not in prompts[1]
     assert "This is review round 3 for this work item." in prompts[2]
     assert "This is review round 4 for this work item." in prompts[3]
     assert "This is review round 5 for this work item." in prompts[4]
     assert "seriously consider a simpler approach" in prompts[4]
+
+
+def test_review_rounds_continue_on_a_successor_pull_request(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(5):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        panes.clear()
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5}
+
+    # The agent follows the round-5 advice: it closes the pull request unmerged and
+    # opens a successor for the same still-open issue.
+    github.pull_requests["owner/repo#51"]["state"] = "CLOSED"
+    github.add_pull_request(
+        "owner/repo#52",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "This is review round 6 for this work item." in prompt
+    assert "seriously consider a simpler approach" in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 6}
+
+
+def test_a_merged_pull_request_resets_the_rounds_of_a_reopened_issue(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(3):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        panes.clear()
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3}
+
+    # The pull request merges and closes the issue; a human reopens it for new work.
+    github.pull_requests["owner/repo#51"]["state"] = "MERGED"
+    github.issues["owner/repo#1"]["state"] = "CLOSED"
+    github.issues["owner/repo#1"]["state"] = "OPEN"
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "review round" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 1}
+    panes.clear()
+
+    # The reset happens once: the next dispatch counts on from the new attempt.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "review round" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
 
 
 @pytest.mark.parametrize("autostart", [False, True])

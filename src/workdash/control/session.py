@@ -210,9 +210,12 @@ class WorkdashSession:
         self._todo_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
         self._unconfirmed_launches: dict[str, float] = {}
-        # Work identity (the open pull request once one exists, else the issue) -> how
+        # Issue identity (or the pull request's own, when it closes no issue) -> how
         # many implement actions have been dispatched for that work.
         self._implement_rounds: dict[str, int] = {}
+        # Issue identity -> the closing pull requests whose merges the count already
+        # accounts for; a merge outside this set ended the attempt and resets the count.
+        self._round_merges: dict[str, frozenset[tuple[str, int]]] = {}
         self._git = GitHelper()
         self.autoclose = AutocloseSupervisor(
             config=config,
@@ -1091,6 +1094,39 @@ class WorkdashSession:
                 ) from error
 
         github_context = self.backend.github_client.fetch_launch_context(item)
+        # The issues carrying the work, whose round count this dispatch continues, and
+        # the closing pull requests observed merged on each: a merge outside the ones
+        # a count already accounts for ended the attempt it belongs to.
+        round_keys: tuple[str, ...] = ()
+        observed_merges: list[tuple[str, frozenset[tuple[str, int]]]] = []
+        if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
+            round_items = (
+                work.linked_issues
+                if item.item_type == WorkItemType.PR
+                and isinstance(work, PullRequestWorkState)
+                and work.linked_issues
+                else (item,)
+            )
+            round_keys = tuple(format_work_item_id(issue) for issue in round_items)
+            for issue, key in zip(round_items, round_keys, strict=True):
+                if issue.item_type != WorkItemType.ISSUE:
+                    continue
+                try:
+                    scope = self.backend.github_client.resolve_issue_scope(
+                        issue.repo,
+                        issue.number,
+                        todo_repository=self.config.todo_repository,
+                    )[0]
+                except RuntimeError:
+                    continue
+                observed_merges.append(
+                    (
+                        key,
+                        frozenset(
+                            (repo.lower(), number) for repo, number in scope.merged_pull_requests
+                        ),
+                    )
+                )
         with self._lock:
             panes = self._live_panes()
             # Reuse a live agent before updating its checkout.
@@ -1129,25 +1165,19 @@ class WorkdashSession:
                     or analysis_item.repo.lower() == self.config.todo_repository.lower()
                 )
             )
-            # Count the implement actions dispatched for this work under the identity
-            # that stays stable while it moves between its issues and the pull request
-            # carrying them; from the third review round the briefing suggests a
-            # simpler approach.
+            # Count the implement actions dispatched for this work under the issues
+            # carrying it, so the count survives the work moving between an issue and
+            # the pull requests that carry it; from the third review round the
+            # briefing suggests a simpler approach. A closing pull request that merged
+            # ended the attempt the count belongs to, so a reopened issue starts over.
             review_round = 0
-            round_key = ""
-            absorbed_keys: tuple[str, ...] = ()
-            if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
-                round_key = format_work_item_id(item)
-                if item.item_type == WorkItemType.PR and isinstance(work, PullRequestWorkState):
-                    # Rounds counted under the linked issues before the pull request
-                    # existed join its count, so co-owner issues share one round.
-                    absorbed_keys = tuple(
-                        format_work_item_id(issue) for issue in work.linked_issues
-                    )
+            if round_keys:
+                for key, merged in observed_merges:
+                    if merged - self._round_merges.get(key, frozenset()):
+                        self._implement_rounds.pop(key, None)
+                    self._round_merges[key] = merged
                 review_round = (
-                    self._implement_rounds.get(round_key, 0)
-                    + sum(self._implement_rounds.get(key, 0) for key in absorbed_keys)
-                    + 1
+                    max((self._implement_rounds.get(key, 0) for key in round_keys), default=0) + 1
                 )
             prompt = prepare_launch_agent_prompt(
                 item,
@@ -1186,9 +1216,8 @@ class WorkdashSession:
             )
             if review_round:
                 # A launch that failed before reaching an agent is retried, not a round.
-                for key in absorbed_keys:
-                    self._implement_rounds.pop(key, None)
-                self._implement_rounds[round_key] = review_round
+                for key in round_keys:
+                    self._implement_rounds[key] = review_round
             return launched
 
     def edit(self, *, target: str, editor: str | None = None) -> dict[str, object]:
