@@ -354,6 +354,40 @@ def test_review_checkout_is_removed_regardless_of_leftover_work(setup_review, mo
     assert str(checkout) not in worktrees
 
 
+@pytest.mark.parametrize("review_error", [False, True])
+def test_review_checkout_removal_failure_is_logged_and_preserves_the_review_result(
+    setup_review, monkeypatch, caplog, review_error
+):
+    session, path = setup_review
+    head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+    checkout = None
+
+    def review(*args, cwd, **kwargs):
+        nonlocal checkout
+        checkout = Path(cwd)
+        # A locked worktree needs `remove -f -f`, so the plain --force cleanup fails.
+        subprocess.run(["git", "-C", str(path), "worktree", "lock", cwd], check=True)
+        if review_error:
+            raise RuntimeError("review failed")
+        return {"status": "reviewed"}
+
+    monkeypatch.setattr(control, "review_pull_request", review)
+    caplog.set_level("WARNING", logger=control.logger.name)
+    if review_error:
+        with pytest.raises(RuntimeError, match="review failed"):
+            session.review(target="owner/repo#PR-2")
+    else:
+        assert session.review(target="owner/repo#PR-2")["head_sha"] == head
+    assert checkout is not None
+    assert checkout.exists()
+    assert str(checkout) in caplog.text
+    subprocess.run(["git", "-C", str(path), "worktree", "unlock", str(checkout)], check=True)
+    subprocess.run(
+        ["git", "-C", str(path), "worktree", "remove", "--force", str(checkout)], check=True
+    )
+    checkout.parent.rmdir()
+
+
 def test_issue_resolves_pr_and_retries_with_existing_threads(setup_review, monkeypatch):
     session, tmp_path = setup_review
     prompts = []

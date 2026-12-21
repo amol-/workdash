@@ -875,12 +875,21 @@ class WorkdashSession:
                         raise
 
                     def cleanup_review_checkout():
-                        subprocess.run(
+                        removed = subprocess.run(
                             ["git", "worktree", "remove", "--force", review_cwd],
                             cwd=cwd,
                             capture_output=True,
                             text=True,
                         )
+                        if removed.returncode != 0:
+                            # A leftover temporary checkout must not fail an already
+                            # delivered review or mask a review error.
+                            logger.warning(
+                                "Could not remove review checkout at %s: %s",
+                                review_cwd,
+                                removed.stderr.strip(),
+                            )
+                            return
                         os.rmdir(directory)
 
                     stack.callback(cleanup_review_checkout)
