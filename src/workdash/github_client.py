@@ -281,8 +281,8 @@ _RECENT_TRACKED_ITEM_FRAGMENT = (
     "... on PullRequest { id number title url createdAt updatedAt state repository { nameWithOwner } } "
     f"... on Issue {{ {_ISSUE_FIELDS} }}"
 )
-_TRANSIENT_RETRIES = 2
-_TRANSIENT_RETRY_DELAY_SECONDS = 2.0
+_TRANSIENT_RETRIES = 6
+_TRANSIENT_RETRY_DELAY_SECONDS = 4.0
 # gh never surfaces the `Retry-After` header on rate-limit errors (it is
 # dropped before the CLI formats its error text), so this is a fixed stand-in
 # for GitHub's own guidance to wait about a minute before retrying.
@@ -296,8 +296,8 @@ _RATE_LIMIT_RETRY_DELAY_SECONDS = 70.0
 # Each of these can succeed on a later retry, so the caller should retain the
 # URL in the included-items store and retry on the next refresh.
 _TRANSIENT_HTTP_STATUS_RE = re.compile(r"(?:HTTP |status code:?\s*)5\d{2}", re.IGNORECASE)
-# Rate-limit shapes get the longer _RATE_LIMIT_RETRY_DELAY_SECONDS instead of
-# _TRANSIENT_RETRY_DELAY_SECONDS: retrying a rate limit after 2s just digs the
+# Rate-limit shapes get the fixed _RATE_LIMIT_RETRY_DELAY_SECONDS instead of the
+# exponential backoff: retrying a rate limit after a few seconds just digs the
 # penalty deeper, unlike a 5xx or network blip.
 _RATE_LIMIT_SUBSTRINGS = (
     "http 429",
@@ -307,6 +307,7 @@ _RATE_LIMIT_SUBSTRINGS = (
 _TRANSIENT_SUBSTRINGS = (
     *_RATE_LIMIT_SUBSTRINGS,
     "dial tcp",
+    "error connecting to api.github.com",
     "connection refused",
     "connection reset",
     "no such host",
@@ -508,7 +509,7 @@ def _run_gh_command_with_retry(
     :param float | None deadline: Monotonic time limit for an optional read; do not retry.
     """
 
-    for attempt in range(6):
+    for attempt in range(_TRANSIENT_RETRIES + 1):
         timeout = None if deadline is None else deadline - time.monotonic()
         if timeout is not None and timeout <= 0:
             raise TransientFetchError(f"{failure_message_prefix}: timed out")
@@ -557,22 +558,15 @@ def _run_gh_command_with_retry(
                             return subprocess.CompletedProcess(
                                 command, error.returncode, stdout=error.stdout, stderr=stderr
                             )
-            retries = (
-                5
-                if _TRANSIENT_HTTP_STATUS_RE.search(stderr) and not _is_rate_limit_error(stderr)
-                else _TRANSIENT_RETRIES
-            )
-            if deadline is None and attempt < retries and transient:
-                if retries == 5:
-                    delay = _TRANSIENT_RETRY_DELAY_SECONDS * 2**attempt
-                elif _is_rate_limit_error(stderr):
+            if deadline is None and attempt < _TRANSIENT_RETRIES and transient:
+                if _is_rate_limit_error(stderr):
                     delay = _RATE_LIMIT_RETRY_DELAY_SECONDS
                 else:
-                    delay = _TRANSIENT_RETRY_DELAY_SECONDS
+                    delay = _TRANSIENT_RETRY_DELAY_SECONDS * 2**attempt
                 if retry_label is not None:
                     report_progress(
                         f"{retry_label} got transient error, "
-                        f"retrying in {delay:.0f}s ({attempt + 1}/{retries})..."
+                        f"retrying in {delay:.0f}s ({attempt + 1}/{_TRANSIENT_RETRIES})..."
                     )
                 time.sleep(delay)
                 continue
