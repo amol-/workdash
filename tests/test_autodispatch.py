@@ -2292,9 +2292,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         lambda cmd, **kwargs: SimpleNamespace(
             stdout=("fixed-head" if github.resolved else "original-head")
             if cmd[1] == "rev-parse"
-            else "",
-            stderr="",
-            returncode=0,
+            else ""
         ),
     )
     zellij = FakeZellij()
