@@ -210,7 +210,8 @@ class WorkdashSession:
         self._todo_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
         self._unconfirmed_launches: dict[str, float] = {}
-        # Workdash item ID -> how many implement actions have been dispatched for it.
+        # Stable target item ID (an authored PR counts under its linked issue) -> how
+        # many implement actions have been dispatched for that work item.
         self._implement_rounds: dict[str, int] = {}
         self._git = GitHelper()
         self.autoclose = AutocloseSupervisor(
@@ -1128,13 +1129,14 @@ class WorkdashSession:
                     or analysis_item.repo.lower() == self.config.todo_repository.lower()
                 )
             )
-            # Count the implement actions dispatched for this work item; from the
-            # third review round the briefing suggests a simpler approach.
+            # Count the implement actions dispatched for this work item under its
+            # stable target ID, so the issue and the pull request carrying its work
+            # share one count; from the third review round the briefing suggests a
+            # simpler approach.
             review_round = 0
             if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
-                key = format_work_item_id(item)
-                review_round = self._implement_rounds.get(key, 0) + 1
-                self._implement_rounds[key] = review_round
+                review_round = self._implement_rounds.get(item_id, 0) + 1
+                self._implement_rounds[item_id] = review_round
             prompt = prepare_launch_agent_prompt(
                 item,
                 repo_path,

@@ -2340,11 +2340,6 @@ def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
 ) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
-    github.add_pull_request(
-        "owner/repo#51",
-        closes=("owner/repo#1",),
-        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
-    )
     panes = []
     session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
         monkeypatch, tmp_path, panes
@@ -2355,13 +2350,25 @@ def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
     monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
 
     prompts = []
-    for _ in range(5):
+    # The first dispatch implements the issue before any pull request exists.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompts.append(_launched_prompt(launch_agent))
+    panes.clear()
+    # The agent opens a pull request; the following dispatches address its reviews.
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(4):
         result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
         assert result["status"] == "launched"
         prompts.append(_launched_prompt(launch_agent))
         panes.clear()
 
-    assert session._implement_rounds == {"owner/repo#PR-51": 5}
+    # The issue and the pull request carrying its work share one round count.
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5}
     assert "review round" not in prompts[0]
     assert "review round" not in prompts[1]
     assert "This is review round 3 for this work item." in prompts[2]
