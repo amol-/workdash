@@ -94,6 +94,10 @@ _LAUNCH_VISIBILITY_INTERVAL_SECONDS = 0.5
 # An unconfirmed launch may still have started an agent, so the worktree refuses
 # new launches for this long unless its pane shows up first.
 _UNCONFIRMED_LAUNCH_TTL_SECONDS = 60.0
+# The merge-state read behind the review round count is optional, so it gets one
+# shared monotonic deadline that disables retry: a rate-limited dispatch skips
+# the count instead of stalling the launch.
+_MERGE_STATE_LOOKUP_SECONDS = 5.0
 
 
 def parse_item_target(target: str) -> tuple[str, int, WorkItemType | None, bool] | None:
@@ -1101,6 +1105,7 @@ class WorkdashSession:
         counting_keys: list[str] = []
         observed_merges: list[tuple[str, frozenset[tuple[str, int]]]] = []
         if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
+            merge_state_deadline = time.monotonic() + _MERGE_STATE_LOOKUP_SECONDS
             round_items = (
                 work.linked_issues
                 if item.item_type == WorkItemType.PR
@@ -1115,7 +1120,7 @@ class WorkdashSession:
                     continue
                 try:
                     merged = self.backend.github_client.merged_closing_pull_requests(
-                        issue.repo, issue.number
+                        issue.repo, issue.number, deadline=merge_state_deadline
                     )
                 except RuntimeError:
                     continue

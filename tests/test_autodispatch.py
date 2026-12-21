@@ -2151,7 +2151,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         def resolve_issue_scope(self, repo, number, **kwargs):
             return [_clean_issue_state({1: issue, 51: pr}[number])]
 
-        def merged_closing_pull_requests(self, repo, number):
+        def merged_closing_pull_requests(self, repo, number, **kwargs):
             return ()
 
         def find_ready_work(self, **kwargs):

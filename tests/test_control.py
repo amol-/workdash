@@ -2593,10 +2593,10 @@ def test_an_unread_merge_lookup_keeps_a_co_owner_issue_out_of_the_shared_count(
     real_lookup = session.backend.github_client.merged_closing_pull_requests
     failing = {"issue_2": True}
 
-    def lookup(repo, number):
+    def lookup(repo, number, deadline=None):
         if failing["issue_2"] and number == 2:
             raise RuntimeError("GitHub unavailable")
-        return real_lookup(repo, number)
+        return real_lookup(repo, number, deadline=deadline)
 
     monkeypatch.setattr(session.backend.github_client, "merged_closing_pull_requests", lookup)
 
@@ -2648,10 +2648,10 @@ def test_dispatches_with_an_unread_merge_state_count_no_round(monkeypatch, tmp_p
     real_lookup = session.backend.github_client.merged_closing_pull_requests
     failing = {"on": True}
 
-    def lookup(repo, number):
+    def lookup(repo, number, deadline=None):
         if failing["on"]:
             raise RuntimeError("GitHub unavailable")
-        return real_lookup(repo, number)
+        return real_lookup(repo, number, deadline=deadline)
 
     monkeypatch.setattr(session.backend.github_client, "merged_closing_pull_requests", lookup)
 
@@ -2677,6 +2677,33 @@ def test_dispatches_with_an_unread_merge_state_count_no_round(monkeypatch, tmp_p
         panes.clear()
     prompt = _launched_prompt(launch_agent)
     assert "This is review round 3 for this work item." in prompt
+
+
+def test_launch_funnel_gives_the_merge_state_lookup_a_deadline(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    deadlines = []
+    real_lookup = session.backend.github_client.merged_closing_pull_requests
+
+    def lookup(repo, number, deadline=None):
+        deadlines.append(deadline)
+        return real_lookup(repo, number, deadline=deadline)
+
+    monkeypatch.setattr(session.backend.github_client, "merged_closing_pull_requests", lookup)
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    assert len(deadlines) == 1
+    assert deadlines[0] is not None
 
 
 def test_a_merge_past_the_first_reference_page_still_resets_the_count(
