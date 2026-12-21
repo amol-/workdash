@@ -655,7 +655,7 @@ def test_list_open_authored_prs_surfaces_transient_ci_lookup_failures(
 
     with pytest.raises(TransientFetchError, match="504 Gateway Timeout"):
         GitHubClient().list_open_authored_prs("testuser")
-    assert ci_attempts == 6
+    assert ci_attempts == 7
 
 
 def test_list_open_authored_prs_raises_clear_error_for_bad_json(
@@ -1571,8 +1571,8 @@ def test_list_recent_tracked_items_retries_on_transient_http_5xx(
 def test_list_recent_tracked_items_retries_error_connecting_to_api_github_com(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A connectivity blip to api.github.com is transient: retry, then raise
-    TransientFetchError once retries are exhausted."""
+    """A connectivity blip to api.github.com is transient: 6 retries with
+    exponential backoff from 4s, then TransientFetchError."""
     call_count = 0
 
     def fake_run(*args, **kwargs):
@@ -1591,8 +1591,35 @@ def test_list_recent_tracked_items_retries_error_connecting_to_api_github_com(
     with pytest.raises(TransientFetchError, match="error connecting to api.github.com"):
         GitHubClient().list_recent_tracked_items("user:owner")
 
-    assert call_count == 3
-    assert sleeps == [2.0, 2.0]
+    assert call_count == 7
+    assert sleeps == [4.0, 8.0, 16.0, 32.0, 64.0, 128.0]
+
+
+def test_list_recent_tracked_items_rate_limit_keeps_its_fixed_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rate limit is the only exception to the uniform backoff: same 6
+    retries, but the fixed 70s delay instead of 4/8/16/32/64/128s."""
+    call_count = 0
+
+    def fake_run(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=args[0],
+            stderr="API rate limit exceeded",
+        )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("workdash.github_client.time.sleep", sleeps.append)
+
+    with pytest.raises(TransientFetchError, match="rate limit"):
+        GitHubClient().list_recent_tracked_items("user:owner")
+
+    assert call_count == 7
+    assert sleeps == [70.0] * 6
 
 
 def test_list_recent_tracked_items_waits_longer_for_a_secondary_rate_limit(
@@ -2471,7 +2498,7 @@ def test_transient_partial_response_retries_without_usable_summary_only_data(
     monkeypatch.setattr("workdash.github_client.time.sleep", lambda _: None)
     with pytest.raises(TransientFetchError):
         GitHubClient().list_recent_tracked_items("repo:owner/repo")
-    assert len(calls) == 3
+    assert len(calls) == 7
 
 
 @pytest.mark.parametrize("source", ["assigned", "tracked"])
