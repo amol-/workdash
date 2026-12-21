@@ -2937,6 +2937,26 @@ def test_post_merge_github_requests_obey_deadline(monkeypatch, method):
             client.branch_issue("owner/repo", 1, deadline=15.0)
 
 
+def test_merged_closing_pull_requests_obey_deadline(monkeypatch):
+    """A deadline disables retry: a rate-limited read fails fast, not after minutes."""
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: 10.0)
+    attempts = []
+    delays = []
+
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5.0
+        attempts.append(command)
+        raise subprocess.CalledProcessError(1, command, stderr="API rate limit exceeded")
+
+    monkeypatch.setattr("workdash.github_client.subprocess.run", run)
+    monkeypatch.setattr("workdash.github_client.time.sleep", delays.append)
+    client = github_client_module.GitHubClient()
+    with pytest.raises(RuntimeError, match="rate limit"):
+        client.merged_closing_pull_requests("owner/repo", 1, deadline=15.0)
+    assert len(attempts) == 1
+    assert delays == []
+
+
 def test_server_errors_retry_with_backoff(monkeypatch):
     from workdash.github_client import _run_gh_command_with_retry
 

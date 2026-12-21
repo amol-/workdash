@@ -1553,6 +1553,44 @@ def request_rereview(scenario_state):
     scenario_state["panes"].clear()
 
 
+@when("a reviewer requests changes again")
+def request_changes_again(scenario_state):
+    # The baseline count gates the next briefing assertion on the coming dispatch.
+    scenario_state["review_round_baseline"] = len(scenario_state.get("agent_launches", []))
+    scenario_state["github"].pull_requests["owner/repo#9"].update(
+        review_decision="CHANGES_REQUESTED",
+        review_requests=[],
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+
+
+def _latest_review_briefing(scenario_state) -> str:
+    baseline = scenario_state.get("review_round_baseline", 0)
+    wait_for(lambda: len(scenario_state.get("agent_launches", [])) > baseline)
+    return scenario_state["agent_launches"][-1][1]
+
+
+@then("the latest briefing names no review round")
+def latest_briefing_names_no_round(scenario_state):
+    prompt = _latest_review_briefing(scenario_state)
+    assert "changes requested by reviewer" in prompt
+    assert "review round" not in prompt
+
+
+@then(parsers.parse("the latest briefing says this is review round {number}"))
+def latest_briefing_names_round(scenario_state, number):
+    prompt = _latest_review_briefing(scenario_state)
+    assert f"This is review round {number} for this work item." in prompt
+    assert "seriously consider a simpler approach" not in prompt
+
+
+@then(parsers.parse("the latest briefing urges a simpler direction in review round {number}"))
+def latest_briefing_urges_simpler_direction(scenario_state, number):
+    prompt = _latest_review_briefing(scenario_state)
+    assert f"This is review round {number} for this work item." in prompt
+    assert "seriously consider a simpler approach" in prompt
+
+
 @then("the session waits without merging the pull request")
 def wait_for_requested_reviewer(scenario_state):
     session = scenario_state["dashboard_session"]

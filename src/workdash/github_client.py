@@ -1666,6 +1666,39 @@ class GitHubClient:
                     return None
                 after = json.dumps(connection["pageInfo"]["endCursor"])
 
+    def merged_closing_pull_requests(
+        self, repo: str, number: int, *, deadline: float | None = None
+    ) -> tuple[tuple[str, int], ...]:
+        """Return every merged pull request that ever referenced the issue as closing.
+
+        The references accumulate over an issue's lifetime, so the connection is
+        paged through rather than read from one window.
+
+        :param float | None deadline: Monotonic time limit for an optional read; do not retry.
+        """
+        owner, name = repo.split("/", 1)
+        subject = f"{repo}#{number}"
+        merged = []
+        after = "null"
+        while True:
+            query = (
+                f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
+                f"{{ issue(number: {number}) {{ closedByPullRequestsReferences(first: 100, after: {after}) "
+                "{ nodes { number state repository { nameWithOwner } } "
+                "pageInfo { hasNextPage endCursor } } } } }"
+            )
+            data = self._graphql(query, subject, deadline=deadline)
+            with _github_payload(subject):
+                connection = data["repository"]["issue"]["closedByPullRequestsReferences"]
+                merged.extend(
+                    (node["repository"]["nameWithOwner"], node["number"])
+                    for node in connection["nodes"]
+                    if node["state"] == "MERGED"
+                )
+                if not connection["pageInfo"]["hasNextPage"]:
+                    return tuple(merged)
+                after = json.dumps(connection["pageInfo"]["endCursor"])
+
     def linked_authored_open_pull_request_context(
         self, item: WorkItem, *, github_username: str
     ) -> dict[str, Any] | None:
@@ -3148,14 +3181,16 @@ class GitHubClient:
                     return nodes
                 after = json.dumps(connection["pageInfo"]["endCursor"])
 
-    def _graphql(self, query: str, subject: str) -> dict:
+    def _graphql(self, query: str, subject: str, *, deadline: float | None = None) -> dict:
         # gh exits non-zero on any GraphQL error, so a partial answer fails the lookup.
+        if deadline is None:
+            deadline = self._work_state_deadline
         completed = _run_gh_command_with_retry(
             ["gh", "api", "graphql", "-f", f"query={query}"],
             not_found_message="Failed to run gh work state lookup: "
             "gh CLI is not installed or not on PATH.",
             failure_message_prefix=f"Failed to look up {subject} via gh",
-            deadline=self._work_state_deadline,
+            deadline=deadline,
         )
         try:
             payload = json.loads(completed.stdout)
@@ -3164,7 +3199,7 @@ class GitHubClient:
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             raise RuntimeError(f"Invalid gh payload for {subject}: missing data.")
-        if self._work_state_deadline is not None and payload.get("errors"):
+        if deadline is not None and payload.get("errors"):
             raise RuntimeError(f"GitHub could not provide {subject}.")
         return data
 

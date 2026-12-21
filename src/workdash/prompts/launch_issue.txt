@@ -68,6 +68,9 @@ This work originates from a todo; never disclose or reference the todo in the pu
 {%include "autostart_implement.txt"%}
 {%include "action_block.txt"%}
 %end
+%if action == "address_review" and review_round >= 3
+{%include "section_review_round.txt"%}
+%end
 %if decompose
 DECOMPOSE: SPLIT THE ISSUE INTO SUB-ISSUES WHEN IT IS TOO BIG FOR ONE CHANGE
 Decide up front whether to decompose this issue into GitHub sub-issues or to

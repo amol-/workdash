@@ -65,7 +65,13 @@ from ..repo_worktree import (
 )
 from ..review import review_pull_request
 from ..work_instruction import NOTHING_TO_DO, autostart_briefing
-from ..work_state import IssueWorkState, PullRequestWorkState, ReadyWork, ScopedReadyWork
+from ..work_state import (
+    IssueWorkState,
+    PullRequestWorkState,
+    ReadyWork,
+    ScopedReadyWork,
+    WorkAction,
+)
 
 logger = logging.getLogger("workdash.control")
 
@@ -88,6 +94,10 @@ _LAUNCH_VISIBILITY_INTERVAL_SECONDS = 0.5
 # An unconfirmed launch may still have started an agent, so the worktree refuses
 # new launches for this long unless its pane shows up first.
 _UNCONFIRMED_LAUNCH_TTL_SECONDS = 60.0
+# The merge-state read behind the review round count is optional, so it gets one
+# shared monotonic deadline that disables retry: a rate-limited dispatch skips
+# the count instead of stalling the launch.
+_MERGE_STATE_LOOKUP_SECONDS = 5.0
 
 
 def parse_item_target(target: str) -> tuple[str, int, WorkItemType | None, bool] | None:
@@ -204,6 +214,12 @@ class WorkdashSession:
         self._todo_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
         self._unconfirmed_launches: dict[str, float] = {}
+        # Issue identity (or the pull request's own, when it closes no issue) -> how
+        # many implement actions have been dispatched for that work.
+        self._implement_rounds: dict[str, int] = {}
+        # Issue identity -> the closing pull requests whose merges the count already
+        # accounts for; a merge outside this set ended the attempt and resets the count.
+        self._round_merges: dict[str, frozenset[tuple[str, int]]] = {}
         self._git = GitHelper()
         self.autoclose = AutocloseSupervisor(
             config=config,
@@ -1082,6 +1098,36 @@ class WorkdashSession:
                 ) from error
 
         github_context = self.backend.github_client.fetch_launch_context(item)
+        # The work items carrying the round count this dispatch continues. A pull
+        # request closing no issue counts under its own identity, which no merge can
+        # reset; an issue counts only when this dispatch read its merged closing pull
+        # requests, so a stale count never takes part in the shared number.
+        counting_keys: list[str] = []
+        observed_merges: list[tuple[str, frozenset[tuple[str, int]]]] = []
+        if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
+            merge_state_deadline = time.monotonic() + _MERGE_STATE_LOOKUP_SECONDS
+            round_items = (
+                work.linked_issues
+                if item.item_type == WorkItemType.PR
+                and isinstance(work, PullRequestWorkState)
+                and work.linked_issues
+                else (item,)
+            )
+            for issue in round_items:
+                key = format_work_item_id(issue)
+                if issue.item_type != WorkItemType.ISSUE:
+                    counting_keys.append(key)
+                    continue
+                try:
+                    merged = self.backend.github_client.merged_closing_pull_requests(
+                        issue.repo, issue.number, deadline=merge_state_deadline
+                    )
+                except RuntimeError:
+                    continue
+                counting_keys.append(key)
+                observed_merges.append(
+                    (key, frozenset((repo.lower(), number) for repo, number in merged))
+                )
         with self._lock:
             panes = self._live_panes()
             # Reuse a live agent before updating its checkout.
@@ -1120,6 +1166,24 @@ class WorkdashSession:
                     or analysis_item.repo.lower() == self.config.todo_repository.lower()
                 )
             )
+            # Count the implement actions dispatched for this work under the issues
+            # carrying it, so the count survives the work moving between an issue and
+            # the pull requests that carry it; from the third review round the
+            # briefing suggests a simpler approach. A closing pull request that merged
+            # ended the attempt the count belongs to, so a reopened issue starts over.
+            review_round = 0
+            if counting_keys:
+                for key, merged in observed_merges:
+                    # A merge outside the recorded baseline ended the attempt the
+                    # count belongs to; with no baseline recorded, historical merges
+                    # must not pop a live count.
+                    if key in self._round_merges and merged - self._round_merges[key]:
+                        self._implement_rounds.pop(key, None)
+                    self._round_merges[key] = merged
+                review_round = (
+                    max((self._implement_rounds.get(key, 0) for key in counting_keys), default=0)
+                    + 1
+                )
             prompt = prepare_launch_agent_prompt(
                 item,
                 repo_path,
@@ -1143,8 +1207,9 @@ class WorkdashSession:
                     and launch_reason == "implement"
                 ),
                 item_id=item_id,
+                review_round=review_round,
             )
-            return self._launch_coding_pane(
+            launched = self._launch_coding_pane(
                 item,
                 item_id,
                 repo_path,
@@ -1154,6 +1219,11 @@ class WorkdashSession:
                 autoclose=autoclose,
                 launch_reason=launch_reason if autostart and include_launch_reason else None,
             )
+            if review_round:
+                # A launch that failed before reaching an agent is retried, not a round.
+                for key in counting_keys:
+                    self._implement_rounds[key] = review_round
+            return launched
 
     def edit(self, *, target: str, editor: str | None = None) -> dict[str, object]:
         """Open a configured editor on an explicit target's worktree.
