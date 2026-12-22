@@ -216,6 +216,7 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-18765")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", dashboard_address)
     monkeypatch.setenv("WORKDASH_SESSION_ADDRESS", dashboard_address)
     with patch.object(WorkdashApp, "run", lambda app, **_: asyncio.run(open_saved_analysis(app))):

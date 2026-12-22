@@ -53,6 +53,7 @@ def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):
     )
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     seen = []
 
