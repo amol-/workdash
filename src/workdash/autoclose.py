@@ -74,6 +74,11 @@ class AutocloseSupervisor:
         self._lock = lock
         self.git = git
         self._panes: dict[tuple[str, str], _SupervisedPane] = {}
+        # Panes deliberately dropped from supervision while still alive: their pull
+        # request closed without merging, or merged before the pane launched. They keep
+        # their launch title and claim their worktree, so they stay active claims — a
+        # taking-over dispatch respects them instead of closing them as orphaned.
+        self._retained: set[tuple[str, str]] = set()
         self._stopped = threading.Event()
         self._worker: threading.Thread | None = None
 
@@ -124,6 +129,12 @@ class AutocloseSupervisor:
         with self._lock:
             entry = self._panes.get((session, pane_id))
             return bool(entry and entry.blocked)
+
+    def is_active(self, session: str, pane_id: str) -> bool:
+        """Whether this server still claims the pane: supervised, or released while alive."""
+        with self._lock:
+            key = (session, pane_id)
+            return key in self._panes or key in self._retained
 
     def blocked_reason(self, session: str, pane_id: str) -> str | None:
         with self._lock:
@@ -229,8 +240,7 @@ class AutocloseSupervisor:
         if state == "MERGED":
             if merged_at <= entry.launched_at:
                 if entry.item.item_type == WorkItemType.PR:
-                    with self._lock:
-                        self._panes.pop((entry.session, entry.pane_id), None)
+                    self._release(entry)
                 else:
                     entry.pull_request = None
                 return
@@ -238,8 +248,7 @@ class AutocloseSupervisor:
             self._close(entry, after_idle=False)
         elif state == "CLOSED":
             # Closed without merging is neither completion nor work to redo on its own.
-            with self._lock:
-                self._panes.pop((entry.session, entry.pane_id), None)
+            self._release(entry)
             logger.info(
                 "Pane %s needs review: its pull request was closed without merging",
                 entry.pane_id,
@@ -491,6 +500,16 @@ class AutocloseSupervisor:
         return (
             pane is not None and is_live_zellij_pane(pane) and pane.get("title") == entry.pane_title
         )
+
+    def _release(self, entry: _SupervisedPane) -> None:
+        """Drop supervision of a pane deliberately left open for the user to salvage.
+
+        The pane keeps its launch title and still claims its worktree, so it remains an
+        active claim: a taking-over dispatch respects it instead of closing it as orphaned.
+        """
+        with self._lock:
+            self._panes.pop((entry.session, entry.pane_id), None)
+            self._retained.add((entry.session, entry.pane_id))
 
     def _drop_unidentified(self, entry: _SupervisedPane) -> bool:
         """Stop supervising a pane that no longer matches its identity; True when it was dropped."""

@@ -296,3 +296,15 @@ Feature: Run and monitor autodispatch from the command line
     When the agent requests re-review and exits
     And a reviewer requests changes again
     Then the latest briefing urges a simpler direction in review round 5
+
+  @id:F-AUTODISPATCH-S067
+  Scenario: Repo-scoped autodispatch takes over from a coding agent already on the target worktree
+    Given a coding agent is already working on ready issue `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo`
+    Then the existing coding pane closes and a new supervised pane develops the issue
+
+  @id:F-AUTODISPATCH-S068
+  Scenario: Repo-scoped autodispatch leaves a manually launched coding agent running
+    Given the user manually launched a coding agent on ready issue `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo`
+    Then the manual coding pane keeps running and the session finishes without a replacement

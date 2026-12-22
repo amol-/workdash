@@ -3251,6 +3251,40 @@ def test_dispatch_api_ignores_a_decompose_key_in_the_payload() -> None:
     session.dispatch_once.assert_called_once_with(scope="owner/repo", agent=None)
 
 
+def test_code_api_ignores_a_take_over_key_in_the_payload() -> None:
+    session = MagicMock()
+    session.code.return_value = {"status": "launched"}
+    request = _local_control_request(
+        "/api/v0/code",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps({"target": "owner/repo#1", "take_over": True}).encode(),
+    )
+
+    response = request.get_response(make_control_app(session))
+
+    assert response.status_int == 200
+    session.code.assert_called_once_with(
+        target="owner/repo#1", agent=None, autostart=False, autoclose=False
+    )
+
+
+def test_dispatch_api_ignores_a_take_over_key_in_the_payload() -> None:
+    session = MagicMock()
+    session.dispatch_once.return_value = {"status": "no_ready_task"}
+    request = _local_control_request(
+        "/api/v0/dispatch",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps({"scope": "owner/repo", "take_over": True}).encode(),
+    )
+
+    response = request.get_response(make_control_app(session))
+
+    assert response.status_int == 200
+    session.dispatch_once.assert_called_once_with(scope="owner/repo", agent=None)
+
+
 def test_code_api_rejects_autoclose_without_autostart(monkeypatch, tmp_path) -> None:
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
     session, _, _, launch_agent = _coding_session(monkeypatch, tmp_path, [])
@@ -5453,6 +5487,471 @@ def test_coding_shared_worktree_does_not_report_the_requested_agent(monkeypatch,
         None,
     )
     launch.assert_called_once()
+
+
+def _take_over_session(monkeypatch, tmp_path, panes=None):
+    """A coding session whose Zellij reports ``panes``; one unsupervised pane by default."""
+
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    worktree = tmp_path / "owner_repo_1"
+    if panes is None:
+        panes = [{"id": 7, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)}]
+    session, worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    closed = []
+
+    def close(_session, pane_id):
+        closed.append(pane_id)
+        panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
+
+    monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
+    return session, worktree, panes, closed, launch_agent
+
+
+def _supervise_pane(session, worktree, pane_id, item):
+    """Register a pane with the autoclose supervisor, as a confirmed launch would."""
+    session.autoclose.supervise(
+        session=session.zellij_session,
+        pane_id=f"terminal_{pane_id}",
+        pane_title=f"code_{worktree.name}",
+        item=item,
+        repo_path=str(worktree),
+        launched_at=datetime.now(UTC),
+    )
+
+
+def _resumed_target(monkeypatch, session, worktree):
+    """A resumed PR target whose checkout claim paths hold the item worktree."""
+    from workdash.autodispatch import _ResumedPullRequestTarget
+    from workdash.work_state import WorkAction
+
+    issue = session.work_items[0]
+    pr = replace(
+        _work_item(number=25, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+    )
+    monkeypatch.setattr(
+        control_module,
+        "autostart_briefing",
+        lambda item, **kwargs: (item, None, WorkAction.ADDRESS_REVIEW),
+    )
+    selection = SimpleNamespace(
+        claim_paths=(worktree,),
+        path=worktree,
+        prepare=lambda **kwargs: str(worktree),
+        verify=lambda: None,
+        has_unpublished_work=lambda *args, **kwargs: True,
+    )
+    monkeypatch.setattr(session, "_select_resumed_checkout", lambda _target: selection)
+    return _ResumedPullRequestTarget(issue, pr, explicit=False)
+
+
+def test_code_take_over_closes_the_existing_pane_and_launches_a_supervised_replacement(
+    monkeypatch, tmp_path
+):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    supervise = MagicMock()
+    monkeypatch.setattr(session.autoclose, "supervise", supervise)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    assert supervise.call_args.kwargs["pane_id"] == result["pane_id"]
+    launch_agent.assert_called_once()
+
+
+def test_code_without_take_over_keeps_the_existing_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True)
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_7")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_lookup_failure_leaves_the_existing_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    def boom(_item):
+        raise RuntimeError("transient GitHub failure")
+
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", boom)
+
+    with pytest.raises(RuntimeError, match="transient GitHub failure"):
+        session.code(
+            target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+        )
+
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_supervised_pane_launched_while_reading_github(
+    monkeypatch, tmp_path
+):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+
+    def launch_context(_item):
+        # Another session opens a supervised pane on the worktree during the lookups.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        _supervise_pane(session, worktree, 8, session.work_items[0])
+        return {}
+
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", launch_context)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [8]
+    launch_agent.assert_not_called()
+
+
+def test_dispatch_once_take_over_replaces_an_orphaned_pane_on_the_target_worktree(
+    monkeypatch, tmp_path
+):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    supervise = MagicMock()
+    monkeypatch.setattr(session.autoclose, "supervise", supervise)
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    assert supervise.call_args.kwargs["pane_id"] == result["pane_id"]
+    launch_agent.assert_called_once()
+
+
+def test_dispatch_once_take_over_respects_a_supervised_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    _supervise_pane(session, worktree, 7, session.work_items[0])
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "no_ready_task"
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_resumed_launch_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    result = session._code(target=target, agent="pi", autostart=True, autoclose=True)
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    launch_agent.assert_called_once()
+
+
+def test_code_resumed_launch_respects_a_supervised_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    _supervise_pane(session, worktree, 7, session.work_items[0])
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    result = session._code(target=target, agent="pi", autostart=True, autoclose=True)
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_7")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_resumed_work_claim_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    claim = session._resumed_work_claim(target)
+
+    assert claim is None
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == []
+
+
+def test_resumed_work_claim_respects_a_supervised_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    _supervise_pane(session, worktree, 7, session.work_items[0])
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    claim = session._resumed_work_claim(target)
+
+    assert (claim["status"], claim["pane_id"]) == ("already_running", "terminal_7")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+
+
+def test_protect_resumed_checkout_closes_an_orphaned_pane_before_the_merge(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    with session._protect_resumed_checkout(target, "head") as (claim, unpublished):
+        assert claim is None
+        assert unpublished is True
+
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == []
+
+
+def test_dispatch_once_forwards_take_over_to_the_launch(monkeypatch, tmp_path):
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _worktree, _ensure, _launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, []
+    )
+    code = MagicMock(
+        return_value={
+            "status": "launched",
+            "item_id": "owner/repo#ISSUE-1",
+            "pane_id": "terminal_30",
+            "session": "workdash-main",
+        }
+    )
+    monkeypatch.setattr(session, "code", code)
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "launched"
+    assert code.call_args.kwargs["take_over"] is True
+    session._dispatch_once(scope="owner/repo", agent="pi")
+    assert code.call_args.kwargs["take_over"] is False
+
+
+def test_code_take_over_before_launch_failure_leaves_the_existing_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    def boom():
+        raise RuntimeError("selection limit reached")
+
+    with pytest.raises(RuntimeError, match="selection limit reached"):
+        session.code(
+            target="owner/repo#ISSUE-1",
+            agent="pi",
+            autostart=True,
+            autoclose=True,
+            take_over=True,
+            before_launch=boom,
+        )
+
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_supervised_pane_launched_while_preparing_the_prompt(
+    monkeypatch, tmp_path
+):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+
+    def prepare(*args, **kwargs):
+        # Another session opens a supervised pane on the worktree during prompt prep.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        _supervise_pane(session, worktree, 8, session.work_items[0])
+        return "PROMPT"
+
+    monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", prepare)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [8]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_manually_launched_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    first = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False)
+    assert first["status"] == "launched"
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", first["pane_id"])
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [30]
+    assert launch_agent.call_count == 1
+
+
+def test_dispatch_once_take_over_respects_a_manually_launched_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    first = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False)
+    assert first["status"] == "launched"
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "no_ready_task"
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [30]
+    assert launch_agent.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("ci_status", "failing_checks"),
+    [("failing", ("tests",)), ("passing", ())],
+    ids=["needs-repair", "clean-reconcile"],
+)
+def test_launch_resumed_work_takes_over_an_orphaned_pane(
+    monkeypatch, tmp_path, ci_status, failing_checks
+):
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+    pr_state = PullRequestWorkState(
+        item=target.pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status=ci_status,
+        failing_checks=failing_checks,
+        feedback=(),
+    )
+
+    result, _reconciliation = session._launch_resumed_work(
+        target=target,
+        pr=pr_state,
+        agent="pi",
+        group="owner_repo",
+        before_launch=lambda: None,
+        allow_behind=False,
+        leave_if_clean=False,
+    )
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    launch_agent.assert_called_once()
+
+
+def test_launch_resumed_work_respects_a_supervised_pane_opened_while_preparing_the_launch(
+    monkeypatch, tmp_path
+):
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+    pr_state = PullRequestWorkState(
+        item=target.pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+
+    def before_launch():
+        # Another session opens a supervised pane on the checkout during preparation.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        _supervise_pane(session, worktree, 8, session.work_items[0])
+
+    result, _reconciliation = session._launch_resumed_work(
+        target=target,
+        pr=pr_state,
+        agent="pi",
+        group="owner_repo",
+        before_launch=before_launch,
+        allow_behind=False,
+        leave_if_clean=False,
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [8]
+    launch_agent.assert_not_called()
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["supervised", "manual"])
+def test_launch_resumed_work_respects_an_active_pane_present_at_entry(
+    monkeypatch, tmp_path, manual
+):
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, panes, closed, launch_agent = _take_over_session(
+        monkeypatch, tmp_path, [] if manual else None
+    )
+    if manual:
+        first = session.code(
+            target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False
+        )
+        assert first["status"] == "launched"
+        pane_id = first["pane_id"]
+    else:
+        _supervise_pane(session, worktree, 7, session.work_items[0])
+        pane_id = "terminal_7"
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+    pr_state = PullRequestWorkState(
+        item=target.pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    launches_before = launch_agent.call_count
+
+    result, _reconciliation = session._launch_resumed_work(
+        target=target,
+        pr=pr_state,
+        agent="pi",
+        group="owner_repo",
+        before_launch=lambda: None,
+        allow_behind=False,
+        leave_if_clean=False,
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", pane_id)
+    assert closed == []
+    assert launch_agent.call_count == launches_before
 
 
 @pytest.mark.parametrize("autostart", [False, True])
