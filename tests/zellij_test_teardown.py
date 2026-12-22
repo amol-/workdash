@@ -91,14 +91,14 @@ def teardown_test_socket_dir(socket_dir):
     for sockets in (socket_dir, socket_dir / "zellij"):
         if sockets.is_symlink() or not sockets.is_dir():
             continue
-        teardown_test_zellij(zellij, {**env, "ZELLIJ_SOCKET_DIR": str(sockets)})
+        env["ZELLIJ_SOCKET_DIR"] = str(sockets)
+        with _track_zellij_orphans(sockets) as record:
+
+            def record_directory_orphans(owned, groups):
+                record(dict.fromkeys(owned, sockets.name), dict.fromkeys(groups, sockets.name))
+
+            teardown_zellij(zellij, env, before_stop=record_directory_orphans)
     shutil.rmtree(socket_dir)
-
-
-def teardown_test_zellij(zellij, env):
-    """Stop a test-owned Zellij server with controller-death recovery."""
-    with _track_zellij_orphans(env["ZELLIJ_SOCKET_DIR"]) as record:
-        teardown_zellij(zellij, env, before_stop=record)
 
 
 @contextmanager
@@ -155,7 +155,6 @@ def teardown_zellij_sessions(zellij, env, clients, *, previously_owned=None):
     sockets = env.get("ZELLIJ_SOCKET_DIR") or Path(env["XDG_RUNTIME_DIR"]) / "zellij"
     with _track_zellij_orphans(sockets) as record_orphans:
         try:
-            # Record descendants before Zellij can hang them up and orphan them.
             discovery_deadline = time.monotonic() + 5
             while True:
                 try:
@@ -172,6 +171,8 @@ def teardown_zellij_sessions(zellij, env, clients, *, previously_owned=None):
                     if time.monotonic() >= discovery_deadline:
                         raise
             owned.update(current)
+            # The detached reaper needs ownership before any signal can orphan descendants.
+            record_orphans(owned, pane_groups)
             # Stop startup/attach clients so they cannot launch a server during deletion.
             for (pid, _), name in current.items():
                 if pid in by_name[name]:
@@ -196,6 +197,7 @@ def teardown_zellij_sessions(zellij, env, clients, *, previously_owned=None):
                 zellij_session_processes(zellij, env, by_name, previously_owned=previously_owned)
             )
         finally:
+            record_orphans(owned, pane_groups)
             reap_owned_zellij_processes(owned, pane_groups)
 
 
@@ -377,19 +379,16 @@ def live_processes(*, timeout=5):
         fields = line.split(maxsplit=9)
         if len(fields) >= 9 and all(field.isdigit() for field in fields[:3]):
             pid, parent, pgid, state, *started = fields[:9]
-            if state.startswith("Z"):
-                continue
+            command = fields[9] if len(fields) == 10 else ""
             if sys.platform == "linux":
-                # Match the kernel start-time identity used for directory teardown.
+                # A surviving pane may have been reparented since ps ran.
                 process = read_linux_process(Path(f"/proc/{pid}"))
-                if process is None or (process.parent, process.pgid) != (int(parent), int(pgid)):
-                    continue
-                started = process.started
-            else:
-                started = tuple(started)
-            processes[int(pid)] = _LiveProcess(
-                int(parent), started, fields[9] if len(fields) == 10 else "", int(pgid)
-            )
+                if process is not None:
+                    processes[int(pid)] = _LiveProcess(
+                        process.parent, process.started, command, process.pgid
+                    )
+            elif not state.startswith("Z"):
+                processes[int(pid)] = _LiveProcess(int(parent), tuple(started), command, int(pgid))
     return processes
 
 
@@ -408,15 +407,7 @@ def _track_zellij_orphans(sockets):
         with tempfile.NamedTemporaryFile(
             mode="w", dir=root, prefix="orphans-", delete=False
         ) as file:
-            json.dump(
-                [
-                    list(identities.items())
-                    if isinstance(identities, dict)
-                    else [(identity, Path(sockets).name) for identity in identities]
-                    for identities in (owned, pane_groups)
-                ],
-                file,
-            )
+            json.dump([list(owned.items()), list(pane_groups.items())], file)
         pending = Path(file.name)
         snapshot = pending.replace(
             snapshot if snapshot is not None else pending.with_suffix(".json")

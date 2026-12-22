@@ -456,6 +456,33 @@ def _running_pids(pids):
     }
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process lineage")
+def test_owned_process_reaping_uses_current_lineage(monkeypatch):
+    with subprocess.Popen(["sleep", "60"], start_new_session=True) as child:
+        try:
+            owned = {(child.pid, live_processes()[child.pid].started): "probe"}
+            run = subprocess.run
+
+            def stale_ps(command, **kwargs):
+                result = run(command, **kwargs)
+                if command[0] == "ps" and "ucomm=" in command:
+                    lines = result.stdout.splitlines()
+                    for index, line in enumerate(lines):
+                        if line.lstrip().startswith(f"{child.pid} "):
+                            pid, _, rest = line.split(maxsplit=2)
+                            lines[index] = f"{pid} 1 {rest}"
+                    result.stdout = "\n".join(lines)
+                return result
+
+            with monkeypatch.context() as fault:
+                fault.setattr(subprocess, "run", stale_ps)
+                reap_owned_zellij_processes(owned)
+            assert child.wait(timeout=1) == -signal.SIGKILL
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 def _install_renamed_zellij(bin_dir, monkeypatch):
     bin_dir.mkdir()
     # Keep the resolved name short enough for ps ucomm.
@@ -961,6 +988,7 @@ def test_resurrected_work_panes_and_later_tabs_survive_another_exit(tmp_path, ex
         pytest.fail(f"dashboard did not respond to quit: {screen}")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux controller-death cleanup")
 @pytest.mark.parametrize("termination", ["kill", "kill-xdist", "timeout"])
 def test_controller_death_reaps_zellij(request, tmp_path, monkeypatch, termination):
     # Keep the copied binary in the serial case so no worker can clean it up.
@@ -974,6 +1002,7 @@ def test_controller_death_reaps_zellij(request, tmp_path, monkeypatch, terminati
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux controller-death cleanup")
 @pytest.mark.parametrize("teardown", ["session", "directory", "resurrection"])
 def test_controller_death_during_teardown_reaps_zellij(request, tmp_path, monkeypatch, teardown):
     probe = "_hold_after_resurrection_stop" if teardown == "resurrection" else "_hold_after_delete"
@@ -1290,10 +1319,8 @@ def _hold_probe(request, paths):
     ready = request.path.with_suffix(".ready")
     ready.write_text(json.dumps(paths))
     ready.rename(ready.with_suffix(".json"))
-    # The independently launched probe must not outlive either test run.
+    # Watch only the outer harness so xdist handles its own controller's death.
     parents = set(map(int, os.environ["PROBE_PARENTS"].split(",")))
-    if hasattr(request.config, "workerinput"):
-        parents.add(os.getppid())
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline and _running_pids(parents) == parents:
         time.sleep(0.1)
