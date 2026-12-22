@@ -15,14 +15,17 @@ class ZellijTeardownError(RuntimeError):
     """The scratch directory must be kept because teardown could not be verified."""
 
 
-def teardown_zellij(zellij, env):
-    """Delete sessions in the private directory, then stop verified survivors."""
+def teardown_zellij(zellij, env, *, before_stop=None, run_command=None):
+    """Delete private sessions and stop survivors, optionally reporting verified ownership first."""
+    run_command = subprocess.run if run_command is None else run_command
     socket_dir = Path(env["ZELLIJ_SOCKET_DIR"]).resolve()
     pane_group_leaders = set()
     contract_dir = socket_dir / "contract_version_1"
     try:
         # Record identities before deletion can orphan the panes.
         sessions, recorded, owned, _ = _directory_processes(zellij, socket_dir, pane_group_leaders)
+        if before_stop is not None and sessions and owned:
+            before_stop(owned, pane_group_leaders)
         if (
             sessions
             and contract_dir.is_dir()
@@ -31,23 +34,23 @@ def teardown_zellij(zellij, env):
         ):
             # Capture can resolve opaque socket IDs through its own cache.
             with suppress(OSError, subprocess.TimeoutExpired):
-                listing = subprocess.run(
+                listing = run_command(
                     [zellij or "zellij", "list-sessions", "--short"],
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=1,
+                    timeout=5,
                     start_new_session=True,
                 )
                 if listing.returncode == 0 and listing.stdout.strip():
                     sessions = set(listing.stdout.splitlines())
         for name in sorted(sessions):
             try:
-                result = subprocess.run(
+                result = run_command(
                     [zellij or "zellij", "delete-session", "--force", name],
                     env=env,
                     capture_output=True,
-                    timeout=1,
+                    timeout=5,
                     start_new_session=True,
                 )
                 if result.returncode:
@@ -74,22 +77,8 @@ def teardown_zellij(zellij, env):
             else:
                 recorded.update(observed)
                 owned.update(verified)
-                # Keep tracking orphans unless a different live leader reused the group ID.
-                groups = {
-                    pgid
-                    for pgid, start in pane_group_leaders
-                    if pgid not in live or live[pgid].started == start
-                }
-                group_members = {
-                    (pid, process.started)
-                    for pid, process in live.items()
-                    if process.pgid in groups
-                }
-                survivors = group_members | {
-                    (pid, start)
-                    for pid, start in recorded
-                    if pid in live and live[pid].started == start
-                }
+                matching, group_members = zellij_survivors(live, recorded, pane_group_leaders)
+                survivors = matching | group_members.keys()
                 if not survivors:
                     return
                 if deadline is not None and time.monotonic() >= deadline:
@@ -99,24 +88,58 @@ def teardown_zellij(zellij, env):
                     )
                 # Even a slow first scan must give survivors a chance to be stopped.
                 if deadline is None:
-                    deadline = time.monotonic() + 1
-                targets = (survivors & owned) | group_members
+                    deadline = time.monotonic() + 5
+                targets = (matching & owned) | group_members.keys()
+            if before_stop is not None and targets - attempted:
+                before_stop(owned, pane_group_leaders)
             for pid, start in targets - attempted:
-                # Recheck at signal time. Numeric PIDs cannot make this check atomic.
-                process = (
-                    _linux_process(Path(f"/proc/{pid}"))
-                    if sys.platform == "linux"
-                    else _ps_processes(pid).get(pid)
-                )
-                if process is not None and process.started == start:
-                    with suppress(ProcessLookupError):
-                        os.kill(pid, signal.SIGKILL)
+                kill_zellij_survivor(pid, start)
             attempted.update(targets)
             time.sleep(0.05)
     except (KeyboardInterrupt, OSError, subprocess.SubprocessError) as error:
         raise ZellijTeardownError(
             f"Cannot verify Zellij teardown in {socket_dir}: {error}"
         ) from error
+
+
+def zellij_survivors(live, recorded, pane_group_leaders):
+    """Find matching identities and map surviving pane members to their recorded leaders."""
+    # Keep tracking orphans unless a different live leader reused the group ID.
+    groups = {
+        pgid: (pgid, start)
+        for pgid, start in pane_group_leaders
+        if pgid not in live or live[pgid].started == start
+    }
+    return (
+        {(pid, start) for pid, start in recorded if pid in live and live[pid].started == start},
+        {
+            (pid, process.started): groups[process.pgid]
+            for pid, process in live.items()
+            if process.pgid in groups
+        },
+    )
+
+
+def kill_zellij_survivor(pid, start, *, timeout=5):
+    """Recheck an owned process's identity immediately before signaling it."""
+    # Numeric PIDs cannot make the check and signal atomic.
+    process = (
+        read_linux_process(Path(f"/proc/{pid}"))
+        if sys.platform == "linux"
+        else _ps_processes(pid, timeout=timeout).get(pid)
+    )
+    if process is not None and process.started == start:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def read_linux_process(proc):
+    """Read the kernel identity and lineage of a live process."""
+    with suppress(FileNotFoundError, ProcessLookupError, PermissionError):
+        # comm can contain spaces and parentheses; starttime is field 22.
+        fields = (proc / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+        if fields[0] != "Z":
+            return _LiveProcess(int(fields[1]), int(fields[19]), int(fields[2]))
 
 
 class _LiveProcess(NamedTuple):
@@ -132,7 +155,7 @@ def _directory_processes(zellij, socket_dir, pane_group_leaders):
         text=True,
         errors="replace",
         check=True,
-        timeout=1,
+        timeout=5,
         start_new_session=True,
     ).stdout
     linux = sys.platform == "linux"
@@ -150,7 +173,7 @@ def _directory_processes(zellij, socket_dir, pane_group_leaders):
         {
             int(proc.name): process
             for proc in Path("/proc").iterdir()
-            if proc.name.isdecimal() and (process := _linux_process(proc)) is not None
+            if proc.name.isdecimal() and (process := read_linux_process(proc)) is not None
         }
         if linux
         else _ps_processes()
@@ -173,7 +196,7 @@ def _directory_processes(zellij, socket_dir, pane_group_leaders):
                 if executable is not None:
                     with suppress(PermissionError):
                         matches_binary = os.path.samestat((proc / "exe").stat(), executable)
-                if _linux_process(proc) != live[pid]:
+                if read_linux_process(proc) != live[pid]:
                     continue
             except (FileNotFoundError, ProcessLookupError):
                 continue
@@ -185,7 +208,7 @@ def _directory_processes(zellij, socket_dir, pane_group_leaders):
                     capture_output=True,
                     text=True,
                     errors="replace",
-                    timeout=1,
+                    timeout=5,
                     start_new_session=True,
                 )
                 .stdout.strip()
@@ -233,15 +256,7 @@ def _directory_processes(zellij, socket_dir, pane_group_leaders):
     )
 
 
-def _linux_process(proc):
-    with suppress(FileNotFoundError, ProcessLookupError, PermissionError):
-        # comm can contain spaces and parentheses; starttime is field 22.
-        fields = (proc / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
-        if fields[0] != "Z":
-            return _LiveProcess(int(fields[1]), int(fields[19]), int(fields[2]))
-
-
-def _ps_processes(pid=None):
+def _ps_processes(pid=None, *, timeout=5):
     selection = ["-U", str(os.getuid())] if pid is None else ["-p", str(pid)]
     result = subprocess.run(
         [
@@ -262,7 +277,7 @@ def _ps_processes(pid=None):
         capture_output=True,
         text=True,
         errors="replace",
-        timeout=1,
+        timeout=timeout,
         start_new_session=True,
     )
     if pid is not None and result.returncode == 1 and not (result.stdout or result.stderr):
