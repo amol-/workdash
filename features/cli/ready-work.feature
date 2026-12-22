@@ -172,3 +172,29 @@ Feature: Find ready work
     When some time passes and the checks are still passing
     And the user runs `workdash ready owner/repo#99`
     Then ready shows `owner/repo#ISSUE-100` with action `review`
+
+  @id:F-READY-S036
+  Scenario: Follow open blockers of the scoped issue across repositories
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#1` is open and blocked by `other/lib#2`
+    And GitHub issue `other/lib#2` is open and blocked by `other/lib#3`
+    And GitHub issue `other/lib#3` is open with open sub-issue `other/lib#4`
+    When the user runs `workdash ready owner/repo#1`
+    Then ready shows only `other/lib#ISSUE-4`
+    When GitHub closes issue `other/lib#4`
+    And the user runs `workdash ready owner/repo#1`
+    Then ready shows only `other/lib#ISSUE-3`
+    When GitHub closes issue `other/lib#3`
+    And the user runs `workdash ready owner/repo#1`
+    Then ready shows only `other/lib#ISSUE-2`
+    When GitHub closes issue `other/lib#2`
+    And the user runs `workdash ready owner/repo#1`
+    Then ready shows only `owner/repo#ISSUE-1`
+
+  @id:F-READY-S037
+  Scenario: Leave a blocked issue unlisted when its blocker needs a human
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#1` is open and blocked by `other/lib#2`
+    And GitHub issue `other/lib#2` is open and closed by authored open pull request `other/lib#5`
+    When the user runs `workdash ready owner/repo#1`
+    Then the system prints `No ready work found.`

@@ -1312,9 +1312,13 @@ class GitHubClient:
                 raise
             return [self.confirm_ready_ci(state) for state in evaluated]
 
+        blocker_error = None
         if issue is not None:
             issues = self.resolve_issue_scope(*issue, todo_repository=todo_repository)
             scope_issue = issues[0]
+            issues, blocker_error = self._follow_open_blockers(
+                issues, todo_repository=todo_repository
+            )
         else:
             scope_issue = None
             names: dict[str, str] = {}
@@ -1403,17 +1407,17 @@ class GitHubClient:
                 )
             }
         )
-        return ScopedReadyWork(
-            select_ready_work(
-                issues,
-                states,
-                github_username,
-                include_shared_pr_issues,
-                resume_pr_stages=resume_pr_stages,
-                automerge=automerge,
-            ),
-            scope_issue,
+        selected = select_ready_work(
+            issues,
+            states,
+            github_username,
+            include_shared_pr_issues,
+            resume_pr_stages=resume_pr_stages,
+            automerge=automerge,
         )
+        if not selected and blocker_error is not None:
+            raise blocker_error
+        return ScopedReadyWork(selected, scope_issue)
 
     @staticmethod
     def project_issue_details(
@@ -1539,6 +1543,51 @@ class GitHubClient:
 
             visit(root)
             return issues
+
+    def _follow_open_blockers(
+        self, issues: list[IssueWorkState], *, todo_repository: str
+    ) -> tuple[list[IssueWorkState], RuntimeError | None]:
+        """Expand an issue scope with the open blockers of its issues, recursively.
+
+        Each blocker brings its own sub-issues, and a blocker shared by several
+        issues is resolved once per pass. A blocker that cannot be inspected is
+        left out and returned as the error, so the caller can report it when no
+        other work in scope can proceed; the issue it blocks stays blocked.
+        """
+
+        expanded = list(issues)
+        seen = {(entry.item.repo.lower(), entry.item.number) for entry in expanded}
+        error = None
+        index = 0
+        while index < len(expanded):
+            entry = expanded[index]
+            index += 1
+            if not entry.is_open or not entry.blocked:
+                continue
+            try:
+                refs = self.open_issue_blockers(entry.item.repo, entry.item.number)
+            except RuntimeError as lookup_error:
+                error = error or lookup_error
+                continue
+            for ref in refs:
+                repo, _, number = ref.rpartition("#")
+                key = (repo.lower(), int(number))
+                if key in seen:
+                    continue
+                try:
+                    branch = self.resolve_issue_scope(
+                        repo, int(number), todo_repository=todo_repository
+                    )
+                except RuntimeError as lookup_error:
+                    error = error or lookup_error
+                    seen.add(key)
+                    continue
+                for state in branch:
+                    state_key = (state.item.repo.lower(), state.item.number)
+                    if state_key not in seen:
+                        seen.add(state_key)
+                        expanded.append(state)
+        return expanded, error
 
     def evaluate_pull_requests(
         self,

@@ -331,6 +331,24 @@ def _issue_tree(scenario_state: dict[str, Any], root: str, datatable: list[list[
         github.add_issue(ref, parent=parent, state=state.upper())
 
 
+@given(parsers.parse("GitHub issue `{issue}` is open and blocked by `{blocker}`"))
+def _issue_blocked_by(scenario_state: dict[str, Any], issue: str, blocker: str) -> None:
+    github = _github(scenario_state)
+    if issue not in github.issues:
+        github.add_issue(issue)
+    github.issues[issue]["blocked_by"] = (blocker,)
+    if blocker not in github.issues:
+        github.add_issue(blocker)
+
+
+@given(parsers.parse("GitHub issue `{issue}` is open with open sub-issue `{sub_issue}`"))
+def _issue_with_open_sub_issue(scenario_state: dict[str, Any], issue: str, sub_issue: str) -> None:
+    github = _github(scenario_state)
+    if issue not in github.issues:
+        github.add_issue(issue)
+    github.add_issue(sub_issue, parent=issue)
+
+
 @given(parsers.parse("open pull request `{ref}` has passing CI and is mergeable"))
 def _mergeable_pull_request(scenario_state: dict[str, Any], ref: str) -> None:
     _github(scenario_state).add_pull_request(ref, base_sha="base1")
@@ -390,6 +408,11 @@ def _issue_with_mergeable_pr(scenario_state: dict[str, Any], issue: str, pr: str
 
 @when(parsers.parse("the last open sub-issue `{ref}` closes"))
 def _close_sub_issue(scenario_state: dict[str, Any], ref: str) -> None:
+    _github(scenario_state).issues[ref]["state"] = "CLOSED"
+
+
+@when(parsers.parse("GitHub closes issue `{ref}`"))
+def _close_issue(scenario_state: dict[str, Any], ref: str) -> None:
     _github(scenario_state).issues[ref]["state"] = "CLOSED"
 
 

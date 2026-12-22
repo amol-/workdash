@@ -383,6 +383,8 @@ def test_cli_start_json_reports_cross_repository_blocker_without_zellij(
 
     github = scenario_state["github"]
     github.add_issue("another/repo#5")
+    # A pull request of another author keeps the cross-repository blocker from being workable.
+    github.add_pull_request("another/repo#6", closes=("another/repo#5",), author="someone-else")
     github.issues["other/repo#3"]["blocked_by"] = ("another/repo#5",)
     app = make_control_app(scenario_state["dashboard_session"])
 
@@ -415,6 +417,8 @@ def test_blocker_is_reported_by_cli_and_info(scenario_state, capsys, monkeypatch
     github = scenario_state["github"]
     github.add_issue("other/repo#4", state="CLOSED")
     github.add_issue("another/repo#5")
+    # A pull request of another author keeps the open blocker from being workable.
+    github.add_pull_request("another/repo#6", closes=("another/repo#5",), author="someone-else")
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4", "another/repo#5")
     github.page_size = 1
     start = session.start_autodispatch
@@ -490,6 +494,8 @@ def test_blockers_clear_after_readiness(scenario_state, monkeypatch):
     github = scenario_state["github"]
     github.add_issue("other/repo#4")
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4",)
+    # The scope issue itself stays unworkable once its blocker clears.
+    github.pull_requests["owner/repo#9"]["author"] = "someone-else"
     query = github._IssueBlockers
 
     def clear_blocker(query_text):
@@ -547,6 +553,8 @@ def test_cli_session_blocker_reaches_dashboard_status_once(
     session = scenario_state["dashboard_session"]
     github = scenario_state["github"]
     github.add_issue("other/repo#4")
+    # A pull request of another author keeps the blocker from being workable.
+    github.add_pull_request("other/repo#6", closes=("other/repo#4",), author="someone-else")
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4",)
     app = WorkdashApp(session=session)
     # Only the explicit polls below should observe the session.

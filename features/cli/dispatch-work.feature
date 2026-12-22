@@ -69,3 +69,10 @@ Feature: Dispatch one ready issue
     Given a coding agent launched with autoclose is idle without a linked pull request
     When the user inspects the supervised pane with `workdash info`
     Then the pane explains the link was missing when blocked, advises against changing an existing pull request's base, and tells the user how to resume
+
+  @id:F-DISPATCH-S013
+  Scenario: Dispatch the actionable blocker of a blocked issue
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#1` is open and blocked by `owner/repo#2`
+    When the user runs `workdash dispatch owner/repo#1`
+    Then dispatch reports launching `owner/repo#ISSUE-2` to `implement`
