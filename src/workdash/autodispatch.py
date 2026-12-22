@@ -950,7 +950,6 @@ class _AutodispatchSession:
                 agent=selected,
                 group=group,
                 before_launch=check_launch,
-                take_over=pending_pr is None,
                 allow_behind=approved,
                 leave_if_clean=awaiting_ci or (approved and not self.automerge),
             )

@@ -990,11 +990,11 @@ class WorkdashSession:
         :param bool decompose: Also brief the agent to decompose the issue it implements
             into GitHub sub-issues. Only autodispatch sets this; no client payload can.
         :param bool take_over: Take over orphaned coding panes on the target worktree —
-            panes no autoclose supervisor manages and this server did not launch
-            manually — by closing them immediately before the launch and launching a
+            panes this server neither supervises, launched manually, nor deliberately
+            left open — by closing them immediately before the launch and launching a
             supervised replacement, instead of returning ``already_running``. A
-            supervised or manually launched pane keeps its claim. Only autodispatch
-            sets this; no client payload can.
+            supervised, manually launched, or deliberately preserved pane keeps its
+            claim. Only autodispatch sets this; no client payload can.
         """
 
         return self._code(
@@ -1370,7 +1370,6 @@ class WorkdashSession:
         agent: str,
         group: str,
         before_launch: Callable[[], None],
-        take_over: bool,
         allow_behind: bool,
         leave_if_clean: bool,
     ) -> tuple[dict[str, object], Path | None]:
@@ -1393,8 +1392,6 @@ class WorkdashSession:
                 )
             ):
                 return no_launch, None
-            if take_over:
-                self._close_coding_panes([checkout])
             # A resumed launch always takes over orphaned panes: nothing supervises
             # them, so waiting on one never converges. Active panes stay claims, and
             # the orphaned ones are closed immediately before the launch below.
@@ -1675,12 +1672,16 @@ class WorkdashSession:
         return None
 
     def _is_active_pane(self, pane: dict[str, object]) -> bool:
-        """Whether this server actively manages the pane: supervised, or launched manually here."""
+        """Whether this server actively manages the pane.
+
+        Active means supervised, deliberately released by autoclose while still alive,
+        or launched manually here; anything else is orphaned.
+        """
         pane_id = pane.get("id")
         if not isinstance(pane_id, int):
             return False
         formatted = launcher._format_zellij_pane_id(pane_id)
-        return formatted in self._manual_panes or self.autoclose.is_supervised(
+        return formatted in self._manual_panes or self.autoclose.is_active(
             self.zellij_session, formatted
         )
 
@@ -1786,10 +1787,10 @@ class WorkdashSession:
     ) -> ScopedReadyWork:
         """Return the ready work of a scope; ``panes`` overrides the live panes that claim it.
 
-        With ``take_over``, work held only by orphaned panes — panes no autoclose
-        supervisor manages and this server did not launch manually — stays ready: the
-        dispatch takes those panes over at launch instead of skipping the work.
-        Active panes still hide their work.
+        With ``take_over``, work held only by orphaned panes — panes this server
+        neither supervises, launched manually, nor deliberately left open — stays
+        ready: the dispatch takes those panes over at launch instead of skipping the
+        work. Active panes still hide their work.
         """
 
         issue = None
@@ -1847,8 +1848,8 @@ class WorkdashSession:
                 claiming = _agent_panes_in_worktree(panes, path)
                 if take_over:
                     # A taking-over dispatch closes orphaned panes at launch, so only
-                    # an active pane — supervised, or launched manually by this
-                    # server — hides ready work from it.
+                    # an active pane — supervised, released while alive, or launched
+                    # manually by this server — hides ready work from it.
                     return any(self._is_active_pane(pane) for pane in claiming)
                 return bool(claiming)
 
@@ -2192,10 +2193,11 @@ class WorkdashSession:
         :param bool decompose: Brief the launched agent to decompose its issue into
             GitHub sub-issues. Only autodispatch sets this; no client payload can.
         :param bool take_over: Take over orphaned coding panes on the target worktree —
-            panes no autoclose supervisor manages and this server did not launch
-            manually — closing them immediately before the launch and launching a
-            supervised replacement. Supervised or manually launched panes keep their
-            claim. Only autodispatch sets this; no client payload can.
+            panes this server neither supervises, launched manually, nor deliberately
+            left open — closing them immediately before the launch and launching a
+            supervised replacement. Supervised, manually launched, or deliberately
+            preserved panes keep their claim. Only autodispatch sets this; no client
+            payload can.
         """
         return self._dispatch_once(
             scope=scope,
