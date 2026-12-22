@@ -23,6 +23,7 @@ from uuid import uuid4
 import kdl
 import markdown
 import nh3
+from kajiki import FileLoader
 
 from .agent_context import render_github_context
 from .config import LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig, split_agent_assignments
@@ -64,6 +65,8 @@ _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
 _GROUP_TAB_LOCK = threading.Lock()
+# startup.kdl.txt snapshots Zellij 0.46.2's default-light theme; re-verify on pin bumps.
+_LAYOUT_LOADER = FileLoader(Path(__file__).parent / "layouts")
 
 
 class ZellijBinaryUnavailableError(RuntimeError):
@@ -581,30 +584,13 @@ def _zellij_startup_layout(
 
     command = _quote_kdl_string(workdash_command[0])
     args = " ".join(_quote_kdl_string(argument) for argument in workdash_command[1:])
-    return (
-        f"session_name {_quote_kdl_string(session_name)}\n"
-        'on_force_close "detach"\n'
-        "session_serialization true\n"
-        "disable_session_metadata false\n"
-        "show_startup_tips false\n"
-        "attach_to_session false\n"
-        "layout {\n"
-        "    default_tab_template {\n"
-        "        pane size=1 borderless=true {\n"
-        '            plugin location="zellij:tab-bar"\n'
-        "        }\n"
-        "        children\n"
-        "        pane size=2 borderless=true {\n"
-        '            plugin location="zellij:status-bar"\n'
-        "        }\n"
-        "    }\n"
-        '    tab name="dashboard" {\n'
-        f'        pane name="workdash tui" command={command} close_on_exit=true {{\n'
-        f"            args {args}\n"
-        "        }\n"
-        "    }\n"
-        "}\n"
-    )
+    return _LAYOUT_LOADER.import_("startup.kdl.txt")(
+        {
+            "session_name": _quote_kdl_string(session_name),
+            "command": command,
+            "args": args,
+        }
+    ).render()
 
 
 def _launch_zellij_pane(
