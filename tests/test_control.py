@@ -5504,7 +5504,11 @@ def _resumed_target(monkeypatch, session, worktree):
         lambda item, **kwargs: (item, None, WorkAction.ADDRESS_REVIEW),
     )
     selection = SimpleNamespace(
-        claim_paths=(worktree,), path=worktree, prepare=lambda **kwargs: str(worktree)
+        claim_paths=(worktree,),
+        path=worktree,
+        prepare=lambda **kwargs: str(worktree),
+        verify=lambda: None,
+        has_unpublished_work=lambda *args, **kwargs: True,
     )
     monkeypatch.setattr(session, "_select_resumed_checkout", lambda _target: selection)
     return _ResumedPullRequestTarget(issue, pr, explicit=False)
@@ -5635,6 +5639,50 @@ def test_code_resumed_launch_respects_a_supervised_pane(monkeypatch, tmp_path):
     launch_agent.assert_not_called()
 
 
+def test_resumed_work_claim_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    claim = session._resumed_work_claim(target)
+
+    assert claim is None
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == []
+
+
+def test_resumed_work_claim_respects_a_supervised_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    _supervise_pane(session, worktree, 7, session.work_items[0])
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    claim = session._resumed_work_claim(target)
+
+    assert (claim["status"], claim["pane_id"]) == ("already_running", "terminal_7")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+
+
+def test_protect_resumed_checkout_closes_an_orphaned_pane_before_the_merge(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    with session._protect_resumed_checkout(target, "head") as (claim, unpublished):
+        assert claim is None
+        assert unpublished is True
+
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == []
+
+
 def test_dispatch_once_forwards_take_over_to_the_launch(monkeypatch, tmp_path):
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
     session, _worktree, _ensure, _launch_agent, _prepare = _authored_session(
@@ -5730,7 +5778,14 @@ def test_dispatch_once_take_over_respects_a_manually_launched_pane(monkeypatch, 
     assert launch_agent.call_count == 1
 
 
-def test_launch_resumed_work_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("ci_status", "failing_checks"),
+    [("failing", ("tests",)), ("passing", ())],
+    ids=["needs-repair", "clean-reconcile"],
+)
+def test_launch_resumed_work_takes_over_an_orphaned_pane(
+    monkeypatch, tmp_path, ci_status, failing_checks
+):
     from workdash.work_state import PullRequestWorkState
 
     session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
@@ -5747,8 +5802,8 @@ def test_launch_resumed_work_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
         base_head_sha="base",
         mergeability="mergeable",
         review_decision=None,
-        ci_status="failing",
-        failing_checks=("tests",),
+        ci_status=ci_status,
+        failing_checks=failing_checks,
         feedback=(),
     )
 
@@ -5767,6 +5822,52 @@ def test_launch_resumed_work_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
     assert closed == ["terminal_7"]
     assert [pane["id"] for pane in panes] == [30]
     launch_agent.assert_called_once()
+
+
+def test_launch_resumed_work_respects_a_supervised_pane_opened_while_preparing_the_launch(
+    monkeypatch, tmp_path
+):
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+    pr_state = PullRequestWorkState(
+        item=target.pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+
+    def before_launch():
+        # Another session opens a supervised pane on the checkout during preparation.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        _supervise_pane(session, worktree, 8, session.work_items[0])
+
+    result, _reconciliation = session._launch_resumed_work(
+        target=target,
+        pr=pr_state,
+        agent="pi",
+        group="owner_repo",
+        before_launch=before_launch,
+        take_over=True,
+        allow_behind=False,
+        leave_if_clean=False,
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [8]
+    launch_agent.assert_not_called()
 
 
 @pytest.mark.parametrize("autostart", [False, True])

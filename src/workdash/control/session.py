@@ -1484,7 +1484,14 @@ class WorkdashSession:
                 )
                 if path not in paths:
                     paths += (path,)
-            yield checkout, self._find_resumed_work_claim(format_work_item_id(target.issue), paths)
+            item_id = format_work_item_id(target.issue)
+            # Orphaned panes never converge a wait, so the scan settles them instead of
+            # reporting them as claims: an active pane keeps its claim, and orphaned ones
+            # are closed here so no wait or merge runs under a live, unsupervised agent.
+            claim = self._find_resumed_work_claim(item_id, paths, take_over=True)
+            if claim is None:
+                claim = self._close_orphaned_claims(item_id, paths, autoclose=True)
+            yield checkout, claim
 
     def _select_resumed_checkout(self, target: _ResumedPullRequestTarget) -> PullRequestCheckout:
         """Rediscover the exact PR's checkout while holding the launch lock."""
