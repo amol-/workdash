@@ -2,6 +2,7 @@
 
 import html
 import json
+import logging
 import os
 import re
 import shlex
@@ -29,6 +30,8 @@ from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_
 from .prompt_templates import render_prompt
 from .work_instruction import work_prompt_fields
 from .work_state import PullRequestWorkState
+
+logger = logging.getLogger(__name__)
 
 _BROWSER_OPEN_COMMANDS = ("xdg-open", "open")
 _ITEM_DOCUMENT_COMMAND = ("workdash", "view")
@@ -612,7 +615,21 @@ def _launch_zellij_pane(
                             try:
                                 if pane_callback is not None:
                                     pane_callback(pane_id)
-                                client.communicate()
+                                _, wait_stderr = client.communicate()
+                                # The client exits with the pane command's status, so a
+                                # non-zero exit or a complaint means it died before the
+                                # pane did. The pane may still be running; the caller
+                                # cleans it up with the pane ID returned below. The
+                                # client's stderr is external command output, so it stays
+                                # out of the server log.
+                                if client.returncode not in (0, None) or wait_stderr.strip():
+                                    logger.warning(
+                                        "%sthe Zellij client for pane %s exited before the pane"
+                                        " command finished (exit code %s)",
+                                        prefix,
+                                        pane_id,
+                                        client.returncode,
+                                    )
                             finally:
                                 if pane_callback is not None:
                                     pane_callback(None)
@@ -1363,8 +1380,8 @@ class Zellij:
         zellij_session: str | None,
         group: str | None,
         pane_callback: Callable[[str | None], None] | None = None,
-    ) -> None:
-        """Run a command in a new Zellij pane and wait for it to exit."""
+    ) -> str:
+        """Run a command in a new Zellij pane, wait for it to exit, and return the pane ID."""
         target_session = (zellij_session or "").strip()
         if not target_session:
             raise RuntimeError(f"{context}: running an agent in a pane requires a Zellij session.")
@@ -1382,6 +1399,7 @@ class Zellij:
         )
         if pane_id is None:
             raise RuntimeError(f"{context}: the Zellij pane never ran")
+        return pane_id
 
     @staticmethod
     def focus_zellij_pane(session: str, pane_id: str) -> None:
