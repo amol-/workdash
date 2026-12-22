@@ -34,60 +34,72 @@ that a person or the coding agent can resolve.
 
 ## Autodispatch state machine
 
-Autodispatch is a **converging loop**, not a fixed pipeline. Each iteration
-re-selects what work is ready and drives it toward completion. A pane
-disappearing ends a development pass; even a successful merge sends the session
-back to look for more work. The loop repeats until no work remains in scope.
+Autodispatch starts at `checking`. After each pass, even a successful merge,
+it returns to `checking`. **Nothing dispatchable** means the session cannot
+start more work now, not necessarily that every issue is closed.
 
-Two orthogonal dimensions describe a session:
-
-- **`stage`** — what the session is currently doing (checking, developing,
-  reviewing, waiting, awaiting_merge).
-- **`status`** — the session lifecycle (running, queued, finished, stopped,
-  failed). A session blocked by an unresponsive pane reports `blocked` as its
-  status while remaining in its current stage.
+A **stage** says what the session is doing. Its **status** is normally
+`running`. Brackets mark terminal outcomes: the session will not retry.
 
 ```text
 start → checking
-           ├─ no ready work, CI pending → checking (poll)
-           ├─ another session holds needed work → queued → checking (poll)
-           ├─ no work left → [finished]
-           └─ work dispatched → developing
-                                  ├─ pane already existed → checking
-                                  ├─ new dependencies appeared → checking
-                                  └─ pane finished → review decision
+           ├─ code needed               → developing → review decision
+           ├─ PR needs no coding        → review decision
+           ├─ waiting for CI results    → pause → checking
+           ├─ another session has work we need
+           │    └─ queued → pause → checking
+           │         └─ wait limit reached → [finished: gave up waiting]
+           ├─ known dependency blocks the issue → [finished: blocked by issue]
+           └─ nothing else can start    → [finished: nothing dispatchable]
 
 review decision
-           ├─ existing approval usable → merge check
-           └─ otherwise → reviewing → merge check (or back to checking)
+           ├─ usable approval and automerge on → merge check
+           └─ reviewing → automerge on  → merge check
+                        → automerge off → checking
 
 merge check
-           ├─ not ready → waiting → merge check (poll)
-           ├─ commit changed → repeat review
-           ├─ repairs needed → checking
-           └─ ready → merge → checking
+           ├─ not yet ready             → waiting → merge check
+           ├─ fresh review needed       → reviewing
+           ├─ ready with prior approval → awaiting_merge → merge → checking
+           └─ ready after fresh review  → merge → checking
 
-Any stage: stop → [stopped];  unhandled error → [failed]
+New dependencies, repairs, or an existing pane finishing → checking
+Unresponsive pane: running → blocked → activity → running (same stage)
+Any active stage: stop → [stopped]    error that ends the run → [failed]
 ```
 
-### Stages
+### Active stages and statuses
 
-- **`checking`** — select the next unit of work. Resume an existing PR if one
-  is actionable, otherwise dispatch a ready issue. If nothing is ready but CI
-  is still pending on work already in flight, wait and re-check. If another
-  session holds work this scope depends on, queue briefly and retry.
-- **`developing`** — a coding agent pane is active. The stage ends when the
-  pane closes. If the pane already existed before this session launched it,
-  the session returns to selection rather than proceeding to review. New
-  sub-issues or blockers discovered during development also return to selection.
-- **`reviewing`** — an agent reviews the pull request. Skipped when a usable
-  approval already exists. Without automerge, a completed review returns to
-  selection; with automerge it proceeds to the merge check.
-- **`waiting`** — the merge check passed conditionally (e.g. CI still
-  confirming) and the session pauses before retrying. Returns to the merge
-  check, not to selection.
-- **`awaiting_merge`** — readiness is confirmed and the merge is about to
-  happen. After merging, the session returns to selection.
+- **`checking`** — pick a ready issue or resume a PR. If work is waiting for
+  observed CI checks and nothing else is ready, pause and check again.
+- **`queued`** — another session is working on a sub-issue or dependency we
+  need. Both stage and status say `queued` during the pause. Retry from
+  `checking`, not from the point where the other session left off.
+- **`developing`** — wait for a coding pane to close. If the pane was already
+  running or new dependencies appeared, return to `checking` instead of review.
+- **`reviewing`** — an agent reviews the PR. With automerge on, the session
+  can merge the reviewed commit directly. Otherwise it returns to `checking`.
+- **`waiting`** — pause before checking the same PR's merge readiness again.
+  Unlike `queued`, this does not restart work selection.
+- **`awaiting_merge`** — the session is about to merge using an existing
+  approval instead of a fresh agent review.
+
+**`blocked`** replaces the displayed `running` status when a supervised pane
+stops responding. The stage stays the same. Pane activity restores `running`.
+
+### Terminal statuses
+
+- **`finished`** — the session ended normally, with one of three outcomes:
+  - **Nothing dispatchable** (“No work available to dispatch”): no eligible
+    work remains and there is nothing to wait for. For example, an approved
+    PR may still be open because automerge is off.
+  - **Blocked by issue**: an open dependency prevents work on the selected
+    issue. The session names the dependency and ends, unlike a `blocked` pane.
+  - **Gave up waiting**: the queue wait limit expired. The session names the
+    work it was waiting for.
+- **`stopped`** — someone requested a stop, including while queued or blocked.
+- **`failed`** — an error ended the session. For example, the same issue was
+  selected too many times in a row.
 
 ### Pane supervision
 
@@ -104,9 +116,9 @@ Two independent mechanisms observe coding panes:
   absent across consecutive polls before treating it as finished, to tolerate
   transient listing gaps.
 
-The supervisor decides *when a pane's work is done*; the session detects *that
-the pane is gone*. They operate independently — the session does not wait for a
-signal from the supervisor.
+The supervisor decides when to close a pane. The session checks for
+its disappearance independently, but pauses those checks while the supervisor
+reports the pane as blocked.
 
 ### Work actions versus stages
 
@@ -125,42 +137,21 @@ repairs take precedence over CI, which takes precedence over approval.
 
 ### Corner cases and recovery
 
-The system handles exceptional situations by **converging back to a safe
-state** rather than attempting perfect detection:
-
-**Observation reliability.** Zellij listings and GitHub responses can be
-temporarily incomplete. The session requires repeated confirmation before
-treating a pane as gone. The supervisor rechecks pane identity and screen
-contents before acting. A single missed observation never triggers a
-transition.
-
-**Work discovered mid-flight.** New sub-issues, blockers, or review feedback
-appearing during development or merge send the session back to selection. The
-current pass is abandoned; the next iteration picks up the new work.
-
-**Concurrent modification.** If the PR head changes during review or merge,
-the affected pass repeats. If another pane is found working on the same PR,
-the session yields and returns to selection. If the head changes too many
-times, the session fails rather than looping forever.
-
-**Unresponsive panes.** A pane that stops producing output and ignores
-reminders is marked blocked. The session surfaces the blockage. User input on
-the pane clears the block.
+**Changed commit.** If the PR changes after an agent review, review the new
+commit before merging. Repeated changes end the session with `failed`. When
+relying on a prior approval, a changed commit or lost approval can fail the
+session immediately.
 
 **Unpublished work.** If the worktree holds unpushed commits, the supervisor
 reminds the agent instead of closing the pane. Repeated reminders without
 resolution block the pane.
 
 **Supervision failures.** If GitHub or Zellij checks fail repeatedly, the
-supervisor backs off exponentially. Past the longest retry interval, the pane
-is declared stalled and left unsupervised.
+supervisor waits longer between attempts. It reports stalled supervision
+but keeps retrying.
 
 **Identity loss.** If a supervised pane no longer matches its registered
 session, ID, or title, the supervisor stops watching it without closing it.
-
-**Give-up conditions.** A session queued too long behind another session's
-work finishes with an explanatory outcome. An issue selected too many times
-consecutively raises an error.
 
 ## Session and host rules
 
