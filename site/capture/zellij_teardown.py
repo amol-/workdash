@@ -15,19 +15,21 @@ class ZellijTeardownError(RuntimeError):
     """The scratch directory must be kept because teardown could not be verified."""
 
 
-def teardown_zellij(zellij, env, *, before_orphaning=None):
-    """Delete sessions in the private directory, then stop verified survivors.
+def teardown_zellij(zellij, env):
+    """Delete sessions in the private directory, then stop verified survivors."""
+    teardown_zellij_directory(zellij, env)
 
-    :param before_orphaning: Observe verified process and pane group identities before deletion or signals.
-    """
+
+def teardown_zellij_directory(zellij, env, *, record_ownership=None):
+    """Tear down a private directory, optionally recording ownership before orphaning panes."""
     socket_dir = Path(env["ZELLIJ_SOCKET_DIR"]).resolve()
     pane_group_leaders = set()
     contract_dir = socket_dir / "contract_version_1"
     try:
         # Record identities before deletion can orphan the panes.
         sessions, recorded, owned, _ = _directory_processes(zellij, socket_dir, pane_group_leaders)
-        if before_orphaning is not None and sessions and owned:
-            before_orphaning(frozenset(owned), frozenset(pane_group_leaders))
+        if record_ownership is not None and sessions and owned:
+            record_ownership(owned, pane_group_leaders)
         if (
             sessions
             and contract_dir.is_dir()
@@ -92,8 +94,8 @@ def teardown_zellij(zellij, env, *, before_orphaning=None):
                 if deadline is None:
                     deadline = time.monotonic() + 5
                 targets = (matching & owned) | group_members.keys()
-            if before_orphaning is not None and targets - attempted:
-                before_orphaning(frozenset(owned), frozenset(pane_group_leaders))
+            if record_ownership is not None and targets - attempted:
+                record_ownership(owned, pane_group_leaders)
             for pid, start in targets - attempted:
                 kill_zellij_survivor(pid, start)
             attempted.update(targets)
