@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from unittest.mock import Mock
@@ -9,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from workdash import dashboard_record, launcher
-from workdash.config import WorkdashConfig
+from workdash.config import ZELLIJ_VERSION, WorkdashConfig
 from workdash.control import client as control_client
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
@@ -51,7 +52,7 @@ def test_exited_session_with_pre_upgrade_record(monkeypatch, tmp_path, custom_so
 
     def run(command, **kwargs):
         if command[1:] == ["--version"]:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         assert command == ["/zellij", "list-sessions", "--no-formatting"]
         return subprocess.CompletedProcess(command, 0, f"{SESSION} [Created now] (EXITED)\n", "")
 
@@ -85,7 +86,7 @@ def test_exited_session_recovery_failure_does_not_create_a_new_session(monkeypat
 
     def run(command, **kwargs):
         if command[1:] == ["--version"]:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         calls.append(command)
         if "attach" in command:
             assert command[1:] == ["--layout-string", "layout {}", "attach", "-b", SESSION]
@@ -127,7 +128,9 @@ def test_old_zellij_client_cannot_verify_a_dashboard_instance(monkeypatch):
 
     monkeypatch.setattr(launcher.subprocess, "run", run)
     monkeypatch.setattr(launcher.os, "execvp", lambda *args: pytest.fail("unexpected attachment"))
-    with pytest.raises(RuntimeError, match=r"requires Zellij 0\.46\.1 or later"):
+    with pytest.raises(
+        RuntimeError, match=rf"requires Zellij {re.escape(ZELLIJ_VERSION)} or later"
+    ):
         launcher.zellij.exec_zellij_wrapped_workdash(
             [], control_address=CONTROL_ADDRESS, attach_only=True
         )
@@ -157,7 +160,7 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
 
     def run(command, **kwargs):
         if command[1:] == ["--version"]:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         calls.append(command)
         return subprocess.CompletedProcess(command, 0, f"{SESSION} [Created now]\n", "")
 
@@ -190,7 +193,11 @@ def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):
         return [{"id": 5, "tab_name": "dashboard", "title": "workdash tui"}]
 
     def run(command, **kwargs):
-        output = "zellij 0.46.1\n" if command[1:] == ["--version"] else f"{SESSION} [Created now]\n"
+        output = (
+            f"zellij {ZELLIJ_VERSION}\n"
+            if command[1:] == ["--version"]
+            else f"{SESSION} [Created now]\n"
+        )
         return subprocess.CompletedProcess(command, 0, output, "")
 
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
@@ -247,7 +254,7 @@ def test_launch_refuses_changes_during_preflight(monkeypatch, change, error):
 
     def run(command, **kwargs):
         if command[1:] == ["--version"]:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         if command == ["/zellij", "action", "list-tabs"]:
             assert change == "foreign dashboard"
             assert kwargs["env"]["ZELLIJ_SESSION_ID"] == "foreign-instance"

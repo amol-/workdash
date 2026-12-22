@@ -760,6 +760,7 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
     if not session:
         print("Error: Cannot determine the current Zellij session.", file=sys.stderr, flush=True)
         return 1
+    session_id = os.getenv("ZELLIJ_SESSION_ID")
     host, port = control_address
     address = f"{host}:{port}"
     try:
@@ -783,13 +784,15 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
                 f"Zellij session {session!r} is not the Workdash session for {address}; "
                 "run 'workdash' outside Zellij."
             )
-        if not os.getenv("ZELLIJ_SESSION_ID"):
+        if not session_id:
             raise RuntimeError(
                 f"Workdash requires Zellij {ZELLIJ_VERSION} or later; session {session!r} was "
                 "created by an older Zellij. Update Zellij and run 'workdash' outside Zellij "
                 "to start a new session."
             )
-        if launcher.dashboard_is_running(session, control_address=control_address):
+        if launcher.dashboard_is_running(
+            session, control_address=control_address, session_id=session_id
+        ):
             print("Workdash is already running; new options are ignored.", flush=True)
             return 0
     except RuntimeError as error:
@@ -820,7 +823,9 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         return 1
 
     try:
-        if launcher.dashboard_is_running(session, control_address=control_address):
+        if launcher.dashboard_is_running(
+            session, control_address=control_address, session_id=session_id
+        ):
             print(f"Workdash is already running at {address}; use that dashboard.", flush=True)
             return 0
         if not options.persistent_pane and (pane := os.getenv("ZELLIJ_PANE_ID")):

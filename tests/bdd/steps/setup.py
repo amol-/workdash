@@ -59,7 +59,7 @@ def setup_cli(tmp_path, monkeypatch, capsys):
         )
         if command == "zellij":
             script.write_text(
-                '#!/bin/sh\nif [ "$1" = --version ]; then echo "zellij 0.46.1"; '
+                f'#!/bin/sh\nif [ "$1" = --version ]; then echo "zellij {config.ZELLIJ_VERSION}"; '
                 'else [ "$*" = "list-sessions --no-formatting" ]; fi\n'
             )
         elif command == "gh":

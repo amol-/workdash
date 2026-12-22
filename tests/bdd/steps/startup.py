@@ -328,11 +328,11 @@ def _run_dashboard_launcher(capsys):
     return cli.main([]), capsys.readouterr().err
 
 
-@then("Workdash refuses to launch and tells the user to update to Zellij 0.46.1 or later")
+@then("Workdash refuses to launch and tells the user to update Zellij")
 def _reports_zellij_upgrade(startup_result):
     status, error = startup_result
     assert status == 1
-    assert "Zellij 0.46.1 or later" in error
+    assert f"requires Zellij {ZELLIJ_VERSION} or later" in error
     assert "Update" in error
 
 

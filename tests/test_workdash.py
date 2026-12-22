@@ -1184,7 +1184,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
         local_zellij.parent.mkdir()
         local_zellij.write_text(
             '#!/bin/sh\ncase "$1" in\n'
-            '--version) echo "zellij 0.46.1" ;;\n'
+            f'--version) echo "zellij {ZELLIJ_VERSION}" ;;\n'
             f'--layout) : > "{session_marker}" ;;\n'
             '--session) echo "[]" ;;\n'
             f'list-sessions) if [ -f "{session_marker}" ]; then '
@@ -1470,7 +1470,7 @@ def test_main_rejects_invalid_commands_before_zellij_wrapping(
 ) -> None:
     def run(command, **kwargs):
         if command == ["/usr/bin/zellij", "--version"]:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         assert command in [
             ["/usr/bin/gh", "auth", "status"],
             ["/usr/bin/zellij", "list-sessions", "--no-formatting"],
@@ -2733,7 +2733,7 @@ def startup_zellij(monkeypatch):
 
     def run(command, **kwargs):
         if command == ["/usr/bin/zellij", "--version"]:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         if command == ["/usr/bin/zellij", "action", "list-tabs"]:
             assert kwargs["env"]["ZELLIJ_SESSION_ID"] == "test-instance"
             return subprocess.CompletedProcess(command, 0, "", "")

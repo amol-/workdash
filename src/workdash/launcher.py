@@ -365,7 +365,9 @@ def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
     return os.path.basename(command.split(maxsplit=1)[0]) in shells
 
 
-def dashboard_is_running(session: str, *, control_address: tuple[str, int]) -> bool:
+def dashboard_is_running(
+    session: str, *, control_address: tuple[str, int], session_id: str
+) -> bool:
     """Check whether a dashboard serves the selected address, rejecting ownership conflicts."""
 
     host, port = control_address
@@ -373,8 +375,8 @@ def dashboard_is_running(session: str, *, control_address: tuple[str, int]) -> b
     dashboard = _dashboard_session_at(address, session)
     if dashboard is None:
         return False
-    session_id, _ = dashboard
-    if session_id != os.getenv("ZELLIJ_SESSION_ID"):
+    reported_id, _ = dashboard
+    if reported_id != session_id:
         raise RuntimeError(_different_session_instance(address, session))
     return True
 

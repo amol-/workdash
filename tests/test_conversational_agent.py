@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from workdash.config import (
+    ZELLIJ_VERSION,
     AgentConfig,
     WorkdashConfig,
     WorkdashConfigValidationError,
@@ -300,7 +301,7 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
         if args[0] != "/zellij":
             return run(args, **kwargs)
         if args[1:] == ["--version"]:
-            return subprocess.CompletedProcess(args, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(args, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         if args[1] == "--layout":
             layout = Path(args[2])
             try:

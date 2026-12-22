@@ -15,7 +15,7 @@ import pytest
 
 import workdash.launcher as launcher_module
 from workdash.agent_execution import executor
-from workdash.config import AgentConfig, WorkdashConfig
+from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig
 from workdash.launcher import (
     build_launch_agent_prompt,
     launch_branchdiff_context,
@@ -1233,7 +1233,7 @@ def detached_startup(monkeypatch, tmp_path, startup_ready):
     def run(command, **kwargs):
         nonlocal layout_path, session_visible, elapsed
         if command[1:] == ["--version"]:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         if command[1] == "--layout":
             assert command[3:] == ["attach", "-b", "workdash-8765"]
             assert kwargs["env"]["WORKDASH_HOST"] == "127.0.0.1:8765"
@@ -1520,7 +1520,7 @@ def _existing_session_start(
 
     def fake_run(command, **kwargs):
         if command[1:] == ["--version"]:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         commands.append(command)
         if command[1:3] == ["list-sessions", "--no-formatting"]:
             return subprocess.CompletedProcess(command, 0, "workdash-8765 [Created 2m ago]\n", "")
@@ -2962,7 +2962,7 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, tmp_path, c
         nonlocal client_lookups
         commands.append(command)
         if "--version" in command:
-            return subprocess.CompletedProcess(command, 0, "zellij 0.46.1\n", "")
+            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         if command == ["zellij", "action", "list-tabs"]:
             # Both namespaces can have the same legacy session ID.
             assert kwargs["env"]["ZELLIJ_SESSION_ID"] == session
