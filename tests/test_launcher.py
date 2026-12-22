@@ -2374,7 +2374,9 @@ def test_launch_pane_and_wait_returns_the_pane_id_when_the_client_exits_early(
     assert "the Zellij client for pane terminal_5 exited before the pane command finished" in (
         caplog.text
     )
-    assert "client lost" in caplog.text
+    assert "(exit code 1)" in caplog.text
+    # The client's stderr is external command output and stays out of the log.
+    assert "client lost" not in caplog.text
 
 
 def test_launch_pane_and_wait_opens_the_requested_group_tab(

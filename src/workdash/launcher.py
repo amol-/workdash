@@ -619,16 +619,16 @@ def _launch_zellij_pane(
                                 # The client exits with the pane command's status, so a
                                 # non-zero exit or a complaint means it died before the
                                 # pane did. The pane may still be running; the caller
-                                # cleans it up with the pane ID returned below.
-                                details = wait_stderr.strip()
-                                if client.returncode not in (0, None) or details:
+                                # cleans it up with the pane ID returned below. The
+                                # client's stderr is external command output, so it stays
+                                # out of the server log.
+                                if client.returncode not in (0, None) or wait_stderr.strip():
                                     logger.warning(
                                         "%sthe Zellij client for pane %s exited before the pane"
-                                        " command finished (exit code %s)%s",
+                                        " command finished (exit code %s)",
                                         prefix,
                                         pane_id,
                                         client.returncode,
-                                        f": {details}" if details else "",
                                     )
                             finally:
                                 if pane_callback is not None:

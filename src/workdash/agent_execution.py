@@ -21,7 +21,8 @@ def _kill_pane_process_tree(pid_path: Path) -> None:
     command, and every process of the pane stays in that session — including
     agents that job control moved into their own process group, which closing
     the pane alone would leave running. Best effort: a pane that already
-    exited leaves nothing behind.
+    exited leaves nothing behind, and a PID reused by an unrelated process is
+    left alone.
     """
     try:
         pid = int(pid_path.read_text(encoding="utf-8").strip())
@@ -35,6 +36,16 @@ def _kill_pane_process_tree(pid_path: Path) -> None:
     if sid != pid:
         # The PID was reused by an unrelated process; it is not a pane leader.
         return
+    try:
+        create_time = psutil.Process(pid).create_time()
+    except psutil.NoSuchProcess:
+        # The leader exited after the getsid check; its session keeps its PID.
+        pass
+    else:
+        # The pane wrote the file after its leader started, so a session leader
+        # created later than the file holds a recycled PID, not the pane's.
+        if create_time > pid_path.stat().st_mtime:
+            return
     processes = []
     for process in psutil.process_iter():
         try:

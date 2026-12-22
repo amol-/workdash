@@ -15,6 +15,7 @@ import pytest
 import workdash.analyzer as analyzer_module
 from pane_launch_fake import install_pane_launch
 from workdash import launcher
+from workdash.agent_execution import _kill_pane_process_tree
 from workdash.analyzer import Analyzer
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
@@ -601,6 +602,31 @@ def test_analyze_kills_the_orphaned_pane_when_its_zellij_client_exits_early(
         if agent_pid.exists():
             with suppress(ProcessLookupError):
                 os.kill(int(agent_pid.read_text()), signal.SIGKILL)
+
+
+def test_kill_pane_process_tree_leaves_a_recycled_pid_alone(tmp_path: Path) -> None:
+    bystander = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    pid_path = tmp_path / "pid"
+    try:
+        # A recycled PID: the pane wrote the file before this process existed.
+        pid_path.write_text(str(bystander.pid), encoding="utf-8")
+        created = psutil.Process(bystander.pid).create_time()
+        os.utime(pid_path, (created - 5, created - 5))
+        _kill_pane_process_tree(pid_path)
+        assert bystander.poll() is None, "the cleanup killed an unrelated session"
+
+        # Control: a file written after the process started names the leader that
+        # wrote it, and that leader's session must be killed. psutil may reap the
+        # child first, so the exit code is not reliable; wait() returning proves
+        # the process is gone.
+        os.utime(pid_path, None)
+        _kill_pane_process_tree(pid_path)
+        assert bystander.wait(timeout=5) is not None
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(bystander.pid, signal.SIGKILL)
 
 
 def test_analyze_runs_the_agent_through_the_user_shell_in_a_posix_pipeline(

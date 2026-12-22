@@ -9,6 +9,7 @@ from pathlib import Path
 from .agent_context import render_github_context
 from .analyzer import Analyzer
 from .git import GitHelper
+from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemType
 from .prompt_templates import render_prompt
 
@@ -95,7 +96,7 @@ def review_pull_request(
                 item.repo,
                 item.number,
                 failure,
-                f"; agent error: {last_error}" if last_error is not None else "",
+                f"; agent error: {safe_error(last_error)}" if last_error is not None else "",
             )
             if attempt < 9:
                 output = f"{output}\n\nCompletion document: {content}" if content else output

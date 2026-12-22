@@ -1538,6 +1538,21 @@ def test_failed_review_attempts_are_logged(setup_review, monkeypatch, caplog):
     )
 
 
+def test_failed_review_attempt_logs_the_agent_error_through_safe_error(
+    setup_review, monkeypatch, caplog
+):
+    session, _ = setup_review
+
+    def run(*, item, prompt, command_tokens, cwd):
+        raise RuntimeError("agent failed")
+
+    install_agent(monkeypatch, run)
+    with caplog.at_level(logging.WARNING, logger="workdash.review"):
+        with pytest.raises(RuntimeError, match="after 10 attempts"):
+            session.review(target="owner/repo#PR-2")
+    assert "agent error: RuntimeError: agent failed" in caplog.text
+
+
 @pytest.mark.parametrize("outcome", ["retry", "success_with_error", "exhausted"])
 def test_nonzero_agent_exit_checks_completion_and_retries(setup_review, monkeypatch, outcome):
     session, path = setup_review
