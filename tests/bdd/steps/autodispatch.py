@@ -46,6 +46,7 @@ def autodispatch_state(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.config.configured_code_agents.return_value = ["pi"]
     session.config.configured_analyze_agents.return_value = ["pi"]
@@ -489,6 +490,7 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session.backend.github_client, "fetch_worktree_head", lambda item: ("branch", item.repo)

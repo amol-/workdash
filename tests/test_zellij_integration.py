@@ -18,7 +18,7 @@ import termios
 import threading
 import time
 import uuid
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import NamedTuple
 from unittest.mock import Mock
@@ -62,7 +62,12 @@ def _cleanup_sessions(zellij, env, sessions, *, previously_owned=None):
             while True:
                 try:
                     current = _session_processes(
-                        zellij, env, by_name, pane_groups=pane_groups, deadline=discovery_deadline
+                        zellij,
+                        env,
+                        by_name,
+                        pane_groups=pane_groups,
+                        deadline=discovery_deadline,
+                        previously_owned=previously_owned,
                     )
                     break
                 except subprocess.TimeoutExpired:
@@ -74,7 +79,11 @@ def _cleanup_sessions(zellij, env, sessions, *, previously_owned=None):
                 if pid in by_name[name]:
                     with suppress(ProcessLookupError, PermissionError):
                         os.kill(pid, signal.SIGKILL)
-            owned.update(_session_processes(zellij, env, by_name, pane_groups=pane_groups))
+            owned.update(
+                _session_processes(
+                    zellij, env, by_name, pane_groups=pane_groups, previously_owned=previously_owned
+                )
+            )
             for name in by_name:
                 with suppress(subprocess.TimeoutExpired):
                     subprocess.run(
@@ -84,7 +93,9 @@ def _cleanup_sessions(zellij, env, sessions, *, previously_owned=None):
                         timeout=1,
                         start_new_session=True,
                     )
-            owned.update(_session_processes(zellij, env, by_name))
+            owned.update(
+                _session_processes(zellij, env, by_name, previously_owned=previously_owned)
+            )
         finally:
             _kill_and_verify_owned_processes(owned, pane_groups)
     finally:
@@ -142,7 +153,9 @@ def _kill_and_verify_owned_processes(owned, pane_groups=None):
             raise timeout
 
 
-def _session_processes(zellij, env, sessions, *, pane_groups=None, deadline=None):
+def _session_processes(
+    zellij, env, sessions, *, pane_groups=None, deadline=None, previously_owned=None
+):
     """Find the server by its private socket path, even if Workdash started it."""
 
     def ps_timeout():
@@ -154,7 +167,11 @@ def _session_processes(zellij, env, sessions, *, pane_groups=None, deadline=None
         return min(0.3, remaining)
 
     live = _live_processes(timeout=ps_timeout())
-    socket_dir = Path(env["ZELLIJ_SOCKET_DIR"]).resolve()
+    socket_dir = (
+        Path(env["ZELLIJ_SOCKET_DIR"])
+        if "ZELLIJ_SOCKET_DIR" in env
+        else Path(env["XDG_RUNTIME_DIR"]) / "zellij"
+    ).resolve()
     listing = subprocess.run(
         ["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=", "-o", "args="],
         capture_output=True,
@@ -219,6 +236,11 @@ def _session_processes(zellij, env, sessions, *, pane_groups=None, deadline=None
     owned = {}
     for name, clients in sessions.items():
         roots = {pid for pid in clients if pid in live and live[pid].parent == os.getpid()}
+        roots.update(
+            pid
+            for (pid, started), owner in (previously_owned or {}).items()
+            if owner == name and pid in live and live[pid].started == started
+        )
         if name in servers:
             roots.add(servers[name])
         pids = roots.copy()
@@ -371,6 +393,31 @@ def test_zellij_cleanup_does_not_signal_pid_from_multiline_args(tmp_path, monkey
     fd = os.open(os.devnull, os.O_RDONLY)
     _cleanup_sessions("zellij", env, [(socket.name, os.getpid(), fd)])
     kill.assert_not_called()
+
+
+def test_zellij_cleanup_follows_only_matching_recorded_processes(tmp_path, monkeypatch):
+    session = "test-session"
+    started = ("Mon", "Jan", "1", "00:00:00", "2024")
+    shim, child, reused_pid, unrelated_child = range(12345, 12349)
+    live = {
+        shim: _LiveProcess(1, started, "shim", shim),
+        child: _LiveProcess(shim, started, "child", shim),
+        reused_pid: _LiveProcess(1, (*started[:-1], "2025"), "unrelated", reused_pid),
+        unrelated_child: _LiveProcess(reused_pid, started, "child", reused_pid),
+    }
+
+    monkeypatch.setattr(f"{__name__}._live_processes", lambda **kwargs: live.copy())
+    monkeypatch.setattr(
+        subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "")
+    )
+    monkeypatch.setattr(os, "kill", lambda pid, sig: live.pop(pid))
+    _cleanup_sessions(
+        "zellij",
+        {"ZELLIJ_SOCKET_DIR": str(tmp_path)},
+        [(session, os.getpid(), os.open(os.devnull, os.O_RDONLY))],
+        previously_owned={(shim, started): session, (reused_pid, started): session},
+    )
+    assert set(live) == {reused_pid, unrelated_child}
 
 
 @pytest.mark.parametrize(
@@ -540,13 +587,13 @@ def test_two_server_dashboards_use_their_own_real_zellij_sessions(tmp_path, zell
         SHELL=str(shell),
     )
     try:
-        for prefix in ("workdash-test", "demo-test"):
+        for _ in range(2):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
             assert port not in ports
             ports.append(port)
-            name = f"{prefix}-{uuid.uuid4().hex[:8]}"
+            name = f"workdash-{port}"
             env = {**zellij_env, "WORKDASH_HOST": f"127.0.0.1:{port}"}
             pid, fd = pty.fork()
             if pid == 0:
@@ -716,7 +763,7 @@ def _wait_for_initial_pty_output(fd, marker, *, timeout):
 
 
 @contextmanager
-def _start_live_zellij_session(session_env, config, *, width=120):
+def _start_live_zellij_session(session_env, config, *, name=None, width=120):
     """Start one uniquely-named session in the given Zellij env and clean it up.
 
     Cleanup deletes only this session and its owned pane processes; it never
@@ -733,7 +780,7 @@ def _start_live_zellij_session(session_env, config, *, width=120):
         config.write_text(ZELLIJ_TEST_CONFIG)
     session_env.setenv("ZELLIJ_CONFIG_FILE", str(config))
     env = {**os.environ, "TERM": "xterm-256color"}
-    name = f"workdash-pane-test-{uuid.uuid4().hex[:8]}"
+    name = name or f"workdash-pane-test-{uuid.uuid4().hex[:8]}"
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
@@ -746,11 +793,11 @@ def _start_live_zellij_session(session_env, config, *, width=120):
 
 
 @contextmanager
-def live_zellij_session(monkeypatch, *, config=None):
+def live_zellij_session(monkeypatch, *, config=None, name=None):
     """A uniquely-named session on the shared per-session Zellij server."""
     with _shared_zellij_env(monkeypatch) as session_env:
-        with _start_live_zellij_session(session_env, config) as name:
-            yield name
+        with _start_live_zellij_session(session_env, config, name=name) as session:
+            yield session
 
 
 @contextmanager
@@ -1349,70 +1396,154 @@ def _session_name_for_address(address):
     return f"workdash-{address.rsplit(':', maxsplit=1)[1]}"
 
 
-def dashboard_address_recovery(tmp_path, sockets):
-    script, env = _dashboard_startup_environment(tmp_path, sockets)
+@contextmanager
+def dashboard_address_recovery(tmp_path, sockets, *, listens=(), implicit_sockets=False):
+    zellij = shutil.which("zellij")
+    if zellij is None:
+        pytest.skip("Zellij is not installed")
+    script, env = _dashboard_startup_environment(tmp_path, sockets, listens=listens)
+    if implicit_sockets:
+        env["XDG_RUNTIME_DIR"] = env.pop("ZELLIJ_SOCKET_DIR")
     original_address = env["WORKDASH_HOST"]
     original_session = _session_name_for_address(original_address)
-    sessions = []
 
-    def start(terminal_env, *args):
-        pid, fd = _start_dashboard_terminal(script, terminal_env, *args)
-        sessions.append((_session_name_for_address(terminal_env["WORKDASH_HOST"]), pid, fd))
-        return fd
-
-    def info(address):
+    def run(*args, launch_env=env, timeout=10):
         return subprocess.run(
-            [script, "info", "--host", address], env=env, capture_output=True, text=True, timeout=5
+            [script, *args], env=launch_env, capture_output=True, text=True, timeout=timeout
         )
 
-    def wait_for_dashboard(session, address, fd):
+    def info(address):
+        return run("info", "--host", address, timeout=5)
+
+    def wait_for_dashboard(address, fd=None):
+        session = _session_name_for_address(address)
+        fd = original_fd if fd is None else fd
         deadline = time.monotonic() + 15
+        output = b""
         while True:
             result = info(address)
             if result.returncode == 0 and f"Session: {session}" in result.stdout.splitlines():
                 return
             if time.monotonic() >= deadline:
-                pytest.fail(f"Dashboard {session} did not start: {result.stdout}{result.stderr}")
+                pytest.fail(
+                    f"Dashboard {session} did not start: {result.stdout}{result.stderr}\n{output[-4000:]!r}"
+                )
             if select.select([fd], [], [], 0.1)[0]:
-                os.read(fd, 65536)
+                try:
+                    output += os.read(fd, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    pytest.fail(f"Dashboard {session} terminal exited: {output[-4000:]!r}")
 
-    def conflict_with_host_flag():
+    def start(**overrides):
+        launch_env = {**env, **overrides}
+        address = launch_env["WORKDASH_HOST"]
+        pid, fd = _start_dashboard_terminal(script, launch_env)
+        cleanup.callback(
+            _cleanup_sessions, zellij, launch_env, [(_session_name_for_address(address), pid, fd)]
+        )
+        wait_for_dashboard(address, fd)
+        return fd
+
+    def action(*args):
         return subprocess.run(
-            [script, "--host", _free_dashboard_address()],
+            [zellij, "--session", original_session, "action", *args],
             env=env,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=5,
+            check=True,
+        ).stdout
+
+    def terminal_panes():
+        return {
+            p["id"]: p["title"]
+            for p in json.loads(action("list-panes", "--json", "--all"))
+            if not p["is_plugin"]
+        }
+
+    def quit_dashboard():
+        panes = terminal_panes()
+        dashboard = next(pane for pane, title in panes.items() if title == "workdash tui")
+        assert len(panes) == 2, panes
+        pane = f"terminal_{dashboard}"
+        deadline = time.monotonic() + 15
+        while "Loaded 0 item(s)." not in action("dump-screen", "--pane-id", pane):
+            assert time.monotonic() < deadline, "dashboard was not ready for input"
+            time.sleep(0.1)
+        action("write-chars", "--pane-id", pane, "q")
+        deadline = time.monotonic() + 15
+        while info(original_address).returncode == 0:
+            if time.monotonic() >= deadline:
+                pytest.fail("Dashboard did not quit after pressing q")
+            time.sleep(0.1)
+
+        deadline = time.monotonic() + 10
+        while _SHELL_READY.strip() not in action("dump-screen", "--pane-id", pane):
+            assert time.monotonic() < deadline, "dashboard did not return to its shell"
+            time.sleep(0.1)
+        remaining = terminal_panes()
+        assert remaining.keys() == panes.keys()
+        return dashboard, remaining
+
+    with ExitStack() as cleanup:
+        original_fd = start()
+        yield {
+            "env": env,
+            "run": run,
+            "info": info,
+            "start": start,
+            "wait_for_dashboard": wait_for_dashboard,
+            "action": action,
+            "terminal_panes": terminal_panes,
+            "quit_dashboard": quit_dashboard,
+        }
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_same_named_dashboard_in_another_zellij_instance_is_not_attached(tmp_path):
+    with (
+        _private_socket_dir() as sockets,
+        _private_socket_dir() as other_sockets,
+        dashboard_address_recovery(tmp_path, sockets) as dashboard,
+    ):
+        dashboard["quit_dashboard"]()
+        dashboard["start"](ZELLIJ_SOCKET_DIR=other_sockets, XDG_CACHE_HOME=f"{other_sockets}/cache")
+        result = dashboard["run"]()
+        address = dashboard["env"]["WORKDASH_HOST"]
+        assert result.returncode == 1, result
+        assert "different Zellij session instance" in result.stderr
+        assert _session_name_for_address(address) in result.stderr
+        assert address in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Zellij uses XDG_RUNTIME_DIR on Linux")
+def test_implicit_zellij_socket_directories_keep_separate_dashboard_addresses(tmp_path):
+    with (
+        _private_socket_dir() as sockets,
+        _private_socket_dir() as other_sockets,
+        dashboard_address_recovery(tmp_path, sockets, implicit_sockets=True) as dashboard,
+    ):
+        address = dashboard["env"]["WORKDASH_HOST"]
+        other_address = address.replace("127.0.0.1", "127.0.0.2")
+        dashboard["quit_dashboard"]()
+        dashboard["start"](
+            XDG_RUNTIME_DIR=other_sockets,
+            XDG_CACHE_HOME=f"{other_sockets}/cache",
+            WORKDASH_HOST=other_address,
         )
-
-    def start_second_on_free_address():
-        address = _free_dashboard_address()
-        return address, start({**env, "WORKDASH_HOST": address})
-
-    def verify_both_dashboards(second):
-        address, fd = second
-        wait_for_dashboard(_session_name_for_address(address), address, fd)
-        result = info(original_address)
-        assert result.returncode == 0, result.stderr
-        assert f"Session: {original_session}" in result.stdout.splitlines()
-
-    try:
-        wait_for_dashboard(original_session, original_address, start(env))
-        yield (
-            original_address,
-            conflict_with_host_flag,
-            start_second_on_free_address,
-            verify_both_dashboards,
-        )
-    finally:
-        _cleanup_sessions(shutil.which("zellij"), env, sessions)
+        dashboard["start"]()
+        assert dashboard["info"](other_address).returncode == 0
 
 
-def _dashboard_startup_environment(tmp_path, sockets):
+def _dashboard_startup_environment(tmp_path, sockets, *, listens=()):
     agent = tmp_path / "agent"
     agent.write_text(
         f"#!{sys.executable}\n"
         "import os, sys\n"
+        f"with open({str(tmp_path / 'agent-host')!r}, 'w') as f:\n"
+        "    f.write(os.getenv('WORKDASH_HOST', '<unset>'))\n"
         f"with open({str(tmp_path / 'agent-launches')!r}, 'a') as f:\n"
         "    f.write(os.getcwd() + '\u005cn' + sys.argv[1] + '\u005cn')\n"
         f"print({_SHELL_READY!r}, flush=True)\n"
@@ -1429,7 +1560,8 @@ def _dashboard_startup_environment(tmp_path, sockets):
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
         f"agents={{'first': AgentConfig(launch='wrong-agent'), 'second': AgentConfig(launch={str(agent)!r})}}, conversational_agent='second', "
-        f"repositories=('owner/repo',), workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
+        f"repositories=('owner/repo',), listens={listens!r}, workdir={str(tmp_path)!r}, "
+        "todo_repository='test/todos')\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
         "raise SystemExit(cli.main())\n"
     )
@@ -1472,10 +1604,42 @@ def _start_dashboard_terminal(script, env, *args):
     return pid, fd
 
 
-def dashboard_restart(tmp_path, sockets):
+def _run_dashboard_terminal(script, env, name, clients, *args):
+    """Capture a refusal while keeping an unexpected startup owned by the test."""
+    pid, fd = _start_dashboard_terminal(script, env, *args)
+    clients.append((name, pid, fd))
+    output = bytearray()
+    deadline = time.monotonic() + 10
+    terminal_closed = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        if terminal_closed:
+            child, status = os.waitpid(pid, os.WNOHANG)
+            if child:
+                return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
+            time.sleep(0.01)
+        elif select.select([fd], [], [], remaining)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                chunk = b""
+            output.extend(chunk)
+            terminal_closed = not chunk
+    pytest.fail(f"Workdash did not exit: {output[-4000:]!r}")
+
+
+def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
     zellij = shutil.which("zellij")
+    if zellij is None:
+        pytest.skip("Zellij is not installed")
     script, env = _dashboard_startup_environment(tmp_path, sockets)
-    name = _session_name_for_address(env["WORKDASH_HOST"])
+    if quit_on_close:
+        Path(env["ZELLIJ_CONFIG_FILE"]).write_text(ZELLIJ_TEST_CONFIG + 'on_force_close "quit"\n')
+    address = env["WORKDASH_HOST"]
+    name = _session_name_for_address(address)
     clients = []
 
     def start(*args):
@@ -1572,6 +1736,11 @@ def dashboard_restart(tmp_path, sockets):
             lambda: screen(f"terminal_{shell['id']}"),
             lambda text: _SHELL_READY.rstrip() in text,
             "agent pane not ready",
+        )
+        wait_for(
+            lambda: action("list-clients", check=False),
+            lambda text: bool(text.splitlines()[1:]),
+            "first client did not attach",
         )
         return f"terminal_{dashboard['id']}", f"terminal_{shell['id']}"
 
@@ -1670,6 +1839,11 @@ def dashboard_restart(tmp_path, sockets):
         # Keep the session alive past the dashboard tab, then leave the stale pane as
         # the tab's only pane: closing it on restart destroys the whole tab.
         action("new-tab", "--name", "work")
+        wait_for(
+            pane_response,
+            lambda text: any(pane.get("tab_name") == "work" for pane in terminal_panes(text)),
+            "work tab did not open",
+        )
         type_in(dashboard, "q")
         wait_for(
             lambda: screen(dashboard),
@@ -1742,15 +1916,33 @@ def dashboard_restart(tmp_path, sockets):
         )
         start()
         wait_for(
-            lambda: screen(panes[0]),
-            lambda text: "Loaded 0 item(s)." in text,
-            "attached dashboard not ready",
+            lambda: action("list-clients", check=False),
+            lambda text: len(text.splitlines()[1:]) == 2,
+            "second client did not attach",
         )
         response = wait_for(pane_response, terminal_panes, "could not list panes")
         assert {f"terminal_{p['id']}" for p in terminal_panes(response)} == set(panes)
 
+    def close_first_terminal(panes):
+        wait_for(
+            lambda: screen(panes[0]),
+            lambda text: "Loaded 0 item(s)." in text,
+            "dashboard not ready",
+        )
+        pid, _ = clients[0]
+        os.kill(pid, signal.SIGHUP)
+        wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0], bool, "first client did not exit")
+
+    def verify_dashboard_and_panes_survived(panes):
+        from workdash.control.client import WorkdashControlClient
+
+        assert WorkdashControlClient(address).dashboard_session(timeout=2) == name
+        assert {f"terminal_{pane['id']}" for pane in terminal_panes(pane_response())} == set(panes)
+
     try:
         yield {
+            "close_first_terminal": close_first_terminal,
+            "verify_dashboard_and_panes_survived": verify_dashboard_and_panes_survived,
             "verify_agent_layout": verify_agent_layout,
             "verify_legacy_layout": verify_legacy_layout,
             "launch_legacy_dashboard": launch_legacy_dashboard,
@@ -1767,6 +1959,126 @@ def dashboard_restart(tmp_path, sockets):
         }
     finally:
         _cleanup_sessions(zellij, env, [(name, pid, fd) for pid, fd in clients])
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_reserved_address_config_follows_native_zellij_precedence(tmp_path):
+    zellij = shutil.which("zellij")
+    with _private_socket_dir() as sockets:
+        script, env = _dashboard_startup_environment(tmp_path, sockets)
+        address = env.pop("WORKDASH_HOST")
+        config_dir = tmp_path / "custom-zellij"
+        config_dir.mkdir()
+        env["ZELLIJ_CONFIG_DIR"] = str(config_dir)
+        configs = (
+            Path(env["ZELLIJ_CONFIG_FILE"]),
+            config_dir / "config.kdl",
+            Path(env["HOME"]) / ".config/zellij/config.kdl",
+        )
+        for config in configs:
+            config.write_text(ZELLIJ_TEST_CONFIG + f'env {{ WORKDASH_HOST "{address}"; }}\n')
+
+        name = _session_name_for_address(address)
+        clients = []
+        try:
+            for config, override in zip(configs, ("ZELLIJ_CONFIG_FILE", "ZELLIJ_CONFIG_DIR", None)):
+                native = subprocess.run(
+                    [zellij, "setup", "--check"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+                assert f'[LOOKING FOR CONFIG FILE FROM]: "{config}"' in native.stdout
+                status, output = _run_dashboard_terminal(
+                    script, env, name, clients, "--host", address
+                )
+                assert status == 1, output
+                assert f"Remove WORKDASH_HOST from {config}" in output
+                if override:
+                    env.pop(override)
+        finally:
+            _cleanup_sessions(zellij, env, clients)
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_selected_address_is_inherited_before_the_dashboard_starts(tmp_path):
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
+
+    zellij = shutil.which("zellij")
+    with _private_socket_dir() as sockets:
+        script, env = _dashboard_startup_environment(tmp_path, sockets)
+        address = env.pop("WORKDASH_HOST")
+        name = _session_name_for_address(address)
+        other_address = f"127.0.0.2:{address.rsplit(':', 1)[1]}"
+        Path(env["ZELLIJ_CONFIG_FILE"]).write_text(
+            ZELLIJ_TEST_CONFIG + 'env { WORKDASH_TEST_SENTINEL "from-explicit-file"; }\n'
+        )
+        release = tmp_path / "release-dashboard"
+        script.write_text(
+            script.read_text().replace(
+                "raise SystemExit(cli.main())",
+                "import sys, time\nfrom pathlib import Path\n"
+                f"while '--persistent-pane' in sys.argv and not Path({str(release)!r}).exists():\n"
+                "    time.sleep(0.05)\nraise SystemExit(cli.main())",
+            )
+        )
+        pid, fd = _start_dashboard_terminal(script, env, "--host", address)
+        try:
+            agent_host = tmp_path / "agent-host"
+            deadline = time.monotonic() + 10
+            while not (agent_host.exists() and agent_host.read_text()):
+                assert time.monotonic() < deadline, "agent did not start"
+                time.sleep(0.05)
+            assert agent_host.read_text() == address
+            records = Path(env["HOME"]) / ".config/workdash/sessions"
+            assert not list(records.rglob(f"{name}.json")), (
+                "dashboard registered before opening its gate"
+            )
+
+            pane_result = tmp_path / "pane-result"
+            subprocess.run(
+                [
+                    zellij,
+                    "--session",
+                    name,
+                    "action",
+                    "new-pane",
+                    "--block-until-exit",
+                    "--close-on-exit",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    '{ printf "%s\\n" "$WORKDASH_HOST" "$WORKDASH_TEST_SENTINEL"; '
+                    f"WORKDASH_HOST={other_address} workdash; "
+                    f'echo "status=$?"; }} > {shlex.quote(str(pane_result))} 2>&1',
+                ],
+                env=env,
+                check=True,
+                capture_output=True,
+                timeout=5,
+            )
+            inherited_address, sentinel, *error, status = pane_result.read_text().splitlines()
+            assert (inherited_address, sentinel) == (address, "from-explicit-file")
+            assert status == "status=1", error
+            refusal = "\n".join(error)
+            assert address in refusal and other_address in refusal, refusal
+            assert not list(records.rglob(f"{name}.json")), "refused launch left a dashboard record"
+
+            release.touch()
+            deadline = time.monotonic() + 10
+            client = WorkdashControlClient(address)
+            while True:
+                try:
+                    assert client.dashboard_session(timeout=2) == name
+                    break
+                except WorkdashControlError as error:
+                    assert time.monotonic() < deadline, f"first dashboard did not start: {error}"
+                    time.sleep(0.05)
+        finally:
+            _cleanup_sessions(zellij, env, [(name, pid, fd)])
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
@@ -2019,6 +2331,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
             work_items=[item],
             suggestion_markers={},
             zellij_session=name,
+            primary_address=("127.0.0.1", port),
         )
         server = WorkdashControlServer(session)
         server.start()
@@ -2064,6 +2377,7 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
             work_items=[item],
             suggestion_markers={},
             zellij_session=name,
+            primary_address=("127.0.0.1", port),
         )
         server = WorkdashControlServer(session)
         server.start()
@@ -2127,21 +2441,18 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
 @pytest.mark.parametrize("selected", ["custom", "unset"])
 @pytest.mark.parametrize("repeat", range(2))
-def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected, repeat):
-    import socket
-
+def test_restart_uses_current_host_in_existing_zellij_session(
+    tmp_path, monkeypatch, selected, repeat
+):
+    from workdash import dashboard_record
     from workdash.control.client import WorkdashControlClient
     from workdash.control.session import WorkdashControlError
+    from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
-    zellij = shutil.which("zellij")
-    sockets = _shared_socket_dir()
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    # "unset" exercises the default address; SERVER_PORT is patched in the child
-    # processes so the default port is a free one instead of the real 8765.
-    address = f"127.0.0.1:{port}"
+    # Patch the launcher's default to avoid the real server on port 8765.
+    address = _free_dashboard_address()
     name = _session_name_for_address(address)
+    port = int(name.removeprefix("workdash-"))
     received = tmp_path / "received"
     dashboard = tmp_path / "dashboard.py"
     dashboard.write_text(
@@ -2149,12 +2460,10 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
         "from pathlib import Path\n"
         "import workdash.workdash as cli\n"
         "import workdash.control.httpserver.app as app\n"
-        "import workdash.control.session as control\n"
         "from workdash.config import WorkdashConfig, AgentConfig\n"
         f"Path({str(received)!r}).write_text(os.environ.get('WORKDASH_HOST', '<unset>'))\n"
         f"app.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
-        + (f"control.SERVER_PORT = {port}\n" if selected == "unset" else "")
-        + "cli.GitHubClient.check_authentication = lambda self: None\n"
+        "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
         "agents={'agent': AgentConfig(launch='sh')}, conversational_agent='agent', repositories=('owner/repo',), "
@@ -2167,36 +2476,28 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
         "import sys\n"
         "import workdash.control.session as control\n"
         "from workdash import launcher\n"
+        "import workdash.workdash as cli\n"
         "from workdash.config import WorkdashConfig\n"
         f"launcher._build_direct_workdash_command = lambda args: [{sys.executable!r}, {str(dashboard)!r}]\n"
         "launcher.os.execvp = lambda *args: sys.exit(0)\n"
+        "cli.GitHubClient.check_authentication = lambda self: None\n"
+        "cli.WorkdashCommands.preload_config = lambda self: WorkdashConfig()\n"
         + (f"control.SERVER_PORT = {port}\n" if selected == "unset" else "")
-        + "launcher.zellij.exec_zellij_wrapped_workdash(['--debug'], lambda: WorkdashConfig())\n"
+        + "raise SystemExit(cli.main(['--debug']))\n"
     )
-    env = os.environ.copy()
-    for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
-        env.pop(key, None)
-    config = tmp_path / "config.kdl"
-    config.write_text(ZELLIJ_TEST_CONFIG)
-    env.update(
-        TERM="xterm-256color",
-        HOME=_temporary_home(tmp_path),
-        SHELL="/bin/sh",
-        WORKDASH_HOST=address,
-        ZELLIJ_CONFIG_FILE=str(config),
-        ZELLIJ_SOCKET_DIR=sockets.name,
-        PS1=_SHELL_READY,
-    )
-    pid, fd = pty.fork()
-    if pid == 0:
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-        os.execve(zellij, [zellij, "--session", name], env)
-    try:
-        _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
-        current = env.copy()
-        if selected == "unset":
-            del current["WORKDASH_HOST"]
-        subprocess.run([sys.executable, str(wrapper)], env=current, check=True, timeout=15)
+    home = _temporary_home(tmp_path)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+    monkeypatch.setattr(dashboard_record, "SESSIONS_DIR", Path(home) / ".config/workdash/sessions")
+    with DashboardRecords().dashboard_registration(
+        DashboardRecord(name, os.getpid(), address), previous=None
+    ):
+        pass
+    with live_zellij_session(monkeypatch, name=name):
+        env = os.environ.copy()
+        if selected == "custom":
+            env["WORKDASH_HOST"] = address
+        subprocess.run([sys.executable, str(wrapper)], env=env, check=True, timeout=15)
         deadline = time.monotonic() + 15
         client = WorkdashControlClient(address)
         while time.monotonic() < deadline:
@@ -2211,9 +2512,6 @@ def test_restart_uses_current_host_in_existing_zellij_session(tmp_path, selected
             )
         assert received.read_text() == address
         assert result["session"] == name
-    finally:
-        _cleanup_sessions(zellij, env, [(name, pid, fd)])
-        sockets.cleanup()
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
@@ -2228,7 +2526,6 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, keys, prefer
     config = tmp_path / "config.kdl"
     config.write_text(ZELLIJ_TEST_CONFIG)
     zellij = shutil.which("zellij")
-    name = f"dashboard-focus-{uuid.uuid4().hex[:8]}"
     document = tmp_path / "analysis.md"
     document.write_text("# Dashboard analysis\n\nViewer has focus.\n")
     harness = tmp_path / "dashboard.py"
@@ -2266,6 +2563,7 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, keys, prefer
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    name = f"workdash-{port}"
     env = os.environ.copy()
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         env.pop(key, None)
@@ -2572,9 +2870,9 @@ def running_dashboard_return(
             action("rename-tab", "renamed")
             action("new-tab", "--name", "dashboard")
             panes = wait_for(lambda ps: any(not p["is_plugin"] and p["id"] == 1 for p in ps))
-        record = tmp_path / "home" / ".config" / "workdash" / "sessions" / f"{name}.json"
+        records = tmp_path / "home" / ".config" / "workdash" / "sessions"
         deadline = time.monotonic() + 20
-        while not record.exists():
+        while (record := next(records.rglob(f"{name}.json"), None)) is None:
             assert time.monotonic() < deadline, f"dashboard did not start: {output[-4000:]!r}"
             time.sleep(0.1)
         panes = wait_for(lambda ps: any(p["title"] == "workdash tui" for p in ps))

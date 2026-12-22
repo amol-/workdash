@@ -10,9 +10,9 @@ full coding session in a dedicated worktree.
 ![workdash screenshot](site/img/dashboard.gif)
 
 Linux and macOS (not tested on Windows). Requires Python `>=3.12`, an
-authenticated [`gh`](https://cli.github.com/), `zellij`, a viewer command for
-opening links, and at least one agent CLI tool (for example `claude`, `codex`,
-`pi`, or `vibe`).
+authenticated [`gh`](https://cli.github.com/), [Zellij](https://zellij.dev/) `>=0.46.1`,
+a viewer command for opening links, and at least one agent CLI tool (for example
+`claude`, `codex`, `pi`, or `vibe`).
 
 ## Installing workdash
 
@@ -79,11 +79,15 @@ It leaves existing executables alone and installs missing `gh` and the pinned Ze
 workdash
 ```
 
-launches the dashboard in a persistent Zellij session named after its control
-address port (`workdash-8765` by default, `workdash-<port>` with a custom
-`WORKDASH_HOST` or `--host HOST[:PORT]`, which behaves like `WORKDASH_HOST` on a
-plain start and cannot be combined with it). Each row is an issue or pull
-request; one row is marked `*` as the suggested next pick. Keys:
+From outside Zellij, this launches the dashboard in `workdash-8765` by default.
+To bind another non-wildcard IPv4 address, use `--host HOST[:PORT]` or `WORKDASH_HOST`, not both.
+Inside Zellij, the dashboard requires the address inherited from its launcher.
+
+Do not set `WORKDASH_HOST` or `WORKDASH_SESSION_ADDRESS` in the Zellij config or default layout.
+If you customize Zellij's socket directory, export the setting in the launching terminal, not in the pane configuration.
+Changing these settings through a live Zellij configuration reload is unsupported.
+
+Each row is an issue or pull request; one row is marked `*` as the suggested next pick. Keys:
 
 | Key | Action |
 | --- | --- |
@@ -126,8 +130,7 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash view DOCUMENT [--target ITEM]` | Read a document — a GitHub item, local file, or URL — in the built-in viewer, and launch work on the item it is about. |
 
 Global flags: `--configure` (rerun the setup wizard), `--host HOST[:PORT]`
-(also accepted by a plain `workdash` start, where it selects where the server
-binds like `WORKDASH_HOST`), `--debug`, `--version`.
+(launch outside Zellij or override the address for a client command), `--debug`, `--version`.
 
 ### Reading a document
 

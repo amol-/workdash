@@ -654,7 +654,7 @@ def _reports_markdown_link(scenario_state: dict[str, Any]) -> None:
     assert {
         "Item: owner/repo#ISSUE-1",
         "Agent: codex",
-        "Analysis URL: http://127.0.0.1:8765/api/items/owner/repo%23ISSUE-1/analysis",
+        "Analysis URL: http://127.0.0.1:18765/api/items/owner/repo%23ISSUE-1/analysis",
     } <= set(scenario_state["stdout"].splitlines())
 
 

@@ -145,7 +145,9 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
         "PYTHONPATH": str(root / "src"),
     }.items():
         monkeypatch.setenv(env_key, value)
-    name = resources.enter_context(live_zellij_session(monkeypatch, config=zellij_config))
+    name = resources.enter_context(
+        live_zellij_session(monkeypatch, config=zellij_config, name=f"workdash-{port}")
+    )
 
     def run_action(*args, timeout=5):
         return subprocess.run(

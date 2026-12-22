@@ -44,7 +44,9 @@ def setup_cli(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(workdash, "load_config", partial(config.load_config, path))
     monkeypatch.setattr(launcher, "_WORKDASH_LOCAL_BIN", path.parent / "bin")
     monkeypatch.setattr(
-        workdash.WorkdashCommands, "interactive", lambda self: pytest.fail("unexpected dashboard")
+        workdash.WorkdashCommands,
+        "_run_dashboard",
+        lambda *args: pytest.fail("unexpected dashboard"),
     )
     monkeypatch.setattr(
         urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected download")
@@ -56,7 +58,10 @@ def setup_cli(tmp_path, monkeypatch, capsys):
             f'#!/bin/sh\ncase "$*" in ("--version") echo "{command} test version";; (*) exit 1;; esac\n'
         )
         if command == "zellij":
-            script.write_text('#!/bin/sh\n[ "$*" = "list-sessions --no-formatting" ]\n')
+            script.write_text(
+                f'#!/bin/sh\nif [ "$1" = --version ]; then echo "zellij {config.ZELLIJ_VERSION}"; '
+                'else [ "$*" = "list-sessions --no-formatting" ]; fi\n'
+            )
         elif command == "gh":
             script.write_text(
                 '#!/bin/sh\ncase "$*" in ("--version") echo "gh test version";; '
@@ -596,6 +601,7 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
         "TERM": "xterm-256color",
         "WORKDASH_HOST": _free_dashboard_address(),
         "ZELLIJ_SOCKET_DIR": sockets.name,
+        "ZELLIJ_CONFIG_FILE": str(zellij_config),
         **{
             f"XDG_{name.upper()}_HOME": str(tmp_path / name) for name in ("config", "cache", "data")
         },

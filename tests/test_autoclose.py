@@ -126,6 +126,7 @@ class Supervision:
             ],
             suggestion_markers={},
             zellij_session="workdash-main",
+            primary_address=("127.0.0.1", 18765),
         )
 
         monkeypatch.setattr(

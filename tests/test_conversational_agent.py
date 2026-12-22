@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from workdash.config import (
+    ZELLIJ_VERSION,
     AgentConfig,
     WorkdashConfig,
     WorkdashConfigValidationError,
@@ -292,34 +293,40 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
         which_fn=lambda name: "/bin/true",
     )
     assert load_config(path).require_valid().conversational_agent == "second"
-    zellij = tmp_path / "zellij"
-    zellij.write_text("#!/bin/sh\nexit 0\n")
-    zellij.chmod(0o755)
-    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: str(zellij))
-    monkeypatch.setattr(launcher, "_dashboard_session_at", lambda address: None)
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setenv("SHELL", "/bin/sh")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+    run = subprocess.run
 
-    class Launched(Exception):
-        pass
+    def launch_zellij(args, **kwargs):
+        if args[0] != "/zellij":
+            return run(args, **kwargs)
+        if args[1:] == ["--version"]:
+            return subprocess.CompletedProcess(args, 0, f"zellij {ZELLIJ_VERSION}\n", "")
+        if args[1] == "--layout":
+            layout = Path(args[2])
+            try:
+                lines = layout.read_text().splitlines()
+                pane = next(line for line in lines if 'pane name="workdash agent"' in line)
+                cwd = json.loads(pane.split("cwd=", 1)[1].split(" command=", 1)[0])
+                command = json.loads(
+                    next(line for line in lines if 'args "-ic"' in line).split('args "-ic" ', 1)[1]
+                )
+                run(["/bin/sh", "-c", command], cwd=cwd, check=True)
+            finally:
+                layout.unlink()
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if "list-panes" in args:
+            return subprocess.CompletedProcess(args, 0, "[]", "")
+        assert args[1:] == ["list-sessions", "--no-formatting"]
+        listing = "workdash-9432 [Created now]\n" if output.exists() else ""
+        return subprocess.CompletedProcess(args, 0, listing, "")
 
-    def launch_zellij(binary, args):
-        layout = Path(args[args.index("--layout") + 1])
-        try:
-            lines = layout.read_text().splitlines()
-            pane = next(line for line in lines if 'pane name="workdash agent"' in line)
-            cwd = json.loads(pane.split("cwd=", 1)[1].split(" command=", 1)[0])
-            command = json.loads(
-                next(line for line in lines if 'args "-ic"' in line).split('args "-ic" ', 1)[1]
-            )
-            subprocess.run(["/bin/sh", "-c", command], cwd=cwd, check=True)
-        finally:
-            layout.unlink()
-        raise Launched
-
-    monkeypatch.setattr(launcher.os, "execvp", launch_zellij)
-    with pytest.raises(Launched):
-        launcher.Zellij.exec_zellij_wrapped_workdash([], lambda: load_config(path).require_valid())
+    monkeypatch.setattr(subprocess, "run", launch_zellij)
+    monkeypatch.setattr(launcher.os, "execvp", lambda *args: (_ for _ in ()).throw(SystemExit(0)))
+    with pytest.raises(SystemExit):
+        launcher.Zellij.exec_zellij_wrapped_workdash(
+            [], lambda: load_config(path).require_valid(), control_address=("127.0.0.1", 9432)
+        )
     recorded = json.loads(output.read_text())
     assert recorded["cwd"] == str(workdir)
     assert "conversational interface to Workdash" in recorded["prompt"]

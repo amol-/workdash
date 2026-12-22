@@ -5,18 +5,14 @@ resurrection, so each runs against its own private socket dir instead of the
 session-wide shared server used by the rest of the suite.
 """
 
-import fcntl
 import json
 import os
-import pty
 import shlex
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -31,13 +27,13 @@ from conftest import _teardown_shared_zellij_server
 from test_zellij_integration import (
     ZELLIJ_TEST_CONFIG,
     _cleanup_sessions,
+    _dashboard_startup_environment,
     _kill_and_verify_owned_processes,
     _live_processes,
     _private_socket_dir,
     _session_name_for_address,
     _session_processes,
     _start_dashboard_terminal,
-    _temporary_home,
     _wait_for_initial_pty_output,
 )
 from test_zellij_integration import (
@@ -687,110 +683,97 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
             _kill_and_verify_owned_processes(owned | fallback)
 
 
-@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
-def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
-    import socket
-
+@pytest.fixture
+def exited_dashboard(tmp_path):
     from workdash.control.client import WorkdashControlClient
     from workdash.control.session import WorkdashControlError
 
     zellij = shutil.which("zellij")
-    script = tmp_path / "workdash"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import workdash.workdash as cli\n"
-        "from workdash.config import WorkdashConfig, AgentConfig\n"
-        "cli.GitHubClient.check_authentication = lambda self: None\n"
-        "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
-        "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
-        "agents={'agent': AgentConfig(launch='sh')}, conversational_agent='agent', "
-        "repositories=('owner/repo',), "
-        f"workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
-        "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
-        "raise SystemExit(cli.main())\n"
-    )
-    script.chmod(0o755)
+    if zellij is None:
+        pytest.skip("Zellij is not installed")
     command = tmp_path / "saved-command"
     runs = tmp_path / "command-runs"
     command.write_text(f"#!/bin/sh\ntrap '' HUP\necho $$ >> {shlex.quote(str(runs))}\nsleep 120\n")
     command.chmod(0o755)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    name = _session_name_for_address(f"127.0.0.1:{port}")
-    config = tmp_path / "config.kdl"
-    config.write_text(
-        ZELLIJ_TEST_CONFIG
-        + "session_serialization false\ndisable_session_metadata true\nserialization_interval 1\n"
-    )
     with _private_socket_dir() as sockets:
-        env = os.environ.copy()
-        for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
-            env.pop(key, None)
-        env.update(
-            TERM="xterm-256color",
-            HOME=_temporary_home(tmp_path),
-            SHELL="/bin/sh",
-            WORKDASH_HOST=f"127.0.0.1:{port}",
-            ZELLIJ_SOCKET_DIR=sockets,
-            ZELLIJ_CONFIG_FILE=str(config),
-            XDG_CACHE_HOME=str(tmp_path / "cache"),
-            XDG_DATA_HOME=str(tmp_path / "data"),
-            XDG_CONFIG_HOME=str(tmp_path / "config"),
-        )
+        script, env = _dashboard_startup_environment(tmp_path, sockets)
+        address = env.pop("WORKDASH_HOST")
+        name = _session_name_for_address(address)
+        env.pop("ZELLIJ_CONFIG_FILE")
+        env.pop("ZELLIJ_CONFIG_DIR", None)
+        config = Path(env["HOME"]) / ".config/zellij/config.kdl"
+        config.write_text(ZELLIJ_TEST_CONFIG + 'env { WORKDASH_TEST_SENTINEL "from-config"; }\n')
         clients = []
         previously_owned = {}
+        client = WorkdashControlClient(address)
 
-        def start(command):
-            pid, fd = pty.fork()
-            if pid == 0:
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-                os.execve(command[0], command, env)
-            clients.append((pid, fd))
+        def run(*args, launch_env=env):
+            return subprocess.run(
+                [zellij, *args], env=launch_env, capture_output=True, text=True, timeout=10
+            )
 
-        def run(*args):
-            return subprocess.run([zellij, *args], env=env, capture_output=True, text=True)
-
-        def stop_for_resurrection():
+        def stop_for_resurrection(*, save=True):
             previously_owned.update(
                 _session_processes(zellij, env, {name: {pid for pid, _ in clients}})
             )
+            if save:
+                saved = run("--session", name, "action", "save-session")
+                assert saved.returncode == 0, saved.stderr
             assert run("kill-session", name).returncode == 0
             deadline = time.monotonic() + 15
+            probe = "not queried before session exit"
             while time.monotonic() < deadline:
                 sessions = run("list-sessions", "--no-formatting").stdout
                 if any(
                     line.startswith(f"{name} ") and "(EXITED" in line
                     for line in sessions.splitlines()
                 ):
-                    return
+                    try:
+                        # Pane queries can fail while the old dashboard still serves HTTP.
+                        probe = client.request("info", {"panes": "none"}, timeout=2)
+                    except WorkdashControlError as error:
+                        if error.code == "server_unreachable":
+                            return
+                        probe = str(error)
                 time.sleep(0.1)
-            pytest.fail(f"session did not exit: {sessions}")
+            pytest.fail(f"session or dashboard did not exit: {sessions}; startup info: {probe}")
 
-        try:
-            start([str(script)])
-            client = WorkdashControlClient(f"127.0.0.1:{port}")
+        def reopen():
+            clients.append(_start_dashboard_terminal(script, env, "--host", address))
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 try:
-                    client.request("info")
-                    break
+                    info = client.request("info")
+                    assert info["session"] == name
+                    return
                 except WorkdashControlError:
                     time.sleep(0.1)
-            else:
-                pytest.fail("initial dashboard did not start")
-            assert (
-                run(
-                    "--session", name, "action", "new-tab", "--name", "work", "--cwd", str(tmp_path)
-                ).returncode
-                == 0
+            output = bytearray()
+            try:
+                while chunk := os.read(clients[-1][1], 65536):
+                    output.extend(chunk)
+            except OSError:
+                pass
+            pytest.fail(f"dashboard did not start at {address}; PTY: {output[-4000:]!r}")
+
+        try:
+            reopen()
+            deadline = time.monotonic() + 10
+            while not run("--session", name, "action", "list-clients").stdout.splitlines()[1:]:
+                assert time.monotonic() < deadline, "the first terminal did not attach"
+                time.sleep(0.1)
+            tab = run(
+                "--session", name, "action", "new-tab", "--name", "work", "--cwd", str(tmp_path)
             )
+            assert tab.returncode == 0 and tab.stdout.strip().isdigit(), tab
             assert (
                 run(
                     "--session",
                     name,
                     "action",
                     "new-pane",
+                    "--tab-id",
+                    tab.stdout.strip(),
                     "--name",
                     "saved-command",
                     "--",
@@ -799,138 +782,25 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
                 == 0
             )
             deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                layouts = list((tmp_path / "cache").rglob("session-layout.kdl"))
-                if (
-                    runs.exists()
-                    and runs.read_text()
-                    and any(
-                        'name="work"' in layout.read_text() and str(command) in layout.read_text()
-                        for layout in layouts
-                    )
-                ):
-                    break
+            while not (runs.exists() and runs.read_text()):
+                assert time.monotonic() < deadline, "saved command did not start"
                 time.sleep(0.1)
-            else:
-                pytest.fail(f"work tab was not serialized: {layouts}")
             saved_pid = int(runs.read_text())
             stop_for_resurrection()
             assert saved_pid in _live_processes(), "the saved pane did not survive the session stop"
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                try:
-                    client.request("info")
-                except WorkdashControlError:
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail("original dashboard did not stop")
-            start([str(script)])
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                try:
-                    info = client.request("info")
-                    break
-                except WorkdashControlError:
-                    time.sleep(0.1)
-            else:
-                pytest.fail("resurrected dashboard did not start")
-            assert info["session"] == name
-            assert client.request("list")["items"] == []
-            panes = json.loads(
-                run("--session", name, "action", "list-panes", "--json", "--all").stdout
+            yield SimpleNamespace(
+                name=name,
+                address=address,
+                script=script,
+                env=env,
+                config=config,
+                run=run,
+                client=client,
+                reopen=reopen,
+                stop=stop_for_resurrection,
+                runs=runs,
+                saved_pid=saved_pid,
             )
-            assert runs.read_text().splitlines() == [str(saved_pid)]
-            assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
-            work = next(
-                p
-                for p in panes
-                if p["tab_name"] == "work" and not p["is_plugin"] and not p["is_held"]
-            )
-            pane_id = f"terminal_{work['id']}"
-            assert (
-                run(
-                    "--session",
-                    name,
-                    "action",
-                    "write-chars",
-                    "--pane-id",
-                    pane_id,
-                    "echo preserved > preserved.txt",
-                ).returncode
-                == 0
-            )
-            assert (
-                run(
-                    "--session", name, "action", "send-keys", "--pane-id", pane_id, "Enter"
-                ).returncode
-                == 0
-            )
-            deadline = time.monotonic() + 10
-            while not (tmp_path / "preserved.txt").exists() and time.monotonic() < deadline:
-                time.sleep(0.1)
-            assert (tmp_path / "preserved.txt").read_text().strip() == "preserved"
-            assert (
-                run("--session", name, "action", "new-tab", "--name", "later-work").returncode == 0
-            )
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                tabs = run("--session", name, "action", "list-tabs")
-                if tabs.returncode == 0 and "later-work" in tabs.stdout:
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail(f"tab added after recovery did not go live: {tabs!r}")
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                layouts = {
-                    layout: layout.read_text()
-                    for layout in (tmp_path / "cache").rglob("session-layout.kdl")
-                }
-                if any('name="later-work"' in contents for contents in layouts.values()):
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail(f"live tab was not serialized: {tabs!r}\ncached layouts: {layouts!r}")
-            stop_for_resurrection()
-            start([str(script)])
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                try:
-                    client.request("info")
-                    panes = json.loads(
-                        run("--session", name, "action", "list-panes", "--json", "--all").stdout
-                    )
-                    if any(p["tab_name"] == "later-work" for p in panes) and any(
-                        p["title"] == "workdash tui" and not p["is_held"] for p in panes
-                    ):
-                        break
-                except (WorkdashControlError, json.JSONDecodeError):
-                    pass
-                time.sleep(0.1)
-            else:
-                pytest.fail("tab added after recovery did not survive the next recovery")
-            assert runs.read_text().splitlines() == [str(saved_pid)]
-            assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
-            assert any(p["tab_name"] == "work" and not p["is_plugin"] for p in panes)
-            dashboard = next(p for p in panes if p["title"] == "workdash tui" and not p["is_held"])
-            dashboard_id = f"terminal_{dashboard['id']}"
-            assert (
-                run(
-                    "--session", name, "action", "write-chars", "--pane-id", dashboard_id, "q"
-                ).returncode
-                == 0
-            )
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                screen = run(
-                    "--session", name, "action", "dump-screen", "--pane-id", dashboard_id
-                ).stdout
-                if "Ctrl+Q" in screen:
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail(f"dashboard did not respond to quit: {screen}")
         finally:
             _cleanup_sessions(
                 zellij,
@@ -939,3 +809,154 @@ def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
                 previously_owned=previously_owned,
             )
         assert saved_pid not in _live_processes(), "cleanup missed the pane from the first stop"
+
+
+def test_resurrected_work_panes_and_later_tabs_survive_another_exit(tmp_path, exited_dashboard):
+    session = exited_dashboard
+    name, run, runs, saved_pid = session.name, session.run, session.runs, session.saved_pid
+    sockets = session.env["ZELLIJ_SOCKET_DIR"]
+    recovery_config = (
+        session.config.read_text().replace(
+            "env {",
+            f'env {{ ZELLIJ_SOCKET_DIR "{sockets}"; XDG_RUNTIME_DIR "/not-the-socket-dir";',
+        )
+        + "disable_session_metadata true\nserialization_interval 1\n"
+    )
+    for conflicting, diagnostic in (
+        (
+            recovery_config.replace("env {", 'env { WORKDASH_SESSION_ADDRESS "127.0.0.1";'),
+            f"Remove WORKDASH_SESSION_ADDRESS from {session.config}",
+        ),
+        (
+            recovery_config.replace(f'"{sockets}"', f'"{sockets}/."'),
+            "set it in the launching terminal instead",
+        ),
+    ):
+        session.config.write_text(conflicting)
+        refused = subprocess.run(
+            [session.script, "--host", session.address],
+            env=session.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert refused.returncode == 1, refused
+        assert diagnostic in refused.stderr
+        assert any(
+            line.startswith(f"{name} ") and "(EXITED" in line
+            for line in run("list-sessions", "--no-formatting").stdout.splitlines()
+        )
+        assert session.config.read_text() == conflicting
+    session.config.write_text(recovery_config)
+    session.reopen()
+    assert session.client.request("list")["items"] == []
+    panes = json.loads(run("--session", name, "action", "list-panes", "--json", "--all").stdout)
+    assert runs.read_text().splitlines() == [str(saved_pid)]
+    assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
+    work = next(
+        p for p in panes if p["tab_name"] == "work" and not p["is_plugin"] and not p["is_held"]
+    )
+    pane_id = f"terminal_{work['id']}"
+    assert (
+        run(
+            "--session",
+            name,
+            "action",
+            "write-chars",
+            "--pane-id",
+            pane_id,
+            'printf "%s\\n" "$WORKDASH_HOST" "$WORKDASH_SESSION_ADDRESS" "$WORKDASH_TEST_SENTINEL" > preserved.tmp '
+            "&& mv preserved.tmp preserved.txt",
+        ).returncode
+        == 0
+    )
+    assert (
+        run("--session", name, "action", "send-keys", "--pane-id", pane_id, "Enter").returncode == 0
+    )
+    deadline = time.monotonic() + 10
+    while not (tmp_path / "preserved.txt").exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert (tmp_path / "preserved.txt").read_text().splitlines() == [
+        session.address,
+        session.address,
+        "from-config",
+    ]
+    assert session.config.read_text() == recovery_config
+    session.config.write_text(recovery_config.replace("from-config", "reloaded"))
+    result_file = tmp_path / "new-pane-env"
+    deadline = time.monotonic() + 8
+    while True:
+        result = run(
+            "--session",
+            name,
+            "action",
+            "new-pane",
+            "--block-until-exit",
+            "--close-on-exit",
+            "--",
+            "/bin/sh",
+            "-c",
+            'printf "%s\\n" "$WORKDASH_HOST" "$WORKDASH_SESSION_ADDRESS" "$WORKDASH_TEST_SENTINEL" '
+            f"> {shlex.quote(str(result_file))}",
+        )
+        assert result.returncode == 0, result.stderr
+        values = result_file.read_text().splitlines()
+        if values[-1] == "reloaded":
+            break
+        assert time.monotonic() < deadline, f"Zellij did not reload {session.config}: {values}"
+        time.sleep(0.2)
+    assert values == [session.address, session.address, "reloaded"]
+    assert run("--session", name, "action", "new-tab", "--name", "unsaved-work").returncode == 0
+    panes = json.loads(run("--session", name, "action", "list-panes", "--json", "--all").stdout)
+    assert any(p["tab_name"] == "unsaved-work" for p in panes)
+    # With a one-second interval, an autosave would have time to pick up the new tab.
+    time.sleep(4)
+    session.stop(save=False)
+    session.reopen()
+    panes = json.loads(run("--session", name, "action", "list-panes", "--json", "--all").stdout)
+    assert any(p["tab_name"] == "work" for p in panes)
+    assert not any(p["tab_name"] == "unsaved-work" for p in panes)
+
+    assert run("--session", name, "action", "new-tab", "--name", "later-work").returncode == 0
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        tabs = run("--session", name, "action", "list-tabs")
+        if tabs.returncode == 0 and "later-work" in tabs.stdout:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail(f"tab added after recovery did not go live: {tabs!r}")
+    session.stop()
+    session.reopen()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            panes = json.loads(
+                run("--session", name, "action", "list-panes", "--json", "--all").stdout
+            )
+            if any(p["tab_name"] == "later-work" for p in panes) and any(
+                p["title"] == "workdash tui" and not p["is_held"] for p in panes
+            ):
+                break
+        except json.JSONDecodeError:
+            pass
+        time.sleep(0.1)
+    else:
+        pytest.fail("tab added after recovery did not survive the next recovery")
+    assert runs.read_text().splitlines() == [str(saved_pid)]
+    assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
+    assert any(p["tab_name"] == "work" and not p["is_plugin"] for p in panes)
+    dashboard = next(p for p in panes if p["title"] == "workdash tui" and not p["is_held"])
+    dashboard_id = f"terminal_{dashboard['id']}"
+    assert (
+        run("--session", name, "action", "write-chars", "--pane-id", dashboard_id, "q").returncode
+        == 0
+    )
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        screen = run("--session", name, "action", "dump-screen", "--pane-id", dashboard_id).stdout
+        if "Ctrl+Q" in screen:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail(f"dashboard did not respond to quit: {screen}")

@@ -34,6 +34,10 @@ def install_agent(monkeypatch, run):
 
 @pytest.fixture
 def setup_review(monkeypatch, tmp_path):
+    return _setup_review(monkeypatch, tmp_path)
+
+
+def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)):
     monkeypatch.setattr("workdash.review.time.sleep", lambda _: None)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(
@@ -89,6 +93,7 @@ def setup_review(monkeypatch, tmp_path):
         work_items=[issue, pr],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=primary_address,
     )
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
     monkeypatch.setattr(control, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
@@ -1274,14 +1279,17 @@ def test_background_review_failure_is_logged(setup_review, monkeypatch, caplog):
     assert "RuntimeError: agent failed" in caplog.text
 
 
-def test_real_server_cli_returns_while_agent_is_blocked(setup_review, monkeypatch, capsys):
+def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, capsys):
     import socket
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
     import workdash.workdash as cli
 
-    session, worktree = setup_review
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    session, worktree = _setup_review(monkeypatch, tmp_path, primary_address=("127.0.0.1", port))
     running, release, finished = (threading.Event() for _ in range(3))
     log_info = control.logger.info
 
@@ -1309,9 +1317,6 @@ def test_real_server_cli_returns_while_agent_is_blocked(setup_review, monkeypatc
     launch = MagicMock(side_effect=wait_in_pane)
     monkeypatch.setattr(zellij, "launch_pane_and_wait", launch)
     monkeypatch.setattr(control.logger, "info", completed)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
     server = app_module.WorkdashControlServer(session)
     server.start()

@@ -12,6 +12,8 @@ monolithic conftest.
 
 from __future__ import annotations
 
+from test_zellij_server_lifecycle import exited_dashboard as exited_dashboard
+
 from .steps import (
     analysis_tui as _analysis_tui,
 )

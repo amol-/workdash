@@ -197,6 +197,7 @@ def test_api_starts_reports_and_stops_session_without_closing_pane(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session,
@@ -343,6 +344,7 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
         work_items=items,
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "review", MagicMock(return_value={"status": "nothing_to_review"}))
     app = make_control_app(session)
@@ -459,6 +461,7 @@ def test_autodispatch_briefs_the_launched_agent_to_decompose_the_dispatched_issu
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "review", MagicMock(return_value={"status": "nothing_to_review"}))
     try:
@@ -496,6 +499,7 @@ def test_autodispatch_uses_each_implementation_repository_group(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     launches = []
     panes = []
@@ -594,6 +598,7 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.git = MagicMock()
     session.git.has_unpublished_work.return_value = False
@@ -701,6 +706,7 @@ def test_checking_progress_before_first_launch(monkeypatch, group):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     entered, release = threading.Event(), threading.Event()
 
@@ -733,6 +739,7 @@ def test_checking_next_task_retains_previous_group(monkeypatch, group):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     entered, release = threading.Event(), threading.Event()
     calls = 0
@@ -787,6 +794,7 @@ def test_failed_pane_lookup_fails_session_without_dispatching_again(monkeypatch)
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = MagicMock(
         return_value={
@@ -834,6 +842,7 @@ def test_blocked_session_does_not_poll_for_pane_disappearance(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session,
@@ -870,6 +879,7 @@ def test_one_empty_pane_listing_does_not_end_supervision(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session,
@@ -933,6 +943,7 @@ def test_dispatch_reports_a_failed_linked_issue_lookup_as_a_github_error():
         work_items=[pull_request],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
 
     with pytest.raises(WorkdashControlError) as raised:
@@ -1158,6 +1169,7 @@ def test_tui_reports_overlapping_dispatch_outcomes(monkeypatch):
         work_items=[first, second],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     release_failure, release_empty = threading.Event(), threading.Event()
 
@@ -1611,6 +1623,7 @@ def test_autodispatch_reviews_before_reselecting_and_limits_consecutive_issues(
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     remaining = iter(items)
     events = []
@@ -1656,6 +1669,7 @@ def test_autodispatch_skips_review_when_development_reveals_dependencies(monkeyp
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     issue = _issue_item(1)
     events = []
@@ -1699,6 +1713,7 @@ def test_autodispatch_reviews_in_its_group(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = MagicMock(
         side_effect=[
@@ -1739,6 +1754,7 @@ def test_stopping_during_dispatch_queues_launched_item_for_refresh(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     entered, release = threading.Event(), threading.Event()
 
@@ -1771,6 +1787,7 @@ def test_stopping_during_review_queues_refresh_after_review_ends(monkeypatch, fa
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = MagicMock(
         return_value={
@@ -1819,6 +1836,7 @@ def test_autodispatch_fails_on_review_error(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = MagicMock(
         return_value={
@@ -1847,6 +1865,7 @@ def test_autodispatch_rejects_agent_without_analysis(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = MagicMock()
     monkeypatch.setattr(session, "dispatch_once", dispatch)
@@ -1870,6 +1889,7 @@ def test_autodispatch_rejects_selected_agent_without_launch(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = MagicMock()
     monkeypatch.setattr(session, "dispatch_once", dispatch)
@@ -1893,6 +1913,7 @@ def test_repeated_actual_selection_stops_before_tenth_launch(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
 
     def launch(**kwargs):
@@ -1939,6 +1960,7 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
         work_items=items,
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = MagicMock(
         side_effect=[
@@ -2042,6 +2064,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
         work_items=items,
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = MagicMock(
         side_effect=[
@@ -2368,6 +2391,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.git = FakeGit()
     try:
@@ -2443,6 +2467,7 @@ def test_explicit_issue_does_not_dispatch_if_pane_close_is_unconfirmed(monkeypat
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session, "_ready", MagicMock(return_value=ScopedReadyWork([ReadyWork(item=item)]))
@@ -2488,6 +2513,7 @@ def test_autodispatch_closes_pull_request_worktree_pane_before_dispatch(monkeypa
         work_items=[item, pull_request],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     state = PullRequestWorkState(
         item=pull_request,
@@ -2561,6 +2587,7 @@ def test_prepare_autodispatch_leaves_panes_open_without_an_exact_ready_issue(
         work_items=[pull_request, _issue_item(2)],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session,
@@ -2592,6 +2619,7 @@ def test_rate_limited_launch_read_does_not_hold_the_session_lock(monkeypatch, tm
         work_items=[_issue_item(1)],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **kw: str(tmp_path))
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **kw: None)
@@ -2644,6 +2672,7 @@ def test_restart_equivalent_scope_replaces_failure(monkeypatch, first_scope, sec
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
     monkeypatch.setattr(session, "dispatch_once", MagicMock(side_effect=RuntimeError("failed")))
@@ -2669,6 +2698,7 @@ def test_starting_a_running_scope_replaces_it(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
     dispatching = threading.Event()
@@ -2705,9 +2735,8 @@ def test_server_start_reports_an_unusable_log_path(monkeypatch, tmp_path):
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory")
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", blocker / "workdash.log")
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     with pytest.raises(RuntimeError, match="workdash.log"):
-        WorkdashControlServer(MagicMock()).start()
+        WorkdashControlServer(MagicMock(primary_address=("127.0.0.1", 0), listeners=())).start()
 
 
 def test_started_server_logs_to_the_server_log_path_until_it_stops(monkeypatch, tmp_path):
@@ -2717,8 +2746,7 @@ def test_started_server_logs_to_the_server_log_path_until_it_stops(monkeypatch, 
 
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
-    server = WorkdashControlServer(MagicMock())
+    server = WorkdashControlServer(MagicMock(primary_address=("127.0.0.1", 0), listeners=()))
     server.start()
     handler = server._log_handler
     logging.getLogger("workdash.autodispatch").info("started")
@@ -2737,17 +2765,15 @@ def test_failed_second_server_preserves_running_server_log(monkeypatch, tmp_path
 
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
-    first = WorkdashControlServer(MagicMock())
+    first = WorkdashControlServer(MagicMock(primary_address=("127.0.0.1", 0), listeners=()))
     first.start()
     try:
         port = first._httpds[0].server_address[1]
-        monkeypatch.setattr(
-            "workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", port)
-        )
         logging.getLogger("workdash.autodispatch").info("first server event")
         with pytest.raises(RuntimeError, match="Cannot bind"):
-            WorkdashControlServer(MagicMock()).start()
+            WorkdashControlServer(
+                MagicMock(primary_address=("127.0.0.1", port), listeners=())
+            ).start()
         assert "first server event" in log.read_text()
         logging.getLogger("workdash.autodispatch").info("later server event")
         assert "later server event" in log.read_text()
@@ -2763,8 +2789,7 @@ def test_server_log_keeps_earlier_runs(monkeypatch, tmp_path):
     log = tmp_path / "workdash.log"
     log.write_text("earlier run\n")
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
-    server = WorkdashControlServer(MagicMock())
+    server = WorkdashControlServer(MagicMock(primary_address=("127.0.0.1", 0), listeners=()))
     server.start()
     try:
         logging.getLogger("workdash.autodispatch").info("current run")
@@ -2781,10 +2806,9 @@ def test_server_log_records_autoclose_decisions(monkeypatch, tmp_path):
 
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     autoclose = logging.getLogger("workdash.autoclose")
     level = autoclose.level
-    server = WorkdashControlServer(MagicMock())
+    server = WorkdashControlServer(MagicMock(primary_address=("127.0.0.1", 0), listeners=()))
     server.start()
     try:
         assert autoclose.level == logging.INFO
@@ -2799,13 +2823,13 @@ def test_server_log_records_background_dispatch_failure_without_raw_details(monk
     from workdash.control.httpserver.app import WorkdashControlServer
 
     log = tmp_path / "workdash.log"
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     session = WorkdashSession(
         config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
         backend=MagicMock(),
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
+        primary_address=("127.0.0.1", 0),
     )
 
     def fail_dispatch(**_kwargs):
@@ -2839,13 +2863,13 @@ def test_server_log_records_request_failures(monkeypatch, tmp_path):
 
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
     session = WorkdashSession(
         config=WorkdashConfig(),
         backend=MagicMock(),
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 0),
     )
     autodispatch_level = logging.getLogger("workdash.autodispatch").level
     server = WorkdashControlServer(session)
@@ -2973,6 +2997,7 @@ def test_snapshot_identifies_targeted_todo_as_scope():
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     dispatch = _AutodispatchSession(session, "https://github.com/owner/todos/issues/42", None, None)
     dispatch.current_item = "owner/target#ISSUE-WT42"
@@ -3156,6 +3181,7 @@ def merge_session(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="s",
+        primary_address=("127.0.0.1", 18765),
     )
     session.prepare_autodispatch = MagicMock(return_value=None)
     session.dispatch_once = MagicMock()
@@ -3261,6 +3287,7 @@ def test_automerge_retries_conflicting_pull_request(monkeypatch, permission_erro
         work_items=[issue, pr],
         suggestion_markers={},
         zellij_session="s",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(owner, "prepare_autodispatch", lambda _: None)
     monkeypatch.setattr(
@@ -3499,6 +3526,7 @@ def test_automerge_redispatches_real_ready_work(monkeypatch, tmp_path, problem):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.git = MagicMock()
 
@@ -3596,6 +3624,7 @@ def test_review_feedback_redispatches_real_ready_work(monkeypatch, tmp_path):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.git = MagicMock()
 
@@ -3891,6 +3920,7 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
         work_items=[pr],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
@@ -4146,6 +4176,7 @@ def test_autodispatch_does_not_reuse_another_agents_review(monkeypatch):
         work_items=[issue, pr],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     review = Future()
     session._active_reviews[("owner/repo", 2)] = ({"agent": "other"}, review)
@@ -4263,6 +4294,7 @@ def test_initial_check_returns_before_slow_preparation_for_unblocked_issue(monke
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     issue = _issue_item(1)
     scope_issue = SimpleNamespace(item=issue, is_open=True, blocked=False)
@@ -4296,6 +4328,7 @@ def test_initial_check_waits_for_blocker_when_candidate_disappears(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     issue = _issue_item(1)
     child = _issue_item(2)
@@ -4336,6 +4369,7 @@ def test_initial_check_waits_for_blocker_when_candidate_is_claimed(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     issue = _issue_item(1)
     child = _issue_item(2)
@@ -4602,6 +4636,7 @@ def test_autodispatch_epic_scope_resumes_a_descendant_open_pr(monkeypatch, tmp_p
         work_items=[epic, child, pr_item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
     github = session.backend.github_client
@@ -4683,6 +4718,7 @@ def test_autodispatch_epic_scope_merges_approved_descendant_pr_with_automerge(
         work_items=[epic, child, pr_item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
     github = session.backend.github_client
@@ -4777,6 +4813,7 @@ def test_autodispatch_redispatch_resumes_scoped_pr_whose_issue_has_open_descenda
         work_items=[epic, child, pr_item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
     github = session.backend.github_client
@@ -4853,6 +4890,7 @@ def test_autodispatch_selected_pr_skips_blocked_coowner_and_resumes_open_one(mon
         work_items=[epic, blocked_child, open_child, pr_item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda scope, take_over=False: epic_state)
     github = session.backend.github_client
@@ -4953,6 +4991,7 @@ def test_autodispatch_epic_scope_skips_clean_approved_pr_and_resumes_next_descen
         work_items=[epic, child_a, child_b, pr_a_item, pr_b_item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
     github = session.backend.github_client
@@ -5055,6 +5094,7 @@ def test_autodispatch_scope_pr_no_ready_task_still_scans_descendant_prs(monkeypa
         work_items=[epic, child, pr_epic_item, pr_child_item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: epic_state)
     github = session.backend.github_client
@@ -5099,8 +5139,7 @@ def test_branch_lookup_failure_reaches_server_log(monkeypatch, tmp_path):
     github.ruleset_checks[("owner/repo", "main")] = "unreadable"
     log = tmp_path / "workdash.log"
     monkeypatch.setattr("workdash.control.httpserver.app.SERVER_LOG_PATH", log)
-    monkeypatch.setattr("workdash.control.httpserver.app.server_address", lambda: ("127.0.0.1", 0))
-    server = WorkdashControlServer(MagicMock())
+    server = WorkdashControlServer(MagicMock(primary_address=("127.0.0.1", 0), listeners=()))
     server.start()
     try:
         GitHubClient()._required_checks("owner/repo", "main")
@@ -5631,6 +5670,7 @@ def test_repository_automerge_dispatches_child_before_retrying_parent(monkeypatc
         work_items=[parent, child, pr],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "prepare_autodispatch", lambda scope: None)
     github = session.backend.github_client
@@ -5724,6 +5764,7 @@ def test_autodispatch_issue_and_repository_scope_choose_oldest_descendant_pr(mon
             work_items=[root, first, second, *prs],
             suggestion_markers={},
             zellij_session="workdash",
+            primary_address=("127.0.0.1", 18765),
         )
         github = session.backend.github_client
         monkeypatch.setattr(
@@ -5980,6 +6021,7 @@ def test_queued_session_waits_for_descendant_session(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6042,6 +6084,7 @@ def test_blocked_by_open_issue_without_active_work_finishes(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     issue = _issue_item(1)
     issue_state = _clean_issue_state(issue, blocked=True)
@@ -6083,6 +6126,7 @@ def test_queued_session_gives_up_after_poll_budget(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6125,6 +6169,7 @@ def test_queue_poll_budget_resets_when_leaving_queue(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6193,6 +6238,7 @@ def test_stopping_a_queued_session(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6241,6 +6287,7 @@ def test_queued_session_stays_queued_while_blocker_awaits_ci(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6355,6 +6402,7 @@ def test_queued_session_poll_resuming_pending_ci_pr_spends_budget(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6467,6 +6515,7 @@ def test_queued_session_takes_ordinary_ci_wait_when_blocker_clears(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6581,6 +6630,7 @@ def test_queued_session_give_up_names_current_blocker(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     first_child = _issue_item(2)
@@ -6641,6 +6691,7 @@ def test_finished_session_clears_queued_behind(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6705,6 +6756,7 @@ def test_queued_session_fails_when_blocker_check_errors(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     parent_state = _clean_issue_state(parent, has_sub_issues=True, has_open_descendants=True)
@@ -6754,6 +6806,7 @@ def test_queued_session_clears_stale_in_flight_items(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     scope_item = _issue_item(1)
     now = datetime.now(UTC)
@@ -6861,6 +6914,7 @@ def test_queued_session_survives_blocker_checking_window(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6924,6 +6978,7 @@ def test_queued_session_waits_for_descendant_blocker(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     parent = _issue_item(1)
     child = _issue_item(2)
@@ -6968,6 +7023,7 @@ def test_queued_session_waits_for_scope_blocker(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     issue = _issue_item(1)
     issue_state = _clean_issue_state(issue, blocked=True)

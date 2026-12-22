@@ -3,7 +3,36 @@ Feature: Open the dashboard in Zellij
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S002
   Scenario: Open a populated dashboard in the current pane
-    Given the system is running inside a Zellij session
-    And the user has a tracked issue titled "Fix the issue"
+    Given the user is in a Zellij session with a Workdash address and has a tracked issue titled "Fix the issue"
     When the user runs `workdash`
     Then the dashboard opens in the current pane and shows "Fix the issue"
+
+  @id:F-TUI-STARTUP-S003
+  Scenario Outline: Find out how to start a dashboard from a differently named Zellij session
+    Given the user is in a Zellij session named "personal" with <address>
+    When the user tries to open the dashboard there with `workdash`
+    Then Workdash refuses and tells the user to run `workdash` outside Zellij
+
+    Examples:
+      | address             |
+      | no Workdash address |
+      | a Workdash address  |
+
+  @id:F-TUI-STARTUP-S004
+  Scenario: Refuse to override the dashboard address from an agent shell
+    Given the user is in a Workdash agent shell with address "127.0.0.1:9000"
+    When the user runs `workdash --host 127.0.0.1:9001`
+    Then Workdash exits with a usage error naming both addresses and explaining that `WORKDASH_HOST` already fixes the session address
+    And Workdash tells the user to select the address outside Zellij
+
+  @id:F-TUI-STARTUP-S005
+  Scenario: Keep the session address when reopening the dashboard from inside Zellij
+    Given the dashboard is running at the selected address
+    When the user presses `q` and reruns `workdash` inside the session with a different `WORKDASH_HOST`
+    Then Workdash refuses, names both addresses, and leaves the existing panes unchanged
+
+  @id:F-TUI-STARTUP-S006
+  Scenario: Refuse to open the dashboard in a session created by an older Zellij
+    Given the user is in a Workdash agent shell with address "127.0.0.1:9000" from an older Zellij
+    When the user tries to open the dashboard there with `workdash`
+    Then Workdash refuses and tells the user to update Zellij and start a new session

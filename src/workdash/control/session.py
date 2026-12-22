@@ -140,9 +140,14 @@ def format_item_kind_hint(repo: str, number: int, item_type: WorkItemType) -> st
     return f"{repo}#{number} is {kind}; use {repo}#{label}-{number}."
 
 
-def server_address(value: str | None = None) -> tuple[str, int]:
-    """Resolve a control address, applying the environment default when omitted."""
+def server_address(value: str | None = None, *, bind: bool = False) -> tuple[str, int]:
+    """Resolve HOST[:PORT], defaulting to WORKDASH_HOST or the built-in address.
+
+    WORKDASH_HOST must be IPv4. An explicit client --host may also be a DNS
+    name. A server bind always requires non-wildcard IPv4, regardless of source.
+    """
     label = "WORKDASH_HOST" if value is None else "--host"
+    ipv4_only = value is None or bind
     value = os.environ.get("WORKDASH_HOST", SERVER_HOST) if value is None else value
     host, separator, port = value.partition(":")
     if (
@@ -151,13 +156,15 @@ def server_address(value: str | None = None) -> tuple[str, int]:
         or (separator and (not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535))
     ):
         raise ValueError(f"Invalid {label} {value!r}: expected HOST or HOST:PORT")
-    if label == "WORKDASH_HOST":
+    if ipv4_only:
         try:
             IPv4Address(host)
         except ValueError as error:
             raise ValueError(
                 f"Invalid {label} {value!r}: expected IPv4 address or IPv4:PORT"
             ) from error
+    if bind and host == "0.0.0.0":
+        raise ValueError(f"Invalid {label} {value!r}: wildcard listener binds are not allowed")
     return host, int(port) if separator else SERVER_PORT
 
 
@@ -198,6 +205,9 @@ class WorkdashSession:
         work_items: Sequence[WorkItem],
         suggestion_markers: SuggestionMarkers,
         zellij_session: str | None,
+        primary_address: tuple[str, int],
+        zellij_session_id: str | None = None,
+        zellij_socket_namespace: str | None = None,
         items_changed_callback: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
@@ -205,9 +215,11 @@ class WorkdashSession:
         self.work_items = list(work_items)
         self.suggestion_markers = dict(suggestion_markers)
         self.zellij_session = zellij_session
+        self._zellij_session_id = zellij_session_id
+        self._zellij_socket_namespace = zellij_socket_namespace
         self.version = version("workdash")
-        host, port = server_address()
-        self.addresses = [f"{host}:{port}"]
+        self.primary_address = primary_address
+        self.listeners = config.listener_addresses()
         self.items_changed_callback = items_changed_callback
         self.autodispatch_completed_callback: Callable[[AutodispatchCompletion], None] | None = None
         self._lock = threading.RLock()
@@ -271,7 +283,9 @@ class WorkdashSession:
                 self.work_items, self.suggestion_markers = self.backend.load_items()
                 notify_items_changed = True
             visible_items = dashboard_items(self.work_items, self.config.excluded_repositories)
-            payload = _work_items_payload(visible_items, self.suggestion_markers)
+            payload = _work_items_payload(
+                visible_items, self.suggestion_markers, self.primary_address
+            )
         if notify_items_changed:
             self._notify_items_changed()
         return payload
@@ -288,9 +302,16 @@ class WorkdashSession:
                 status=HTTPStatus.CONFLICT,
             )
         if panes == "none":
+            primary_host, port = self.primary_address
             return {
                 "session": self.zellij_session,
-                "addresses": self.addresses,
+                "session_id": self._zellij_session_id,
+                "socket_namespace": self._zellij_socket_namespace,
+                "primary_address": f"{primary_host}:{port}",
+                "addresses": [
+                    f"{host}:{port}"
+                    for host in dict.fromkeys([primary_host, *(host for host, _ in self.listeners)])
+                ],
                 "version": self.version,
             }
         with self._lock:
@@ -316,7 +337,7 @@ class WorkdashSession:
     def show_config(self) -> dict[str, object]:
         """Return configured automation choices visible to local API clients."""
 
-        return show_config_payload(self.config)
+        return show_config_payload(self.config, address=self.primary_address)
 
     def include_item_by_url(self, url: str) -> IncludeResult:
         """Include a GitHub URL in the shared dashboard session."""
@@ -2376,9 +2397,9 @@ class WorkdashSession:
             )
 
     def analysis_url(self, item: WorkItem) -> str:
-        """Return the HTTP URL under which this item's analysis markdown is served."""
+        """Return the HTTP URL serving the item's cached analysis."""
 
-        return _analysis_http_url(item)
+        return _analysis_http_url(item, self.primary_address)
 
     def pin_item_worktree(self, item: WorkItem, stack: ExitStack) -> tuple[Path, int] | None:
         """Pin the item's existing checkout until the caller closes the stack."""
@@ -2562,8 +2583,8 @@ def format_targeted_todo_id(repo: str, number: int) -> str:
     return f"{repo}#ISSUE-WT{number}"
 
 
-def show_config_payload(config: WorkdashConfig) -> dict[str, object]:
-    host, port = server_address()
+def show_config_payload(config: WorkdashConfig, *, address: tuple[str, int]) -> dict[str, object]:
+    host, port = address
     return {
         "agents": {
             "analyze": config.configured_analyze_agents(),
@@ -2574,15 +2595,17 @@ def show_config_payload(config: WorkdashConfig) -> dict[str, object]:
     }
 
 
-def _analysis_http_url(item: WorkItem) -> str:
+def _analysis_http_url(item: WorkItem, address: tuple[str, int]) -> str:
     """Return the absolute HTTP URL serving ``item``'s cached analysis markdown."""
 
-    host, port = server_address()
+    host, port = address
     return f"http://{host}:{port}{AnalysisCache.build_analysis_url_path(item)}"
 
 
 def _work_items_payload(
-    work_items: Sequence[WorkItem], suggestion_markers: SuggestionMarkers
+    work_items: Sequence[WorkItem],
+    suggestion_markers: SuggestionMarkers,
+    address: tuple[str, int],
 ) -> dict[str, object]:
     items = []
     for item in sorted(work_items, key=lambda entry: entry.updated_at, reverse=True):
@@ -2602,7 +2625,9 @@ def _work_items_payload(
                     suggestion_markers.get((item.item_type, item.repo, item.number), "")
                 ),
                 "analysis_available": item.analysis is not None,
-                "analysis_url": _analysis_http_url(item) if item.analysis is not None else None,
+                "analysis_url": (
+                    _analysis_http_url(item, address) if item.analysis is not None else None
+                ),
             }
         )
     return {"items": items}
