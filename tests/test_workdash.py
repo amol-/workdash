@@ -34,7 +34,7 @@ import workdash.workdash as workdash_module
 from view_fake import ISSUE_URL, fake_gh_view_run
 from workdash import dashboard_record
 from workdash.backend import compute_suggestion_markers
-from workdash.config import AgentConfig, WorkdashConfig, load_config, save_config
+from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig, load_config, save_config
 from workdash.control.client import probe_dashboard_session
 from workdash.control.httpserver.app import WorkdashControlServer
 from workdash.control.session import WorkdashSession
@@ -145,6 +145,7 @@ def test_main_loads_initial_table_without_a_zellij_binary(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 0
     assert titles == [item.title]
@@ -179,6 +180,7 @@ def test_main_todo_wiring_passes_multiline_body_to_session(monkeypatch):
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 0
     todo.assert_called_once_with(text="Remember", target="owner/repo", body=body)
@@ -218,6 +220,7 @@ def test_main_bare_interactive_uses_own_zellij_session_from_environment(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 0
 
@@ -316,6 +319,7 @@ def test_main_server_refresh_before_tui_run_updates_session_and_repaints_when_ru
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     if argv:
         shell = MagicMock(side_effect=SystemExit(0))
@@ -395,6 +399,7 @@ def test_main_server_refresh_callback_reraises_unrelated_runtime_errors(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     with pytest.raises(RuntimeError, match="refresh exploded"):
         workdash_module.main([])
@@ -464,6 +469,7 @@ def test_main_passes_configured_agent_choices_and_separate_viewers_to_tui(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 0
 
@@ -586,6 +592,7 @@ def test_main_view_menu_reaches_the_launcher(
     monkeypatch.setattr(github_client_module.shutil, "which", tools.get)
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setattr(backend_module, "_DEFAULT_INCLUDED_STORE_PATH", tmp_path / "included.json")
     config = replace(_VALID_CONFIG, open_command=browser, open_needs_pane=browser_needs_pane)
     monkeypatch.setattr(workdash_module, "load_config", lambda: config)
@@ -751,6 +758,7 @@ def test_main_tui_analyze_callback_uses_worktree_and_backend(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 0
 
@@ -853,6 +861,7 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 0
 
@@ -1016,6 +1025,7 @@ def test_main_exits_with_error_when_gh_is_not_installed(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     exit_code = workdash_module.main([])
 
@@ -1259,6 +1269,7 @@ def test_persistent_pane_reports_missing_config_without_running_setup(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setattr(
         workdash_module,
         "configure",
@@ -1357,6 +1368,7 @@ def test_main_does_not_configure_again_when_the_config_file_exists(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     exit_code = workdash_module.main([])
 
@@ -1382,6 +1394,7 @@ def test_main_reports_a_dangling_config_symlink_without_running_the_wizard(
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 1
     assert "workdash --configure" in capsys.readouterr().err
@@ -1417,6 +1430,7 @@ def test_main_exits_with_error_when_config_incomplete(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 1
 
@@ -2616,6 +2630,7 @@ def test_main_reports_gh_authentication_failure_before_invalid_config_json(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     exit_code = workdash_module.main([])
 
@@ -2897,6 +2912,7 @@ def test_main_refuses_to_start_at_an_unusable_dashboard_address(
 def test_tui_refuses_an_address_served_by_a_foreign_session(monkeypatch, capsys, startup_zellij):
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-9999")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setattr(
         client_module,
         "probe_dashboard_session",
@@ -2912,6 +2928,18 @@ def test_tui_refuses_an_address_served_by_a_foreign_session(monkeypatch, capsys,
     error = capsys.readouterr().err
     assert "workdash-9900" in error and "127.0.0.1:9999" in error
     auth.assert_not_called()
+
+
+def test_tui_refuses_a_session_created_by_an_older_zellij(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("ZELLIJ", "1")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-9999")
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
+    monkeypatch.delenv("ZELLIJ_SESSION_ID", raising=False)
+    assert workdash_module.main([]) == 1
+    error = capsys.readouterr().err
+    assert f"requires Zellij {ZELLIJ_VERSION} or later" in error
+    assert "workdash-9999" in error
+    assert "Update Zellij" in error
 
 
 @pytest.mark.parametrize("owner", ["workdash-9999", "workdash-9900"], ids=["same", "foreign"])
@@ -2974,6 +3002,7 @@ def test_main_runs_first_time_setup_when_it_cannot_attach(
         monkeypatch.setenv("ZELLIJ", "0")
         monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-9999")
         monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
+        monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     if local_session == "exited":
         sessions.return_value = "workdash-9999 [Created now] (EXITED - attach to resurrect)\n"
     probe = MagicMock(return_value=None)
@@ -3089,6 +3118,7 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     code_calls: list[dict[str, object]] = []
     real_code = control_module.WorkdashSession.code
@@ -3165,6 +3195,7 @@ def test_main_launch_callback_raises_on_unknown_tool(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     assert workdash_module.main([]) == 0
 
@@ -3248,6 +3279,7 @@ def test_invalid_configured_listeners_abort_startup(monkeypatch, capsys, listene
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(
         workdash_module, "load_config", lambda: replace(_VALID_CONFIG, listens=(listener,))
@@ -3408,6 +3440,7 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
 
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", names[0])
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", addresses[0])
 
     def check_authentication(self):
@@ -3445,6 +3478,7 @@ def test_startup_reports_an_occupied_server_address_before_running_tui(monkeypat
 
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-18765")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:18765")
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
@@ -3585,6 +3619,7 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
     session = "workdash-19876"
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", session)
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", address)
     monkeypatch.setenv("WORKDASH_SESSION_ADDRESS", address)
     git = MagicMock()
@@ -3636,6 +3671,7 @@ def test_tui_records_the_serving_dashboard_for_its_session(monkeypatch, failing)
     session = f"workdash-{port}"
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", session)
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", address)
     monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     with DashboardRecords().dashboard_registration(
@@ -3688,6 +3724,7 @@ def test_tui_refuses_a_record_changed_during_startup(monkeypatch, capsys, during
     session = f"workdash-{port}"
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", session)
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", address)
     monkeypatch.setenv("WORKDASH_SESSION_ADDRESS", address)
     records = DashboardRecords()
@@ -3746,6 +3783,7 @@ def test_a_failed_record_write_stops_the_dashboard_server(monkeypatch, tmp_path)
     session = f"workdash-{port}"
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", session)
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", address)
     monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     unwritable = tmp_path / "record-file"

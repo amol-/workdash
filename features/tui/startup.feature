@@ -30,3 +30,9 @@ Feature: Open the dashboard in Zellij
     Given the dashboard is running at the selected address
     When the user presses `q` and reruns `workdash` inside the session with a different `WORKDASH_HOST`
     Then Workdash refuses, names both addresses, and leaves the existing panes unchanged
+
+  @id:F-TUI-STARTUP-S006
+  Scenario: Refuse to open the dashboard in a session created by an older Zellij
+    Given the user is in a Workdash agent shell with address "127.0.0.1:9000" from an older Zellij
+    When the user tries to open the dashboard there with `workdash`
+    Then Workdash refuses and tells the user to update Zellij and start a new session

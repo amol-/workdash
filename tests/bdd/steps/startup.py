@@ -31,7 +31,7 @@ from test_zellij_integration import (
     running_dashboard_return,
 )
 from workdash import workdash as cli
-from workdash.config import AgentConfig, WorkdashConfig, save_config
+from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig, save_config
 from workdash.control.client import WorkdashControlClient
 from workdash.control.session import WorkdashControlError
 
@@ -51,6 +51,16 @@ def _in_workdash_agent_shell(monkeypatch, address):
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", f"workdash-{address.split(':')[1]}")
     monkeypatch.setenv("WORKDASH_HOST", address)
+
+
+@given(
+    parsers.parse(
+        'the user is in a Workdash agent shell with address "{address}" from an older Zellij'
+    )
+)
+def _in_workdash_agent_shell_from_an_older_zellij(monkeypatch, address):
+    _in_workdash_agent_shell(monkeypatch, address)
+    monkeypatch.delenv("ZELLIJ_SESSION_ID", raising=False)
 
 
 @given(parsers.parse('the user has `WORKDASH_HOST` set to "{address}" outside Zellij'))
@@ -100,6 +110,14 @@ def _launcher_guidance(startup_result):
     status, error = startup_result
     assert status in (1, 2)
     assert "run 'workdash' outside Zellij" in error
+
+
+@then("Workdash refuses and tells the user to update Zellij and start a new session")
+def _older_zellij_guidance(startup_result):
+    status, error = startup_result
+    assert status == 1
+    assert f"requires Zellij {ZELLIJ_VERSION} or later" in error
+    assert "Update Zellij" in error
 
 
 @given("the GitHub CLI is installed but not authenticated")

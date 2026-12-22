@@ -95,7 +95,13 @@ def _server_log_in_tmp_path(tmp_path, monkeypatch):
 def _not_inside_zellij(monkeypatch):
     """Keep the suite independent of the Zellij pane pytest itself runs in."""
 
-    for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
+    for key in (
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
+        "ZELLIJ_SESSION_ID",
+        "WORKDASH_SESSION_ADDRESS",
+    ):
         monkeypatch.delenv(key, raising=False)
 
 

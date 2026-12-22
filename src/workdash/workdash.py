@@ -17,6 +17,7 @@ from .backend import SuggestionMarkers, WorkdashBackend
 from .birdview import DEFAULT_TOP, FORMATS
 from .config import (
     CONFIG_PATH,
+    ZELLIJ_VERSION,
     WorkdashConfig,
     WorkdashConfigValidationError,
     configure,
@@ -781,6 +782,12 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
             raise RuntimeError(
                 f"Zellij session {session!r} is not the Workdash session for {address}; "
                 "run 'workdash' outside Zellij."
+            )
+        if not os.getenv("ZELLIJ_SESSION_ID"):
+            raise RuntimeError(
+                f"Workdash requires Zellij {ZELLIJ_VERSION} or later; session {session!r} was "
+                "created by an older Zellij. Update Zellij and run 'workdash' outside Zellij "
+                "to start a new session."
             )
         if launcher.dashboard_is_running(session, control_address=control_address):
             print("Workdash is already running; new options are ignored.", flush=True)
