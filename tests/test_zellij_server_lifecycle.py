@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -42,7 +42,7 @@ from zellij_test_teardown import (
     live_processes,
     reap_owned_zellij_processes,
     teardown_test_socket_dir,
-    track_zellij_orphans,
+    zellij_resurrection_stops,
     zellij_session_processes,
 )
 
@@ -173,9 +173,8 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
     config = tmp_path / "config.kdl"
     config.write_text(ZELLIJ_TEST_CONFIG + "serialization_interval 1\n")
     shell = tmp_path / "capture-shell"
-    cache = tmp_path / "cache"
-    pids = cache / "pids"
-    launch_session = cache / "session"
+    pids = tmp_path / "pids"
+    launch_session = tmp_path / "launch-session"
     release = tmp_path / "fork-late-child"
     late_ready = tmp_path / "late-child-pid"
     late_fork = (
@@ -191,7 +190,7 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
         "#!/bin/sh\ntrap '' HUP\nsleep 120 &\n"
         f'printf "%s" "$ZELLIJ_SESSION_NAME" > {shlex.quote(str(launch_session))}\n'
         f'echo "$PPID $$ $!" > {shlex.quote(str(pids))}\n'
-        f"echo pane-ready\n{late_fork}wait\n"
+        f"echo capture-pane-ready\n{late_fork}wait\n"
     )
     shell.chmod(0o700)
     with _private_socket_dir() as sockets:
@@ -199,7 +198,7 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
             **os.environ,
             "ZELLIJ_SOCKET_DIR": sockets,
             "ZELLIJ_CONFIG_FILE": str(config),
-            "XDG_CACHE_HOME": str(cache),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
             "TERM": "xterm-256color",
             "SHELL": str(shell),
         }
@@ -218,11 +217,17 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
         delete_attempted = False
         owned = {}
 
-        def wait_until_serialized():
+        def capture_steps():
+            yield "until", ("capture-pane-ready", 10)
+            # Keep emergency cleanup independent of capture's teardown path.
+            live = live_processes()
+            session = launch_session.read_text()
+            for pid in map(int, pids.read_text().split()):
+                owned[pid, live[pid].started] = session
             if case == "late-child":
                 # Zellij needs its serialized session before delete can report success.
                 deadline = time.monotonic() + 10
-                while not any(cache.rglob("session-layout.kdl")):
+                while not any((tmp_path / "cache").rglob("session-layout.kdl")):
                     assert time.monotonic() < deadline, "Zellij did not serialize the session"
                     time.sleep(0.05)
 
@@ -250,9 +255,9 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
                     late_pid = int(late_ready.read_text())
                     server, pane, _ = map(int, pids.read_text().split())
                     live = live_processes()
+                    owned[late_pid, live[late_pid].started] = launch_session.read_text()
                     assert live[late_pid].parent == pane
                     assert live[late_pid].pgid == live[pane].pgid == pane
-                    owned[late_pid, live[late_pid].started] = launch_session.read_text()
                     result = run(command, **kwargs)
                     while server in (live := live_processes()) or pane in live:
                         assert time.monotonic() < deadline, "pane was not orphaned by deletion"
@@ -268,8 +273,11 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
         )
         try:
             with patch.object(subprocess, "run", side_effect=run_during_capture), expected as error:
-                _capture_with_orphan_registration(
-                    env, tmp_path / "capture.cast", owned, wait_until_serialized
+                drive.capture(
+                    env,
+                    (80, 24),
+                    capture_steps(),
+                    tmp_path / "capture.cast",
                 )
             assert delete_attempted
             server, pane, child = map(int, pids.read_text().split())
@@ -695,7 +703,7 @@ def exited_dashboard(tmp_path):
     runs = tmp_path / "command-runs"
     command.write_text(f"#!/bin/sh\ntrap '' HUP\necho $$ >> {shlex.quote(str(runs))}\nsleep 120\n")
     command.chmod(0o755)
-    with _private_socket_dir() as sockets, track_zellij_orphans(sockets) as record_orphans:
+    with _private_socket_dir() as sockets:
         script, env = _dashboard_startup_environment(tmp_path, sockets)
         address = env.pop("WORKDASH_HOST")
         name = _session_name_for_address(address)
@@ -704,8 +712,6 @@ def exited_dashboard(tmp_path):
         config = Path(env["HOME"]) / ".config/zellij/config.kdl"
         config.write_text(ZELLIJ_TEST_CONFIG + 'env { WORKDASH_TEST_SENTINEL "from-config"; }\n')
         clients = []
-        previously_owned = {}
-        pane_groups = {}
         client = WorkdashControlClient(address)
 
         def run(*args, launch_env=env):
@@ -714,34 +720,7 @@ def exited_dashboard(tmp_path):
             )
 
         def stop_for_resurrection(*, save=True, pane_pid=None):
-            if pane_pid is not None:
-                # An opaque socket ID can hide the server and its saved pane from discovery.
-                pane = live_processes()[pane_pid]
-                identity = pane_pid, pane.started
-                previously_owned[identity] = name
-                if pane.pgid == pane_pid:
-                    pane_groups[identity] = name
-            previously_owned.update(
-                zellij_session_processes(
-                    zellij,
-                    env,
-                    {name: {pid for pid, _ in clients}},
-                    pane_groups=pane_groups,
-                    previously_owned=previously_owned,
-                )
-            )
-            if save:
-                subprocess.run(
-                    [zellij, "--session", name, "action", "save-session"],
-                    env=env,
-                    capture_output=True,
-                    check=True,
-                    timeout=5,
-                )
-            record_orphans(previously_owned.items(), pane_groups.items())
-            subprocess.run(
-                [zellij, "kill-session", name], env=env, capture_output=True, check=True, timeout=5
-            )
+            stop_session(save=save, pane_pid=pane_pid)
             deadline = time.monotonic() + 15
             probe = "not queried before session exit"
             while time.monotonic() < deadline:
@@ -779,57 +758,55 @@ def exited_dashboard(tmp_path):
             pytest.fail(f"dashboard did not start at {address}; PTY: {output[-4000:]!r}")
 
         try:
-            reopen()
-            deadline = time.monotonic() + 10
-            while not run("--session", name, "action", "list-clients").stdout.splitlines()[1:]:
-                assert time.monotonic() < deadline, "the first terminal did not attach"
-                time.sleep(0.1)
-            tab = run(
-                "--session", name, "action", "new-tab", "--name", "work", "--cwd", str(tmp_path)
-            )
-            assert tab.returncode == 0 and tab.stdout.strip().isdigit(), tab
-            assert (
-                run(
-                    "--session",
-                    name,
-                    "action",
-                    "new-pane",
-                    "--tab-id",
-                    tab.stdout.strip(),
-                    "--name",
-                    "saved-command",
-                    "--",
-                    str(command),
-                ).returncode
-                == 0
-            )
-            deadline = time.monotonic() + 20
-            while not (runs.exists() and runs.read_text()):
-                assert time.monotonic() < deadline, "saved command did not start"
-                time.sleep(0.1)
-            saved_pid = int(runs.read_text())
-            stop_for_resurrection(pane_pid=saved_pid)
-            assert saved_pid in live_processes(), "the saved pane did not survive the session stop"
-            yield SimpleNamespace(
-                name=name,
-                address=address,
-                script=script,
-                env=env,
-                config=config,
-                run=run,
-                client=client,
-                reopen=reopen,
-                stop=stop_for_resurrection,
-                runs=runs,
-                saved_pid=saved_pid,
-            )
+            with zellij_resurrection_stops(zellij, env, name, clients) as stop_session:
+                reopen()
+                deadline = time.monotonic() + 10
+                while not run("--session", name, "action", "list-clients").stdout.splitlines()[1:]:
+                    assert time.monotonic() < deadline, "the first terminal did not attach"
+                    time.sleep(0.1)
+                tab = run(
+                    "--session", name, "action", "new-tab", "--name", "work", "--cwd", str(tmp_path)
+                )
+                assert tab.returncode == 0 and tab.stdout.strip().isdigit(), tab
+                assert (
+                    run(
+                        "--session",
+                        name,
+                        "action",
+                        "new-pane",
+                        "--tab-id",
+                        tab.stdout.strip(),
+                        "--name",
+                        "saved-command",
+                        "--",
+                        str(command),
+                    ).returncode
+                    == 0
+                )
+                deadline = time.monotonic() + 20
+                while not (runs.exists() and runs.read_text()):
+                    assert time.monotonic() < deadline, "saved command did not start"
+                    time.sleep(0.1)
+                saved_pid = int(runs.read_text())
+                stop_for_resurrection(pane_pid=saved_pid)
+                assert saved_pid in live_processes(), (
+                    "the saved pane did not survive the session stop"
+                )
+                yield SimpleNamespace(
+                    name=name,
+                    address=address,
+                    script=script,
+                    env=env,
+                    config=config,
+                    run=run,
+                    client=client,
+                    reopen=reopen,
+                    stop=stop_for_resurrection,
+                    runs=runs,
+                    saved_pid=saved_pid,
+                )
         finally:
-            _cleanup_sessions(
-                zellij,
-                env,
-                [(name, pid, fd) for pid, fd in clients],
-                previously_owned=previously_owned,
-            )
+            _cleanup_sessions(zellij, env, [(name, pid, fd) for pid, fd in clients])
         assert saved_pid not in live_processes(), "cleanup missed the pane from the first stop"
 
 
@@ -984,14 +961,20 @@ def test_resurrected_work_panes_and_later_tabs_survive_another_exit(tmp_path, ex
         pytest.fail(f"dashboard did not respond to quit: {screen}")
 
 
-@pytest.mark.parametrize("termination", ["kill", "timeout"])
+@pytest.mark.parametrize("termination", ["kill", "kill-xdist", "timeout"])
 def test_controller_death_reaps_zellij(request, tmp_path, monkeypatch, termination):
+    # Keep the copied binary in the serial case so no worker can clean it up.
     _run_controller_probe(
-        request, tmp_path, monkeypatch, "_hold_live_sessions", termination=termination, workers=1
+        request,
+        tmp_path,
+        monkeypatch,
+        "_hold_live_sessions",
+        termination=termination,
+        workers=int(termination != "kill"),
     )
 
 
-@pytest.mark.parametrize("teardown", ["session", "directory", "capture", "resurrection"])
+@pytest.mark.parametrize("teardown", ["session", "directory", "resurrection"])
 def test_controller_death_during_teardown_reaps_zellij(request, tmp_path, monkeypatch, teardown):
     probe = "_hold_after_resurrection_stop" if teardown == "resurrection" else "_hold_after_delete"
     _run_controller_probe(request, tmp_path, monkeypatch, probe, teardown=teardown)
@@ -1057,6 +1040,7 @@ def _run_controller_probe(
                 **os.environ,
                 "PYTHONPATH": "tests:site:src",
                 "PYTEST_ADDOPTS": "",
+                "PROBE_TERMINATION": termination,
                 "PROBE_TEARDOWN": teardown,
                 "PROBE_PARENTS": ",".join(map(str, parents)),
             },
@@ -1088,6 +1072,10 @@ def _run_controller_probe(
                 if pid in live and live[pid].started == start
             }
             assert all(path.exists() for path in paths)
+            if termination == "kill-xdist":
+                assert any(live[pid].parent == controller.pid for pid in pids), (
+                    "xdist worker was not live before controller death"
+                )
             if termination == "timeout":
                 # Trigger GNU timeout only after the nested run has live panes.
                 controller.send_signal(signal.SIGALRM)
@@ -1152,14 +1140,19 @@ def probe_zellij_env(request, tmp_path):
     return {"SHELL": str(shell), "TERM": "xterm-256color", "ZELLIJ_CONFIG_FILE": str(config)}
 
 
-def _hold_live_sessions(request, monkeypatch, probe_zellij_env):
+def _hold_live_sessions(request, tmp_path, monkeypatch, probe_zellij_env):
     paths = []
     servers = set()
-    with _shared_zellij_env(monkeypatch), _private_socket_dir() as private:
-        for sockets, cache in (
-            (os.environ["ZELLIJ_SOCKET_DIR"], os.environ["XDG_CACHE_HOME"]),
-            (private, f"{private}/cache"),
-        ):
+    with _shared_zellij_env(monkeypatch), ExitStack() as stack:
+        for private in (False, True):
+            if private:
+                if os.environ["PROBE_TERMINATION"] == "kill":
+                    _install_renamed_zellij(tmp_path / "bin", monkeypatch)
+                sockets = stack.enter_context(_private_socket_dir())
+                cache = f"{sockets}/cache"
+            else:
+                sockets = os.environ["ZELLIJ_SOCKET_DIR"]
+                cache = os.environ["XDG_CACHE_HOME"]
             env = {
                 **os.environ,
                 **probe_zellij_env,
@@ -1225,13 +1218,10 @@ def _hold_after_delete(request, tmp_path, monkeypatch, probe_zellij_env):
             alias = tmp_path / "run-alias"
             alias.symlink_to(Path(sockets).parent, target_is_directory=True)
             monkeypatch.setenv("WORKDASH_TEST_ROOT", str(alias))
-        if teardown != "capture":
-            client = _start_probe_client(request, env)
-            remember_pane()
+        client = _start_probe_client(request, env)
+        remember_pane()
         with patch.object(subprocess, "run", side_effect=pause_after_delete):
-            if teardown == "capture":
-                _capture_with_orphan_registration(env, tmp_path / "capture.cast", {}, remember_pane)
-            elif teardown == "directory":
+            if teardown == "directory":
                 teardown_test_socket_dir(sockets)
             else:
                 _cleanup_sessions(zellij, env, [client])
@@ -1279,32 +1269,6 @@ def _hold_after_resurrection_stop(request, tmp_path, probe_zellij_env):
 
     with patch.object(subprocess, "run", side_effect=pause_after_stop):
         request.getfixturevalue("exited_dashboard")
-
-
-def _capture_with_orphan_registration(env, output, owned, after_ready):
-    """Use native capture, but register its ready pane for pytest's crash reaper."""
-    with track_zellij_orphans(env["ZELLIJ_SOCKET_DIR"]) as record_orphans:
-
-        def steps():
-            yield "until", ("pane-ready", 10)
-            cache = Path(env["XDG_CACHE_HOME"])
-            server, pane, *children = map(int, (cache / "pids").read_text().split())
-            session = (cache / "session").read_text()
-            live = live_processes()
-            assert live[pane].parent == server > 1
-            assert all(live[child].parent == pane for child in children)
-            owned.update(((pid, live[pid].started), session) for pid in (server, pane, *children))
-            record_orphans(
-                owned.items(),
-                (
-                    ((pid, live[pid].started), session)
-                    for pid in (pane, *children)
-                    if live[pid].pgid == pid
-                ),
-            )
-            after_ready()
-
-        drive.capture(env, (80, 24), steps(), output)
 
 
 def _start_probe_client(request, env):

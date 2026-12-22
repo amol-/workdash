@@ -16,7 +16,7 @@ from typing import NamedTuple
 from capture.zellij_teardown import (
     kill_zellij_survivor,
     read_linux_process,
-    teardown_zellij_directory,
+    teardown_zellij,
     zellij_survivors,
 )
 
@@ -91,47 +91,58 @@ def teardown_test_socket_dir(socket_dir):
     for sockets in (socket_dir, socket_dir / "zellij"):
         if sockets.is_symlink() or not sockets.is_dir():
             continue
-        with track_zellij_orphans(sockets) as record_orphans:
-
-            def record(owned, pane_groups):
-                record_orphans(
-                    ((identity, sockets.name) for identity in owned),
-                    ((identity, sockets.name) for identity in pane_groups),
-                )
-
-            teardown_zellij_directory(
-                zellij,
-                {**env, "ZELLIJ_SOCKET_DIR": str(sockets)},
-                record_ownership=record,
-            )
+        teardown_test_zellij(zellij, {**env, "ZELLIJ_SOCKET_DIR": str(sockets)})
     shutil.rmtree(socket_dir)
 
 
+def teardown_test_zellij(zellij, env):
+    """Stop a test-owned Zellij server with controller-death recovery."""
+    with _track_zellij_orphans(env["ZELLIJ_SOCKET_DIR"]) as record:
+        teardown_zellij(zellij, env, before_stop=record)
+
+
 @contextmanager
-def track_zellij_orphans(sockets):
-    """Record verified identities for the reaper until teardown succeeds."""
-    root = os.environ.get(_RUN_ROOT)
-    snapshot = None
+def zellij_resurrection_stops(zellij, env, name, clients):
+    """Track and reap processes left by intentional session stops."""
+    previously_owned = {}
+    pane_groups = {}
+    with _track_zellij_orphans(env["ZELLIJ_SOCKET_DIR"]) as record:
 
-    def record(owned, pane_groups=()):
-        nonlocal snapshot
-        if not root or not Path(sockets).resolve().is_relative_to(Path(root).resolve()):
-            return
-        owned = list(owned)
-        if not owned:
-            return
-        with tempfile.NamedTemporaryFile(
-            mode="w", dir=root, prefix="orphans-", delete=False
-        ) as file:
-            json.dump((owned, list(pane_groups)), file)
-        pending = Path(file.name)
-        snapshot = pending.replace(
-            snapshot if snapshot is not None else pending.with_suffix(".json")
-        )
+        def stop(*, save=True, pane_pid=None):
+            if pane_pid is not None:
+                # An opaque socket ID can hide the server and its saved pane from discovery.
+                pane = live_processes()[pane_pid]
+                identity = pane_pid, pane.started
+                previously_owned[identity] = name
+                if pane.pgid == pane_pid:
+                    pane_groups[identity] = name
+            previously_owned.update(
+                zellij_session_processes(
+                    zellij,
+                    env,
+                    {name: {pid for pid, _ in clients}},
+                    pane_groups=pane_groups,
+                    previously_owned=previously_owned,
+                )
+            )
+            if save:
+                subprocess.run(
+                    [zellij, "--session", name, "action", "save-session"],
+                    env=env,
+                    capture_output=True,
+                    check=True,
+                    timeout=5,
+                )
+            record(previously_owned, pane_groups)
+            subprocess.run(
+                [zellij, "kill-session", name], env=env, capture_output=True, check=True, timeout=5
+            )
 
-    yield record
-    if snapshot is not None:
-        snapshot.unlink()
+        try:
+            yield stop
+        finally:
+            if previously_owned:
+                reap_owned_zellij_processes(previously_owned, pane_groups)
 
 
 def teardown_zellij_sessions(zellij, env, clients, *, previously_owned=None):
@@ -142,7 +153,7 @@ def teardown_zellij_sessions(zellij, env, clients, *, previously_owned=None):
     owned = dict(previously_owned or {})
     pane_groups = {}
     sockets = env.get("ZELLIJ_SOCKET_DIR") or Path(env["XDG_RUNTIME_DIR"]) / "zellij"
-    with track_zellij_orphans(sockets) as record_orphans:
+    with _track_zellij_orphans(sockets) as record_orphans:
         try:
             # Record descendants before Zellij can hang them up and orphan them.
             discovery_deadline = time.monotonic() + 5
@@ -171,7 +182,7 @@ def teardown_zellij_sessions(zellij, env, clients, *, previously_owned=None):
                     zellij, env, by_name, pane_groups=pane_groups, previously_owned=previously_owned
                 )
             )
-            record_orphans(owned.items(), pane_groups.items())
+            record_orphans(owned, pane_groups)
             for name in by_name:
                 with suppress(subprocess.TimeoutExpired):
                     subprocess.run(
@@ -380,6 +391,40 @@ def live_processes(*, timeout=5):
                 int(parent), started, fields[9] if len(fields) == 10 else "", int(pgid)
             )
     return processes
+
+
+@contextmanager
+def _track_zellij_orphans(sockets):
+    """Record verified identities for the reaper until teardown succeeds."""
+    root = os.environ.get(_RUN_ROOT)
+    snapshot = None
+
+    def record(owned, pane_groups):
+        nonlocal snapshot
+        if not root or not Path(sockets).resolve().is_relative_to(Path(root).resolve()):
+            return
+        if not owned:
+            return
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=root, prefix="orphans-", delete=False
+        ) as file:
+            json.dump(
+                [
+                    list(identities.items())
+                    if isinstance(identities, dict)
+                    else [(identity, Path(sockets).name) for identity in identities]
+                    for identities in (owned, pane_groups)
+                ],
+                file,
+            )
+        pending = Path(file.name)
+        snapshot = pending.replace(
+            snapshot if snapshot is not None else pending.with_suffix(".json")
+        )
+
+    yield record
+    if snapshot is not None:
+        snapshot.unlink()
 
 
 def _reap_zellij_run(root):
