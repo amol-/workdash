@@ -23,6 +23,7 @@ import pytest
 from capture import drive, zellij_teardown
 from capture.zellij_teardown import ZellijTeardownError, teardown_zellij
 
+import zellij_test_teardown
 from test_zellij_integration import (
     ZELLIJ_TEST_CONFIG,
     _cleanup_sessions,
@@ -70,6 +71,7 @@ def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
     clients = []
     owned = {}
     run = subprocess.run
+    run_teardown = zellij_test_teardown._run_teardown_command
     kill = os.kill
     delete_attempted = False
 
@@ -108,7 +110,7 @@ def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
                     return subprocess.CompletedProcess(
                         command, 1, stderr=b"injected delete failure"
                     )
-            return run(command, **kwargs)
+            return run_teardown(command, **kwargs)
 
         def refuse_server_kill(pid, sig):
             assert (pid, sig) != (owned_server, signal.SIGKILL), "delete did not stop the server"
@@ -123,7 +125,7 @@ def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
                 # The server still runs after its socket disappears.
                 socket_version.rename(Path(sockets) / "hidden")
             with monkeypatch.context() as fault:
-                fault.setattr(subprocess, "run", during_teardown)
+                fault.setattr(zellij_test_teardown, "_run_teardown_command", during_teardown)
                 if case == "failed-delete-ps" and sys.platform == "linux":
                     fault.setattr(zellij_teardown, "sys", SimpleNamespace(platform="darwin"))
                 if case == "unverifiable":
@@ -546,6 +548,7 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
     fallback = {}
     kill = os.kill
     run = subprocess.run
+    run_teardown = zellij_test_teardown._run_teardown_command
     previous_socket_dir = os.environ.get("ZELLIJ_SOCKET_DIR")
 
     def kill_except_pane(pid, sig):
@@ -584,7 +587,7 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
             fallback[late_pid, live[late_pid].started] = name
             assert live[late_pid].parent == pane_pid
             assert os.getpgid(late_pid) == os.getpgid(pane_pid)
-        result = run(command, **kwargs)
+        result = (run_teardown if delete else run)(command, **kwargs)
         if delete:
             deleted = result.returncode == 0
             if case == "late-child":
@@ -685,7 +688,16 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
                     assert b"--debug" in argv[3:]
                 owned = zellij_session_processes(zellij, os.environ, {name: set()})
                 if interrupt_cleanup or case in {"two-initial-ps-timeouts", "late-child"}:
-                    fault.setattr(subprocess, "run", run_during_teardown)
+                    fault.setattr(
+                        subprocess,
+                        "run",
+                        lambda command, **kwargs: (
+                            run_during_teardown if command[0] == "ps" else run
+                        )(command, **kwargs),
+                    )
+                    fault.setattr(
+                        zellij_test_teardown, "_run_teardown_command", run_during_teardown
+                    )
                 if interrupt_cleanup:
                     signal.signal(signal.SIGINT, prior_handler)
                 if leave_survivor:
@@ -1003,7 +1015,10 @@ def test_controller_death_reaps_zellij(request, tmp_path, monkeypatch, terminati
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux controller-death cleanup")
-@pytest.mark.parametrize("teardown", ["session", "directory", "resurrection"])
+@pytest.mark.parametrize(
+    "teardown",
+    ["session", "directory", "resurrection", "in-flight-directory", "in-flight-directory-timeout"],
+)
 def test_controller_death_during_teardown_reaps_zellij(request, tmp_path, monkeypatch, teardown):
     probe = "_hold_after_resurrection_stop" if teardown == "resurrection" else "_hold_after_delete"
     _run_controller_probe(request, tmp_path, monkeypatch, probe, teardown=teardown)
@@ -1060,6 +1075,7 @@ def _run_controller_probe(
         }
 
     log_path = tmp_path / "log"
+    teardown_command = {}
     with live_zellij_session(monkeypatch) as foreign, log_path.open("w") as log:
         outer_root = Path(os.environ["WORKDASH_TEST_ROOT"])
         controller = subprocess.Popen(
@@ -1092,12 +1108,17 @@ def _run_controller_probe(
             paths = [root, *map(Path, json.loads(ready.read_text()))]
             live = live_processes()
             processes = recorded("owned")
+            if teardown.startswith("in-flight-"):
+                command_pid = int(probe.with_suffix(".pid").read_text())
+                parent = live[command_pid].parent
+                assert parent == controller.pid or live[parent].parent == controller.pid
+                teardown_command[command_pid, live[command_pid].started] = "in-flight teardown"
             assert sum(pid in live and live[pid].started == start for pid, start in processes) == (
-                3 if teardown else 4
+                3 if teardown in {"session", "directory", "resurrection"} else 4
             )
             pids = {
                 pid
-                for pid, start in processes | recorded("launcher")
+                for pid, start in processes | recorded("launcher") | teardown_command
                 if pid in live and live[pid].started == start
             }
             assert all(path.exists() for path in paths)
@@ -1113,6 +1134,12 @@ def _run_controller_probe(
             assert controller.wait(timeout=12) == (
                 124 if termination == "timeout" else -signal.SIGKILL
             )
+            if teardown == "in-flight-directory-timeout":
+                # Allow scheduling slack beyond the five-second command deadline.
+                deadline = time.monotonic() + 8
+                while _running_pids({command_pid}):
+                    assert time.monotonic() < deadline, "blocked teardown command did not exit"
+                    time.sleep(0.05)
             deadline = time.monotonic() + 20
             while (remaining := [path for path in paths if path.exists()]) or _running_pids(pids):
                 assert time.monotonic() < deadline, (remaining, _running_pids(pids))
@@ -1131,7 +1158,7 @@ def _run_controller_probe(
                         os.killpg(controller.pid, signal.SIGKILL)
                     controller.wait(timeout=5)
                 # Stop launchers first so they cannot recreate a server during cleanup.
-                reap_owned_zellij_processes(recorded("launcher"))
+                reap_owned_zellij_processes(recorded("launcher") | teardown_command)
                 root = Path(run_root.read_text()) if run_root.exists() else None
                 try:
                     if root is not None:
@@ -1212,7 +1239,7 @@ def _hold_after_delete(request, tmp_path, monkeypatch, probe_zellij_env):
             "ZELLIJ_SOCKET_DIR": sockets,
             "XDG_CACHE_HOME": str(cache),
         }
-        run = subprocess.run
+        run_teardown = zellij_test_teardown._run_teardown_command
         server = None
         orphans = set()
 
@@ -1224,7 +1251,7 @@ def _hold_after_delete(request, tmp_path, monkeypatch, probe_zellij_env):
             assert all(live[child].parent == pane for child in children)
             orphans.update([pane, *children])
             _record_probe_processes(request, "owned", {server} | orphans, live=live)
-            run(
+            subprocess.run(
                 [zellij, "--session", (cache / "session").read_text(), "action", "save-session"],
                 env=env,
                 check=True,
@@ -1232,7 +1259,27 @@ def _hold_after_delete(request, tmp_path, monkeypatch, probe_zellij_env):
             )
 
         def pause_after_delete(command, **kwargs):
-            result = run(command, **kwargs)
+            if teardown.startswith("in-flight-") and command[1:3] == ["delete-session", "--force"]:
+                ready = request.path.with_suffix(".json")
+                pending = ready.with_suffix(".pending")
+                pending.write_text(json.dumps([sockets, str(cache)]))
+                return run_teardown(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os, sys, time; from pathlib import Path; "
+                        "pid, pending, ready, delay, *command = sys.argv[1:]; "
+                        "Path(pid).write_text(str(os.getpid())); os.rename(pending, ready); "
+                        "time.sleep(float(delay)); os.execv(command[0], command)",
+                        request.path.with_suffix(".pid"),
+                        pending,
+                        ready,
+                        "60" if teardown == "in-flight-directory-timeout" else "4",
+                        *command,
+                    ],
+                    **kwargs,
+                )
+            result = run_teardown(command, **kwargs)
             if command[1:3] == ["delete-session", "--force"]:
                 deadline = time.monotonic() + 5
                 while server in _running_pids({server}):
@@ -1249,8 +1296,8 @@ def _hold_after_delete(request, tmp_path, monkeypatch, probe_zellij_env):
             monkeypatch.setenv("WORKDASH_TEST_ROOT", str(alias))
         client = _start_probe_client(request, env)
         remember_pane()
-        with patch.object(subprocess, "run", side_effect=pause_after_delete):
-            if teardown == "directory":
+        with patch.object(zellij_test_teardown, "_run_teardown_command", pause_after_delete):
+            if teardown == "directory" or teardown.startswith("in-flight-"):
                 teardown_test_socket_dir(sockets)
             else:
                 _cleanup_sessions(zellij, env, [client])
@@ -1271,11 +1318,11 @@ def _hold_after_resurrection_stop(request, tmp_path, probe_zellij_env):
         "wait\n"
     )
     sleep.chmod(0o700)
-    run = subprocess.run
+    run_teardown = zellij_test_teardown._run_teardown_command
 
     def pause_after_stop(command, **kwargs):
         if command[1:2] != ["kill-session"]:
-            return run(command, **kwargs)
+            return run_teardown(command, **kwargs)
         # The saved pane forks only after resurrection has recorded its snapshot.
         release.touch()
         deadline = time.monotonic() + 5
@@ -1289,14 +1336,14 @@ def _hold_after_resurrection_stop(request, tmp_path, probe_zellij_env):
         server = live[pane].parent
         assert server > 1 and live[shell].parent == pane and live[child].pgid == pane
         _record_probe_processes(request, "owned", {server, pane, shell, child}, live=live)
-        result = run(command, **kwargs)
+        result = run_teardown(command, **kwargs)
         while _running_pids({server}):
             assert time.monotonic() < deadline, "stopped session's server is still alive"
             time.sleep(0.05)
         _hold_probe(request, [kwargs["env"]["ZELLIJ_SOCKET_DIR"]])
         return result
 
-    with patch.object(subprocess, "run", side_effect=pause_after_stop):
+    with patch.object(zellij_test_teardown, "_run_teardown_command", pause_after_stop):
         request.getfixturevalue("exited_dashboard")
 
 

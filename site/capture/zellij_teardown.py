@@ -15,8 +15,9 @@ class ZellijTeardownError(RuntimeError):
     """The scratch directory must be kept because teardown could not be verified."""
 
 
-def teardown_zellij(zellij, env, *, before_stop=None):
+def teardown_zellij(zellij, env, *, before_stop=None, run_command=None):
     """Delete private sessions and stop survivors, optionally reporting verified ownership first."""
+    run_command = subprocess.run if run_command is None else run_command
     socket_dir = Path(env["ZELLIJ_SOCKET_DIR"]).resolve()
     pane_group_leaders = set()
     contract_dir = socket_dir / "contract_version_1"
@@ -33,7 +34,7 @@ def teardown_zellij(zellij, env, *, before_stop=None):
         ):
             # Capture can resolve opaque socket IDs through its own cache.
             with suppress(OSError, subprocess.TimeoutExpired):
-                listing = subprocess.run(
+                listing = run_command(
                     [zellij or "zellij", "list-sessions", "--short"],
                     env=env,
                     capture_output=True,
@@ -45,7 +46,7 @@ def teardown_zellij(zellij, env, *, before_stop=None):
                     sessions = set(listing.stdout.splitlines())
         for name in sorted(sessions):
             try:
-                result = subprocess.run(
+                result = run_command(
                     [zellij or "zellij", "delete-session", "--force", name],
                     env=env,
                     capture_output=True,

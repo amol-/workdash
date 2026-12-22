@@ -97,7 +97,9 @@ def teardown_test_socket_dir(socket_dir):
             def record_directory_orphans(owned, groups):
                 record(dict.fromkeys(owned, sockets.name), dict.fromkeys(groups, sockets.name))
 
-            teardown_zellij(zellij, env, before_stop=record_directory_orphans)
+            teardown_zellij(
+                zellij, env, before_stop=record_directory_orphans, run_command=_run_teardown_command
+            )
     shutil.rmtree(socket_dir)
 
 
@@ -126,7 +128,7 @@ def zellij_resurrection_stops(zellij, env, name, clients):
                 )
             )
             if save:
-                subprocess.run(
+                _run_teardown_command(
                     [zellij, "--session", name, "action", "save-session"],
                     env=env,
                     capture_output=True,
@@ -134,7 +136,7 @@ def zellij_resurrection_stops(zellij, env, name, clients):
                     timeout=5,
                 )
             record(previously_owned, pane_groups)
-            subprocess.run(
+            _run_teardown_command(
                 [zellij, "kill-session", name], env=env, capture_output=True, check=True, timeout=5
             )
 
@@ -186,7 +188,7 @@ def teardown_zellij_sessions(zellij, env, clients, *, previously_owned=None):
             record_orphans(owned, pane_groups)
             for name in by_name:
                 with suppress(subprocess.TimeoutExpired):
-                    subprocess.run(
+                    _run_teardown_command(
                         [zellij, "delete-session", "--force", name],
                         env=env,
                         capture_output=True,
@@ -416,6 +418,39 @@ def _track_zellij_orphans(sockets):
     yield record
     if snapshot is not None:
         snapshot.unlink()
+
+
+def _run_teardown_command(command, *, timeout=5, check=False, **kwargs):
+    root = os.environ.get(_RUN_ROOT)
+    if sys.platform != "linux" or not root:
+        return subprocess.run(command, timeout=timeout, check=check, **kwargs)
+
+    # Keep the run open until the command exits, even if pytest can't enforce its timeout.
+    with (Path(root) / "workers").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        kwargs["start_new_session"] = True
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess, sys\n"
+                "try:\n"
+                "    result = subprocess.run(sys.argv[2:], timeout=float(sys.argv[1]))\n"
+                "except subprocess.TimeoutExpired:\n"
+                "    sys.exit(124)\n"
+                "sys.exit(result.returncode)",
+                str(timeout),
+                *command,
+            ],
+            pass_fds=(lock.fileno(),),
+            **kwargs,
+        )
+    if result.returncode == 124:
+        raise subprocess.TimeoutExpired(command, timeout, result.stdout, result.stderr)
+    result.args = command
+    if check:
+        result.check_returncode()
+    return result
 
 
 def _reap_zellij_run(root):
