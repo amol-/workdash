@@ -42,7 +42,7 @@ def main():
     mode.add_argument(
         "--news", action="store_true", help="build and check news without screenshots"
     )
-    parser.add_argument("--setup", action="store_true", help="download the renderer and its font")
+    parser.add_argument("--setup", action="store_true", help="download the renderer and its fonts")
     parser.add_argument("--list", action="store_true", help="list available captures")
     parser.add_argument(
         "--work",
@@ -57,6 +57,8 @@ def main():
         return report(site, verify_news=True)
     renderer = args.work / "agg-1.5.0"
     font = args.work / "fonts/NotoEmoji.ttf"
+    regular = args.work / "fonts/JetBrainsMono-Regular.ttf"
+    bold = args.work / "fonts/JetBrainsMono-Bold.ttf"
     if args.setup:
         for path, url, sha256 in (
             (
@@ -69,6 +71,18 @@ def main():
                 "https://raw.githubusercontent.com/google/fonts/"
                 "b979dba422e445492b0eb9951ac52ee0b4d648c3/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf",
                 "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551",
+            ),
+            (
+                regular,
+                "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/fonts/ttf/"
+                "JetBrainsMono-Regular.ttf",
+                "a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f",
+            ),
+            (
+                bold,
+                "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/fonts/ttf/"
+                "JetBrainsMono-Bold.ttf",
+                "5590990c82e097397517f275f430af4546e1c45cff408bde4255dad142479dcb",
             ),
         ):
             with urllib.request.urlopen(url) as download:
@@ -84,8 +98,8 @@ def main():
         for name, (page, size, _, _) in SHOTS.items():
             print(f"{name:20} {page:15} {size[0]}x{size[1]}")
         return 0
-    if not args.news and not (renderer.is_file() and font.is_file()):
-        parser.error("run --setup first to install the renderer and its font")
+    if not args.news and not all(path.is_file() for path in (renderer, font, regular, bold)):
+        parser.error("run --setup first to install the renderer and its fonts")
     if args.news or args.shot is None:
         try:
             _build_news(site)

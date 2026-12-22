@@ -86,6 +86,8 @@ def _last_frame(renderer, cast):
             str(renderer),
             "--font-dir",
             str(renderer.parent / "fonts"),
+            "--font-family",
+            "JetBrains Mono",
             "--font-size",
             "16",
             "--theme",
