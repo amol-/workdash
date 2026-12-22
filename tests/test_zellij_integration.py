@@ -809,6 +809,80 @@ def private_live_zellij_session(monkeypatch, *, config=None, width=120):
 
 
 @pytest.mark.private_zellij_server
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_workdash_layout_renders_snapshot_theme_in_tip_row(tmp_path, monkeypatch):
+    from workdash.launcher import Zellij, _write_zellij_startup_layout
+
+    zellij = shutil.which("zellij")
+    assert zellij is not None
+    with _private_zellij_env(monkeypatch) as session_env:
+        config = tmp_path / "zellij.kdl"
+        config.write_text(ZELLIJ_TEST_CONFIG + 'theme "default-light"\n')
+        session_env.setenv("HOME", _temporary_home(tmp_path))
+        session_env.setenv("ZELLIJ_CONFIG_FILE", str(config))
+        session_env.setenv("SHELL", "/bin/sh")
+        session_env.setenv("TERM", "xterm-256color")
+        name = f"workdash-theme-{uuid.uuid4().hex[:8]}"
+        address = _free_dashboard_address()
+        layout_path = Path(
+            _write_zellij_startup_layout(
+                ["/bin/sh", "-c", "sleep 120"],
+                session_name=name,
+                agent_command=["/bin/sh", "-c", "sleep 120"],
+                workdir=str(tmp_path),
+            )
+        )
+        env = os.environ.copy()
+        pid = None
+        fd = None
+        raw = bytearray()
+        try:
+            Zellij._start_detached_dashboard(zellij, name, address, layout_path=str(layout_path))
+            pid, fd = pty.fork()
+            if pid == 0:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 110, 0, 0))
+                os.execve(zellij, [zellij, "attach", name], env)
+            os.set_blocking(fd, False)
+            deadline = time.monotonic() + 15
+            last_output = time.monotonic()
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if ready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                    last_output = time.monotonic()
+                elif b"Tip:" in raw and time.monotonic() - last_output >= 0.3:
+                    break
+        finally:
+            if pid is None:
+                with suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(
+                        [zellij, "delete-session", "--force", name],
+                        env=env,
+                        capture_output=True,
+                        timeout=5,
+                    )
+            else:
+                _cleanup_sessions(zellij, env, [(name, pid, fd)])
+            layout_path.unlink(missing_ok=True)
+
+    rows = re.split(rb"\x1b\[\d+;\d+H", bytes(raw))
+    tip_rows = [row for row in rows if b"Tip:" in row]
+    assert tip_rows, bytes(raw[-4000:])
+    tip_row = b"".join(tip_rows)
+    assert b"38;2;90;120;165" in tip_row
+    assert b"38;2;36;31;56" not in tip_row
+    assert b"48;2;246;244;251" in raw
+
+
+@pytest.mark.private_zellij_server
 def test_branchdiff_cleans_up_gh_on_quit_during_refresh(tmp_path, quit_branchdiff_in_zellij):
     repo = tmp_path / "repo"
     repo.mkdir()
