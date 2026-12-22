@@ -1145,6 +1145,10 @@ def _run_controller_probe(
                 assert time.monotonic() < deadline, (remaining, _running_pids(pids))
                 time.sleep(0.05)
             verified = True
+            if teardown == "in-flight-directory":
+                assert probe.with_suffix(".delete-started").exists(), (
+                    "teardown command timed out before reaching the real delete"
+                )
             subprocess.run(
                 [zellij, "-s", foreign, "action", "list-panes"],
                 check=True,
@@ -1268,12 +1272,14 @@ def _hold_after_delete(request, tmp_path, monkeypatch, probe_zellij_env):
                         sys.executable,
                         "-c",
                         "import os, sys, time; from pathlib import Path; "
-                        "pid, pending, ready, delay, *command = sys.argv[1:]; "
+                        "pid, pending, ready, marker, delay, *command = sys.argv[1:]; "
                         "Path(pid).write_text(str(os.getpid())); os.rename(pending, ready); "
-                        "time.sleep(float(delay)); os.execv(command[0], command)",
+                        "time.sleep(float(delay)); Path(marker).touch(); "
+                        "os.execv(command[0], command)",
                         request.path.with_suffix(".pid"),
                         pending,
                         ready,
+                        request.path.with_suffix(".delete-started"),
                         "60" if teardown == "in-flight-directory-timeout" else "4",
                         *command,
                     ],
