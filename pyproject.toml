@@ -46,6 +46,7 @@ workdash = "workdash:main"
 
 [project.optional-dependencies]
 test = [
+  "hypothesis>=6",
   "Pillow>=10.1",
   "pytest>=8",
   "pytest-bdd>=9.0.1",
