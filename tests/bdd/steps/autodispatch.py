@@ -25,6 +25,7 @@ import workdash.control.session as control_module
 import workdash.launcher as launcher_module
 from conftest import stub_session_dispatch
 from gh_work_state_fake import AFTER_PUSH, check_run, install_fake_github, review
+from workdash.autoclose import AutocloseSupervisor
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.httpserver.app import make_control_app
 from workdash.control.session import WorkdashSession
@@ -317,8 +318,41 @@ def coding_agent_running(dashboard_dispatch, scenario_state, monkeypatch):
     monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
     supervised = []
     scenario_state["supervised"] = supervised
-    monkeypatch.setattr(session.autoclose, "supervise", lambda **kw: supervised.append(kw))
+
+    def supervise(**kw):
+        # Record the call and still register the pane, so the scenario runs with
+        # real supervision state instead of a stubbed registry.
+        supervised.append(kw)
+        AutocloseSupervisor.supervise(session.autoclose, **kw)
+
+    monkeypatch.setattr(session.autoclose, "supervise", supervise)
     _install_cli(monkeypatch, session)
+
+
+@given("the user manually launched a coding agent on ready issue `owner/repo#ISSUE-1`")
+def manual_coding_agent_running(dashboard_dispatch, scenario_state, monkeypatch):
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.add_issue("owner/repo#1")
+    github.pull_requests.clear()
+    worktree = session.config.workdir / "owner_repo_9"
+    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **kw: str(worktree))
+    panes = scenario_state["panes"]
+    panes.append({"id": 9, "title": "code_other"})
+    closed = []
+    scenario_state["closed_panes"] = closed
+
+    def close(_session, pane_id):
+        closed.append(pane_id)
+        panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
+
+    monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
+    _install_cli(monkeypatch, session)
+    launched = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False
+    )
+    assert launched["status"] == "launched"
+    scenario_state["manual_pane_id"] = launched["pane_id"]
 
 
 @when("the user runs `workdash autodispatch owner/repo#ISSUE-1`")
@@ -355,6 +389,17 @@ def pane_replaced_at_dispatch(scenario_state, capsys):
     output = capsys.readouterr().out
     assert "scope=owner/repo item=owner/repo#1 stage=developing" in output
     assert "terminal_7" not in output
+
+
+@then("the manual coding pane keeps running and the session finishes without a replacement")
+def manual_pane_kept(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    assert scenario_state["closed_panes"] == []
+    assert scenario_state["manual_pane_id"] in {
+        f"terminal_{pane['id']}" for pane in scenario_state["panes"]
+    }
+    assert len(scenario_state["agent_launches"]) == 1
 
 
 def _install_cli(monkeypatch, session):

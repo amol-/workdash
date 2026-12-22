@@ -5503,7 +5503,9 @@ def _resumed_target(monkeypatch, session, worktree):
         "autostart_briefing",
         lambda item, **kwargs: (item, None, WorkAction.ADDRESS_REVIEW),
     )
-    selection = SimpleNamespace(claim_paths=(worktree,), prepare=lambda **kwargs: str(worktree))
+    selection = SimpleNamespace(
+        claim_paths=(worktree,), path=worktree, prepare=lambda **kwargs: str(worktree)
+    )
     monkeypatch.setattr(session, "_select_resumed_checkout", lambda _target: selection)
     return _ResumedPullRequestTarget(issue, pr, explicit=False)
 
@@ -5654,6 +5656,117 @@ def test_dispatch_once_forwards_take_over_to_the_launch(monkeypatch, tmp_path):
     assert code.call_args.kwargs["take_over"] is True
     session._dispatch_once(scope="owner/repo", agent="pi")
     assert code.call_args.kwargs["take_over"] is False
+
+
+def test_code_take_over_before_launch_failure_leaves_the_existing_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    def boom():
+        raise RuntimeError("selection limit reached")
+
+    with pytest.raises(RuntimeError, match="selection limit reached"):
+        session.code(
+            target="owner/repo#ISSUE-1",
+            agent="pi",
+            autostart=True,
+            autoclose=True,
+            take_over=True,
+            before_launch=boom,
+        )
+
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_supervised_pane_launched_while_preparing_the_prompt(
+    monkeypatch, tmp_path
+):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+
+    def prepare(*args, **kwargs):
+        # Another session opens a supervised pane on the worktree during prompt prep.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        _supervise_pane(session, worktree, 8, session.work_items[0])
+        return "PROMPT"
+
+    monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", prepare)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [8]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_manually_launched_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    first = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False)
+    assert first["status"] == "launched"
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", first["pane_id"])
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [30]
+    assert launch_agent.call_count == 1
+
+
+def test_dispatch_once_take_over_respects_a_manually_launched_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    first = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False)
+    assert first["status"] == "launched"
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "no_ready_task"
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [30]
+    assert launch_agent.call_count == 1
+
+
+def test_launch_resumed_work_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+    pr_state = PullRequestWorkState(
+        item=target.pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="failing",
+        failing_checks=("tests",),
+        feedback=(),
+    )
+
+    result, _reconciliation = session._launch_resumed_work(
+        target=target,
+        pr=pr_state,
+        agent="pi",
+        group="owner_repo",
+        before_launch=lambda: None,
+        take_over=False,
+        allow_behind=False,
+        leave_if_clean=False,
+    )
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    launch_agent.assert_called_once()
 
 
 @pytest.mark.parametrize("autostart", [False, True])
