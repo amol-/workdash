@@ -34,3 +34,11 @@ Feature: Get to the dashboard after repairing setup
     Then the wizard reports a usable local installation of Zellij
     When the user runs `workdash` to open the dashboard again
     Then the dashboard shows the tracked issue "Fix the issue"
+
+  @id:F-SETUP-RECOVERY-S003
+  Scenario: Repair an invalid configuration before installing Zellij
+    Given the saved configuration is missing the analysis viewer
+    And Zellij is not on PATH for setup
+    When the user runs `workdash` to open the dashboard
+    Then Workdash reports the missing `analysis_viewer` setting
+    And Workdash directs them to `workdash --configure`

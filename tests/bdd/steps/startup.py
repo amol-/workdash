@@ -35,6 +35,8 @@ from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig, save_co
 from workdash.control.client import WorkdashControlClient
 from workdash.control.session import WorkdashControlError
 
+from .common import make_valid_config
+
 
 @given(parsers.parse('the user is in a Zellij session named "{name}" with {address}'))
 def _in_personal_session(monkeypatch, name, address):
@@ -313,6 +315,8 @@ def _installed_zellij(monkeypatch, tmp_path, version):
     config = tmp_path / "config.json"
     config.touch()
     monkeypatch.setattr(cli, "CONFIG_PATH", config)
+    # A Zellij failure makes startup check the config, so keep it valid and local.
+    monkeypatch.setattr(cli, "load_config", lambda: make_valid_config())
     monkeypatch.setenv("WORKDASH_HOST", _free_dashboard_address())
     monkeypatch.setattr(
         cli.GitHubClient, "check_authentication", lambda self: pytest.fail("preflight")

@@ -749,8 +749,16 @@ def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> 
         launcher.zellij.exec_zellij_wrapped_workdash(
             pane_args, preflight, control_address=control_address
         )
-    except launcher.ZellijBinaryUnavailableError as error:
-        print(f"Error: {config_access_error or error}", file=sys.stderr, flush=True)
+    except (launcher.ZellijBinaryUnavailableError, launcher.ZellijVersionError) as error:
+        # Zellij cannot launch the dashboard. A broken config needs --configure,
+        # which also installs the pinned Zellij; --dependencies cannot fix it, so
+        # surface the config error first and suggest --dependencies only when the
+        # config validates. A running dashboard still attaches without any config
+        # check: this handler runs only after the launch already failed.
+        if config_access_error is not None:
+            print(f"Error: {config_access_error}", file=sys.stderr, flush=True)
+        elif WorkdashCommands().preload_config() is not None:
+            print(f"Error: {error}", file=sys.stderr, flush=True)
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr, flush=True)
     return 1

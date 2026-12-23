@@ -1214,7 +1214,12 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
 
     monkeypatch.setenv("PATH", str(tmp_path))
     assert workdash_module.main([]) == 1
-    assert "Run 'workdash --dependencies'" in capsys.readouterr().err
+    # The config is invalid too, so the error suggests --configure, which repairs
+    # the config and installs the pinned Zellij; --dependencies cannot fix it.
+    error = capsys.readouterr().err
+    assert "analysis_viewer" in error
+    assert "Run 'workdash --configure'" in error
+    assert "--dependencies" not in error
     monkeypatch.setenv("PATH", str(tmp_path))
     assert workdash_module.main(["--configure"]) == 0
     assert load_config(path) == repaired
@@ -1224,7 +1229,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
     with pytest.raises(SystemExit, match="^0$"):
         workdash_module.main([])
 
-    load.assert_called_once_with()
+    assert load.call_count == 2
     launch.assert_called_once()
     executable, argv = launch.call_args.args
     assert session_marker.exists()

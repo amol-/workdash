@@ -66,6 +66,10 @@ class ZellijBinaryUnavailableError(RuntimeError):
     """No executable Zellij client was found on PATH or in Workdash's bin directory."""
 
 
+class ZellijVersionError(RuntimeError):
+    """The available Zellij client is older than Workdash requires or cannot be checked."""
+
+
 @dataclass(frozen=True)
 class ZellijPaneLaunch:
     session: str | None
@@ -342,10 +346,12 @@ def _require_zellij_version(zellij: str) -> None:
             timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f"Cannot check the version of {zellij}: {error}\n{upgrade}") from error
+        raise ZellijVersionError(
+            f"Cannot check the version of {zellij}: {error}\n{upgrade}"
+        ) from error
     release = re.fullmatch(r"zellij (\d+)\.(\d+)\.(\d+)", version)
     if release is None or tuple(map(int, release.groups())) < _MIN_ZELLIJ_VERSION:
-        raise RuntimeError(f"Found {version!r} at {zellij}. {upgrade}")
+        raise ZellijVersionError(f"Found {version!r} at {zellij}. {upgrade}")
 
 
 def is_live_zellij_pane(pane: dict[str, object]) -> bool:
