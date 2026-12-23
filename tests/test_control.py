@@ -4651,14 +4651,16 @@ def test_terminal_resolves_an_unlisted_targeted_todo_not_the_targets_issue(monke
 
 def test_terminal_does_not_launch_when_todo_checkout_conflicts(monkeypatch, tmp_path):
     session = _ready_session(tmp_path)
-    todo = _github_issue("testuser/todos", 1, todo_target="https://codeberg.org/owner/repo.git")
+    target = "https://codeberg.org/owner/repo.git"
+    todo = _github_issue("testuser/todos", 1, todo_target=target)
     session.work_items.append(todo)
-    clone = tmp_path / "owner_repo"
-    clone.mkdir()
+    clone = repo_worktree.main_repo_path(str(tmp_path), target)
+    clone.mkdir(parents=True)
     marker = clone / "work.txt"
     marker.write_text("local changes")
 
-    def run(cmd, *, cwd, **kwargs):
+    def run(cmd, *, cwd=None, **kwargs):
+        assert cmd[:2] != ["git", "clone"], "must not clone over an occupied checkout"
         assert cwd == clone
         match cmd:
             case ["git", "rev-parse", "--show-toplevel"]:
