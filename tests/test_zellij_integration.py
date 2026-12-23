@@ -1505,6 +1505,53 @@ def test_same_named_dashboard_in_another_zellij_instance_is_not_attached(tmp_pat
 
 
 @pytest.mark.private_zellij_server
+def test_plugin_recovery_waits_in_a_work_tab_before_first_keystroke(tmp_path, monkeypatch):
+    from workdash import launcher
+
+    with (
+        _private_socket_dir() as sockets,
+        dashboard_address_recovery(tmp_path, sockets) as dashboard,
+    ):
+        action = dashboard["action"]
+
+        def panes():
+            return json.loads(action("list-panes", "--json", "--all", "--tab"))
+
+        [dashboard_pane] = [p for p in panes() if p["title"] == "workdash tui"]
+        dashboard_tab = dashboard_pane["tab_id"]
+        [original] = _workdash_plugin_panes(panes())
+        action("close-pane", "-p", f"plugin_{original['id']}")
+        action("new-tab", "--name", "other-work")
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            action("current-tab-info", "--json")
+        assert "No active tab found for current client" in error.value.stderr
+
+        for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+            monkeypatch.setenv(key, dashboard["env"][key])
+        monkeypatch.setenv("ZELLIJ_PANE_ID", str(dashboard_pane["id"]))
+        run = Mock(wraps=launcher._run_launch_command)
+        monkeypatch.setattr(launcher, "_run_launch_command", run)
+        name = _session_name_for_address(dashboard["env"]["WORKDASH_HOST"])
+        with launcher.zellij.prepare_dashboard_session(name):
+            deadline = time.monotonic() + 10
+            while sum("current-tab-info" in call.args[0] for call in run.call_args_list) < 2:
+                assert time.monotonic() < deadline, "recovery did not wait on the work tab"
+                time.sleep(0.05)
+            assert not any("launch-plugin" in call.args[0] for call in run.call_args_list)
+            assert not _workdash_plugin_panes(panes())
+
+            action("go-to-tab-by-id", str(dashboard_tab))
+            deadline = time.monotonic() + 10
+            while not (plugins := _workdash_plugin_panes(panes())):
+                assert time.monotonic() < deadline, "plugin did not recover without a keystroke"
+                time.sleep(0.05)
+
+        [recovered] = plugins
+        assert recovered["tab_id"] == dashboard_tab
+        assert not any("list-clients" in call.args[0] for call in run.call_args_list)
+
+
+@pytest.mark.private_zellij_server
 @pytest.mark.parametrize("repeat", range(2))
 def test_recovered_plugin_stays_in_dashboard_tab_during_second_client_input(
     tmp_path, monkeypatch, repeat
