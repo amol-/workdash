@@ -873,6 +873,22 @@ def test_issue_scope_reuses_a_blockers_existing_pull_request_only_with_automerge
     assert ready(False) == []
 
 
+def test_issue_scope_does_not_resume_a_followed_blockers_pull_request_without_automerge(
+    monkeypatch,
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
+    github.add_issue("owner/repo#7", parent="owner/repo#1")
+    github.add_issue("owner/repo#2")
+    github.add_pull_request("owner/repo#9", closes=("owner/repo#2",))
+
+    ready = _ready_issue_scope("owner/repo", 1)
+
+    # The scope root's open sub-issue must not make the followed blocker's
+    # waiting-stage pull request actionable without automerge.
+    assert [format_work_item_id(work.item) for work in ready] == ["owner/repo#ISSUE-7"]
+
+
 def test_issue_scope_names_the_blockers_when_no_work_can_proceed(monkeypatch) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))

@@ -1408,14 +1408,17 @@ class GitHubClient:
             {(entry.item.repo.lower(), entry.item.number): entry for entry in issues}.values()
         )
         resume_pr_stages = issue is not None and scope_issue.has_open_descendants
-        pull_requests = {
-            (repo.lower(), number): (repo, number)
-            for entry in issues
-            if entry.is_open
-            and not entry.blocked
-            and (entry.item.repo.lower(), entry.item.number) not in followed
-            for repo, number in entry.open_pull_requests
-        }
+        # Route each open, unblocked issue's pull requests by whether a followed
+        # blocker reached the issue: only those lookups defer on failure.
+        pull_requests: dict[tuple[str, int], tuple[str, int]] = {}
+        followed_pull_requests: dict[tuple[str, int], tuple[str, int]] = {}
+        for entry in issues:
+            if not entry.is_open or entry.blocked:
+                continue
+            key = (entry.item.repo.lower(), entry.item.number)
+            refs = followed_pull_requests if key in followed else pull_requests
+            for repo, number in entry.open_pull_requests:
+                refs[(repo.lower(), number)] = (repo, number)
         states.update(
             {
                 (state.item.repo.lower(), state.item.number): state
@@ -1427,14 +1430,6 @@ class GitHubClient:
         # A followed blocker whose pull requests cannot be read is as unworkable as
         # one whose issue lookup failed: defer the error and leave it out of the
         # selection, so other ready work in scope still proceeds.
-        followed_pull_requests = {
-            (repo.lower(), number): (repo, number)
-            for entry in issues
-            if entry.is_open
-            and not entry.blocked
-            and (entry.item.repo.lower(), entry.item.number) in followed
-            for repo, number in entry.open_pull_requests
-        }
         try:
             states.update(
                 {
@@ -1464,6 +1459,7 @@ class GitHubClient:
             include_shared_pr_issues,
             resume_pr_stages=resume_pr_stages,
             automerge=automerge,
+            followed=followed,
         )
         if not selected and blocker_error is not None:
             raise blocker_error
