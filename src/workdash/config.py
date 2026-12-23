@@ -969,6 +969,25 @@ def configure(
     return new_config
 
 
+def _zellij_binary_version(zellij_path: Path) -> tuple[int, int, int] | None:
+    """Return the version of the Zellij binary at *zellij_path*, or None if unusable."""
+
+    try:
+        result = subprocess.run(
+            [str(zellij_path), "--version"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.fullmatch(r"zellij (\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+    if match is None:
+        return None
+    return tuple(map(int, match.groups()))
+
+
 def _install_dependencies(
     bin_dir: Path,
     *,
@@ -988,16 +1007,13 @@ def _install_dependencies(
         lambda: install_gh_binary(bin_dir / "gh", github_client=github_client, atomic=atomic)
     )
 
-    detected_zellij = which_fn("zellij")
-    if detected_zellij:
-        print(f"Detected 'zellij' on PATH: {detected_zellij}")
-    elif keep_local and shutil.which(str(bin_dir / "zellij")):
-        print(f"Detected local Zellij: {bin_dir / 'zellij'}")
+    managed_zellij = bin_dir / "zellij"
+    pinned_version = tuple(map(int, ZELLIJ_VERSION.split(".")))
+    managed_version = _zellij_binary_version(managed_zellij) if managed_zellij.exists() else None
+    if managed_version == pinned_version:
+        print(f"Detected local Zellij {ZELLIJ_VERSION}: {managed_zellij}")
     else:
-        print(
-            f"Zellij is not on PATH. Installing a local Zellij binary from {_zellij_release_url()}."
-        )
-        print("To use a global Zellij instead, install it separately and make sure it is on PATH.")
+        print(f"Installing Zellij {ZELLIJ_VERSION} from {_zellij_release_url()}.")
         installed_zellij = install_zellij()
         print(f"Installed Zellij to: {installed_zellij}")
 

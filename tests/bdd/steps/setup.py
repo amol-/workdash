@@ -69,6 +69,16 @@ def setup_cli(tmp_path, monkeypatch, capsys):
             )
         script.chmod(0o755)
 
+    # The managed Zellij binary is already installed and matches the pin.
+    managed_bin = path.parent / "bin"
+    managed_bin.mkdir()
+    managed_zellij = managed_bin / "zellij"
+    managed_zellij.write_text(
+        f'#!/bin/sh\nif [ "$1" = --version ]; then echo "zellij {config.ZELLIJ_VERSION}"; '
+        'else [ "$*" = "list-sessions --no-formatting" ]; fi\n'
+    )
+    managed_zellij.chmod(0o755)
+
     prompts = []
 
     def run(args, answers=(), *, cancel=False):
@@ -204,7 +214,7 @@ def missing_analysis_viewer(setup_cli):
 @given("the user has a complete Workdash configuration but no installed Zellij")
 def existing_settings_without_zellij(setup_cli, monkeypatch):
     _save_existing_settings(setup_cli)
-    _missing_dependency(setup_cli, monkeypatch, "zellij", real_zellij=True)
+    _missing_dependency(setup_cli, monkeypatch, "zellij")
 
 
 @given("Zellij is not on PATH for setup")
@@ -223,6 +233,20 @@ def no_dependencies(setup_cli, monkeypatch):
     _missing_dependency(setup_cli, monkeypatch, "gh")
 
 
+@given("the managed Zellij binary is outdated")
+def outdated_managed_zellij(setup_cli, monkeypatch):
+    managed = setup_cli["path"].parent / "bin" / "zellij"
+    managed.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "zellij 0.45.1"\n')
+    managed.chmod(0o755)
+    _fake_zellij_download(setup_cli, monkeypatch)
+
+
+@given("Zellij is on PATH but the managed binary is missing")
+def path_zellij_without_managed(setup_cli, monkeypatch):
+    (setup_cli["path"].parent / "bin" / "zellij").unlink(missing_ok=True)
+    _fake_zellij_download(setup_cli, monkeypatch)
+
+
 @when("the user runs `workdash --dependencies`")
 def install_dependencies(setup_cli):
     status, setup_cli["output"] = setup_cli["run"](["--dependencies"])
@@ -233,6 +257,11 @@ def install_dependencies(setup_cli):
 def reports_installed_dependencies(setup_cli):
     reports_installation(setup_cli, "Zellij")
     reports_installation(setup_cli, "GitHub CLI")
+
+
+@then("Workdash reports a usable local installation of Zellij")
+def reports_installed_zellij(setup_cli):
+    reports_installation(setup_cli, "Zellij")
 
 
 @then("Workdash exits without prompting or saving a configuration")
@@ -477,16 +506,54 @@ def directs_to_setup(setup_cli):
     assert "workdash --configure" in setup_cli["output"]
 
 
+@then("Workdash directs them to `workdash --dependencies`")
+def directs_to_dependencies(setup_cli):
+    assert "workdash --dependencies" in setup_cli["output"]
+
+
+def _fake_zellij_download(setup_cli, monkeypatch):
+    """Set up a fake Zellij release download without removing any binary."""
+
+    payload = (
+        f'#!/bin/sh\nif [ "$1" = --version ]; then echo "zellij {config.ZELLIJ_VERSION}"; '
+        'else [ "$*" = "list-sessions --no-formatting" ]; fi\n'
+    ).encode()
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz", compresslevel=1) as release:
+        member = tarfile.TarInfo("zellij")
+        member.size = len(payload)
+        release.addfile(member, io.BytesIO(payload))
+
+    previous_urlopen = urllib.request.urlopen
+
+    def release_response(url, *, timeout):
+        if isinstance(url, urllib.request.Request):
+            url = url.full_url
+        if url == config._zellij_release_url():
+            return io.BytesIO(archive.getvalue())
+        return previous_urlopen(url, timeout=timeout)
+
+    monkeypatch.setattr(urllib.request, "urlopen", release_response)
+
+
 def _missing_dependency(setup_cli, monkeypatch, command, *, real_zellij=False):
     if real_zellij:
         if not setup_cli["real_zellij"]:
             pytest.skip("Zellij is not installed on the test host")
         payload = Path(setup_cli["real_zellij"]).read_bytes()
+    elif command == "zellij":
+        payload = (
+            f'#!/bin/sh\nif [ "$1" = --version ]; then echo "zellij {config.ZELLIJ_VERSION}"; '
+            'else [ "$*" = "list-sessions --no-formatting" ]; fi\n'
+        ).encode()
     else:
         # The release service is faked, not the installation. This artifact can
         # be executed after the real installer extracts and installs it.
         payload = f'#!/bin/sh\n[ "$1" = --version ] || exit 1\necho "{command} fixture"\n'.encode()
-    (setup_cli["bin"] / command).unlink()
+    if command == "zellij":
+        # Zellij resolution uses the managed binary, not the PATH copy.
+        (setup_cli["path"].parent / "bin" / "zellij").unlink(missing_ok=True)
+    (setup_cli["bin"] / command).unlink(missing_ok=True)
 
     metadata_url = config.GH_LATEST_RELEASE_API_URL
     asset_url = "https://example.test/gh-release"
@@ -554,14 +621,13 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
         _wait_for_initial_pty_output,
     )
 
-    if setup_cli["bin"].joinpath("zellij").exists():
-        if not setup_cli["real_zellij"]:
-            pytest.skip("Zellij is not installed on the test host")
-        zellij = setup_cli["bin"] / "zellij"
-        zellij.unlink()
-        shutil.copy2(setup_cli["real_zellij"], zellij)
-    else:
-        zellij = setup_cli["path"].parent / "bin" / "zellij"
+    if not setup_cli["real_zellij"]:
+        pytest.skip("Zellij is not installed on the test host")
+    # The managed bin is prepended to PATH, so the real Zellij must live there.
+    zellij = setup_cli["path"].parent / "bin" / "zellij"
+    zellij.parent.mkdir(parents=True, exist_ok=True)
+    zellij.unlink(missing_ok=True)
+    shutil.copy2(setup_cli["real_zellij"], zellij)
     dashboard_script = tmp_path / "dashboard.py"
     dashboard_script.write_text(
         "import sys\n"

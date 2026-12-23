@@ -788,8 +788,8 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         if not session_id:
             raise RuntimeError(
                 f"Workdash requires Zellij {ZELLIJ_VERSION} or later; session {session!r} was "
-                "created by an older Zellij. Update Zellij and run 'workdash' outside Zellij "
-                "to start a new session."
+                "created by an older Zellij. Run 'workdash --dependencies' to update the "
+                "managed Zellij, then run 'workdash' outside Zellij to start a new session."
             )
         if launcher.dashboard_is_running(
             session, control_address=control_address, session_id=session_id

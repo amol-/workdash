@@ -18,8 +18,8 @@ Feature: Get to the dashboard after repairing setup
   Scenario: Install missing Zellij and open the dashboard
     Given the user has a complete Workdash configuration but no installed Zellij
     When the user runs `workdash` to open the dashboard
-    Then Workdash directs them to `workdash --configure`
-    When the user completes `workdash --configure`
+    Then Workdash directs them to `workdash --dependencies`
+    When the user runs `workdash --dependencies`
     Then the wizard reports a usable local installation of Zellij
     When the user runs `workdash` to open the dashboard again
     Then the dashboard shows the tracked issue "Fix the issue"

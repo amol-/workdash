@@ -304,11 +304,11 @@ def _path_with_workdash_local_bin(env_path: str | None = None) -> str:
     parts = path.split(os.pathsep)
     if local_bin in parts:
         return path
-    return os.pathsep.join([path, local_bin])
+    return os.pathsep.join([local_bin, path])
 
 
 def inject_workdash_local_bin_into_path() -> None:
-    """Add workdash's local bin directory to PATH without displacing global tools."""
+    """Prepend workdash's local bin directory to PATH so its pinned tools win."""
 
     os.environ["PATH"] = _path_with_workdash_local_bin()
 
@@ -318,7 +318,7 @@ def _resolve_zellij_binary() -> str:
     zellij = shutil.which("zellij")
     if zellij is None:
         raise ZellijBinaryUnavailableError(
-            "zellij is not installed or not configured. Run 'workdash --configure' to set it up."
+            "zellij is not installed. Run 'workdash --dependencies' to install the pinned Zellij."
         )
     return zellij
 
@@ -327,7 +327,7 @@ def _require_zellij_version(zellij: str) -> None:
     minimum = ".".join(map(str, _MIN_ZELLIJ_VERSION))
     upgrade = (
         f"Workdash requires Zellij {minimum} or later. "
-        "Update Zellij or put a supported version on PATH before retrying Workdash."
+        "Run 'workdash --dependencies' to install the pinned Zellij, then retry Workdash."
     )
     try:
         version = subprocess.run(

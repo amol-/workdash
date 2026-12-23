@@ -669,6 +669,16 @@ def _on_path(*commands: str):
     return lambda cmd: f"/usr/bin/{cmd}" if cmd in commands else None
 
 
+def _fake_managed_zellij(config_path: Path, version: str = ZELLIJ_VERSION) -> Path:
+    """Create a fake managed Zellij binary reporting *version* next to *config_path*."""
+
+    binary = config_path.parent / "bin" / "zellij"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {version}"\n')
+    binary.chmod(0o755)
+    return binary
+
+
 @pytest.fixture
 def shell_with_programs(tmp_path, monkeypatch):
     """Make `/bin/sh` the user's shell and give it only fake `my-agent`/`other-agent` programs."""
@@ -729,6 +739,7 @@ def test_configure_fresh_adds_detected_agents_in_order_and_asks_username(tmp_pat
     # open command, viewer terminal, no more analyze agents, no more code agents,
     # username, workdir, todo default
     input_fn, prompts = _scripted_input("", "", "", "", "octocat", "~/projects", "")
+    _fake_managed_zellij(config_path)
 
     config = configure(
         config_path,
@@ -766,7 +777,7 @@ def test_configure_fresh_adds_detected_agents_in_order_and_asks_username(tmp_pat
     assert "Detected 'pi' on PATH, using analyze: pi -p, launch: pi --approve" in output
     assert "Detected 'vibe' on PATH, using analyze: vibe -p, launch: vibe --trust" in output
     assert "Repositories set to: octocat/*" in output
-    assert "Detected 'zellij' on PATH: /usr/bin/zellij" in output
+    assert f"Detected local Zellij {ZELLIJ_VERSION}:" in output
     assert json.loads(config_path.read_text())["listens"] == []
     assert "listens" in output and "10.0.0.50@10.0.0.213" in output
 
@@ -1767,8 +1778,7 @@ def test_configure_installs_zellij_when_not_on_path(tmp_path, capsys):
 
     assert install_calls == ["install"]
     output = capsys.readouterr().out
-    assert "Zellij is not on PATH. Installing a local Zellij binary from" in output
-    assert "To use a global Zellij instead" in output
+    assert f"Installing Zellij {ZELLIJ_VERSION} from" in output
     assert "Installed Zellij to:" in output
 
 
@@ -1989,6 +1999,11 @@ def test_automatic_setup_replaces_private_dependency_symlink(
     target.write_bytes(b"previous binary")
     target.chmod(0o600)
     destination.symlink_to(target)
+    if binary == "gh":
+        # Zellij must already be satisfied so only the gh installation is attempted.
+        zellij = tmp_path / "bin" / "zellij"
+        zellij.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n')
+        zellij.chmod(0o755)
     new_file = tmp_path / "new-file"
     new_file.touch()
     expected_mode = (new_file.stat().st_mode & 0o777) | 0o111
@@ -2040,8 +2055,15 @@ def test_automatic_setup_refuses_symlinked_directory(
     config_path, linked_dir = symlinked_setup_directory
     original_target = linked_dir.readlink()
     bin_dir = config_path.parent / "bin"
-    for name in ("zellij", "gh"):
-        (bin_dir / name).write_text(f"existing {name}")
+    # The binary under test must need installation; the other must already be satisfied.
+    zellij_content = (
+        "existing zellij"
+        if binary == "zellij"
+        else f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n'
+    )
+    (bin_dir / "zellij").write_text(zellij_content)
+    (bin_dir / "zellij").chmod(0o755)
+    (bin_dir / "gh").write_text("existing gh")
 
     archive_bytes = BytesIO()
     with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
@@ -2065,7 +2087,7 @@ def test_automatic_setup_refuses_symlinked_directory(
     assert f"symlinked directory {linked_dir}." in str(refusal.value)
     assert linked_dir.readlink() == original_target
     assert {file.name: file.read_text() for file in bin_dir.iterdir()} == {
-        "zellij": "existing zellij",
+        "zellij": zellij_content,
         "gh": "existing gh",
     }
     assert not config_path.exists()
@@ -2082,22 +2104,24 @@ def test_automatic_setup_refuses_symlinked_directory(
     assert json.loads(config_path.read_text())["github_username"] == "octocat"
 
 
-def test_automatic_setup_allows_symlinked_directory_when_dependencies_are_on_path(
+def test_automatic_setup_allows_symlinked_directory_when_dependencies_are_satisfied(
     symlinked_setup_directory,
 ):
     config_path, _ = symlinked_setup_directory
+    bin_dir = config_path.parent / "bin"
+    _fake_managed_zellij(config_path)
     client = MagicMock()
 
     configure(
         config_path,
         input_fn=lambda prompt: "octocat" if prompt == "GitHub username: " else "",
-        which_fn=_on_path("gh", "zellij", "claude", "xdg-open", "open"),
+        which_fn=_on_path("gh", "claude", "xdg-open", "open"),
         github_client=client,
         create_only=True,
     )
 
     assert json.loads(config_path.read_text())["github_username"] == "octocat"
-    assert not list((config_path.parent / "bin").iterdir())
+    assert [file.name for file in bin_dir.iterdir()] == ["zellij"]
     assert not client.mock_calls
 
 
@@ -2110,6 +2134,11 @@ def test_failed_automatic_installer_write_leaves_previous_install_usable(
     previous_bytes = b"previous complete binary"
     destination.write_bytes(previous_bytes)
     destination.chmod(0o755)
+    if binary == "gh":
+        # Zellij must already be satisfied so only the gh installation is attempted.
+        zellij = tmp_path / "bin" / "zellij"
+        zellij.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n')
+        zellij.chmod(0o755)
     archive_bytes = BytesIO()
     with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
         payload = b"new complete binary"
@@ -2134,7 +2163,10 @@ def test_failed_automatic_installer_write_leaves_previous_install_usable(
 
     assert destination.read_bytes() == previous_bytes
     assert destination.stat().st_mode & 0o111 == 0o111
-    assert list(destination.parent.iterdir()) == [destination]
+    expected_files = {destination.name}
+    if binary == "gh":
+        expected_files.add("zellij")
+    assert {file.name for file in destination.parent.iterdir()} == expected_files
 
 
 @pytest.mark.parametrize("on_path", [True, False])
@@ -2148,7 +2180,8 @@ def test_dependencies_keep_existing_executables(tmp_path, monkeypatch, capsys, o
     for binary in ("zellij", "gh"):
         for directory in (system_bin, private_bin) if on_path else (private_bin,):
             executable = directory / binary
-            executable.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{binary} test"\n')
+            version = ZELLIJ_VERSION if binary == "zellij" else "test"
+            executable.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{binary} {version}"\n')
             executable.chmod(0o755)
     monkeypatch.setattr(workdash, "CONFIG_PATH", config_path)
     monkeypatch.setenv("PATH", str(system_bin))
@@ -2158,8 +2191,9 @@ def test_dependencies_keep_existing_executables(tmp_path, monkeypatch, capsys, o
     for _ in range(2):
         assert workdash.main(["--dependencies"]) == 0
         output = capsys.readouterr().out
-        selected = system_bin if on_path else private_bin
-        assert all(str(selected / tool) in output for tool in ("zellij", "gh"))
+        assert str(private_bin / "zellij") in output
+        gh_location = system_bin if on_path else private_bin
+        assert str(gh_location / "gh") in output
     assert config_path.read_text() == "not JSON"
     assert os.environ["PATH"] == str(system_bin)
 
@@ -2180,6 +2214,109 @@ def test_dependencies_rejects_other_modes(args, capsys):
         workdash.main(["--dependencies", *args])
     assert exc.value.code == 2
     assert "--dependencies cannot be combined" in capsys.readouterr().err
+
+
+def test_dependencies_updates_outdated_managed_zellij(tmp_path, monkeypatch, capsys):
+    """An outdated managed Zellij is replaced with the pinned release."""
+
+    import workdash.config as config_module
+
+    config_path = tmp_path / "settings" / "config.json"
+    private_bin = config_path.parent / "bin"
+    private_bin.mkdir(parents=True)
+    config_path.write_text("not JSON")
+    system_bin = tmp_path / "system-bin"
+    system_bin.mkdir()
+    gh = system_bin / "gh"
+    gh.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh test"\n')
+    gh.chmod(0o755)
+    # Managed zellij reports an older version than the pin.
+    managed = private_bin / "zellij"
+    managed.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "zellij 0.45.1"\n')
+    managed.chmod(0o755)
+    monkeypatch.setattr(workdash, "CONFIG_PATH", config_path)
+    monkeypatch.setenv("PATH", str(system_bin))
+
+    install_calls: list[str] = []
+
+    def fake_install() -> str:
+        install_calls.append("install")
+        managed.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n')
+        managed.chmod(0o755)
+        return str(managed)
+
+    monkeypatch.setattr(
+        config_module,
+        "install_zellij_binary",
+        lambda *args, **kwargs: fake_install(),
+    )
+
+    assert workdash.main(["--dependencies"]) == 0
+    output = capsys.readouterr().out
+    assert install_calls == ["install"]
+    assert f"Installing Zellij {ZELLIJ_VERSION} from" in output
+    assert f"Installed Zellij to: {managed}" in output
+
+    # A second run sees the pinned version and skips the download.
+    assert workdash.main(["--dependencies"]) == 0
+    output = capsys.readouterr().out
+    assert install_calls == ["install"]
+    assert f"Detected local Zellij {ZELLIJ_VERSION}: {managed}" in output
+
+
+def test_dependencies_installs_managed_zellij_even_when_path_has_one(tmp_path, monkeypatch, capsys):
+    """A zellij on PATH does not satisfy the managed-binary check."""
+
+    import workdash.config as config_module
+
+    config_path = tmp_path / "settings" / "config.json"
+    private_bin = config_path.parent / "bin"
+    private_bin.mkdir(parents=True)
+    config_path.write_text("not JSON")
+    system_bin = tmp_path / "system-bin"
+    system_bin.mkdir()
+    for binary in ("zellij", "gh"):
+        executable = system_bin / binary
+        version = ZELLIJ_VERSION if binary == "zellij" else "test"
+        executable.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{binary} {version}"\n')
+        executable.chmod(0o755)
+    monkeypatch.setattr(workdash, "CONFIG_PATH", config_path)
+    monkeypatch.setenv("PATH", str(system_bin))
+
+    install_calls: list[str] = []
+
+    def fake_install() -> str:
+        install_calls.append("install")
+        managed = private_bin / "zellij"
+        managed.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n')
+        managed.chmod(0o755)
+        return str(managed)
+
+    monkeypatch.setattr(
+        config_module,
+        "install_zellij_binary",
+        lambda *args, **kwargs: fake_install(),
+    )
+
+    assert workdash.main(["--dependencies"]) == 0
+    output = capsys.readouterr().out
+    assert install_calls == ["install"]
+    assert f"Installed Zellij to: {private_bin / 'zellij'}" in output
+
+
+def test_zellij_binary_version_parses_release_output(tmp_path):
+    from workdash.config import _zellij_binary_version
+
+    binary = tmp_path / "zellij"
+    binary.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "zellij 0.46.1"\n')
+    binary.chmod(0o755)
+    assert _zellij_binary_version(binary) == (0, 46, 1)
+
+    binary.write_text('#!/bin/sh\necho "not a version"\n')
+    binary.chmod(0o755)
+    assert _zellij_binary_version(binary) is None
+
+    assert _zellij_binary_version(tmp_path / "missing") is None
 
 
 def test_install_zellij_binary_uses_socket_timeout(tmp_path, monkeypatch):

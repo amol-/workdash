@@ -117,7 +117,7 @@ def _older_zellij_guidance(startup_result):
     status, error = startup_result
     assert status == 1
     assert f"requires Zellij {ZELLIJ_VERSION} or later" in error
-    assert "Update Zellij" in error
+    assert "workdash --dependencies" in error
 
 
 @given("the GitHub CLI is installed but not authenticated")
@@ -333,7 +333,7 @@ def _reports_zellij_upgrade(startup_result):
     status, error = startup_result
     assert status == 1
     assert f"requires Zellij {ZELLIJ_VERSION} or later" in error
-    assert "Update" in error
+    assert "workdash --dependencies" in error
 
 
 @when("the first terminal closes unexpectedly")

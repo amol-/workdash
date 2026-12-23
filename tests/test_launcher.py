@@ -375,13 +375,13 @@ def test_open_markdown_uses_open_when_xdg_open_is_unavailable(
     assert captured["command"] == ["open", markdown_path.with_suffix(".html").as_uri()]
 
 
-def test_workdash_local_bin_is_appended_to_path_without_displacing_global_bins() -> None:
+def test_workdash_local_bin_is_prepended_to_path_so_pinned_tools_win() -> None:
     existing_path = f"/usr/local/bin{launcher_module.os.pathsep}/usr/bin"
 
     updated_path = launcher_module._path_with_workdash_local_bin(existing_path)
 
-    assert updated_path.startswith(existing_path)
-    assert updated_path.endswith(str(launcher_module._WORKDASH_LOCAL_BIN))
+    assert updated_path.startswith(str(launcher_module._WORKDASH_LOCAL_BIN))
+    assert updated_path.endswith(existing_path)
     assert launcher_module._path_with_workdash_local_bin(updated_path) == updated_path
 
 
@@ -1147,7 +1147,9 @@ def test_launch_terminal_context_raises_clear_error_when_zellij_missing(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setattr(shutil, "which", lambda name: None)
 
-    with pytest.raises(RuntimeError, match="zellij is not installed or not configured"):
+    with pytest.raises(
+        RuntimeError, match="zellij is not installed. Run 'workdash --dependencies'"
+    ):
         launch_terminal_context("/tmp/repo")
 
 
@@ -1499,7 +1501,9 @@ def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
 ) -> None:
     monkeypatch.setattr(shutil, "which", lambda cmd: None)
 
-    with pytest.raises(RuntimeError, match="zellij is not installed or not configured"):
+    with pytest.raises(
+        RuntimeError, match="zellij is not installed. Run 'workdash --dependencies'"
+    ):
         launcher_module.zellij.exec_zellij_wrapped_workdash([], control_address=("127.0.0.1", 8765))
 
 

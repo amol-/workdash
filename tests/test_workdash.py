@@ -1214,7 +1214,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
 
     monkeypatch.setenv("PATH", str(tmp_path))
     assert workdash_module.main([]) == 1
-    assert "Run 'workdash --configure'" in capsys.readouterr().err
+    assert "Run 'workdash --dependencies'" in capsys.readouterr().err
     monkeypatch.setenv("PATH", str(tmp_path))
     assert workdash_module.main(["--configure"]) == 0
     assert load_config(path) == repaired
@@ -1315,7 +1315,14 @@ def test_first_run_replaces_private_gh_without_a_system_install(
 
     from unittest.mock import MagicMock
 
-    list_sessions = MagicMock(return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+    def run_mock(command, **kwargs):
+        if command[1:] == ["--version"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=f"zellij {ZELLIJ_VERSION}\n", stderr=""
+            )
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    list_sessions = MagicMock(side_effect=run_mock)
     monkeypatch.setattr(workdash_module.launcher.subprocess, "run", list_sessions)
 
     def install_gh():
@@ -1347,7 +1354,8 @@ def test_first_run_replaces_private_gh_without_a_system_install(
     assert gh.read_text(encoding="utf-8").startswith("#!/bin/sh")
     assert os.environ.get("PATH") == original_path
     assert [call.args[0] for call in list_sessions.call_args_list] == [
-        [str(private_bin / "zellij"), "list-sessions", "--no-formatting"]
+        [str(private_bin / "zellij"), "list-sessions", "--no-formatting"],
+        [str(private_bin / "zellij"), "--version"],
     ]
 
 
@@ -2693,8 +2701,8 @@ def test_main_outside_zellij_reports_missing_zellij(
 
     assert exit_code == 1
     captured = capsys.readouterr()
-    assert "zellij is not installed or not configured" in captured.err
-    assert "--configure" in captured.err
+    assert "zellij is not installed" in captured.err
+    assert "--dependencies" in captured.err
 
 
 def test_main_preserves_a_zellij_wrapper_error_when_config_access_is_denied(
@@ -2939,7 +2947,7 @@ def test_tui_refuses_a_session_created_by_an_older_zellij(monkeypatch, capsys) -
     error = capsys.readouterr().err
     assert f"requires Zellij {ZELLIJ_VERSION} or later" in error
     assert "workdash-9999" in error
-    assert "Update Zellij" in error
+    assert "workdash --dependencies" in error
 
 
 @pytest.mark.parametrize("owner", ["workdash-9999", "workdash-9900"], ids=["same", "foreign"])
