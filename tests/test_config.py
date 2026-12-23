@@ -2314,6 +2314,34 @@ def test_dependencies_updates_outdated_managed_zellij(tmp_path, monkeypatch, cap
     assert f"Detected local Zellij {ZELLIJ_VERSION}: {managed}" in output
 
 
+def test_dependencies_keeps_newer_managed_zellij(tmp_path, monkeypatch, capsys):
+    """A managed Zellij newer than the pin is satisfied, not downgraded."""
+
+    config_path = tmp_path / "settings" / "config.json"
+    private_bin = config_path.parent / "bin"
+    private_bin.mkdir(parents=True)
+    config_path.write_text("not JSON")
+    system_bin = tmp_path / "system-bin"
+    system_bin.mkdir()
+    gh = system_bin / "gh"
+    gh.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh test"\n')
+    gh.chmod(0o755)
+    # Derived from the pin so a pin bump cannot turn this into an outdated case.
+    pin = tuple(map(int, ZELLIJ_VERSION.split(".")))
+    newer = f"{pin[0]}.{pin[1]}.{pin[2] + 1}"
+    managed = private_bin / "zellij"
+    managed.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {newer}"\n')
+    managed.chmod(0o755)
+    monkeypatch.setattr(workdash, "CONFIG_PATH", config_path)
+    monkeypatch.setenv("PATH", str(system_bin))
+
+    assert workdash.main(["--dependencies"]) == 0
+    output = capsys.readouterr().out
+    assert f"Detected local Zellij {newer}: {managed}" in output
+    assert "Installing Zellij" not in output
+    assert f"zellij {newer}" in managed.read_text()
+
+
 def test_dependencies_installs_managed_zellij_even_when_path_has_one(tmp_path, monkeypatch, capsys):
     """A zellij on PATH does not satisfy the managed-binary check."""
 

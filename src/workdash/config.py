@@ -1009,8 +1009,9 @@ def _install_dependencies(
     managed_zellij = bin_dir / "zellij"
     pinned_version = tuple(map(int, ZELLIJ_VERSION.split(".")))
     managed_version = _zellij_binary_version(managed_zellij) if managed_zellij.exists() else None
-    if managed_version == pinned_version:
-        print(f"Detected local Zellij {ZELLIJ_VERSION}: {managed_zellij}")
+    if managed_version is not None and managed_version >= pinned_version:
+        detected_version = ".".join(map(str, managed_version))
+        print(f"Detected local Zellij {detected_version}: {managed_zellij}")
     else:
         print(f"Installing Zellij {ZELLIJ_VERSION} from {_zellij_release_url()}.")
         installed_zellij = install_zellij()
