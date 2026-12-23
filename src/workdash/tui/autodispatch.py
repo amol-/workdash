@@ -69,6 +69,8 @@ class AutodispatchPanel(Vertical):
         self._dispatch_notice_active = False
         self._progress_index = 0
         self._progress_entries: list[dict[str, object]] = []
+        # Set while a retry is starting, so a second "r" press stays the Refresh key.
+        self._retry_pending = False
         self._dismissed_autodispatch: set[str] = set()
         self._known_autodispatch: set[str] = set()
         # Latest autodispatch snapshot. The 1s poll fills it from a thread, so redraws
@@ -165,6 +167,7 @@ class AutodispatchPanel(Vertical):
             if entry is not None:
                 event.prevent_default()
                 event.stop()
+                self._retry_pending = True
                 asyncio.create_task(self._retry_failed_session(entry))
             return
         if event.key not in {"up", "down"}:
@@ -180,6 +183,8 @@ class AutodispatchPanel(Vertical):
 
     def _selected_failed_session(self) -> dict[str, object] | None:
         """The failed session selected in progress, if the selection is one."""
+        if self._retry_pending:
+            return None
         entries = self._progress_entries[self._progress_index : self._progress_index + 1]
         if entries and not entries[0].get("standalone") and entries[0].get("status") == "failed":
             return entries[0]
@@ -204,11 +209,16 @@ class AutodispatchPanel(Vertical):
             )
         except Exception as error:
             self.app.update_status(f"Retry failed: {error}")
-            return
-        self._queue_dispatch_notice(str(started["id"]), str(started["scope"]))
-        # The server already replaced the failed session; refresh now, not at the next poll.
-        self._autodispatch_sessions = await asyncio.to_thread(self._session.autodispatch_sessions)
-        self._redraw()
+            self.app.notify(f"Retry failed: {error}", severity="error", timeout=10)
+        else:
+            self._queue_dispatch_notice(str(started["id"]), str(started["scope"]))
+            # The server already replaced the failed session; refresh now, not at the next poll.
+            self._autodispatch_sessions = await asyncio.to_thread(
+                self._session.autodispatch_sessions
+            )
+            self._redraw()
+        finally:
+            self._retry_pending = False
 
     def action_stop_blocked(self) -> None:
         entries = self._progress_entries
