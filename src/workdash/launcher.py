@@ -1569,13 +1569,35 @@ class Zellij:
             raise RuntimeError(f"{context}: moving panes requires at least one valid pane id.")
         requested = [pane_id for pane_id in requested if pane_id is not None]
 
-        target_tab_id, move_submitted = self._move_panes_with_workdash_plugin(
-            session, requested, group, context=context
+        panes = self.load_zellij_panes(session)
+        live_panes: list[dict[str, object]] = []
+        for pane_id in requested:
+            pane = find_zellij_pane(panes, pane_id)
+            if pane is None or not (
+                is_live_zellij_pane(pane)
+                or (pane.get("is_plugin") is True and pane.get("exited") is not True)
+            ):
+                raise RuntimeError(f"{context}: pane {pane_id} is not a live pane.")
+            live_panes.append(pane)
+
+        plugin_id, visible = self._require_workdash_plugin(session, panes, context=context)
+        target_tab_id = self._group_tab_id(
+            _resolve_zellij_binary(), session, group, context=context
         )
+        assert target_tab_id is not None
         result = {"pane_ids": requested, "tab_name": group, "tab_id": target_tab_id}
-        if not move_submitted:
+        if all(str(pane.get("tab_id")) == target_tab_id for pane in live_panes):
             return result
 
+        self._request_plugin_move(
+            session,
+            requested,
+            target_tab_id,
+            group,
+            plugin_id=plugin_id,
+            visible=visible,
+            context=context,
+        )
         # The plugin reports the instruction result; verify the move actually happened.
         deadline = time.monotonic() + _MOVE_PANES_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
@@ -1601,54 +1623,37 @@ class Zellij:
             f"to tab {group!r}."
         )
 
-    def _move_panes_with_workdash_plugin(
+    @staticmethod
+    def _require_workdash_plugin(
+        session: str, panes: list[dict[str, object]], *, context: str
+    ) -> tuple[str, bool]:
+        url = _workdash_plugin_url(context)
+        for pane in panes:
+            if pane.get("is_plugin") and pane.get("plugin_url") == url:
+                return f"plugin_{pane['id']}", not pane.get("is_suppressed")
+        raise RuntimeError(
+            f"{context}: missing required Zellij workdash plugin in session {session!r}. "
+            "Quit the dashboard and restart Workdash from outside Zellij."
+        )
+
+    def _request_plugin_move(
         self,
         session: str,
         pane_ids: list[str],
+        target_tab_id: str,
         group: str,
         *,
+        plugin_id: str,
+        visible: bool,
         context: str,
-    ) -> tuple[str, bool]:
-        """Return the destination tab ID and whether a move was submitted."""
-
-        zellij = _resolve_zellij_binary()
-        panes = self.load_zellij_panes(session)
-        live_panes: list[dict[str, object]] = []
-        for pane_id in pane_ids:
-            pane = find_zellij_pane(panes, pane_id)
-            if pane is None or not (
-                is_live_zellij_pane(pane)
-                or (pane.get("is_plugin") is True and pane.get("exited") is not True)
-            ):
-                raise RuntimeError(f"{context}: pane {pane_id} is not a live pane.")
-            live_panes.append(pane)
-
+    ) -> None:
+        prefix = [_resolve_zellij_binary(), "--session", session]
         url = _workdash_plugin_url(context)
-        plugin = next(
-            (pane for pane in panes if pane.get("is_plugin") and pane.get("plugin_url") == url),
-            None,
-        )
-        if plugin is None:
-            raise RuntimeError(
-                f"{context}: missing required Zellij workdash plugin in session {session!r}. "
-                "Quit the dashboard and restart Workdash from outside Zellij."
-            )
-
-        target_tab_id = self._group_tab_id(zellij, session, group, context=context)
-        assert target_tab_id is not None
-        # The move command consumes Zellij's tab identifier from list-panes.
-        # tab_position can differ after tab closes, so do not derive one from the other.
-        if all(str(pane.get("tab_id")) == target_tab_id for pane in live_panes):
-            return target_tab_id, False
-
         request = {
             "command": "move_panes",
             "pane_ids": pane_ids,
             "target_tab_id": int(target_tab_id),
         }
-        prefix = [zellij, "--session", session]
-        plugin_id = f"plugin_{plugin['id']}"
-        visible = not plugin.get("is_suppressed")
         retry = (
             "Quit the dashboard and restart Workdash from outside Zellij, then approve the prompt."
         )
@@ -1659,7 +1664,7 @@ class Zellij:
             previous_focus = next(
                 (
                     f"terminal_{pane['id']}"
-                    for pane in panes
+                    for pane in self.load_zellij_panes(session)
                     if pane.get("is_focused")
                     and not pane.get("is_plugin")
                     and pane.get("id") is not None
@@ -1727,7 +1732,7 @@ class Zellij:
             if not isinstance(response, dict) or type(response.get("ok")) is not bool:
                 raise RuntimeError(invalid_response)
             if response["ok"]:
-                return target_tab_id, True
+                return
             error = response.get("error")
             if not isinstance(error, str):
                 raise RuntimeError(invalid_response)
@@ -1740,7 +1745,7 @@ class Zellij:
                 )
             raise RuntimeError(f"{context}: the Zellij workdash plugin refused the move: {error}")
         finally:
-            if previous_focus is not None and previous_focus != plugin_id:
+            if previous_focus is not None:
                 with suppress(OSError, RuntimeError):
                     _run_launch_command(
                         [*prefix, "action", "focus-pane-id", previous_focus],

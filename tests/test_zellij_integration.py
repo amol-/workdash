@@ -1575,6 +1575,12 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
             lambda text: "Loaded 0 item(s)." in text and "asks permission" not in text,
             "dashboard not visible after permission approval",
         )
+        os.write(clients[0][1], b"/")
+        wait_for(
+            lambda: action("dump-screen", check=False),
+            lambda text: "Filter items by type" in text,
+            "dashboard did not receive keyboard input after permission approval",
+        )
 
     def launch_legacy_dashboard():
         layout = tmp_path / "legacy.kdl"
