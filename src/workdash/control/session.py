@@ -19,7 +19,9 @@ from http import HTTPStatus
 from importlib.metadata import version
 from ipaddress import IPv4Address
 from pathlib import Path
+from shlex import quote
 from typing import cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .. import agent_execution, launcher
@@ -54,6 +56,7 @@ from ..repo_resolver import dashboard_items, validate_repository_selectors
 from ..repo_worktree import (
     PullRequestCheckout,
     analysis_worktree,
+    ensure_project_checkout,
     ensure_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
@@ -1570,27 +1573,12 @@ class WorkdashSession:
             zellij_session=self.zellij_session,
             group=group or _default_group(item),
         )
-        for check in range(_LAUNCH_VISIBILITY_CHECKS):
-            if check:
-                time.sleep(_LAUNCH_VISIBILITY_INTERVAL_SECONDS)
-            listed = self._live_panes()
-            pane = launcher.find_zellij_pane(listed, launch.pane_id)
-            if pane is not None and pane.get("title") == launch.pane_title:
-                if launcher.is_live_zellij_pane(pane):
-                    break
+        try:
+            pane = self._confirm_agent_pane(launch, f"coding agent for {item_id}")
+        except WorkdashControlError as error:
+            if error.code == "agent_exited":
                 del self._unconfirmed_launches[launch_key]
-                raise WorkdashControlError(
-                    "agent_exited",
-                    f"The coding agent for {item_id} exited right after launch in pane "
-                    f"{launch.pane_id}; check the agent command.",
-                )
-        else:
-            raise WorkdashControlError(
-                "launch_unconfirmed",
-                f"Launched a coding agent for {item_id}, but its pane did not appear in "
-                "Zellij; check `workdash info` before retrying.",
-                status=HTTPStatus.CONFLICT,
-            )
+            raise
         del self._unconfirmed_launches[launch_key]
         pane_id = launcher._format_zellij_pane_id(pane["id"])
         launched = {
@@ -1621,6 +1609,32 @@ class WorkdashSession:
             # dispatch respects it instead of closing it as an orphaned pane.
             self._manual_panes.add(pane_id)
         return launched
+
+    def _confirm_agent_pane(
+        self,
+        launch: launcher.ZellijPaneLaunch,
+        agent_description: str,
+        *,
+        info_command: str = "workdash info",
+    ) -> dict[str, object]:
+        for check in range(_LAUNCH_VISIBILITY_CHECKS):
+            if check:
+                time.sleep(_LAUNCH_VISIBILITY_INTERVAL_SECONDS)
+            pane = launcher.find_zellij_pane(self._live_panes(), launch.pane_id)
+            if pane is not None and pane.get("title") == launch.pane_title:
+                if launcher.is_live_zellij_pane(pane):
+                    return pane
+                raise WorkdashControlError(
+                    "agent_exited",
+                    f"The {agent_description} exited right after launch in pane "
+                    f"{launch.pane_id}; check the agent command.",
+                )
+        raise WorkdashControlError(
+            "launch_unconfirmed",
+            f"Launched a {agent_description}, but its pane did not appear in "
+            f"Zellij; check `{info_command}` before retrying.",
+            status=HTTPStatus.CONFLICT,
+        )
 
     def _linked_issue_for_pr(self, item: WorkItem, target: str) -> WorkItem | None:
         """The linked issue of an authored pull request, resolved from GitHub."""
@@ -1767,6 +1781,78 @@ class WorkdashSession:
                 "pane_title": launch.pane_title,
                 "pane_id": launch.pane_id,
             }
+
+    def chat(
+        self, *, project: str, agent: str | None = None, group: str | None = None
+    ) -> dict[str, object]:
+        """Start a project conversation without claiming or updating a checkout."""
+
+        _validate_group(group)
+        project = project.strip()
+        identity = self.git.repository_identity(project)
+        if parse_item_target(project) is not None or (
+            identity is not None and _is_forge_item_path(*identity)
+        ):
+            raise WorkdashControlError(
+                "bad_request",
+                "Chat requires a project, not an issue or pull request.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        if identity is None:
+            raise WorkdashControlError(
+                "bad_request",
+                "Chat project must be a GitHub owner/repo or a supported Git URL.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        if "://" in project:
+            url = urlsplit(project)
+            if url.username is not None and (url.scheme != "ssh" or url.password is not None):
+                raise WorkdashControlError(
+                    "bad_request",
+                    "Chat does not accept embedded credentials in project URLs; "
+                    "configure Git credentials on the dashboard.",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+        backend, path = identity
+        selected_agent = self.config.conversational_agent if agent is None else agent
+        if selected_agent not in self.config.configured_code_agents():
+            raise self._unusable_agent_error(selected_agent, "chat", "launch")
+        command = self.config.code_agent_launch_command_tokens(selected_agent)
+
+        repository_url = f"https://github.com/{path}" if is_repository_name(project) else project
+        skill = Path(self.config.workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md"
+        prompt = render_prompt(
+            "project_chat.txt",
+            assistant_prompt=render_prompt("conversational_agent.txt", skill_path=skill).strip(),
+            repository_url=repository_url,
+            backend=backend,
+            todo_target=quote(project),
+        )
+        with self._lock:
+            checkout = ensure_project_checkout(
+                self.config.workdir,
+                project,
+                git=self.git,
+                github_client=self.backend.github_client,
+            )
+            launch = agent_execution.executor.launch(
+                str(checkout),
+                prompt,
+                command,
+                work_action="chat",
+                zellij_session=self.zellij_session,
+                group=group or path.rsplit("/", 1)[-1],
+            )
+            self._confirm_agent_pane(
+                launch, f"chat agent for {project}", info_command="workdash info --all"
+            )
+        return {
+            "project": project,
+            "backend": backend,
+            "cwd": launch.cwd,
+            "pane_title": launch.pane_title,
+            "pane_id": launch.pane_id,
+        }
 
     def ready(self, *, scope: str, fail_unconfirmed: bool = False) -> dict[str, object]:
         """Report the ready work of a scope, ready pull requests first.
@@ -2735,6 +2821,16 @@ def _validate_group(group: str | None) -> None:
         raise WorkdashControlError(
             "bad_request", "Group must be a non-empty string.", status=HTTPStatus.BAD_REQUEST
         )
+
+
+def _is_forge_item_path(backend: str, path: str) -> bool:
+    """Reject forge item pages without treating nested GitLab namespaces as items."""
+    return bool(
+        re.search(r"/-/(?:issues|merge_requests)/\d+(?:/|$)", path)
+        or (
+            backend == "codeberg.org" and re.match(r"[^/]+/[^/]+/(?:issues|pulls)/\d+(?:/|$)", path)
+        )
+    )
 
 
 def _default_group(item: WorkItem) -> str:

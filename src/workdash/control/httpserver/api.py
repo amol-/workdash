@@ -125,6 +125,14 @@ class V0Controller(TGController):
         )
 
     @json_action
+    def chat(self, payload):
+        return self._session.chat(
+            project=_required_text(payload, "project"),
+            agent=_optional_text(payload, "agent"),
+            **({"group": _required_text(payload, "group")} if "group" in payload else {}),
+        )
+
+    @json_action
     def ready(self, payload):
         return self._session.ready(scope=_required_text(payload, "scope"))
 

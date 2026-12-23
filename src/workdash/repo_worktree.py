@@ -28,6 +28,38 @@ def main_repo_path(workdir: str, repo: str) -> Path:
     return Path(workdir).expanduser() / f"{parts[0]}_{parts[1]}"
 
 
+def ensure_project_checkout(
+    workdir: str,
+    project: str,
+    *,
+    git: GitHelper,
+    github_client: GitHubClient,
+) -> Path:
+    """Prepare the shared base clone without updating it or prompting on the dashboard."""
+    main = main_repo_path(workdir, project)
+    try:
+        _require_repository_paths(project, main, git=git)
+        if main.exists():
+            return main
+        main.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise RuntimeError(f"Cannot prepare the shared checkout for {project}: {error}") from error
+
+    try:
+        with tempfile.TemporaryDirectory(dir=main.parent, prefix=".workdash-chat-") as directory:
+            checkout = Path(directory)
+            if ":" in project:
+                git.clone_repository(project, checkout, noninteractive=True)
+            else:
+                github_client.clone_repository(project, checkout, noninteractive=True)
+            checkout.rename(main)
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError(
+            f"{error}\nCheck repository access and configure Git credentials on the dashboard."
+        ) from error
+    return main
+
+
 def worktree_path(workdir: str, repo: str, number: int, *, todo: bool = False) -> Path:
     """Return the worktree directory for a work item in the given repo.
 

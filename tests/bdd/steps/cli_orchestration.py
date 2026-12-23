@@ -152,6 +152,8 @@ def _run_workdash(
                         target=payload["target"],
                         group=payload.get("group"),
                     )
+                if endpoint == "chat":
+                    return scenario_state["api_session"].chat(**payload)
                 if endpoint == "ready":
                     return scenario_state["api_session"].ready(scope=payload["scope"])
                 if endpoint == "block":
@@ -439,6 +441,18 @@ def _run_action_with_agent(
     )
 
 
+@when("the user runs `workdash chat owner/repo`")
+def _run_chat(scenario_state, monkeypatch, capsys):
+    checkout = Path(scenario_state["api_session"].config.workdir) / "owner_repo"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(
+        ["git", "-C", str(checkout), "remote", "add", "origin", "https://github.com/owner/repo"],
+        check=True,
+    )
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
+    _run_workdash(["chat", "owner/repo"], scenario_state, monkeypatch, capsys, real_worktree=True)
+
+
 @when("the user runs `workdash terminal owner/repo#ISSUE-1`")
 def _run_terminal(
     scenario_state: dict[str, Any],
@@ -655,6 +669,18 @@ def _reports_markdown_link(scenario_state: dict[str, Any]) -> None:
         "Item: owner/repo#ISSUE-1",
         "Agent: codex",
         "Analysis URL: http://127.0.0.1:18765/api/items/owner/repo%23ISSUE-1/analysis",
+    } <= set(scenario_state["stdout"].splitlines())
+
+
+@then("the command identifies the new chat pane and shared checkout for `owner/repo`")
+def _identifies_chat_and_checkout(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    checkout = Path(scenario_state["api_session"].config.workdir) / "owner_repo"
+    assert {
+        "Project: owner/repo",
+        f"Cwd: {checkout}",
+        "Pane title: chat_owner_repo",
+        "Pane id: terminal_23",
     } <= set(scenario_state["stdout"].splitlines())
 
 

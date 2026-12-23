@@ -3545,6 +3545,7 @@ def test_workdash_control_skill_examples_are_valid_commands_and_explain_code_cla
         "info",
         "ready",
         "dispatch",
+        "chat",
         "read",
         "write",
         "close",
@@ -3612,6 +3613,42 @@ def test_code_group_is_forwarded_to_remote_server_and_reports_actual_tab(monkeyp
         == 0
     )
     assert "Tab: actual" in capsys.readouterr().out
+
+
+def test_chat_cli_forwards_remote_host_and_launch_options(monkeypatch, capsys):
+    result = {
+        "pane_id": "terminal_17",
+        "project": "https://codeberg.org/owner/repo.git",
+        "backend": "codeberg.org",
+        "cwd": "/server/owner_repo",
+    }
+    client = MagicMock()
+    client.return_value.request.return_value = result
+    monkeypatch.setattr(workdash_module, "WorkdashControlClient", client)
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
+
+    assert (
+        workdash_module.main(
+            [
+                "chat",
+                result["project"],
+                "--agent",
+                "pi",
+                "--group",
+                "planning",
+                "--host",
+                "dashboard.lan",
+                "--json",
+            ]
+        )
+        == 0
+    )
+
+    client.assert_called_once_with("dashboard.lan")
+    client.return_value.request.assert_called_once_with(
+        "chat", {"project": result["project"], "agent": "pi", "group": "planning"}
+    )
+    assert json.loads(capsys.readouterr().out) == result
 
 
 def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_path) -> None:

@@ -2,11 +2,15 @@
 
 import os
 import re
+import signal
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
+
+_CLONE_TIMEOUT_SECONDS = 120
 
 
 class BinaryFileError(ValueError):
@@ -557,14 +561,15 @@ class GitHelper:
     def clone_github_repository(self, repo: str, target: Path, *, github_client) -> None:
         github_client.clone_repository(repo, target)
 
-    def clone_repository(self, url: str, destination: Path) -> None:
+    def clone_repository(
+        self, url: str, destination: Path, *, noninteractive: bool = False
+    ) -> None:
         """Clone a URL target with Git rather than a hosting-service CLI."""
         try:
-            subprocess.run(
+            run_repository_clone(
                 ["git", "clone", url, str(destination)],
-                check=True,
-                capture_output=True,
-                text=True,
+                repository=url,
+                noninteractive=noninteractive,
             )
         except FileNotFoundError as error:
             raise RuntimeError(
@@ -878,3 +883,35 @@ def is_repository_name(value: str) -> bool:
 def is_todo_target(value: str) -> bool:
     """Accept GitHub repository names and supported Git remote URLs for todos."""
     return is_repository_name(value) or GitHelper.repository_identity(value) is not None
+
+
+def run_repository_clone(command: list[str], *, repository: str, noninteractive: bool) -> None:
+    """Run Git or GitHub CLI cloning, bounding unattended clones on the dashboard."""
+    if not noninteractive:
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        return
+
+    with subprocess.Popen(
+        command,
+        env={
+            **os.environ,
+            "GH_PROMPT_DISABLED": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "false",
+            "SSH_ASKPASS_REQUIRE": "never",
+            "GCM_INTERACTIVE": "false",
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            _, stderr = process.communicate(timeout=_CLONE_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise RuntimeError(f"Timed out cloning {repository} on the dashboard.") from error
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command, stderr=stderr)

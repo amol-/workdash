@@ -384,7 +384,7 @@ def install_pane(scenario_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 def install_zellij_agent_fakes(
     scenario_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fake the Zellij boundary of coding agent launches with ``scenario_state["panes"]``.
+    """Fake the Zellij boundary of interactive agent launches with ``scenario_state["panes"]``.
 
     Each launch is recorded in ``agent_launches`` and adds its live agent pane,
     unless the scenario makes Zellij unable to list panes or launched panes invisible.
@@ -398,12 +398,18 @@ def install_zellij_agent_fakes(
         return [dict(pane) for pane in panes]
 
     def launch_agent(
-        repo_path, prompt, agent_command_tokens=None, *, zellij_session=None, group=None
+        repo_path,
+        prompt,
+        agent_command_tokens=None,
+        *,
+        work_action="code",
+        zellij_session=None,
+        group=None,
     ):
         launches = scenario_state.setdefault("agent_launches", [])
         launches.append((repo_path, prompt, agent_command_tokens, zellij_session))
         pane_id = 22 + len(launches)
-        pane_title = f"code_{Path(repo_path).name}"
+        pane_title = f"{work_action}_{Path(repo_path).name}"
         if not scenario_state.get("launched_panes_invisible"):
             panes.append(
                 {"id": pane_id, "title": pane_title, "pane_cwd": repo_path, "tab_name": group}

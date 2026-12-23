@@ -88,6 +88,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "todo",
         "close",
         "terminal",
+        "chat",
         "create",
         "block",
     }:
@@ -314,6 +315,28 @@ class WorkdashCommands:
             print(json.dumps(result, ensure_ascii=True, indent=2))
         else:
             _print_terminal_result(result)
+        return 0
+
+    def chat_cli(
+        self, *, project: str, agent: str | None, group: str | None, json_output: bool
+    ) -> int:
+        """Launch a project chat through the Workdash server."""
+
+        payload: dict[str, object] = {"project": project, "agent": agent}
+        if group is not None:
+            payload["group"] = group
+        try:
+            result = self._client.request("chat", payload)
+        except WorkdashControlError as error:
+            _print_control_error(error)
+            return 1
+        if json_output:
+            print(json.dumps(result, ensure_ascii=True, indent=2))
+        else:
+            print(f"Project: {result['project']}")
+            print(f"Cwd: {result['cwd']}")
+            print(f"Pane title: {result['pane_title']}")
+            print(f"Pane id: {result['pane_id']}")
         return 0
 
     def ready_cli(self, *, scope: str, json_output: bool) -> int:
@@ -910,6 +933,13 @@ def _run_server_backed_command(commands: WorkdashCommands, options: CLIOptions) 
             group=options.group,
             json_output=options.json_output,
         )
+    if options.command == "chat":
+        return commands.chat_cli(
+            project=options.target or "",
+            agent=options.agent,
+            group=options.group,
+            json_output=options.json_output,
+        )
     if options.command == "todo":
         return commands.todo_cli(
             text=options.text or "",
@@ -1164,6 +1194,23 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         default=argparse.SUPPRESS,
         help="Emit machine-readable JSON.",
     )
+    chat_parser = subparsers.add_parser(
+        "chat", help="Open a read-only chat agent in a project's shared checkout."
+    )
+    chat_parser.add_argument(
+        "target", metavar="PROJECT", help="GitHub owner/repo or a supported Git URL."
+    )
+    chat_parser.add_argument(
+        "--agent", help="Agent with a launch command (default: conversational agent)."
+    )
+    chat_parser.add_argument("--group", help="Zellij tab for the chat pane.")
+    chat_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit machine-readable JSON.",
+    )
     ready_parser = subparsers.add_parser(
         "ready",
         help="List the GitHub issues and pull requests ready to be worked on next.",
@@ -1339,6 +1386,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         code_parser,
         edit_parser,
         terminal_parser,
+        chat_parser,
         todo_parser,
         create_parser,
         block_parser,
@@ -1422,6 +1470,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         "code",
         "edit",
         "terminal",
+        "chat",
         "todo",
         "create",
         "block",

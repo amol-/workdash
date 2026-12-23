@@ -71,6 +71,7 @@ class AgentExecution:
         prompt: str,
         agent_command_tokens: list[str],
         *,
+        work_action: str = "code",
         zellij_session: str | None = None,
         group: str | None = None,
     ) -> launcher.ZellijPaneLaunch:
@@ -92,8 +93,8 @@ class AgentExecution:
         return launcher.zellij.launch_pane(
             repo_path,
             agent_command,
-            context="Failed to launch coding agent in zellij",
-            work_action="code",
+            context=f"Failed to launch {'coding' if work_action == 'code' else 'chat'} agent in zellij",
+            work_action=work_action,
             zellij_session=zellij_session,
             group=group,
         )

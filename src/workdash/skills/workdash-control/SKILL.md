@@ -138,6 +138,35 @@ is a successful empty or exhausted scope; GitHub or Zellij failures and
 unconfirmed launches are errors, not empty results. Remote `--host` commands
 still require an existing server: never start one yourself.
 
+## Chat about a project
+
+`workdash chat PROJECT [--agent NAME] [--group NAME] [--host HOST] [--json]`
+
+```bash
+workdash chat owner/repo --json
+workdash chat https://codeberg.org/owner/repo.git --agent pi --group planning --host dashboard.lan --json
+```
+
+`PROJECT` accepts the same references as `todo --target`: a GitHub `owner/repo`
+or a supported Git URL (HTTPS, SSH, `git://`, or SCP-style). Issue and PR
+references and URLs with embedded credentials are not supported. Configure
+GitHub CLI or Git credentials on the connected dashboard before cloning a
+private project; chat does not prompt in the dashboard terminal. Chat starts
+the configured conversational agent unless `--agent` is given, in the project
+tab unless `--group` is given.
+
+Each request opens a new `chat_` pane in the project's shared base checkout,
+without claiming a worktree. The checkout is **READ-ONLY** for chat: do not edit
+or create files, commit, create or change branches, or switch checkouts. Prefer
+`--json` for the `pane_id`, resolved `project`, `backend` host, and server-side `cwd`.
+If the launch cannot be confirmed, check `workdash info --all` before retrying.
+
+For requested code changes, run `workdash todo "Describe the change" --target PROJECT --json`.
+For GitHub projects, pass its returned `item_id` to `workdash code TODO_ID --autostart --json`
+on the same dashboard; the coding agent makes changes and opens a pull request
+without referencing the private todo. For other projects, capture the targeted
+todo and explain that Workdash cannot automate publishing there.
+
 ## Capture todos
 
 ```bash
@@ -380,6 +409,8 @@ workdash close PANE_ID --json
 Human `read` output is just the pane text so it can be read directly.
 
 ## Typical orchestration loop
+
+For project-scoped conversation without claiming a worktree, use `workdash chat PROJECT --json`.
 
 1. `workdash show-config` to know usable agents.
 2. `workdash ready SCOPE` (or `workdash list`) and choose one copy/paste item ID,

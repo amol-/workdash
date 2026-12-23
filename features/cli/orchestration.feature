@@ -44,6 +44,12 @@ Feature: CLI orchestration commands
     When the user runs `workdash terminal owner/repo#ISSUE-1`
     Then the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`
 
+  @id:F-CLI-ORCHESTRATION-S051
+  Scenario: Open a chat about a project without picking an issue
+    Given a server-backed Workdash session is ready to answer
+    When the user runs `workdash chat owner/repo`
+    Then the command identifies the new chat pane and shared checkout for `owner/repo`
+
   @id:F-CLI-ORCHESTRATION-S019
   Scenario: Check the output of a work terminal
     Given a server-backed Workdash session is running

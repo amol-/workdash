@@ -119,8 +119,7 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash code ITEM [--agent NAME] [--group NAME] [--autostart] [--autoclose]` | Launch a coding agent in the item's worktree. |
 | `workdash edit ITEM [--editor NAME]` | Open a configured editor in the item's worktree. |
 | `workdash terminal ITEM [--group NAME]` | Open a shell in the item's worktree. |
-
-`code` and `terminal` open their pane in the Zellij tab named by `--group`, defaulting to the item's project name (created if missing).
+| `workdash chat PROJECT [--agent NAME] [--group NAME] [--json]` | Open a project chat agent in the shared checkout with read-only instructions. |
 | `workdash todo TEXT [--target REPO] [--body BODY]` | Capture a todo; `workdash todo --close ITEM` closes one. |
 | `workdash create PARENT --repo REPO --title TITLE --body-file PATH` | Create an issue (`none` parent) or a native sub-issue of `owner/repo#N`; `--body-file -` reads stdin. |
 | `workdash info [--all] [--json]` | Report live Workdash-owned Zellij panes and sessions. |
@@ -128,6 +127,8 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash read PANE_ID [--full]` / `workdash write PANE_ID TEXT` | Read text from / send text to a live pane. |
 | `workdash show-config [--json]` | Show the effective configuration. |
 | `workdash view DOCUMENT [--target ITEM]` | Read a document — a GitHub item, local file, or URL — in the built-in viewer, and launch work on the item it is about. |
+
+`code`, `terminal`, and `chat` open their pane in the Zellij tab named by `--group`, defaulting to the project name (created if missing).
 
 Global flags: `--configure` (rerun the setup wizard), `--host HOST[:PORT]`
 (launch outside Zellij or override the address for a client command), `--debug`, `--version`.
