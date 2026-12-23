@@ -1633,13 +1633,6 @@ class Zellij:
         if _find_workdash_plugin(panes, url) is not None:
             return
         dashboard_pane_id = os.environ.get("ZELLIJ_PANE_ID")
-        dashboard_pane = find_zellij_pane(panes, dashboard_pane_id)
-        if dashboard_pane is None or dashboard_pane.get("tab_id") is None:
-            raise RuntimeError(
-                f"{context}: cannot load the Zellij workdash plugin without the dashboard pane's "
-                f"tab (ZELLIJ_PANE_ID={dashboard_pane_id!r})."
-            )
-        tab_id = dashboard_pane["tab_id"]
         prefix = [_resolve_zellij_binary(), "--session", session, "action"]
         while not stopped.wait(0.5):
             clients = _run_launch_command(
@@ -1647,6 +1640,13 @@ class Zellij:
             ).stdout.splitlines()[1:]
             if not clients:
                 continue
+            panes = _read_zellij_panes(session)
+            dashboard_pane = find_zellij_pane(panes, dashboard_pane_id)
+            if dashboard_pane is None or dashboard_pane.get("tab_id") is None:
+                raise RuntimeError(
+                    f"{context}: cannot load the Zellij workdash plugin without the dashboard pane's "
+                    f"tab (ZELLIJ_PANE_ID={dashboard_pane_id!r})."
+                )
             try:
                 current_tab = _run_launch_command(
                     [*prefix, "current-tab-info", "--json"],
@@ -1657,13 +1657,13 @@ class Zellij:
                 if not str(error).endswith("No active tab found for current client"):
                     raise
                 # Before any keystroke, Zellij launches from its first attached client.
-                focused = find_zellij_pane(_read_zellij_panes(session), clients[0].split()[1])
+                focused = find_zellij_pane(panes, clients[0].split()[1])
                 active_tab = focused.get("tab_id") if focused else None
             else:
                 active_tab = json.loads(current_tab.stdout)["tab_id"]
 
             # Zellij 0.46.1 launches plugins in the client's tab even with --tab-id.
-            if active_tab != tab_id or stopped.is_set():
+            if active_tab != dashboard_pane["tab_id"] or stopped.is_set():
                 continue
             result = _run_launch_command(
                 [*prefix, "launch-plugin", "--floating", "--no-focus", url],
@@ -1671,14 +1671,19 @@ class Zellij:
                 timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
             )
             pane_id = result.stdout.strip()
+            if not pane_id:
+                # Zellij can return success without launching if the last client detached.
+                continue
             if not re.fullmatch(r"plugin_\d+", pane_id):
                 raise RuntimeError(
                     f"{context}: the Zellij workdash plugin did not start: {pane_id}"
                 )
-            plugin = find_zellij_pane(_read_zellij_panes(session), pane_id)
+            panes = _read_zellij_panes(session)
+            plugin = find_zellij_pane(panes, pane_id)
             if plugin is None:
                 continue
-            if plugin.get("tab_id") == tab_id:
+            dashboard_pane = find_zellij_pane(panes, dashboard_pane_id)
+            if dashboard_pane is not None and plugin.get("tab_id") == dashboard_pane["tab_id"]:
                 return
             _run_launch_command(
                 [*prefix, "close-pane", "-p", pane_id],

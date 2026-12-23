@@ -1606,6 +1606,105 @@ def test_recovered_plugin_stays_in_dashboard_tab_during_second_client_input(
         ], recovered
 
 
+@pytest.mark.private_zellij_server
+@pytest.mark.parametrize("repeat", range(2))
+@pytest.mark.parametrize("interruption", ["detach", "relocate"])
+def test_plugin_recovery_follows_the_running_dashboard(tmp_path, monkeypatch, repeat, interruption):
+    from workdash import launcher
+
+    with (
+        _private_socket_dir() as sockets,
+        dashboard_address_recovery(tmp_path, sockets) as dashboard,
+    ):
+        action = dashboard["action"]
+        fd = dashboard["original_fd"]
+        address = dashboard["env"]["WORKDASH_HOST"]
+
+        def panes():
+            return json.loads(action("list-panes", "--json", "--all", "--tab"))
+
+        [dashboard_pane] = [p for p in panes() if p["title"] == "workdash tui"]
+        pane_id = f"terminal_{dashboard_pane['id']}"
+        old_tab = dashboard_pane["tab_id"]
+
+        def dashboard_tab():
+            return launcher.find_zellij_pane(panes(), pane_id)["tab_id"]
+
+        [original] = _workdash_plugin_panes(panes())
+        action("close-pane", "-p", f"plugin_{original['id']}")
+        action("focus-pane-id", pane_id)
+        os.write(fd, b" ")
+        trigger = "launch-plugin"
+        if interruption == "relocate":
+            work_tab = int(action("new-tab", "--name", "other-work"))
+            trigger = "current-tab-info"
+
+        for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+            monkeypatch.setenv(key, dashboard["env"][key])
+        monkeypatch.setenv("ZELLIJ_PANE_ID", pane_id)
+        run = launcher._run_launch_command
+        reached = threading.Event()
+        resume = threading.Event()
+        detached_launch = []
+
+        def intervene(command, **kwargs):
+            if trigger not in command or reached.is_set():
+                return run(command, **kwargs)
+            if interruption == "relocate":
+                result = run(command, **kwargs)
+                assert json.loads(result.stdout)["tab_id"] == work_tab
+            reached.set()
+            assert resume.wait(10), "test did not release recovery"
+            if interruption == "detach":
+                result = run(command, **kwargs)
+                detached_launch.append(result.stdout)
+            return result
+
+        monkeypatch.setattr(launcher, "_run_launch_command", intervene)
+        with launcher.zellij.prepare_dashboard_session(_session_name_for_address(address)):
+            try:
+                assert reached.wait(10), f"recovery did not reach {trigger}"
+                assert not _workdash_plugin_panes(panes())
+                deadline = time.monotonic() + 5
+                if interruption == "detach":
+                    action("detach")
+                    while action("list-clients").splitlines()[1:]:
+                        assert time.monotonic() < deadline, "last client did not detach"
+                        time.sleep(0.05)
+                else:
+                    action("focus-pane-id", pane_id)
+                    # Ctrl+t, b moves the focused pane to a new tab.
+                    os.write(fd, b"\x14b")
+                    while dashboard_tab() == old_tab:
+                        assert time.monotonic() < deadline, "dashboard did not move to a new tab"
+                        time.sleep(0.05)
+            finally:
+                resume.set()
+
+            deadline = time.monotonic() + 10
+            if interruption == "detach":
+                while not detached_launch:
+                    assert time.monotonic() < deadline, "detached launch did not return"
+                    time.sleep(0.05)
+                assert detached_launch == [""]
+                dashboard["attach"]()
+                while not action("list-clients").splitlines()[1:]:
+                    assert time.monotonic() < deadline, "client did not reattach"
+                    time.sleep(0.05)
+                action("focus-pane-id", pane_id)
+
+            while not (plugins := _workdash_plugin_panes(panes())):
+                assert time.monotonic() < deadline, "plugin did not recover in the dashboard tab"
+                time.sleep(0.05)
+
+        [recovered] = plugins
+        assert recovered["tab_id"] == dashboard_tab()
+        if interruption == "relocate":
+            action("close-tab", "--tab-id", str(old_tab))
+            assert _workdash_plugin_panes(panes())[0]["id"] == recovered["id"]
+        assert dashboard["info"](address).returncode == 0
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Zellij uses XDG_RUNTIME_DIR on Linux")
 def test_implicit_zellij_socket_directories_keep_separate_dashboard_addresses(tmp_path):
     with (
