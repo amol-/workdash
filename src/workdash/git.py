@@ -866,7 +866,7 @@ class GitHelper:
         )
 
     def find_worktree_for_branch(self, main_path: Path, branch: str) -> Path | None:
-        """Find an existing worktree checked out on the given branch via git."""
+        """Find a worktree on the branch, excluding the shared checkout itself."""
         if not main_path.is_dir():
             return None
         result = subprocess.run(
@@ -885,7 +885,7 @@ class GitHelper:
                 wt_branch = line[len("branch refs/heads/") :]
                 if wt_branch == branch and current_path is not None:
                     wt = Path(current_path)
-                    if wt.is_dir():
+                    if wt.is_dir() and wt.resolve() != main_path.resolve():
                         return wt
         return None
 

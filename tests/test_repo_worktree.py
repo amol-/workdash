@@ -1621,6 +1621,75 @@ def clone_seed(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{seed}.insteadOf")
 
 
+def test_branch_lookup_excludes_the_shared_checkout(tmp_path, monkeypatch, clone_seed):
+    origin = "https://github.com/fork/repo"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    shared = tmp_path / "fork_repo"
+    subprocess.run(["git", "clone", "-q", origin, str(shared)], check=True)
+
+    git = GitHelper()
+    assert git.branch_tracks_repository(shared, "main", "fork/repo")
+    assert existing_worktree_for_branch(str(tmp_path), "fork/repo", "main", git=git) is None
+
+
+@pytest.mark.parametrize(
+    "legacy_repo",
+    [None, "Owner/Repo", "other/repo"],
+    ids=["new-checkout", "mixed-case-legacy", "mixed-case-other-repo"],
+)
+def test_github_case_variants_share_chat_and_coding_checkout(
+    tmp_path, monkeypatch, clone_seed, legacy_repo
+):
+    workdir = str(tmp_path / "work")
+    origin = "https://github.com/Owner/Repo"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    legacy = Path(workdir) / "Owner_Repo"
+    base = legacy if legacy_repo == "Owner/Repo" else Path(workdir) / "owner_repo"
+    git = GitHelper()
+    github = MagicMock(spec=GitHubClient)
+
+    def clone(_repo, path, *, unattended=None):
+        subprocess.run(["git", "clone", "-q", origin, str(path)], check=True)
+
+    github.clone_repository.side_effect = clone
+    if legacy_repo is not None:
+        clone(None, legacy)
+        subprocess.run(
+            ["git", "remote", "set-url", "origin", f"https://github.com/{legacy_repo}"],
+            cwd=legacy,
+            check=True,
+        )
+        (legacy / "notes.txt").write_text("local notes")
+        if legacy_repo == "other/repo" and base.exists():
+            pytest.skip("case-insensitive filesystem cannot hold both checkout paths")
+
+    for project in ("OWNER/Repo", "owner/repo"):
+        target = git.resolve_repository(project)
+        assert target is not None
+        assert (
+            ensure_project_checkout(
+                workdir, target, git=git, github_client=github, unattended=Event()
+            )
+            == base
+        )
+
+    worktree = Path(ensure_worktree(workdir, make_issue(1), git=git, github_client=github))
+    assert git.branch_tracks_repository(worktree, "issue-1", "owner/repo")
+    assert existing_worktree_for_branch(workdir, "Owner/REPO", "issue-1", git=git) == worktree
+    assert github.clone_repository.call_count == (0 if base == legacy else 1)
+    checkouts = {base, worktree}
+    if legacy_repo is not None:
+        checkouts.add(legacy)
+        assert (legacy / "notes.txt").read_text() == "local notes"
+        assert (
+            subprocess.check_output(
+                ["git", "config", "--local", "--get", "remote.origin.url"], cwd=legacy, text=True
+            ).strip()
+            == f"https://github.com/{legacy_repo}"
+        )
+    assert set(base.parent.iterdir()) == checkouts
+
+
 @pytest.mark.parametrize(
     "coding_first, mirror",
     [

@@ -25,11 +25,19 @@ def main_repo_path(
     """Resolve the shared checkout, keeping verified legacy checkouts in place."""
     target = _resolve_target(repo) if isinstance(repo, str) else repo
     name = "_".join(target.path.rsplit("/", 2)[-2:])
-    legacy = Path(workdir).expanduser() / name
+    base = Path(workdir).expanduser()
     git = git if git is not None else GitHelper()
-    if target.host == "github.com" or (legacy.exists() and git.repository_matches(legacy, target)):
+    if target.host == "github.com":
+        name = name.lower()
+        if base.is_dir():
+            for candidate in sorted(base.iterdir()):
+                if candidate.name.lower() == name and git.repository_matches(candidate, target):
+                    return candidate
+        return base / name
+    legacy = base / name
+    if legacy.exists() and git.repository_matches(legacy, target):
         return legacy
-    return legacy.parent / ".workdash-chat" / sha256(target.key.encode()).hexdigest() / name
+    return base / ".workdash-chat" / sha256(target.key.encode()).hexdigest() / name
 
 
 def ensure_project_checkout(
@@ -153,7 +161,7 @@ def worktree_branch(
 def existing_worktree_for_branch(
     workdir: str, repo: str, branch: str, *, git: GitHelper | None = None
 ) -> Path | None:
-    """Return the checkout git already tracks for a branch of a repository.
+    """Return the item worktree git already tracks for a branch of a repository.
 
     :param str workdir: Base working directory (may use ~ for home).
     :param str repo: Repository in "owner/repo" format.

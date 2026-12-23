@@ -4007,7 +4007,7 @@ def _stub_chat_pane(monkeypatch, session):
 @pytest.mark.parametrize(
     "project,backend,checkout_name,clone_argv",
     [
-        ("Owner/Repo", "github.com", "Owner_Repo", ["gh", "repo", "clone"]),
+        ("Owner/Repo", "github.com", "owner_repo", ["gh", "repo", "clone"]),
         (
             "https://gitlab.com/group/owner/repo.git",
             "gitlab.com",

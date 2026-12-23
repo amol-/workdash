@@ -119,7 +119,7 @@ for _step_module in (
             "work_items",
             "valid_config",
             "autodispatch_state",
-            "chat_app",
+            "cli_control_app",
             "dashboard_dispatch",
             "setup_cli",
             "worktree_remote",

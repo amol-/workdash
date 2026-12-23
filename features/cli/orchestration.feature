@@ -51,8 +51,15 @@ Feature: CLI orchestration commands
     When the user runs `workdash chat owner/repo`
     Then the command identifies the new chat pane and shared checkout for `owner/repo`
     And the checkout is for `https://github.com/owner/repo`
-    When the user runs `workdash chat owner/repo`
+    When the user runs `workdash chat OWNER/Repo`
     Then the command reuses the same checkout
+
+  @id:F-CLI-ORCHESTRATION-S056
+  Scenario: Keep coding out of a fork's project chat checkout
+    Given a server-backed Workdash session is ready to answer
+    And authored pull request `owner/repo#50` uses the `main` branch already open in the fork's shared checkout
+    When the user runs `workdash code https://github.com/owner/repo/pull/50`
+    Then the command reports that `main` is already checked out and does not launch a coding pane
 
   @id:F-CLI-ORCHESTRATION-S052
   Scenario: Inspect the dashboard while opening a project chat

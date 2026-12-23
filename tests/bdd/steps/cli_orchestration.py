@@ -23,6 +23,7 @@ from workdash.backend import compute_suggestion_markers
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.client import WorkdashControlClient
 from workdash.control.httpserver import app as app_module
+from workdash.control.session import WorkdashControlError
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 from .common import NOW_UTC, ensure_api_session, install_zellij_agent_fakes, make_work_item
@@ -49,7 +50,7 @@ def _run_workdash(
     capsys: pytest.CaptureFixture[str],
     *,
     real_worktree: bool = False,
-    chat_app=None,
+    cli_control_app=None,
 ) -> None:
     import workdash.control.session as control_module
     import workdash.workdash as workdash_module
@@ -129,6 +130,21 @@ def _run_workdash(
                 self, endpoint: str, payload: dict[str, object] | None = None
             ) -> dict[str, object]:
                 payload = payload or {}
+                if cli_control_app is not None:
+                    response = Request.blank(
+                        f"/api/v0/{endpoint}",
+                        environ={"REMOTE_ADDR": "127.0.0.1"},
+                        headers={"X-Workdash": scenario_state["api_session"].version},
+                        method="POST",
+                        content_type="application/json",
+                        body=json.dumps(payload).encode(),
+                    ).get_response(cli_control_app)
+                    if response.status_int != 200:
+                        error = response.json["error"]
+                        raise WorkdashControlError(
+                            error["code"], error["message"], status=response.status_int
+                        )
+                    return response.json["result"]
                 if endpoint == "info":
                     return scenario_state["api_session"].info(panes=payload.get("panes", "work"))
                 if endpoint == "analyze":
@@ -161,18 +177,6 @@ def _run_workdash(
                         target=payload["target"],
                         group=payload.get("group"),
                     )
-                if endpoint == "chat":
-                    assert chat_app is not None
-                    response = Request.blank(
-                        "/api/v0/chat",
-                        environ={"REMOTE_ADDR": "127.0.0.1"},
-                        headers={"X-Workdash": scenario_state["api_session"].version},
-                        method="POST",
-                        content_type="application/json",
-                        body=json.dumps(payload).encode(),
-                    ).get_response(chat_app)
-                    assert response.status_int == 200, response.text
-                    return response.json["result"]
                 if endpoint == "ready":
                     return scenario_state["api_session"].ready(scope=payload["scope"])
                 if endpoint == "block":
@@ -480,7 +484,7 @@ def _github_enterprise_default(scenario_state, monkeypatch):
 
 
 @pytest.fixture
-def chat_app(scenario_state):
+def cli_control_app(scenario_state):
     session = scenario_state["api_session"]
     try:
         yield app_module.make_control_app(session)
@@ -488,16 +492,16 @@ def chat_app(scenario_state):
         session.stop_chat_jobs()
 
 
-@when("the user runs `workdash chat owner/repo`")
-def _run_chat(scenario_state, monkeypatch, capsys, chat_app):
+@when(parsers.parse("the user runs `workdash chat {project}`"))
+def _run_chat(scenario_state, monkeypatch, capsys, cli_control_app, project):
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
     _run_workdash(
-        ["chat", "owner/repo"],
+        ["chat", project],
         scenario_state,
         monkeypatch,
         capsys,
         real_worktree=True,
-        chat_app=chat_app,
+        cli_control_app=cli_control_app,
     )
 
 
@@ -624,11 +628,16 @@ def _existing_offline_mirror(scenario_state, monkeypatch):
 
 
 @when("the user opens a chat about `https://codeberg.org/owner/repo.git`")
-def _chat_about_mirror(scenario_state, monkeypatch, capsys, chat_app):
+def _chat_about_mirror(scenario_state, monkeypatch, capsys, cli_control_app):
     mirror = "https://codeberg.org/owner/repo.git"
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
     _run_workdash(
-        ["chat", mirror], scenario_state, monkeypatch, capsys, real_worktree=True, chat_app=chat_app
+        ["chat", mirror],
+        scenario_state,
+        monkeypatch,
+        capsys,
+        real_worktree=True,
+        cli_control_app=cli_control_app,
     )
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
     assert f"Project: {mirror}" in scenario_state["stdout"]
@@ -730,8 +739,15 @@ def _listing_identifies_work_panes(scenario_state: dict[str, Any]) -> None:
     )
 
 
+@given(
+    "authored pull request `owner/repo#50` uses the `main` branch already open in the fork's shared checkout"
+)
+def _pr_on_shared_branch(scenario_state, monkeypatch, tmp_path):
+    _unlinked_authored_pr(scenario_state, monkeypatch, tmp_path, head=("main", "fork/repo"))
+
+
 @given("authored pull request `owner/repo#50` has a branch but no linked issue")
-def _unlinked_authored_pr(scenario_state, monkeypatch, tmp_path):
+def _unlinked_authored_pr(scenario_state, monkeypatch, tmp_path, head=("pr-50", "owner/repo")):
     github = install_fake_github(monkeypatch)
     github.failures["ReadyPullRequests"] = failure("PR readiness unavailable")
     scenario_state["pull_request"] = github.add_pull_request("owner/repo#50")
@@ -740,10 +756,11 @@ def _unlinked_authored_pr(scenario_state, monkeypatch, tmp_path):
     monkeypatch.setattr(
         session.backend.github_client,
         "fetch_worktree_head",
-        lambda item: (f"pr-{item.number}", item.repo),
+        lambda item: head,
     )
 
-    main = Path(session.config.workdir) / "owner_repo"
+    _, repo = head
+    main = Path(session.config.workdir) / repo.replace("/", "_")
     remote = tmp_path / "remote.git"
     main.mkdir(parents=True)
 
@@ -764,22 +781,37 @@ def _unlinked_authored_pr(scenario_state, monkeypatch, tmp_path):
     git("branch", "pr-50")
     git("branch", "issue-1")
     git("clone", "--bare", ".", str(remote))
-    url = "https://github.com/owner/repo.git"
-    git("config", f"url.{remote}.insteadOf", url)
+    url = f"https://github.com/{repo}.git"
+    for name in {repo, "owner/repo"}:
+        git("config", "--add", f"url.{remote}.insteadOf", f"https://github.com/{name}.git")
     git("remote", "add", "origin", url)
     git("fetch", "origin")
     git("remote", "set-head", "origin", "main")
+    git("branch", "--set-upstream-to=origin/main", "main")
 
 
 @when("the user runs `workdash code https://github.com/owner/repo/pull/50`")
-def _code_named_pr(scenario_state, monkeypatch, capsys):
+def _code_named_pr(scenario_state, monkeypatch, capsys, cli_control_app):
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
     _run_workdash(
         ["code", "https://github.com/owner/repo/pull/50"],
         scenario_state,
         monkeypatch,
         capsys,
         real_worktree=True,
+        cli_control_app=cli_control_app,
     )
+
+
+@then("the command reports that `main` is already checked out and does not launch a coding pane")
+def _code_refuses_shared_branch(scenario_state):
+    error = scenario_state["stderr"]
+    assert scenario_state["exit_code"] != 0
+    assert "main" in error and "already" in error and "fork_repo" in error, error
+    assert not scenario_state.get("agent_launches")
+    session = scenario_state["api_session"]
+    shared = Path(session.config.workdir) / "fork_repo"
+    assert session.git.branch_tracks_repository(shared, "main", "fork/repo")
 
 
 @then(parsers.parse("code opens in the checkout for `{checkout}`"))
