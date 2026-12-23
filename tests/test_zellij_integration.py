@@ -1373,10 +1373,17 @@ def dashboard_address_recovery(tmp_path, sockets, *, listens=(), implicit_socket
         launch_env = {**env, **overrides}
         address = launch_env["WORKDASH_HOST"]
         pid, fd = _start_dashboard_terminal(script, launch_env)
-        cleanup.callback(
-            _cleanup_sessions, zellij, launch_env, [(_session_name_for_address(address), pid, fd)]
-        )
+        client = (_session_name_for_address(address), pid, fd)
+        if overrides:
+            cleanup.callback(_cleanup_sessions, zellij, launch_env, [client])
+        else:
+            original_clients.append(client)
         wait_for_dashboard(address, fd)
+        return fd
+
+    def attach():
+        pid, fd = _start_dashboard_terminal(zellij, env, "attach", original_session)
+        original_clients.append((original_session, pid, fd))
         return fd
 
     def action(*args):
@@ -1420,13 +1427,16 @@ def dashboard_address_recovery(tmp_path, sockets, *, listens=(), implicit_socket
         assert remaining.keys() == panes.keys()
         return dashboard, remaining
 
+    original_clients = []
     with ExitStack() as cleanup:
+        cleanup.callback(_cleanup_sessions, zellij, env, original_clients)
         original_fd = start()
         yield {
             "env": env,
             "run": run,
             "info": info,
             "start": start,
+            "attach": attach,
             "wait_for_dashboard": wait_for_dashboard,
             "action": action,
             "terminal_panes": terminal_panes,
@@ -1464,6 +1474,9 @@ def test_recovered_plugin_survives_closing_focused_work_tab(tmp_path, repeat):
         def panes():
             return json.loads(action("list-panes", "--json", "--all", "--tab"))
 
+        def client_focus():
+            return dict(row.split()[:2] for row in action("list-clients").splitlines()[1:])
+
         pane_id, _ = dashboard["quit_dashboard"]()
         [original] = _workdash_plugin_panes(panes())
         action("close-pane", "-p", f"plugin_{original['id']}")
@@ -1471,10 +1484,28 @@ def test_recovered_plugin_survives_closing_focused_work_tab(tmp_path, repeat):
             p["tab_id"] for p in panes() if not p["is_plugin"] and p["id"] == pane_id
         )
         action("rename-tab", "--tab-id", str(dashboard_tab), "renamed-dashboard")
-        action("new-tab", "--name", "work")
-        [work] = [p for p in panes() if not p["is_plugin"] and p["tab_name"] == "work"]
-        work_pane = f"terminal_{work['id']}"
-        assert action("list-clients").splitlines()[1].split()[1] == work_pane
+        first_tab = int(action("new-tab", "--name", "other-work"))
+        [first_id] = client_focus()
+        [first_pane] = [p for p in panes() if not p["is_plugin"] and p["tab_id"] == first_tab]
+
+        second_fd = dashboard["attach"]()
+        _wait_for_initial_pty_output(second_fd, _SHELL_READY.encode(), timeout=10)
+        # Ctrl+t, n opens a tab and makes the second terminal the active client.
+        os.write(second_fd, b"\x14n")
+        deadline = time.monotonic() + 10
+        while True:
+            focus = client_focus()
+            if len(focus) == 2 and len(set(focus.values())) == 2:
+                break
+            assert time.monotonic() < deadline, f"clients did not focus distinct panes: {focus}"
+            time.sleep(0.1)
+        assert next(iter(focus)) == first_id, focus
+        assert focus[first_id] == f"terminal_{first_pane['id']}"
+        work_tab = json.loads(action("current-tab-info", "--json"))["tab_id"]
+        assert work_tab not in {first_tab, dashboard_tab}
+        [work] = [p for p in panes() if not p["is_plugin"] and p["tab_id"] == work_tab]
+        [second_id] = focus.keys() - {first_id}
+        assert focus[second_id] == f"terminal_{work['id']}"
         assert not _workdash_plugin_panes(panes())
 
         pane = f"terminal_{pane_id}"
@@ -1482,18 +1513,26 @@ def test_recovered_plugin_survives_closing_focused_work_tab(tmp_path, repeat):
         action("send-keys", "--pane-id", pane, "Enter")
         dashboard["wait_for_dashboard"](address)
         deadline = time.monotonic() + 10
-        while not (plugins := _workdash_plugin_panes(panes())):
-            assert time.monotonic() < deadline, "dashboard did not recover its plugin"
+        while True:
+            live_panes = panes()
+            plugins = _workdash_plugin_panes(live_panes)
+            restored_focus = client_focus()
+            if plugins and restored_focus == focus:
+                break
+            assert time.monotonic() < deadline, (plugins, restored_focus, focus)
             time.sleep(0.1)
         [recovered] = plugins
         assert not recovered["is_suppressed"]
-        while action("list-clients").splitlines()[1].split()[1] != work_pane:
-            assert time.monotonic() < deadline, "dashboard did not restore work pane focus"
-            time.sleep(0.1)
+        assert recovered["tab_id"] == dashboard_tab
+        assert {
+            p["id"]: p["tab_id"]
+            for p in live_panes
+            if not p["is_plugin"] and p["id"] in {first_pane["id"], work["id"]}
+        } == {first_pane["id"]: first_tab, work["id"]: work_tab}
 
-        action("close-tab", "--tab-id", str(work["tab_id"]))
+        action("close-tab", "--tab-id", str(work_tab))
         remaining = panes()
-        assert all(p["tab_id"] != work["tab_id"] for p in remaining)
+        assert all(p["tab_id"] != work_tab for p in remaining)
         assert dashboard["info"](address).returncode == 0
         assert [(p["id"], p["tab_id"]) for p in _workdash_plugin_panes(remaining)] == [
             (recovered["id"], dashboard_tab)
