@@ -490,12 +490,12 @@ def test_no_ready_issue_reports_blocker_check_failure(scenario_state, monkeypatc
 
 @pytest.mark.usefixtures("dashboard_dispatch")
 def test_blockers_clear_after_readiness(scenario_state, monkeypatch):
+    from .steps.autodispatch import wait_for
+
     session = scenario_state["dashboard_session"]
     github = scenario_state["github"]
     github.add_issue("other/repo#4")
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4",)
-    # The scope issue itself stays unworkable once its blocker clears.
-    github.pull_requests["owner/repo#9"]["author"] = "someone-else"
     query = github._IssueBlockers
 
     def clear_blocker(query_text):
@@ -509,8 +509,50 @@ def test_blockers_clear_after_readiness(scenario_state, monkeypatch):
         assert time.monotonic() < deadline
         time.sleep(0.01)
         result = session.autodispatch_sessions()[0]
-    assert result["status"] == "finished"
-    assert result["outcome"] is None
+    # The cleared blocker leaves the scope issue's pull request repairable, so
+    # the session keeps working it instead of finishing.
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    entry = session.autodispatch_sessions()[0]
+    assert entry["status"] == "running"
+    assert entry["current_item"] == "other/repo#ISSUE-3"
+    assert entry["launch_reason"] == "fix_merge_conflicts"
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_autodispatch_dispatches_the_scope_issue_after_merging_a_blockers_pr(
+    scenario_state, monkeypatch
+):
+    from .steps.autodispatch import wait_for
+
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.issues.clear()
+    github.pull_requests.clear()
+    github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
+    github.add_issue("owner/repo#2")
+    pr = github.add_pull_request(
+        "owner/repo#9", closes=("owner/repo#2",), review_decision="APPROVED"
+    )
+
+    def merge(repo, number, head):
+        assert (repo, number) == ("owner/repo", 9)
+        pr["state"] = "MERGED"
+        for issue_ref in pr["closes"]:
+            github.issues[issue_ref]["state"] = "CLOSED"
+
+    monkeypatch.setattr(session.backend.github_client, "merge_pull_request", merge)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    wait_for(lambda: pr["state"] == "MERGED")
+    assert github.issues["owner/repo#2"]["state"] == "CLOSED"
+    # The merge unblocks the scope issue, so the session dispatches it next
+    # instead of finishing with the issue still open.
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    entry = session.autodispatch_sessions()[0]
+    assert entry["status"] == "running"
+    assert entry["current_item"] == "owner/repo#ISSUE-1"
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")

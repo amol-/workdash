@@ -320,3 +320,11 @@ Feature: Run and monitor autodispatch from the command line
     Then `workdash info` shows the session working on `owner/repo#ISSUE-1`
     When the agent pane working on `owner/repo#ISSUE-1` exits and GitHub closes issue `owner/repo#1`
     Then `workdash info` shows the session finished with no work left
+
+  @id:F-AUTODISPATCH-S070
+  Scenario: Continue with the issue after merging a blocker's existing pull request
+    Given an autodispatch server with issue `owner/repo#1` blocked by `owner/repo#2`
+    And issue `owner/repo#2` has an approved pull request `owner/repo#9` with passing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then GitHub shows that pull request as merged
+    And `workdash info` shows the session working on `owner/repo#ISSUE-1`

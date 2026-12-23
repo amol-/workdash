@@ -4671,6 +4671,7 @@ def test_autodispatch_epic_scope_merges_approved_descendant_pr_with_automerge(
     monkeypatch, tmp_path
 ):
     from contextlib import contextmanager
+    from dataclasses import replace
 
     from workdash.work_state import PullRequestWorkState
 
@@ -4750,9 +4751,16 @@ def test_autodispatch_epic_scope_merges_approved_descendant_pr_with_automerge(
         yield None, False
 
     monkeypatch.setattr(session, "_protect_resumed_checkout", unprotected)
-    _stub_scope_readiness(
-        monkeypatch, session, [epic_state, child_state, grandchild_state], [pr_state]
-    )
+    issues = [epic_state, child_state, grandchild_state]
+    states = [pr_state]
+
+    def merge_pull_request(repo, number, head):
+        # The merged pull request leaves the open set, so the next pass finds no
+        # actionable work in the chain and the session finishes.
+        states[:] = [replace(pr_state, state="MERGED")]
+
+    github.merge_pull_request.side_effect = merge_pull_request
+    _stub_scope_readiness(monkeypatch, session, issues, states)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.001)
     started = session.start_autodispatch(scope="owner/repo#285", agent="pi", automerge=True)
     entry = session._autodispatch[started["id"]]
@@ -5175,7 +5183,7 @@ def test_automerge_confirms_classified_checks_from_github(monkeypatch, merge_ses
     assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "waiting"
     merge.assert_not_called()
     clock[0] += 30
-    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "done"
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "merged"
     merge.assert_called_once_with("owner/repo", 51, HEAD_SHA)
 
 
@@ -5218,7 +5226,7 @@ def test_automerge_restarts_confirmation_after_checks_stop_passing(
     assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "waiting"
     merge.assert_not_called()
     clock[0] += 1
-    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "done"
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "merged"
     merge.assert_called_once_with("owner/repo", 51, HEAD_SHA)
 
 
@@ -5860,7 +5868,7 @@ def test_automerge_waits_at_most_a_minute_for_linked_issues(
 
     monkeypatch.setattr(entry.stop_event, "wait", wait)
     item = _issue_item(2)
-    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "done"
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "merged"
     github.merge_pull_request.assert_called_once_with("owner/repo", 2, HEAD_SHA)
     if outcome == "timeout":
         assert clock[0] == 60
@@ -5909,7 +5917,9 @@ def test_post_merge_lookup_runs_outside_checkout_guard_with_deadline(monkeypatch
     github.fetch_linked_issues_for_pull_request.side_effect = lookup
     github.branch_issue.side_effect = issue
     resumed = SimpleNamespace(target=object())
-    assert entry._attempt_merge(_issue_item(2), HEAD_SHA, resumed, require_approval=False) == "done"
+    assert (
+        entry._attempt_merge(_issue_item(2), HEAD_SHA, resumed, require_approval=False) == "merged"
+    )
 
 
 @pytest.mark.parametrize("failure", ["lookup", "poll"])
@@ -5937,7 +5947,7 @@ def test_automerge_retries_transient_linked_issue_errors(monkeypatch, merge_sess
         entry.stop_event, "wait", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
     )
 
-    assert entry._attempt_merge(_issue_item(2), HEAD_SHA, None, require_approval=False) == "done"
+    assert entry._attempt_merge(_issue_item(2), HEAD_SHA, None, require_approval=False) == "merged"
     assert github.branch_issue.call_count == (1 if failure == "lookup" else 2)
     assert clock[0] == 1
 

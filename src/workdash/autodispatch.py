@@ -514,8 +514,15 @@ class _AutodispatchSession:
                 ):
                     continue
                 self._deferred_issue = None
+                self._merged_pr = None
                 if not self._review_and_merge(result, resumed, selected) and resumed is not None:
-                    completed_pr = True
+                    if self._merged_pr is not None:
+                        # The pinned pull request merged and closed its issue; drop
+                        # the pin so the next pass dispatches the work it unblocked.
+                        pending_pr = None
+                        completed_pr = False
+                    else:
+                        completed_pr = True
                 deferred_issue = self._deferred_issue if scope_issue is None else None
 
         except Exception as error:
@@ -669,6 +676,9 @@ class _AutodispatchSession:
                     outcome = self._attempt_merge(
                         item, head, resumed, require_approval=bool(approved)
                     )
+                    if outcome == "merged":
+                        self._merged_pr = item
+                        return False
                     if outcome == "done":
                         return False
                     if outcome == "redispatch":
@@ -705,7 +715,7 @@ class _AutodispatchSession:
         resumed: _ResumedPullRequest | None,
         *,
         require_approval: bool,
-    ) -> Literal["done", "redispatch", "head_changed", "waiting"]:
+    ) -> Literal["done", "merged", "redispatch", "head_changed", "waiting"]:
         """Authorize and merge once, or tell the session why it should continue."""
         if resumed and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target)):
             return "redispatch"
@@ -788,7 +798,7 @@ class _AutodispatchSession:
                         break
                     if self.stop_event.wait(min(1, remaining)):
                         break
-                return "done"
+                return "merged"
             if self._wait_for_claim(claim):
                 return "redispatch"
 
