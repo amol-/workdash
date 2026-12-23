@@ -9,12 +9,16 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from pytest_bdd import given, parsers, then, when
 
 from test_zellij_integration import (
+    _assert_workdash_plugin_gone,
+    _assert_workdash_plugin_hidden,
     _cleanup_sessions,
     _dashboard_startup_environment,
     _free_dashboard_address,
@@ -25,6 +29,7 @@ from test_zellij_integration import (
     _start_dashboard_terminal,
     _temporary_home,
     _wait_for_initial_pty_output,
+    _workdash_plugin_panes,
     dashboard_address_recovery,
     dashboard_restart,
     live_zellij_session,
@@ -34,6 +39,8 @@ from workdash import workdash as cli
 from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig, save_config
 from workdash.control.client import WorkdashControlClient
 from workdash.control.session import WorkdashControlError
+from workdash.launcher import find_zellij_pane
+from workdash.launcher import zellij as zellij_client
 
 
 @given(parsers.parse('the user is in a Zellij session named "{name}" with {address}'))
@@ -360,6 +367,82 @@ def _approve_plugin(dashboard_lifecycle):
 @then("the permission prompt closes and the dashboard is ready to use")
 def _plugin_prompt_closes(dashboard_lifecycle):
     dashboard_lifecycle["verify_plugin_prompt_closed"]()
+
+
+@given(
+    "the dashboard is open with a running agent pane in the `dashboard` tab",
+    target_fixture="move_session",
+)
+def _dashboard_with_running_agent(tmp_path, monkeypatch):
+    with (
+        _private_socket_dir() as sockets,
+        closing(dashboard_restart(tmp_path, sockets)) as restart,
+    ):
+        lifecycle = next(restart)
+        name = _session_name_for_address(lifecycle["env"]["WORKDASH_HOST"])
+        for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+            monkeypatch.setenv(key, lifecycle["env"][key])
+        yield lifecycle, name, lifecycle["launch_dashboard"]()
+
+
+@when(
+    "the user requests to move the agent pane to the `project` tab and denies the permission prompt",
+    target_fixture="refused_plugin_id",
+)
+def _deny_agent_pane_move(move_session):
+    lifecycle, name, (_, agent) = move_session
+    [plugin] = _workdash_plugin_panes(zellij_client.load_zellij_panes(name))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        denied = pool.submit(
+            zellij_client.move_live_panes_to_group_tab, name, [agent], "project", context="test"
+        )
+        lifecycle["answer_plugin_prompt"]("n")
+        with pytest.raises(RuntimeError, match="permission was refused.*restart Workdash"):
+            denied.result(timeout=25)
+    return plugin["id"]
+
+
+@then("the pane stays in the `dashboard` tab and Workdash tells the user to restart the dashboard")
+def _agent_pane_stays_in_dashboard(move_session):
+    _, name, (_, agent) = move_session
+    _assert_workdash_plugin_gone(zellij_client, name)
+    with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
+        zellij_client.move_live_panes_to_group_tab(name, [agent], "project", context="test")
+    assert find_zellij_pane(zellij_client.load_zellij_panes(name), agent)["tab_name"] == "dashboard"
+
+
+@when(
+    "the user presses `q`, leaves that terminal attached to Zellij, and reopens Workdash at the same address from another terminal outside Zellij"
+)
+def _reopen_dashboard_after_denial(move_session):
+    lifecycle, _, panes = move_session
+    reopened, agent, _ = lifecycle["reopen_dashboard"](panes)
+    lifecycle["close_first_terminal"]((reopened, agent))
+
+
+@when("the user retries the move and approves the permission prompt")
+def _approve_agent_pane_move(move_session, refused_plugin_id):
+    lifecycle, name, (_, agent) = move_session
+    [plugin] = lifecycle["wait_for"](
+        lambda: _workdash_plugin_panes(zellij_client.load_zellij_panes(name)),
+        lambda plugins: len(plugins) == 1,
+        "dashboard restart did not reload the Workdash plugin",
+    )
+    assert plugin["id"] != refused_plugin_id
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        approved = pool.submit(
+            zellij_client.move_live_panes_to_group_tab, name, [agent], "project", context="test"
+        )
+        lifecycle["answer_plugin_prompt"]("y")
+        assert approved.result(timeout=25)["pane_ids"] == [agent]
+    assert _assert_workdash_plugin_hidden(zellij_client, name) == plugin["id"]
+
+
+@then("the original agent pane appears in the `project` tab without restarting the agent")
+def _original_agent_pane_moved(move_session, tmp_path):
+    _, name, (_, agent) = move_session
+    assert find_zellij_pane(zellij_client.load_zellij_panes(name), agent)["tab_name"] == "project"
+    assert (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)) == 1
 
 
 @then("the dashboard responds to `/` and the user types text in the conversational agent pane")

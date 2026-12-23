@@ -8,6 +8,15 @@ Feature: Open the dashboard in Zellij
     And approves Workdash's first Zellij permission prompt
     Then the permission prompt closes and the dashboard is ready to use
 
+  @id:F-TUI-STARTUP-S008 @private_zellij_server
+  Scenario: Move a running agent pane after denying permission
+    Given the dashboard is open with a running agent pane in the `dashboard` tab
+    When the user requests to move the agent pane to the `project` tab and denies the permission prompt
+    Then the pane stays in the `dashboard` tab and Workdash tells the user to restart the dashboard
+    When the user presses `q`, leaves that terminal attached to Zellij, and reopens Workdash at the same address from another terminal outside Zellij
+    And the user retries the move and approves the permission prompt
+    Then the original agent pane appears in the `project` tab without restarting the agent
+
   @id:F-STARTUP-ZELLIJ-WRAPPER-S002
   Scenario: Open a populated dashboard in the current pane
     Given the user is in a Zellij session with a Workdash address and has a tracked issue titled "Fix the issue"
