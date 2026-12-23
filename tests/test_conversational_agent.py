@@ -148,7 +148,8 @@ from pathlib import Path
 from workdash.config import configure
 answers = iter(["", "", "", "", "octocat", {str(workdir)!r}, ""])
 configure(Path("config.json"), input_fn=lambda prompt: "" if prompt.startswith(("Analysis viewer [", "Conversational agent [")) else next(answers),
-          which_fn=lambda name: "/bin/true" if name in ("zellij", "gh", "pi", "xdg-open") else None)
+          which_fn=lambda name: "/bin/true" if name in ("zellij", "gh", "pi", "xdg-open") else None,
+          install_zellij_fn=lambda: "bin/zellij")
 """
     subprocess.run(
         [sys.executable, "-c", script],
