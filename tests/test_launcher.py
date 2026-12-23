@@ -1331,6 +1331,23 @@ def test_exec_zellij_wrapped_workdash_creates_layout_then_attaches(
     assert "disable_session_metadata false" in layout
     assert "show_startup_tips false" in layout
     assert "attach_to_session false" in layout
+    theme_start = layout.index("themes {")
+    theme_selector = layout.index('theme "workdash"')
+    assert theme_start < theme_selector < layout.index("layout {")
+    theme = layout[theme_start:theme_selector]
+    # Zellij 0.46.1 default-light; only the name and approved base are normalized.
+    expected_theme = (Path(__file__).parent / "fixtures/default-light.kdl").read_text(
+        encoding="utf-8"
+    )
+    expected_theme = expected_theme.replace("default-light {", "workdash {", 1).replace(
+        "text_unselected {\n            base 36 31 56\n",
+        "text_unselected {\n            base 90 120 165\n",
+        1,
+    )
+    assert theme == expected_theme
+    text_unselected = theme.split("text_unselected {", 1)[1].split("}", 1)[0]
+    assert "base 90 120 165" in text_unselected
+    assert "base 36 31 56" not in text_unselected
     assert (
         next(line.strip() for line in layout.splitlines() if line.strip().startswith("tab name="))
         == 'tab name="dashboard" {'
