@@ -92,7 +92,9 @@ workdash ready owner/repo#ISSUE-42 --host dashboard.lan --json
 
 Scopes include a repository, `todo`, `any`, or an issue ID, targeted todo ID, or
 issue URL. Issue scopes include the issue and its native descendants recursively
-across repositories; even a closed parent can scope open descendants. An open
+across repositories, and follow open `blocked by` dependencies recursively too,
+including each blocker's own sub-issues, so the deepest actionable prerequisite
+is listed first; even a closed parent can scope open descendants. An open
 parent is eligible once it has no open descendants, so its overall goal can be
 verified. Pull requests are never ready items.
 
@@ -101,9 +103,12 @@ requests first, then unstarted issues, oldest first within each group. The linke
 pull request is context. Its reasons are ordered `address_review`,
 `fix_merge_conflicts`, `fix_ci`; all applicable reasons are reported. An issue
 with somebody else's open pull request, or a pull request only waiting for CI,
-review, or merge, is not ready. Open blockers and live code panes also exclude
-work. `--json` includes CI, mergeability, head and base SHAs, and feedback.
-`No ready work found.` means an empty result; GitHub or Zellij failures are errors.
+review, or merge, is not ready. Live code panes also exclude work, and
+repository, `todo`, and `any` scopes skip issues with open blockers. `--json`
+includes CI, mergeability, head and base SHAs, and feedback.
+`No ready work found.` means an empty result; an issue scope then prints one
+`ISSUE is blocked by BLOCKER` line per blocked issue. GitHub or Zellij failures
+are errors.
 
 ## Dispatch one ready issue
 
@@ -228,8 +233,9 @@ workdash block 'owner/repo#ISSUE-44' --by 'other/repo#ISSUE-43' --host dashboard
 executable tasks. Use `block` only for real prerequisites between siblings or
 other independent issues. Never automatically block a parent or its children
 on each other: hierarchy already keeps the parent out of `ready`, and children
-can run in parallel. `ready` and `dispatch` both exclude issues with open native
-blockers; closing the blocker can make the issue eligible again.
+can run in parallel. Repository, `todo`, and `any` scopes exclude issues with
+open native blockers; closing the blocker can make the issue eligible again. An
+issue scope instead follows the open blockers and works them before the issue.
 
 Use issue references, Workdash issue IDs, or GitHub issue URLs. `--json` returns
 `issue` and `blocked_by` (each with its normalized `id` and `url`) and `status`:

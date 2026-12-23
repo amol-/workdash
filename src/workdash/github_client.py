@@ -329,6 +329,17 @@ class BlockerLookupError(RuntimeError):
     """An open blocked issue's blockers could not be identified."""
 
 
+def _lookup_error(subject: str, error: RuntimeError | OSError) -> RuntimeError:
+    """Return the lookup failure to defer, keeping a RuntimeError intact.
+
+    A raw OSError carries no subject, so it is wrapped in one that names the
+    issue, blocker, or pull request the lookup was for.
+    """
+    if isinstance(error, RuntimeError):
+        return error
+    return RuntimeError(f"Could not inspect {subject}: {error}")
+
+
 class MergeHeadChangedError(RuntimeError):
     """A SHA-pinned merge was rejected because the head changed."""
 
@@ -1312,9 +1323,17 @@ class GitHubClient:
                 raise
             return [self.confirm_ready_ci(state) for state in evaluated]
 
+        blocker_error = None
+        blockers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        followed: set[tuple[str, int]] = set()
         if issue is not None:
             issues = self.resolve_issue_scope(*issue, todo_repository=todo_repository)
             scope_issue = issues[0]
+            scope = {(entry.item.repo.lower(), entry.item.number) for entry in issues}
+            issues, blocker_error, blockers = self._follow_open_blockers(
+                issues, todo_repository=todo_repository
+            )
+            followed = {(entry.item.repo.lower(), entry.item.number) for entry in issues} - scope
         else:
             scope_issue = None
             names: dict[str, str] = {}
@@ -1389,12 +1408,17 @@ class GitHubClient:
             {(entry.item.repo.lower(), entry.item.number): entry for entry in issues}.values()
         )
         resume_pr_stages = issue is not None and scope_issue.has_open_descendants
-        pull_requests = {
-            (repo.lower(), number): (repo, number)
-            for entry in issues
-            if entry.is_open and not entry.blocked
-            for repo, number in entry.open_pull_requests
-        }
+        # Route each open, unblocked issue's pull requests by whether a followed
+        # blocker reached the issue: only those lookups defer on failure.
+        pull_requests: dict[tuple[str, int], tuple[str, int]] = {}
+        followed_pull_requests: dict[tuple[str, int], tuple[str, int]] = {}
+        for entry in issues:
+            if not entry.is_open or entry.blocked:
+                continue
+            key = (entry.item.repo.lower(), entry.item.number)
+            refs = followed_pull_requests if key in followed else pull_requests
+            for repo, number in entry.open_pull_requests:
+                refs[(repo.lower(), number)] = (repo, number)
         states.update(
             {
                 (state.item.repo.lower(), state.item.number): state
@@ -1403,17 +1427,43 @@ class GitHubClient:
                 )
             }
         )
-        return ScopedReadyWork(
-            select_ready_work(
-                issues,
-                states,
-                github_username,
-                include_shared_pr_issues,
-                resume_pr_stages=resume_pr_stages,
-                automerge=automerge,
-            ),
-            scope_issue,
+        # A followed blocker whose pull requests cannot be read is as unworkable as
+        # one whose issue lookup failed: defer the error and leave it out of the
+        # selection, so other ready work in scope still proceeds.
+        try:
+            states.update(
+                {
+                    (state.item.repo.lower(), state.item.number): state
+                    for state in evaluate(
+                        [ref for key, ref in followed_pull_requests.items() if key not in states]
+                    )
+                }
+            )
+        except (RuntimeError, OSError) as lookup_error:
+            blocker_error = blocker_error or _lookup_error(
+                ", ".join(f"{repo}#{number}" for repo, number in followed_pull_requests.values()),
+                lookup_error,
+            )
+            issues = [
+                entry
+                for entry in issues
+                if (entry.item.repo.lower(), entry.item.number) not in followed
+                or all(
+                    (repo.lower(), number) in states for repo, number in entry.open_pull_requests
+                )
+            ]
+        selected = select_ready_work(
+            issues,
+            states,
+            github_username,
+            include_shared_pr_issues,
+            resume_pr_stages=resume_pr_stages,
+            automerge=automerge,
+            followed=followed,
         )
+        if not selected and blocker_error is not None:
+            raise blocker_error
+        return ScopedReadyWork(selected, scope_issue, () if selected else blockers)
 
     @staticmethod
     def project_issue_details(
@@ -2788,6 +2838,61 @@ class GitHubClient:
             f"{repo}#{number}",
         )
         return data["repository"]["issue"]
+
+    def _follow_open_blockers(
+        self, issues: list[IssueWorkState], *, todo_repository: str
+    ) -> tuple[list[IssueWorkState], RuntimeError | None, tuple[tuple[str, tuple[str, ...]], ...]]:
+        """Expand an issue scope with the open blockers of its issues, recursively.
+
+        Each blocker brings its own sub-issues, and a blocker shared by several
+        issues is resolved once per pass. A blocker that cannot be inspected is
+        left out and returned as the error, so the caller can report it when no
+        other work in scope can proceed; the issue it blocks stays blocked. An
+        issue whose blockers all closed since the tree query counts as unblocked.
+        The open blockers of each blocked issue are returned as well, so the
+        caller can name what an empty scope is waiting on.
+        """
+
+        expanded = list(issues)
+        seen = {(entry.item.repo.lower(), entry.item.number) for entry in expanded}
+        error = None
+        blockers = []
+        index = 0
+        while index < len(expanded):
+            entry = expanded[index]
+            index += 1
+            if not entry.is_open or not entry.blocked:
+                continue
+            subject = f"{entry.item.repo}#{entry.item.number}"
+            try:
+                refs = self.open_issue_blockers(entry.item.repo, entry.item.number)
+            except (RuntimeError, OSError) as lookup_error:
+                error = error or _lookup_error(subject, lookup_error)
+                continue
+            if not refs:
+                # Every blocker closed since the tree query: the issue is unblocked now.
+                expanded[index - 1] = replace(entry, blocked=False)
+                continue
+            blockers.append((subject, tuple(refs)))
+            for ref in refs:
+                repo, _, number = ref.rpartition("#")
+                key = (repo.lower(), int(number))
+                if key in seen:
+                    continue
+                try:
+                    branch = self.resolve_issue_scope(
+                        repo, int(number), todo_repository=todo_repository
+                    )
+                except (RuntimeError, OSError) as lookup_error:
+                    error = error or _lookup_error(ref, lookup_error)
+                    seen.add(key)
+                    continue
+                for state in branch:
+                    state_key = (state.item.repo.lower(), state.item.number)
+                    if state_key not in seen:
+                        seen.add(state_key)
+                        expanded.append(state)
+        return expanded, error, tuple(blockers)
 
     def _owner_repositories(self, owner: str) -> list[str]:
         nodes = self._all_nodes(

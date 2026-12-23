@@ -1186,6 +1186,8 @@ def test_ready_exact_leaf_scope_does_not_fall_back_to_the_repository(
     github = install_fake_github(monkeypatch)
     if blocker is not None:
         github.add_issue(blocker)
+        # A pull request of another author keeps the blocker from being workable.
+        github.add_pull_request("owner/blockers#9", closes=(blocker,), author="someone-else")
     github.add_issue("owner/repo#42", state=state, blocked_by=(blocker,) if blocker else ())
     github.add_issue("owner/repo#43")
     if check is not None:
@@ -1198,6 +1200,21 @@ def test_ready_exact_leaf_scope_does_not_fall_back_to_the_repository(
     assert [(item["id"], item["action"]) for item in items] == (
         [("owner/repo#ISSUE-42", action)] if action else []
     )
+
+
+def test_ready_reports_the_blockers_of_an_issue_scope_with_no_ready_work(
+    monkeypatch, ready_session
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#2")
+    # A pull request of another author keeps the blocker from being workable.
+    github.add_pull_request("owner/repo#3", closes=("owner/repo#2",), author="someone-else")
+    github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
+
+    result = ready_session.ready(scope="owner/repo#1")
+
+    assert result["items"] == []
+    assert result["blockers"] == [{"issue": "owner/repo#1", "blocked_by": ["owner/repo#2"]}]
 
 
 @pytest.mark.parametrize("state", ["OPEN", "CLOSED"])
@@ -9700,9 +9717,11 @@ def test_close_todo_api_updates_tui_table():
     asyncio.run(exercise())
 
 
-def test_dispatch_api_does_not_expose_blocked_scope_metadata(monkeypatch, tmp_path):
+def test_dispatch_api_reports_blockers_and_keeps_blocked_issue_internal(monkeypatch, tmp_path):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#2")
+    # A pull request of another author keeps the blocker from being dispatchable.
+    github.add_pull_request("owner/repo#3", closes=("owner/repo#2",), author="someone-else")
     github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda _: [])
     session = _ready_session(tmp_path)
@@ -9718,6 +9737,7 @@ def test_dispatch_api_does_not_expose_blocked_scope_metadata(monkeypatch, tmp_pa
     assert json.loads(response.text)["result"] == {
         "status": "no_ready_task",
         "scope": "owner/repo#1",
+        "blockers": [{"issue": "owner/repo#1", "blocked_by": ["owner/repo#2"]}],
     }
 
 

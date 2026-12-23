@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Container
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -173,10 +174,16 @@ class ReadyWork:
 
 @dataclass(frozen=True, slots=True)
 class ScopedReadyWork:
-    """Ready candidates and the issue defining their scope, if any."""
+    """Ready candidates, the issue defining their scope, and what blocks an empty one.
+
+    ``blockers`` pairs each blocked issue of the scope with its open blockers, and
+    is filled only when an issue scope produced no ready work, so the caller can
+    name what the scope is waiting on.
+    """
 
     items: list[ReadyWork]
     scope_issue: IssueWorkState | None = None
+    blockers: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def select_ready_work(
@@ -187,25 +194,31 @@ def select_ready_work(
     *,
     resume_pr_stages: bool = False,
     automerge: bool | None = None,
+    followed: Container[tuple[str, int]] = (),
 ) -> list[ReadyWork]:
     """Select and order actionable work from the resolved GitHub state.
 
     ``resume_pr_stages`` marks a parent scope with open descendants: its chain's
     open pull requests are actionable in any stage a session can continue,
-    including review and awaiting merge.
+    including review and awaiting merge. ``followed`` keys the issues reached by
+    following open blockers rather than the scope tree; they are selected like
+    repository scope entries, so a pull request only waiting for CI, review, or
+    merge on them stays with a human unless ``automerge`` says otherwise.
     """
 
     ready = []
     for entry in issues:
         if not entry.is_open or entry.blocked:
             continue
-        if automerge is None and entry.has_open_descendants and not resume_pr_stages:
+        key = (entry.item.repo.lower(), entry.item.number)
+        resumes = resume_pr_stages and key not in followed
+        if automerge is None and entry.has_open_descendants and not resumes:
             continue
         linked = [states[(repo.lower(), number)] for repo, number in entry.open_pull_requests]
         state = select_actionable_pull_request(
             linked if automerge is None else linked[:1],
             github_username,
-            all_stages=resume_pr_stages if automerge is None else automerge,
+            all_stages=resumes if automerge is None else automerge,
         )
         if state:
             ready.append(ReadyWork(item=entry.item, pull_request=state))

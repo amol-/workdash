@@ -48,7 +48,7 @@ Feature: Control autodispatch from the dashboard
 
   @id:F-AUTODISPATCH-S027
   Scenario: Report when an issue has no ready work because of a dependency
-    Given an issue blocked by an open dependency selected in the dashboard
+    Given an issue blocked by an open dependency awaiting review selected in the dashboard
     When the user presses d and chooses an autodispatch agent
     Then an autodispatch session starts for the selected issue
     And the dashboard reports that the issue is blocked by its open dependency
