@@ -963,10 +963,11 @@ def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
             )
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            denied = pool.submit(move)
+            # Resolve the startup prompt before the move can refocus the denied plugin.
             lifecycle["answer_plugin_prompt"]("n")
+            assert _assert_workdash_plugin_hidden(zellij_client, name) == refused_plugin["id"]
             with pytest.raises(RuntimeError, match="permission was refused.*restart Workdash"):
-                denied.result(timeout=25)
+                move()
             _assert_workdash_plugin_gone(zellij_client, name)
             with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
                 move()
