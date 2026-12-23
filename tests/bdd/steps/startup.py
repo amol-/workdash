@@ -746,16 +746,36 @@ def _reopen_from_restored_work_tab(exited_dashboard, restored_shell, tmp_path):
     assert info["session"] == session.name
     clients = session.run(*action, "list-clients")
     assert clients.returncode == 0 and not clients.stdout.splitlines()[1:], clients
-    pane_info = _run_info_in_new_pane(session, tmp_path)
+    return _run_info_in_new_pane(session, tmp_path)
+
+
+@when("the user attaches to Zellij and selects the tab containing the reopened dashboard")
+def _select_reopened_dashboard_tab(exited_dashboard):
+    session = exited_dashboard
+    action = ("--session", session.name, "action")
     session.attach()
     deadline = time.monotonic() + 10
-    while True:
-        panes = session.run(*action, "list-panes", "--json", "--all")
-        if panes.returncode == 0 and len(_workdash_plugin_panes(json.loads(panes.stdout))) == 1:
-            break
-        assert time.monotonic() < deadline, f"Workdash plugin did not start: {panes}"
+    while not session.run(*action, "list-clients").stdout.splitlines()[1:]:
+        assert time.monotonic() < deadline, "Zellij terminal did not attach"
         time.sleep(0.1)
-    return pane_info
+    result = session.run(*action, "go-to-tab-name", "work")
+    assert result.returncode == 0, result.stderr
+
+
+@then("Zellij opens the Workdash permission pane in that tab")
+def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard):
+    session = exited_dashboard
+    deadline = time.monotonic() + 10
+    while True:
+        panes = session.run("--session", session.name, "action", "list-panes", "--json", "--all")
+        if panes.returncode == 0:
+            plugins = _workdash_plugin_panes(json.loads(panes.stdout))
+            if plugins:
+                [plugin] = plugins
+                assert plugin["tab_name"] == "work"
+                return
+        assert time.monotonic() < deadline, "Workdash permission pane did not open"
+        time.sleep(0.1)
 
 
 @given(

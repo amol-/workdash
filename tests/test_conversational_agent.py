@@ -169,9 +169,12 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
     import os
     import subprocess
     import sys
-    import time
 
-    from test_zellij_integration import _private_zellij_env, _start_live_zellij_session
+    from test_zellij_integration import (
+        _approve_workdash_plugin,
+        _private_zellij_env,
+        _start_live_zellij_session,
+    )
     from workdash.launcher import zellij as zellij_client
 
     installed = _build_and_install_distribution(tmp_path)
@@ -219,25 +222,15 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
             text=True,
         )
         try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                screen = subprocess.run(
-                    [zellij, "--session", name, "action", "dump-screen"],
+            _approve_workdash_plugin(
+                lambda *args: subprocess.run(
+                    [zellij, "--session", name, "action", *args],
                     capture_output=True,
                     text=True,
-                    check=False,
+                    check=True,
                     timeout=15,
-                ).stdout.lower()
-                if "permission" in screen and "plugin" in screen:
-                    subprocess.run(
-                        [zellij, "--session", name, "action", "write-chars", "y"],
-                        check=True,
-                        timeout=15,
-                    )
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail("Zellij did not show the first-use plugin permission prompt")
+                )
+            )
 
             assert move.wait(timeout=20) == 0
             moved = json.loads(output.read_text())

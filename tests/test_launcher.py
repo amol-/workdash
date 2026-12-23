@@ -2621,7 +2621,8 @@ def test_move_live_panes_to_group_tab_requires_plugin_loaded_in_session(monkeypa
     instance._group_tab_id = MagicMock(return_value="2")
 
     with pytest.raises(
-        RuntimeError, match="missing required Zellij workdash plugin in .*workdash-main"
+        RuntimeError,
+        match="missing required Zellij workdash plugin in .*workdash-main.*Select the dashboard tab",
     ):
         instance.move_live_panes_to_group_tab(
             "workdash-main", ["terminal_6"], "project", context="Failed"
@@ -2647,34 +2648,6 @@ def test_move_live_panes_to_group_tab_reports_refused_permission(
         )
     # The refusing instance is dropped so dashboard startup can show a fresh prompt.
     assert any("close-pane" in command for command in commands)
-
-
-def test_move_live_panes_to_group_tab_can_use_already_focused_plugin(monkeypatch):
-    instance = launcher_module.Zellij()
-    instance._group_tab_id = MagicMock(return_value="2")
-    plugin = _workdash_plugin_pane(suppressed=False)
-    instance.load_zellij_panes = MagicMock(side_effect=[[_pane(6, 1), plugin], [_pane(6, 2)]])
-    monkeypatch.setattr(
-        launcher_module, "_read_zellij_panes", lambda *a, **k: [_workdash_plugin_pane()]
-    )
-    _install_fake_zellij(monkeypatch)
-    run = subprocess.run
-
-    def focus_already_done(command, **kwargs):
-        if "focus-pane-id" in command:
-            raise subprocess.CalledProcessError(
-                1, command, output=f"Pane Plugin({plugin['id']}) is already focused\n", stderr=""
-            )
-        if "list-clients" in command:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        return run(command, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", focus_already_done)
-
-    result = instance.move_live_panes_to_group_tab(
-        "workdash-main", ["terminal_6"], "project", context="Failed"
-    )
-    assert result == {"pane_ids": ["terminal_6"], "tab_name": "project", "tab_id": "2"}
 
 
 def test_move_live_panes_to_group_tab_reports_pending_permission(

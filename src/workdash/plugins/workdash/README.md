@@ -51,15 +51,17 @@ to verify the move rather than trusting the instruction acknowledgment.
 
 New sessions load Workdash in a floating plugin pane in the dashboard tab,
 without replacing the user's configured background plugins. A reopened dashboard
-loads any missing Workdash plugin pane once a terminal attaches, including when
-reopened from a restored work pane. The move command requires the plugin to be
-loaded. The plugin requests `ReadCliPipes`, `ReadApplicationState`, and
-`ChangeApplicationState`. Workdash focuses the native prompt if needed and waits
-for it to close before sending the move. The plugin hides after the permission
+can serve API requests while detached. To restore a missing plugin pane, attach
+and select the dashboard tab. Workdash leaves the clients' focus alone.
+
+The plugin requests `ReadCliPipes`, `ReadApplicationState`, and
+`ChangeApplicationState`. Select the dashboard tab to answer the native prompt;
+if needed, show Zellij's floating panes and select the prompt. Workdash waits for
+it to close before sending the move. The plugin hides after the permission
 result; approved instances are reused, and grants are cached by plugin URL.
 
 If Zellij returns no output after denial, or the prompt times out, Workdash
 reports an error and unloads the plugin. Quit the dashboard but keep its terminal
 attached to Zellij. Restart Workdash at the same address from another terminal
-outside Zellij, then retry the move and approve the prompt. There is no
-persistent channel or push.
+outside Zellij, then select the dashboard tab and approve the prompt before
+retrying the move. There is no persistent channel or push.
