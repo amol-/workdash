@@ -1123,6 +1123,7 @@ def test_cancelled_setup_exits_without_saving_or_reporting_success(
             path,
             input_fn=cancel,
             which_fn=lambda command: f"/usr/bin/{command}",
+            install_zellij_fn=lambda: str(path.parent / "bin" / "zellij"),
         ),
     )
     assert workdash_module.main(args) == 130
@@ -1157,6 +1158,7 @@ def test_automatic_setup_does_not_report_success_if_another_run_saves_first(
             path,
             input_fn=answer,
             which_fn=lambda command: f"/usr/bin/{command}",
+            install_zellij_fn=lambda: str(path.parent / "bin" / "zellij"),
         ),
     )
 

@@ -291,6 +291,7 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
         path,
         input_fn=lambda prompt: "2" if prompt.startswith("Conversational agent") else "",
         which_fn=lambda name: "/bin/true",
+        install_zellij_fn=lambda: str(path.parent / "bin" / "zellij"),
     )
     assert load_config(path).require_valid().conversational_agent == "second"
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")

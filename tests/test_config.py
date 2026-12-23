@@ -39,6 +39,38 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
+@pytest.fixture(autouse=True)
+def _fake_dependency_installers(monkeypatch, request):
+    """Write tiny fake binaries instead of downloading releases.
+
+    Wizard tests do not exercise installation, and a real release binary is
+    ~80 MiB per test. Tests that run the real installer against fake release
+    archives opt out with @pytest.mark.real_installer.
+    """
+
+    if request.node.get_closest_marker("real_installer") is not None:
+        return
+
+    import workdash.config as config_module
+
+    def fake_zellij(destination, *, github_client=None, atomic=False):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n'
+        )
+        destination.chmod(0o755)
+        return str(destination)
+
+    def fake_gh(destination, *, github_client=None, atomic=False):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh test"\n')
+        destination.chmod(0o755)
+        return str(destination)
+
+    monkeypatch.setattr(config_module, "install_zellij_binary", fake_zellij)
+    monkeypatch.setattr(config_module, "install_gh_binary", fake_gh)
+
+
 def test_load_config_returns_empty_when_file_missing(tmp_path):
     config_path = tmp_path / "workdash.json"
 
@@ -1942,6 +1974,7 @@ def test_installers_use_falsy_github_client(tmp_path, monkeypatch: pytest.Monkey
     assert client.download_release.call_args.args[0] == "https://example.test/gh.zip"
 
 
+@pytest.mark.real_installer
 @pytest.mark.parametrize(
     ("create_only", "symlinked"),
     [(False, False), (False, True), (True, False)],
@@ -1989,6 +2022,7 @@ def test_configure_repairs_zellij_from_pinned_platform_archive(
     )
 
 
+@pytest.mark.real_installer
 @pytest.mark.parametrize("binary,on_path", [("zellij", "gh"), ("gh", "zellij")])
 def test_automatic_setup_replaces_private_dependency_symlink(
     tmp_path, monkeypatch, binary, on_path
@@ -2048,6 +2082,7 @@ def symlinked_setup_directory(tmp_path, request):
     return config_dir / "config.json", linked_dir
 
 
+@pytest.mark.real_installer
 @pytest.mark.parametrize("binary,on_path", [("zellij", "gh"), ("gh", "zellij")])
 def test_automatic_setup_refuses_symlinked_directory(
     symlinked_setup_directory, monkeypatch, binary, on_path
@@ -2125,6 +2160,7 @@ def test_automatic_setup_allows_symlinked_directory_when_dependencies_are_satisf
     assert not client.mock_calls
 
 
+@pytest.mark.real_installer
 @pytest.mark.parametrize("binary,on_path", [("zellij", "gh"), ("gh", "zellij")])
 def test_failed_automatic_installer_write_leaves_previous_install_usable(
     tmp_path, monkeypatch, binary, on_path
@@ -2198,6 +2234,7 @@ def test_dependencies_keep_existing_executables(tmp_path, monkeypatch, capsys, o
     assert os.environ["PATH"] == str(system_bin)
 
 
+@pytest.mark.real_installer
 def test_dependencies_reports_download_failure(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(workdash, "CONFIG_PATH", tmp_path / "config.json")
     monkeypatch.setenv("PATH", "")
