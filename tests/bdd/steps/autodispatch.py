@@ -1264,6 +1264,148 @@ def failed_session_disappears(autodispatch_state):
     assert autodispatch_state["session"].autodispatch_sessions()[0]["status"] == "failed"
 
 
+# ----- F-AUTODISPATCH-S071..S073 (TUI): retrying a failed session -----
+
+
+def _fail_at_review_after_launch(autodispatch_state, monkeypatch, **start_kwargs):
+    """Fail a session at review after it launched an item, so current_item is set."""
+    session = autodispatch_state["session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
+    monkeypatch.setattr(session, "review", MagicMock(side_effect=RuntimeError("review failed")))
+    session.start_autodispatch(**start_kwargs)
+    wait_for(lambda: len(autodispatch_state["panes"]) == 1)
+    # Closing the pane listing ends the pane wait so the session reaches review.
+    autodispatch_state["panes"].clear()
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "failed")
+    autodispatch_state["failed_snapshot"] = session.autodispatch_sessions()[0]
+
+
+@given(
+    "a failed autodispatch session with its own agent, group, and automerge is visible in progress"
+)
+def failed_custom_session_in_progress(autodispatch_state, monkeypatch):
+    _fail_at_review_after_launch(
+        autodispatch_state,
+        monkeypatch,
+        scope="owner/repo#42",
+        group="project",
+        agent="pi",
+        automerge=True,
+    )
+
+
+@given("a failed autodispatch session that was working on an item within its scope")
+def failed_tree_session_in_progress(autodispatch_state, monkeypatch):
+    autodispatch_state["next_item"] = "owner/repo#ISSUE-2"
+    _fail_at_review_after_launch(autodispatch_state, monkeypatch, scope="owner/repo#ISSUE-1")
+
+
+@given("a failed autodispatch session whose retry fails again with a new error")
+def failed_session_whose_retry_fails(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
+    autodispatch_state["failure"] = "dispatch failed: first error"
+    autodispatch_state["retry_failure"] = "dispatch failed: second error"
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
+    monkeypatch.setattr(
+        session,
+        "dispatch_once",
+        MagicMock(
+            side_effect=[
+                RuntimeError(autodispatch_state["failure"]),
+                RuntimeError(autodispatch_state["retry_failure"]),
+            ]
+        ),
+    )
+    stub_session_dispatch(monkeypatch, session)
+    session.start_autodispatch(scope="owner/repo#42")
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "failed")
+    autodispatch_state["failed_snapshot"] = session.autodispatch_sessions()[0]
+
+
+@when("the user presses Shift+Tab and r on the failed session")
+def retry_failed_from_progress(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
+    # Keep the replacement alive at review while the scenario inspects it.
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await pilot.press("shift+tab")
+        autodispatch_state["progress_before_retry"] = progress.render().plain
+        await pilot.press("r")
+        # Retry runs off the UI thread under a busy screen; the failure row leaves
+        # progress only once the replacement session is fetched and redrawn.
+        await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
+        autodispatch_state["progress_after_retry"] = progress.render().plain
+        autodispatch_state["sessions_after_retry"] = session.autodispatch_sessions()
+
+    run_app(work_items=[], session=session, interactions=interact)
+
+
+@when("the user presses Shift+Tab and r on the failed session and the retry fails again")
+def retry_failed_from_progress_fails_again(autodispatch_state):
+    session = autodispatch_state["session"]
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        footer = app.query_one("#autodispatch-footer", Static)
+        await pilot.press("shift+tab")
+        await pilot.press("r")
+        # The retried session fails on its own thread; wait for the dashboard to show it.
+        await wait_for_ui(lambda: autodispatch_state["retry_failure"] in progress.render().plain)
+        autodispatch_state["progress_after_retry"] = progress.render().plain
+        autodispatch_state["footer_after_retry"] = footer.render().plain
+        autodispatch_state["sessions_after_retry"] = session.autodispatch_sessions()
+
+    run_app(work_items=[], session=session, interactions=interact)
+
+
+@then("the progress shows the replacement session instead of the failure")
+def progress_shows_retry_replacement(autodispatch_state):
+    before = autodispatch_state["progress_before_retry"]
+    after = autodispatch_state["progress_after_retry"]
+    old_id = autodispatch_state["failed_snapshot"]["id"]
+    assert "Failed:" in before
+    assert old_id in before
+    assert "Failed:" not in after
+    assert old_id not in after
+
+
+@then("the replacement keeps the failed session's scope, agent, group, and automerge")
+def retry_replacement_keeps_settings(autodispatch_state):
+    failed = autodispatch_state["failed_snapshot"]
+    sessions = autodispatch_state["sessions_after_retry"]
+    assert len(sessions) == 1
+    replacement = sessions[0]
+    assert replacement["id"] != failed["id"]
+    for key in ("scope", "agent", "group", "automerge"):
+        assert replacement[key] == failed[key], key
+
+
+@then("the replacement session keeps the original scope instead of narrowing to that item")
+def retry_replacement_keeps_tree_scope(autodispatch_state):
+    failed = autodispatch_state["failed_snapshot"]
+    assert failed["current_item"] != failed["scope"]
+    sessions = autodispatch_state["sessions_after_retry"]
+    assert len(sessions) == 1
+    replacement = sessions[0]
+    assert replacement["id"] != failed["id"]
+    assert replacement["scope"] == failed["scope"]
+    assert replacement["scope"] != failed["current_item"]
+
+
+@then("the progress shows the new error instead of the old one")
+def progress_shows_new_retry_error(autodispatch_state):
+    after = autodispatch_state["progress_after_retry"]
+    assert autodispatch_state["retry_failure"] in after
+    assert autodispatch_state["failure"] not in after
+
+
+@then("the progress actions still offer Retry")
+def progress_still_offers_retry(autodispatch_state):
+    assert "(r)etry" in autodispatch_state["footer_after_retry"]
+
+
 @given(parsers.re(r"issue `owner/repo#ISSUE-1` has an? (?P<condition>.+)"))
 def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, request, condition):
     github = scenario_state["github"]
