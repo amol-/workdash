@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+import workdash.config as config_module
 from workdash import launcher, workdash
 from workdash.config import (
     DEFAULT_MAX_ITEMS,
@@ -24,8 +25,6 @@ from workdash.config import (
     WorkdashConfig,
     WorkdashConfigValidationError,
     configure,
-    install_gh_binary,
-    install_zellij_binary,
     load_config,
     load_pins,
     save_config,
@@ -44,14 +43,14 @@ def _fake_dependency_installers(monkeypatch, request):
     """Write tiny fake binaries instead of downloading releases.
 
     Wizard tests do not exercise installation, and a real release binary is
-    ~80 MiB per test. Tests that run the real installer against fake release
-    archives opt out with @pytest.mark.real_installer.
+    ~80 MiB per test. Every installer call in this file goes through the
+    workdash.config module attribute, never a direct from-import, so this
+    patch reaches all of them. Tests that run the real installer against fake
+    release archives opt out with @pytest.mark.real_installer.
     """
 
     if request.node.get_closest_marker("real_installer") is not None:
         return
-
-    import workdash.config as config_module
 
     def fake_zellij(destination, *, github_client=None, automatic=False):
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1943,6 +1942,7 @@ def test_configure_redownloads_gh_when_no_global_binary_exists(tmp_path):
     assert config.repositories == ("specific/repo",)
 
 
+@pytest.mark.real_installer
 def test_installers_use_falsy_github_client(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("workdash.config.platform.machine", lambda: "arm64")
     monkeypatch.setattr("workdash.config.platform.system", lambda: "Darwin")
@@ -1964,8 +1964,8 @@ def test_installers_use_falsy_github_client(tmp_path, monkeypatch: pytest.Monkey
     client.download_release.side_effect = [tar_bytes.getvalue(), zip_bytes.getvalue()]
     zellij, gh = tmp_path / "zellij", tmp_path / "gh"
 
-    install_zellij_binary(zellij, github_client=client)
-    install_gh_binary(gh, github_client=client)
+    config_module.install_zellij_binary(zellij, github_client=client)
+    config_module.install_gh_binary(gh, github_client=client)
 
     assert zellij.read_bytes() == b"zellij binary"
     assert gh.read_bytes() == b"gh binary"
@@ -2269,8 +2269,6 @@ def test_dependencies_rejects_other_modes(args, capsys):
 def test_dependencies_updates_outdated_managed_zellij(tmp_path, monkeypatch, capsys):
     """An outdated managed Zellij is replaced with the pinned release."""
 
-    import workdash.config as config_module
-
     config_path = tmp_path / "settings" / "config.json"
     private_bin = config_path.parent / "bin"
     private_bin.mkdir(parents=True)
@@ -2345,8 +2343,6 @@ def test_dependencies_keeps_newer_managed_zellij(tmp_path, monkeypatch, capsys):
 def test_dependencies_installs_managed_zellij_even_when_path_has_one(tmp_path, monkeypatch, capsys):
     """A zellij on PATH does not satisfy the managed-binary check."""
 
-    import workdash.config as config_module
-
     config_path = tmp_path / "settings" / "config.json"
     private_bin = config_path.parent / "bin"
     private_bin.mkdir(parents=True)
@@ -2397,6 +2393,7 @@ def test_zellij_binary_version_parses_release_output(tmp_path):
     assert _zellij_binary_version(tmp_path / "missing") is None
 
 
+@pytest.mark.real_installer
 def test_install_zellij_binary_uses_socket_timeout(tmp_path, monkeypatch):
     url = (
         f"https://github.com/zellij-org/zellij/releases/download/v{ZELLIJ_VERSION}/"
@@ -2412,11 +2409,12 @@ def test_install_zellij_binary_uses_socket_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr("workdash.config.platform.system", lambda: "Linux")
 
     with pytest.raises(RuntimeError, match="Failed to download .*zellij-.*: timed out"):
-        install_zellij_binary(tmp_path / "zellij")
+        config_module.install_zellij_binary(tmp_path / "zellij")
 
     open_request.assert_called_once_with(url, timeout=30)
 
 
+@pytest.mark.real_installer
 def test_install_gh_binary_downloads_latest_platform_archive(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -2443,7 +2441,7 @@ def test_install_gh_binary_downloads_latest_platform_archive(
     monkeypatch.setattr("workdash.config.platform.system", lambda: "Darwin")
     destination = tmp_path / "config" / "workdash" / "bin" / "gh"
 
-    installed = install_gh_binary(destination)
+    installed = config_module.install_gh_binary(destination)
 
     assert installed == str(destination)
     assert destination.read_bytes() == b"fake-gh"
