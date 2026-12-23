@@ -26,6 +26,8 @@ from capture.zellij_teardown import ZellijTeardownError, teardown_zellij
 import zellij_test_teardown
 from test_zellij_integration import (
     ZELLIJ_TEST_CONFIG,
+    _approve_workdash_plugin,
+    _assert_workdash_plugin_hidden,
     _cleanup_sessions,
     _dashboard_startup_environment,
     _private_socket_dir,
@@ -861,7 +863,12 @@ def exited_dashboard(tmp_path):
         assert saved_pid not in live_processes(), "cleanup missed the pane from the first stop"
 
 
-def test_resurrected_work_panes_and_later_tabs_survive_another_exit(tmp_path, exited_dashboard):
+def test_resurrected_work_panes_and_later_tabs_survive_another_exit(
+    tmp_path, monkeypatch, exited_dashboard
+):
+    from workdash.launcher import find_zellij_pane
+    from workdash.launcher import zellij as zellij_client
+
     session = exited_dashboard
     name, run, runs, saved_pid = session.name, session.run, session.runs, session.saved_pid
     sockets = session.env["ZELLIJ_SOCKET_DIR"]
@@ -943,6 +950,30 @@ def test_resurrected_work_panes_and_later_tabs_survive_another_exit(tmp_path, ex
         session.address,
         "from-config",
     ]
+
+    def action(*args):
+        return run("--session", name, "action", *args)
+
+    for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+        monkeypatch.setenv(key, session.env[key])
+    [plugin] = _workdash_plugin_panes(panes)
+    _approve_workdash_plugin(action)
+    dashboard = next(p for p in panes if p["title"] == "workdash tui" and not p["is_held"])
+    [client] = action("list-clients").stdout.splitlines()[1:]
+    focus = client.split()[:2]
+    assert focus[1] != pane_id
+    moved = zellij_client.move_live_panes_to_group_tab(
+        name, [pane_id], dashboard["tab_name"], context="test"
+    )
+    assert moved["pane_ids"] == [pane_id]
+    assert (
+        find_zellij_pane(zellij_client.load_zellij_panes(name), pane_id)["tab_id"]
+        == dashboard["tab_id"]
+    )
+    assert _assert_workdash_plugin_hidden(zellij_client, name) == plugin["id"]
+    [client] = action("list-clients").stdout.splitlines()[1:]
+    assert client.split()[:2] == focus
+
     assert session.config.read_text() == recovery_config
     session.config.write_text(recovery_config.replace("from-config", "reloaded"))
     result_file = tmp_path / "new-pane-env"

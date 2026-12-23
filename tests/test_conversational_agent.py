@@ -211,21 +211,6 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(
             zellij_session=name,
             group=None,
         )
-        output = tmp_path / "move-result.json"
-        move = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                "import json,sys; from pathlib import Path; from workdash.launcher import zellij; "
-                "result=zellij.move_live_panes_to_group_tab(sys.argv[1],[sys.argv[2]],'project',context='test');"
-                "Path(sys.argv[3]).write_text(json.dumps(result))",
-                name,
-                launch.pane_id,
-                str(output),
-            ],
-            env={**os.environ, "PYTHONPATH": str(installed)},
-            text=True,
-        )
         try:
             _approve_workdash_plugin(
                 lambda *args: subprocess.run(
@@ -237,8 +222,21 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(
                 )
             )
 
-            assert move.wait(timeout=20) == 0
-            moved = json.loads(output.read_text())
+            output = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json,sys; from workdash.launcher import zellij; "
+                    "result=zellij.move_live_panes_to_group_tab(sys.argv[1],[sys.argv[2]],'project',context='test');"
+                    "print(json.dumps(result))",
+                    name,
+                    launch.pane_id,
+                ],
+                env={**os.environ, "PYTHONPATH": str(installed)},
+                text=True,
+                timeout=20,
+            )
+            moved = json.loads(output)
             assert moved["pane_ids"] == [launch.pane_id]
             assert moved["tab_name"] == "project"
 
@@ -250,9 +248,6 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(
             )
             assert pane["tab_name"] == "project"
         finally:
-            if move.poll() is None:
-                move.kill()
-            move.wait()
             stop.touch()
 
 

@@ -24,11 +24,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from zellij_test_teardown import private_zellij_socket_dir as _private_socket_dir
 from zellij_test_teardown import (
+    live_processes,
+    reap_owned_zellij_processes,
     teardown_zellij_sessions,
     zellij_cache_dir,
 )
+from zellij_test_teardown import private_zellij_socket_dir as _private_socket_dir
 
 ZELLIJ_TEST_CONFIG = "show_setup_screen false\nshow_release_notes false\nshow_startup_tips false\n"
 _SHELL_READY = "workdash-test-ready> "
@@ -759,7 +761,7 @@ def test_workdash_layout_preserves_configured_background_plugins(tmp_path, monke
 def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
     tmp_path, monkeypatch, preexisting_tab
 ):
-    from workdash.launcher import _zellij_startup_layout
+    from workdash.launcher import _zellij_startup_layout, find_zellij_pane
     from workdash.launcher import zellij as zellij_client
 
     layout = _zellij_startup_layout(
@@ -873,24 +875,16 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
             os.kill(pid, 0)
         plugin_id = _assert_workdash_plugin_hidden(zellij_client, name)
         assert plugin_id == plugin["id"]
-        request = (
-            json.dumps(
-                {
-                    "command": "move_panes",
-                    "pane_ids": moved["pane_ids"],
-                    "target_tab_id": plugin["tab_id"],
-                }
-            )
-            + "\n"
+        request = json.dumps(
+            {
+                "command": "move_panes",
+                "pane_ids": moved["pane_ids"],
+                "target_tab_id": plugin["tab_id"],
+            }
         )
-        env = {**os.environ, "TERM": "xterm-256color"}
-        second, second_fd = _start_dashboard_terminal(zellij, env, "attach", name)
-        try:
-            deadline = time.monotonic() + 10
-            while len(action("list-clients").stdout.splitlines()[1:]) != 2:
-                assert time.monotonic() < deadline, "second terminal did not attach"
-                time.sleep(0.1)
-            reply = subprocess.run(
+
+        def pipe(payload):
+            return subprocess.run(
                 [
                     zellij,
                     "--session",
@@ -901,20 +895,40 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
                     "--name",
                     "test-label-not-the-pipe-id",
                     "--",
-                    request,
+                    payload,
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=True,
                 timeout=5,
+            ).stdout
+
+        env = {**os.environ, "TERM": "xterm-256color"}
+        second, second_fd = _start_dashboard_terminal(zellij, env, "attach", name)
+        try:
+            deadline = time.monotonic() + 10
+            while len(action("list-clients").stdout.splitlines()[1:]) != 2:
+                assert time.monotonic() < deadline, "second terminal did not attach"
+                time.sleep(0.1)
+            reply = pipe(request)
+            assert reply.endswith("\n")
+            assert len(reply.splitlines()) == 1
+            assert json.loads(reply) == {"ok": False, "error": "invalid_request"}
+            assert _assert_workdash_plugin_hidden(zellij_client, name) == plugin_id
+            panes = zellij_client.load_zellij_panes(name)
+            assert all(
+                find_zellij_pane(panes, pane_id)["tab_name"] == "project"
+                for pane_id in moved["pane_ids"]
             )
+
+            reply = pipe(request + "\n")
         finally:
             os.close(second_fd)
-            os.waitpid(second, 0)
-        assert reply.stdout.endswith("\n")
-        assert len(reply.stdout.splitlines()) == 1
-        assert json.loads(reply.stdout) == {"ok": True}
+            if client := live_processes().get(second):
+                reap_owned_zellij_processes({(second, client.started): name})
+            os.waitpid(second, os.WNOHANG)
+        assert reply == '{"ok":true}\n'
         assert _assert_workdash_plugin_hidden(zellij_client, name) == plugin_id
         panes = zellij_client.load_zellij_panes(name)
         moved_ids = {
@@ -975,7 +989,12 @@ def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
 
         lifecycle["answer_plugin_prompt"]("n")
         assert _assert_workdash_plugin_hidden(zellij_client, name) == refused_plugin["id"]
-        with pytest.raises(RuntimeError, match="permission was refused.*restart Workdash"):
+        with pytest.raises(
+            RuntimeError,
+            match=r"permission was refused.*Quit the dashboard, leave its terminal attached, "
+            r"and restart Workdash from outside Zellij in another terminal\. "
+            r"Select the dashboard tab and approve the prompt\.",
+        ):
             move()
         _assert_workdash_plugin_gone(zellij_client, name)
         with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
@@ -1325,7 +1344,9 @@ def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path
 
         with pytest.raises(
             RuntimeError,
-            match="timed out waiting for the Zellij workdash plugin.*restart Workdash",
+            match=r"timed out waiting for the Zellij workdash plugin\. Quit the dashboard, "
+            r"leave its terminal attached, and restart Workdash from outside Zellij in another "
+            r"terminal\. Select the dashboard tab and approve the prompt\.",
         ):
             zellij_client.move_live_panes_to_group_tab(
                 name,
