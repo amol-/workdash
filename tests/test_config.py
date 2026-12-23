@@ -53,7 +53,7 @@ def _fake_dependency_installers(monkeypatch, request):
 
     import workdash.config as config_module
 
-    def fake_zellij(destination, *, github_client=None, atomic=False):
+    def fake_zellij(destination, *, github_client=None, automatic=False):
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(
             f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n'
@@ -61,7 +61,7 @@ def _fake_dependency_installers(monkeypatch, request):
         destination.chmod(0o755)
         return str(destination)
 
-    def fake_gh(destination, *, github_client=None, atomic=False):
+    def fake_gh(destination, *, github_client=None, automatic=False):
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh test"\n')
         destination.chmod(0o755)

@@ -567,8 +567,10 @@ def _zellij_release_url() -> str:
     )
 
 
-def _write_executable(destination: Path, binary: bytes, *, atomic: bool) -> str:
-    if atomic:
+def _write_executable(destination: Path, binary: bytes, *, automatic: bool) -> str:
+    """Stage and rename the binary into place; automatic setup refuses symlinked directories."""
+
+    if automatic:
         for directory in (destination.parent, destination.parent.parent):
             if directory.is_symlink():
                 raise RuntimeError(
@@ -595,7 +597,7 @@ def install_zellij_binary(
     destination: Path = ZELLIJ_INSTALL_PATH,
     *,
     github_client: GitHubClient | None = None,
-    atomic: bool = False,
+    automatic: bool = False,
 ) -> str:
     """Download and install the pinned Zellij release binary.
 
@@ -629,7 +631,7 @@ def install_zellij_binary(
     except tarfile.TarError as error:
         raise RuntimeError(f"Failed to extract Zellij archive: {error}") from error
 
-    return _write_executable(destination, binary, atomic=atomic)
+    return _write_executable(destination, binary, automatic=automatic)
 
 
 def _gh_release_asset_patterns() -> tuple[str, str]:
@@ -657,7 +659,7 @@ def install_gh_binary(
     destination: Path = GH_INSTALL_PATH,
     *,
     github_client: GitHubClient | None = None,
-    atomic: bool = False,
+    automatic: bool = False,
 ) -> str:
     """Download and install the latest GitHub CLI release binary.
 
@@ -706,13 +708,15 @@ def install_gh_binary(
     except (tarfile.TarError, zipfile.BadZipFile) as error:
         raise RuntimeError(f"Failed to extract GitHub CLI archive: {error}") from error
 
-    return _write_executable(destination, binary, atomic=atomic)
+    return _write_executable(destination, binary, automatic=automatic)
 
 
 def install_dependencies(path: Path = CONFIG_PATH) -> None:
     """Install missing Zellij and GitHub CLI without reading Workdash settings."""
 
-    _install_dependencies(path.parent / "bin", which_fn=shutil.which, atomic=True, keep_local=True)
+    _install_dependencies(
+        path.parent / "bin", which_fn=shutil.which, automatic=True, keep_local=True
+    )
 
 
 def configure(
@@ -740,7 +744,7 @@ def configure(
     _install_dependencies(
         path.parent / "bin",
         which_fn=which_fn,
-        atomic=create_only,
+        automatic=create_only,
         github_client=github_client,
         install_zellij_fn=install_zellij_fn,
         install_gh_fn=install_gh_fn,
@@ -987,7 +991,7 @@ def _install_dependencies(
     bin_dir: Path,
     *,
     which_fn: Callable[[str], str | None],
-    atomic: bool,
+    automatic: bool,
     github_client: GitHubClient | None = None,
     install_zellij_fn: Callable[[], str] | None = None,
     install_gh_fn: Callable[[], str] | None = None,
@@ -995,11 +999,11 @@ def _install_dependencies(
 ) -> None:
     install_zellij = install_zellij_fn or (
         lambda: install_zellij_binary(
-            bin_dir / "zellij", github_client=github_client, atomic=atomic
+            bin_dir / "zellij", github_client=github_client, automatic=automatic
         )
     )
     install_gh = install_gh_fn or (
-        lambda: install_gh_binary(bin_dir / "gh", github_client=github_client, atomic=atomic)
+        lambda: install_gh_binary(bin_dir / "gh", github_client=github_client, automatic=automatic)
     )
 
     managed_zellij = bin_dir / "zellij"
