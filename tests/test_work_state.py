@@ -790,6 +790,60 @@ def test_issue_scope_defers_an_oserror_from_a_blocker_lookup(monkeypatch) -> Non
         _ready_issue_scope("owner/repo", 1)
 
 
+def test_issue_scope_keeps_other_ready_work_when_a_blockers_pull_request_cannot_be_inspected(
+    monkeypatch,
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))
+    github.add_issue("other/lib#2")
+    github.add_pull_request("other/lib#9", closes=("other/lib#2",))
+    github.add_issue("owner/repo#5", parent="owner/repo#1")
+    github.failures["ReadyPullRequests"] = failure(
+        "GraphQL: Resource not accessible by integration"
+    )
+
+    ready = _ready_issue_scope("owner/repo", 1)
+
+    assert [format_work_item_id(work.item) for work in ready] == ["owner/repo#ISSUE-5"]
+
+
+def test_issue_scope_reports_a_blockers_pull_request_that_cannot_be_inspected(monkeypatch) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))
+    github.add_issue("other/lib#2")
+    github.add_pull_request("other/lib#9", closes=("other/lib#2",))
+    github.failures["ReadyPullRequests"] = failure(
+        "GraphQL: Resource not accessible by integration"
+    )
+
+    with pytest.raises(RuntimeError, match="Failed to look up other/lib#9 via gh"):
+        _ready_issue_scope("owner/repo", 1)
+
+
+def test_issue_scope_defers_an_oserror_from_a_blockers_pull_request_lookup(monkeypatch) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))
+    github.add_issue("other/lib#2")
+    github.add_pull_request("other/lib#9", closes=("other/lib#2",))
+    github.add_issue("owner/repo#5", parent="owner/repo#1")
+
+    def fail_with_oserror(self, refs, **kwargs):
+        if refs:
+            raise OSError("Too many open files")
+        return []
+
+    monkeypatch.setattr(GitHubClient, "evaluate_pull_requests", fail_with_oserror)
+
+    # The OSError is deferred: other ready work in scope is still returned.
+    ready = _ready_issue_scope("owner/repo", 1)
+    assert [format_work_item_id(work.item) for work in ready] == ["owner/repo#ISSUE-5"]
+
+    # With no other work in scope, the deferred error surfaces with its subject.
+    github.issues["owner/repo#5"]["state"] = "CLOSED"
+    with pytest.raises(RuntimeError, match="Could not inspect other/lib#9: Too many open files"):
+        _ready_issue_scope("owner/repo", 1)
+
+
 def test_issue_scope_reuses_a_blockers_existing_pull_request_only_with_automerge(
     monkeypatch,
 ) -> None:

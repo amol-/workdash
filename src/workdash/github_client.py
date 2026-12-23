@@ -333,7 +333,7 @@ def _lookup_error(subject: str, error: RuntimeError | OSError) -> RuntimeError:
     """Return the lookup failure to defer, keeping a RuntimeError intact.
 
     A raw OSError carries no subject, so it is wrapped in one that names the
-    issue or blocker the lookup was for.
+    issue, blocker, or pull request the lookup was for.
     """
     if isinstance(error, RuntimeError):
         return error
@@ -1325,12 +1325,15 @@ class GitHubClient:
 
         blocker_error = None
         blockers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        followed: set[tuple[str, int]] = set()
         if issue is not None:
             issues = self.resolve_issue_scope(*issue, todo_repository=todo_repository)
             scope_issue = issues[0]
+            scope = {(entry.item.repo.lower(), entry.item.number) for entry in issues}
             issues, blocker_error, blockers = self._follow_open_blockers(
                 issues, todo_repository=todo_repository
             )
+            followed = {(entry.item.repo.lower(), entry.item.number) for entry in issues} - scope
         else:
             scope_issue = None
             names: dict[str, str] = {}
@@ -1408,7 +1411,9 @@ class GitHubClient:
         pull_requests = {
             (repo.lower(), number): (repo, number)
             for entry in issues
-            if entry.is_open and not entry.blocked
+            if entry.is_open
+            and not entry.blocked
+            and (entry.item.repo.lower(), entry.item.number) not in followed
             for repo, number in entry.open_pull_requests
         }
         states.update(
@@ -1419,6 +1424,39 @@ class GitHubClient:
                 )
             }
         )
+        # A followed blocker whose pull requests cannot be read is as unworkable as
+        # one whose issue lookup failed: defer the error and leave it out of the
+        # selection, so other ready work in scope still proceeds.
+        followed_pull_requests = {
+            (repo.lower(), number): (repo, number)
+            for entry in issues
+            if entry.is_open
+            and not entry.blocked
+            and (entry.item.repo.lower(), entry.item.number) in followed
+            for repo, number in entry.open_pull_requests
+        }
+        try:
+            states.update(
+                {
+                    (state.item.repo.lower(), state.item.number): state
+                    for state in evaluate(
+                        [ref for key, ref in followed_pull_requests.items() if key not in states]
+                    )
+                }
+            )
+        except (RuntimeError, OSError) as lookup_error:
+            blocker_error = blocker_error or _lookup_error(
+                ", ".join(f"{repo}#{number}" for repo, number in followed_pull_requests.values()),
+                lookup_error,
+            )
+            issues = [
+                entry
+                for entry in issues
+                if (entry.item.repo.lower(), entry.item.number) not in followed
+                or all(
+                    (repo.lower(), number) in states for repo, number in entry.open_pull_requests
+                )
+            ]
         selected = select_ready_work(
             issues,
             states,
