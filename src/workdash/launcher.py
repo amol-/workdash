@@ -1108,14 +1108,6 @@ def _find_workdash_plugin(panes: list[dict[str, object]], path: Path) -> dict[st
     )
 
 
-def _close_workdash_plugin(prefix: list[str], plugin_id: str) -> None:
-    with suppress(OSError, RuntimeError):
-        _run_launch_command(
-            [*prefix, "action", "close-pane", "-p", plugin_id],
-            timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-        )
-
-
 class Zellij:
     """All Zellij interactions must go through this object."""
 
@@ -1622,7 +1614,7 @@ class Zellij:
             session,
             requested,
             target_tab_id,
-            plugin=plugin,
+            plugin_id=f"plugin_{plugin['id']}",
             plugin_url=plugin_path.as_uri(),
             context=context,
         )
@@ -1750,7 +1742,7 @@ class Zellij:
         pane_ids: list[str],
         target_tab_id: str,
         *,
-        plugin: dict[str, object],
+        plugin_id: str,
         plugin_url: str,
         context: str,
     ) -> str | None:
@@ -1759,57 +1751,54 @@ class Zellij:
             "pane_ids": pane_ids,
             "target_tab_id": int(target_tab_id),
         }
-        plugin_id = f"plugin_{plugin['id']}"
-        prefix = [_resolve_zellij_binary(), "--session", session]
-        retry = (
-            "Quit the dashboard, leave its terminal attached, and restart Workdash from outside "
-            "Zellij in another terminal. Select the dashboard tab and approve the prompt."
-        )
-        if not plugin.get("is_suppressed"):
-            # Zellij releases shared-plugin pipes while permissions are pending.
-            deadline = time.monotonic() + _WORKDASH_PLUGIN_TIMEOUT_SECONDS
-            while (remaining := deadline - time.monotonic()) > 0:
-                try:
-                    panes = _read_zellij_panes(session, timeout=remaining)
-                except RuntimeError:
-                    pass
-                else:
-                    current = find_zellij_pane(panes, plugin_id)
-                    if current is None:
-                        # A URL pipe would relaunch the vanished plugin.
-                        raise RuntimeError(
-                            f"{context}: the Zellij workdash plugin closed before permission was "
-                            f"approved. {retry}"
-                        )
-                    if current.get("is_suppressed"):
-                        break
-                time.sleep(min(_ZELLIJ_PANE_POLL_SECONDS, remaining))
-            else:
-                _close_workdash_plugin(prefix, plugin_id)
-                raise RuntimeError(
-                    f"{context}: timed out waiting for the Zellij workdash plugin. {retry}"
-                )
+        command = [
+            _resolve_zellij_binary(),
+            "--session",
+            session,
+            "pipe",
+            "--plugin",
+            plugin_url,
+            "--name",
+            "workdash",
+            "--",
+            json.dumps(payload) + "\n",
+        ]
+        deadline = time.monotonic() + _WORKDASH_PLUGIN_TIMEOUT_SECONDS
         try:
-            result = subprocess.run(
-                [
-                    *prefix,
-                    "pipe",
-                    "--plugin",
-                    plugin_url,
-                    "--name",
-                    "workdash",
-                    "--",
-                    json.dumps(payload) + "\n",
-                ],
-                stdin=subprocess.DEVNULL,
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=_WORKDASH_PLUGIN_TIMEOUT_SECONDS,
-            )
+            while (remaining := deadline - time.monotonic()) > 0:
+                panes = _read_zellij_panes(session, timeout=remaining)
+                if find_zellij_pane(panes, plugin_id) is None:
+                    # A URL pipe would relaunch the vanished plugin.
+                    raise RuntimeError(
+                        f"{context}: the Zellij workdash plugin closed before permission was "
+                        "approved. Quit the dashboard, leave its terminal attached, and restart "
+                        "Workdash from outside Zellij in another terminal. Select the dashboard "
+                        "tab and approve the prompt."
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+                result = subprocess.run(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                )
+                if result.stdout:
+                    break
+                # Zellij completes the pipe without running the move while permission is pending.
+                time.sleep(min(_ZELLIJ_PANE_POLL_SECONDS, max(0, deadline - time.monotonic())))
+            else:
+                raise RuntimeError(
+                    f"{context}: timed out waiting for the Zellij workdash plugin. "
+                    "Select the dashboard tab, approve the prompt, and retry the move."
+                )
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(
-                f"{context}: timed out waiting for the Zellij workdash plugin."
+                f"{context}: timed out waiting for the Zellij workdash plugin. "
+                "Check whether the panes moved before retrying."
             ) from error
         except subprocess.CalledProcessError as error:
             details = error.stderr.strip() or error.stdout.strip() or str(error.returncode)
@@ -1821,10 +1810,6 @@ class Zellij:
                 f"{context}: failed to run the Zellij workdash plugin: {error}"
             ) from error
 
-        if not result.stdout:
-            # Reset an unresponsive instance so the dashboard can reload it.
-            _close_workdash_plugin(prefix, plugin_id)
-            raise RuntimeError(f"{context}: the Zellij workdash plugin gave no response. {retry}")
         invalid_response = f"{context}: the Zellij workdash plugin gave an invalid response."
         line, newline, trailing = result.stdout.partition("\n")
         if not newline or trailing:

@@ -2594,7 +2594,7 @@ def _workdash_plugin_pane():
     }
 
 
-def _install_fake_zellij(monkeypatch, pipe_stdout='{"ok": true}\n'):
+def _install_fake_zellij(monkeypatch, pipe_reply='{"ok": true}\n'):
     """Fake subprocess.run for the workdash plugin RPC and pane listings."""
     commands = []
 
@@ -2602,7 +2602,13 @@ def _install_fake_zellij(monkeypatch, pipe_stdout='{"ok": true}\n'):
         commands.append(list(command))
         if "pipe" in command:
             assert kwargs["stdin"] == subprocess.DEVNULL
-            return subprocess.CompletedProcess(command, 0, stdout=pipe_stdout, stderr="")
+            if isinstance(pipe_reply, Exception):
+                raise pipe_reply
+            return subprocess.CompletedProcess(command, 0, stdout=pipe_reply, stderr="")
+        if "list-panes" in command:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps([_workdash_plugin_pane()]), stderr=""
+            )
         if "focus-pane-id" in command or "close-pane" in command:
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         raise AssertionError(command)
@@ -2676,7 +2682,7 @@ def test_move_live_panes_to_group_tab_reports_failed_move_after_approval(
 
 
 def test_move_live_panes_to_group_tab_reports_missing_target(monkeypatch: pytest.MonkeyPatch):
-    _install_fake_zellij(monkeypatch, pipe_stdout='{"ok": false, "error": "target_missing"}\n')
+    _install_fake_zellij(monkeypatch, pipe_reply='{"ok": false, "error": "target_missing"}\n')
     instance = launcher_module.Zellij()
     instance._group_tab_id = MagicMock(return_value="2")
     instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
@@ -2688,7 +2694,7 @@ def test_move_live_panes_to_group_tab_reports_missing_target(monkeypatch: pytest
 
 
 def test_move_live_panes_to_group_tab_reports_diverged_target(monkeypatch: pytest.MonkeyPatch):
-    _install_fake_zellij(monkeypatch, pipe_stdout='{"ok": false, "error": "target_diverged"}\n')
+    _install_fake_zellij(monkeypatch, pipe_reply='{"ok": false, "error": "target_diverged"}\n')
     instance = launcher_module.Zellij()
     instance._group_tab_id = MagicMock(return_value="2")
     instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
@@ -2712,14 +2718,21 @@ def test_move_live_panes_to_group_tab_reports_missing_plugin(monkeypatch: pytest
         )
 
 
-@pytest.mark.parametrize("stdout", ['{"ok": true}\n{"ok": true}\n', '{"ok": 1}\n'])
-def test_move_live_panes_rejects_malformed_plugin_response(monkeypatch, stdout):
-    commands = _install_fake_zellij(monkeypatch, pipe_stdout=stdout)
+@pytest.mark.parametrize(
+    "reply,error",
+    [
+        ('{"ok": true}\n{"ok": true}\n', "invalid response"),
+        ('{"ok": 1}\n', "invalid response"),
+        (subprocess.TimeoutExpired("zellij pipe", 1), "timed out waiting"),
+    ],
+)
+def test_move_live_panes_does_not_retry_an_ambiguous_move(monkeypatch, reply, error):
+    commands = _install_fake_zellij(monkeypatch, pipe_reply=reply)
     instance = launcher_module.Zellij()
     instance._group_tab_id = MagicMock(return_value="2")
     instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
 
-    with pytest.raises(RuntimeError, match="invalid response"):
+    with pytest.raises(RuntimeError, match=error):
         instance.move_live_panes_to_group_tab(
             "workdash-main", ["terminal_6"], "project", context="Failed"
         )

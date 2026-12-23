@@ -723,7 +723,7 @@ def _assert_workdash_plugin_hidden(zellij_client, session: str) -> int:
 
 
 def _assert_workdash_plugin_gone(zellij_client, session: str) -> None:
-    """A denied or expired prompt leaves no Workdash plugin pane."""
+    """A denied prompt leaves no Workdash plugin pane."""
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         panes = zellij_client.load_zellij_panes(session)
@@ -1311,8 +1311,64 @@ def test_move_live_panes_to_group_tab_tab_changes_while_waiting_refuses_diverged
 
 
 @pytest.mark.private_zellij_server
+@pytest.mark.parametrize("preexisting_tab", [False, True], ids=["new-tab", "existing-tab"])
+def test_move_live_panes_with_visible_approved_plugin(tmp_path, monkeypatch, preexisting_tab):
+    from workdash import launcher
+
+    layout = launcher._zellij_startup_layout(
+        ["/bin/sh", "-i"],
+        session_name="workdash-layout",
+        agent_command=["sleep", "120"],
+        workdir=str(tmp_path),
+    )
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, None, layout=layout) as (name, fd),
+    ):
+        zellij = shutil.which("zellij")
+        assert zellij is not None
+        _require_zellij_move_test_support(zellij)
+
+        def action(*args):
+            return subprocess.run(
+                [zellij, "--session", name, "action", *args],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+
+        os.write(fd, b" ")
+        _approve_workdash_plugin(action)
+        client = launcher.zellij
+        plugin_id = _assert_workdash_plugin_hidden(client, name)
+        if preexisting_tab:
+            action("new-tab", "--name=project", "--no-focus")
+        launch = client.launch_pane(
+            str(tmp_path),
+            ["sleep", "120"],
+            context="test",
+            work_action="terminal",
+            zellij_session=name,
+            group=None,
+        )
+        action("focus-pane-id", f"plugin_{plugin_id}")
+        [plugin] = _workdash_plugin_panes(client.load_zellij_panes(name))
+        assert plugin["id"] == plugin_id and not plugin["is_suppressed"] and plugin["is_focused"]
+        assert "asks permission" not in action("dump-screen").stdout
+        monkeypatch.setattr(launcher, "_WORKDASH_PLUGIN_TIMEOUT_SECONDS", 1)
+
+        client.move_live_panes_to_group_tab(name, [launch.pane_id], "project", context="test")
+
+        panes = client.load_zellij_panes(name)
+        assert launcher.find_zellij_pane(panes, launch.pane_id)["tab_name"] == "project"
+        assert [p["id"] for p in _workdash_plugin_panes(panes)] == [plugin_id]
+
+
+@pytest.mark.private_zellij_server
 def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path, monkeypatch):
     from workdash import launcher as launcher_module
+    from workdash.launcher import find_zellij_pane
     from workdash.launcher import zellij as zellij_client
 
     layout = launcher_module._zellij_startup_layout(
@@ -1329,42 +1385,45 @@ def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
 
-        stop = tmp_path / "stop"
+        def action(*args):
+            return subprocess.run(
+                [zellij, "--session", name, "action", *args],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+
         launch = zellij_client.launch_pane(
             str(tmp_path),
-            ["/bin/sh", "-c", f"while [ ! -e {stop} ]; do sleep 0.1; done"],
+            ["sleep", "120"],
             context="test",
             work_action="terminal",
             zellij_session=name,
             group=None,
         )
+        _select_workdash_plugin_prompt(action)
+        [before] = _workdash_plugin_panes(zellij_client.load_zellij_panes(name))
 
-        monkeypatch.setattr(launcher_module, "_WORKDASH_PLUGIN_TIMEOUT_SECONDS", 0.6)
-        monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
-
-        with pytest.raises(
-            RuntimeError,
-            match=r"timed out waiting for the Zellij workdash plugin\. Quit the dashboard, "
-            r"leave its terminal attached, and restart Workdash from outside Zellij in another "
-            r"terminal\. Select the dashboard tab and approve the prompt\.",
-        ):
-            zellij_client.move_live_panes_to_group_tab(
-                name,
-                [launch.pane_id],
-                "project",
-                context="test",
+        def move():
+            return zellij_client.move_live_panes_to_group_tab(
+                name, [launch.pane_id], "project", context="test"
             )
 
+        with monkeypatch.context() as patch:
+            patch.setattr(launcher_module, "_WORKDASH_PLUGIN_TIMEOUT_SECONDS", 0.6)
+            with pytest.raises(RuntimeError, match=r"timed out waiting.*approve the prompt.*retry"):
+                move()
+
         panes = zellij_client.load_zellij_panes(name)
-        original = next(
-            pane
-            for pane in panes
-            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
-            and not pane.get("is_plugin")
-        )
-        assert original["tab_name"] != "project"
-        _assert_workdash_plugin_gone(zellij_client, name)
-        stop.touch()
+        assert find_zellij_pane(panes, launch.pane_id)["tab_name"] == "dashboard"
+        [pending] = _workdash_plugin_panes(panes)
+        assert pending["id"] == before["id"]
+        _approve_workdash_plugin(action)
+        assert move()["pane_ids"] == [launch.pane_id]
+        panes = zellij_client.load_zellij_panes(name)
+        assert find_zellij_pane(panes, launch.pane_id)["tab_name"] == "project"
+        assert _assert_workdash_plugin_hidden(zellij_client, name) == before["id"]
 
 
 def _session_name_for_address(address):

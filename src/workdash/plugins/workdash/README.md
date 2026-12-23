@@ -56,12 +56,13 @@ and select the dashboard tab. Workdash leaves the clients' focus alone.
 
 The plugin requests `ReadCliPipes`, `ReadApplicationState`, and
 `ChangeApplicationState`. Select the dashboard tab to answer the native prompt;
-if needed, show Zellij's floating panes and select the prompt. Workdash waits for
-it to close before sending the move. Approved instances hide and are reused;
-grants are cached by plugin URL. Denied instances close without waiting for a move.
+if needed, show Zellij's floating panes and select the prompt. While permission
+is pending, Zellij completes the move command without a reply or moving panes.
+Workdash retries these empty replies for a limited time. Approved instances are
+reused whether visible or hidden; grants are cached by plugin URL.
 
-To get another prompt after declining it or letting a move time out while
-waiting for approval, quit the dashboard but keep its terminal attached to
-Zellij. Restart Workdash at the same address from another terminal outside
-Zellij, then select the dashboard tab and approve the prompt before retrying
-the move. There is no persistent channel or push.
+If the wait expires, approve the existing prompt and retry the move. If you
+declined the prompt, quit the dashboard but keep its terminal attached to Zellij.
+Restart Workdash at the same address from another terminal outside Zellij, then
+select the dashboard tab and approve the new prompt before retrying the move.
+There is no persistent channel or push.
