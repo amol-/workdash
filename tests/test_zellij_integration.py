@@ -1451,6 +1451,55 @@ def test_same_named_dashboard_in_another_zellij_instance_is_not_attached(tmp_pat
         assert address in result.stderr
 
 
+@pytest.mark.private_zellij_server
+@pytest.mark.parametrize("repeat", range(2))
+def test_recovered_plugin_survives_closing_focused_work_tab(tmp_path, repeat):
+    with (
+        _private_socket_dir() as sockets,
+        dashboard_address_recovery(tmp_path, sockets) as dashboard,
+    ):
+        action = dashboard["action"]
+        address = dashboard["env"]["WORKDASH_HOST"]
+
+        def panes():
+            return json.loads(action("list-panes", "--json", "--all", "--tab"))
+
+        pane_id, _ = dashboard["quit_dashboard"]()
+        [original] = _workdash_plugin_panes(panes())
+        action("close-pane", "-p", f"plugin_{original['id']}")
+        dashboard_tab = next(
+            p["tab_id"] for p in panes() if not p["is_plugin"] and p["id"] == pane_id
+        )
+        action("rename-tab", "--tab-id", str(dashboard_tab), "renamed-dashboard")
+        action("new-tab", "--name", "work")
+        [work] = [p for p in panes() if not p["is_plugin"] and p["tab_name"] == "work"]
+        work_pane = f"terminal_{work['id']}"
+        assert action("list-clients").splitlines()[1].split()[1] == work_pane
+        assert not _workdash_plugin_panes(panes())
+
+        pane = f"terminal_{pane_id}"
+        action("write-chars", "--pane-id", pane, "workdash")
+        action("send-keys", "--pane-id", pane, "Enter")
+        dashboard["wait_for_dashboard"](address)
+        deadline = time.monotonic() + 10
+        while not (plugins := _workdash_plugin_panes(panes())):
+            assert time.monotonic() < deadline, "dashboard did not recover its plugin"
+            time.sleep(0.1)
+        [recovered] = plugins
+        assert not recovered["is_suppressed"]
+        while action("list-clients").splitlines()[1].split()[1] != work_pane:
+            assert time.monotonic() < deadline, "dashboard did not restore work pane focus"
+            time.sleep(0.1)
+
+        action("close-tab", "--tab-id", str(work["tab_id"]))
+        remaining = panes()
+        assert all(p["tab_id"] != work["tab_id"] for p in remaining)
+        assert dashboard["info"](address).returncode == 0
+        assert [(p["id"], p["tab_id"]) for p in _workdash_plugin_panes(remaining)] == [
+            (recovered["id"], dashboard_tab)
+        ], recovered
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Zellij uses XDG_RUNTIME_DIR on Linux")
 def test_implicit_zellij_socket_directories_keep_separate_dashboard_addresses(tmp_path):
     with (

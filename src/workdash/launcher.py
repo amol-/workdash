@@ -1638,18 +1638,70 @@ class Zellij:
                 [*prefix, "action", "list-clients"],
                 context=context,
                 timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-            )
-            if clients.stdout.splitlines()[1:]:
+            ).stdout.splitlines()[1:]
+            if clients:
                 break
             if stopped.wait(0.5):
                 return
         if stopped.is_set():
             return
-        result = _run_launch_command(
-            [*prefix, "action", "launch-plugin", "--floating", "--no-focus", url],
-            context=f"{context}: failed to load the Zellij workdash plugin",
-            timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-        )
+        dashboard_pane_id = os.environ.get("ZELLIJ_PANE_ID")
+        panes = _read_zellij_panes(session)
+        dashboard_pane = find_zellij_pane(panes, dashboard_pane_id)
+        if dashboard_pane is None or dashboard_pane.get("tab_id") is None:
+            raise RuntimeError(
+                f"{context}: cannot load the Zellij workdash plugin without the dashboard pane's "
+                f"tab (ZELLIJ_PANE_ID={dashboard_pane_id!r})."
+            )
+        tab_id = dashboard_pane["tab_id"]
+        previous_focus = clients[0].split()[1]
+        focused_pane = find_zellij_pane(panes, previous_focus)
+        if focused_pane is None or focused_pane.get("tab_id") is None:
+            raise RuntimeError(f"{context}: could not locate focused Zellij pane {previous_focus}.")
+        previous_tab_id = focused_pane["tab_id"]
+        if len(clients) > 1:
+            # CLI actions use the last active client, or the first before any input.
+            try:
+                current_tab = _run_launch_command(
+                    [*prefix, "action", "current-tab-info", "--json"],
+                    context=context,
+                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                )
+            except RuntimeError as error:
+                if not str(error).endswith("No active tab found for current client"):
+                    raise
+            else:
+                previous_tab_id = json.loads(current_tab.stdout)["tab_id"]
+        switch_tab = previous_tab_id != tab_id
+        try:
+            # Zellij 0.46.1 uses the client's tab for plugin placement even with --tab-id.
+            if switch_tab:
+                _run_launch_command(
+                    [*prefix, "action", "go-to-tab-by-id", str(tab_id)],
+                    context=context,
+                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                )
+            result = _run_launch_command(
+                [
+                    *prefix,
+                    "action",
+                    "launch-plugin",
+                    "--floating",
+                    "--no-focus",
+                    "--tab-id",
+                    str(tab_id),
+                    url,
+                ],
+                context=f"{context}: failed to load the Zellij workdash plugin",
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+        finally:
+            if switch_tab:
+                with suppress(RuntimeError):
+                    _run_launch_command(
+                        [*prefix, "action", "go-to-tab-by-id", str(previous_tab_id)],
+                        timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                    )
         pane_id = result.stdout.strip()
         if not re.fullmatch(r"plugin_\d+", pane_id):
             raise RuntimeError(f"{context}: the Zellij workdash plugin did not start: {pane_id}")
