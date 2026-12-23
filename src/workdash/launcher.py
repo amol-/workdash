@@ -1571,26 +1571,20 @@ class Zellij:
         if all(str(pane.get("tab_id")) == target_tab_id for pane in live_panes):
             return result
 
-        response = self._request_workdash_plugin(
-            session,
-            {
-                "command": "move_panes",
-                "pane_ids": requested,
-                "target_tab_id": int(target_tab_id),
-            },
-            plugin=plugin,
-            context=context,
+        rejection = self._move_panes_with_workdash_plugin(
+            session, requested, target_tab_id, plugin=plugin, context=context
         )
-        if not response["ok"]:
-            error = response["error"]
-            if error == "target_missing":
-                raise RuntimeError(f"{context}: target tab {group!r} no longer exists.")
-            if error == "target_diverged":
-                raise RuntimeError(
-                    f"{context}: cannot move panes to tab {group!r}: Zellij tab ID differs "
-                    "from its position; panes were not moved."
-                )
-            raise RuntimeError(f"{context}: the Zellij workdash plugin refused the move: {error}")
+        if rejection == "target_missing":
+            raise RuntimeError(f"{context}: target tab {group!r} no longer exists.")
+        if rejection == "target_diverged":
+            raise RuntimeError(
+                f"{context}: cannot move panes to tab {group!r}: Zellij tab ID differs "
+                "from its position; panes were not moved."
+            )
+        if rejection is not None:
+            raise RuntimeError(
+                f"{context}: the Zellij workdash plugin refused the move: {rejection}"
+            )
 
         # The plugin reports the instruction result; verify the move actually happened.
         deadline = time.monotonic() + _MOVE_PANES_TIMEOUT_SECONDS
@@ -1645,14 +1639,20 @@ class Zellij:
             time.sleep(max(0, min(deadline - time.monotonic(), _ZELLIJ_PANE_POLL_SECONDS)))
         raise RuntimeError(f"{context}: no Zellij client attached to load the workdash plugin.")
 
-    def _request_workdash_plugin(
+    def _move_panes_with_workdash_plugin(
         self,
         session: str,
-        payload: dict[str, object],
+        pane_ids: list[str],
+        target_tab_id: str,
         *,
         plugin: dict[str, object],
         context: str,
-    ) -> dict[str, object]:
+    ) -> str | None:
+        payload = {
+            "command": "move_panes",
+            "pane_ids": pane_ids,
+            "target_tab_id": int(target_tab_id),
+        }
         plugin_id = f"plugin_{plugin['id']}"
         visible = not plugin.get("is_suppressed")
         prefix = [_resolve_zellij_binary(), "--session", session]
@@ -1739,9 +1739,12 @@ class Zellij:
                 raise RuntimeError(invalid_response) from error
             if not isinstance(response, dict) or type(response.get("ok")) is not bool:
                 raise RuntimeError(invalid_response)
-            if not response["ok"] and not isinstance(response.get("error"), str):
+            if response["ok"]:
+                return None
+            rejection = response.get("error")
+            if not isinstance(rejection, str):
                 raise RuntimeError(invalid_response)
-            return response
+            return rejection
         finally:
             if previous_focus is not None:
                 with suppress(OSError, RuntimeError):
