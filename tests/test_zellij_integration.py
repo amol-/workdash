@@ -17,7 +17,8 @@ import termios
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -860,6 +861,63 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
         assert set(moved["pane_ids"]) <= moved_ids
         for _, stop, _ in launches:
             stop.touch()
+
+
+@pytest.mark.private_zellij_server
+def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
+    tmp_path, monkeypatch
+):
+    from workdash.launcher import find_zellij_pane
+    from workdash.launcher import zellij as zellij_client
+
+    with (
+        _private_socket_dir() as sockets,
+        closing(dashboard_restart(tmp_path, sockets)) as restart,
+    ):
+        lifecycle = next(restart)
+        name = _session_name_for_address(lifecycle["env"]["WORKDASH_HOST"])
+        for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+            monkeypatch.setenv(key, lifecycle["env"][key])
+        panes = lifecycle["launch_dashboard"]()
+        _, agent = panes
+        [refused_plugin] = _workdash_plugin_panes(zellij_client.load_zellij_panes(name))
+
+        def move():
+            return zellij_client.move_live_panes_to_group_tab(
+                name, [agent], "project", context="test"
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            denied = pool.submit(move)
+            lifecycle["answer_plugin_prompt"]("n")
+            with pytest.raises(RuntimeError, match="permission was refused.*restart Workdash"):
+                denied.result(timeout=25)
+            _assert_workdash_plugin_gone(zellij_client, name)
+            with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
+                move()
+            assert (
+                find_zellij_pane(zellij_client.load_zellij_panes(name), agent)["tab_name"]
+                == "dashboard"
+            )
+
+            reopened, _, _ = lifecycle["reopen_dashboard"](panes)
+            lifecycle["close_first_terminal"]((reopened, agent))
+            response = lifecycle["wait_for"](
+                lambda: _workdash_plugin_panes(zellij_client.load_zellij_panes(name)),
+                lambda plugins: len(plugins) == 1,
+                "dashboard restart did not reload the Workdash plugin",
+            )
+            [plugin] = response
+            assert plugin["id"] != refused_plugin["id"]
+            approved = pool.submit(move)
+            lifecycle["answer_plugin_prompt"]("y")
+            assert approved.result(timeout=25)["pane_ids"] == [agent]
+            assert (
+                find_zellij_pane(zellij_client.load_zellij_panes(name), agent)["tab_name"]
+                == "project"
+            )
+            assert _assert_workdash_plugin_hidden(zellij_client, name) == plugin["id"]
+            assert (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)) == 1
 
 
 @pytest.mark.private_zellij_server
