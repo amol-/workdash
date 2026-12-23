@@ -159,7 +159,7 @@ def briefed_to_keep_reused_work_in_scope(scenario_state):
     prompt = " ".join(scenario_state["agent_launches"][0][1].split())
     assert "attach it to owner/repo#ISSUE-1 as a native GitHub sub-issue" in prompt
     assert "hand it off explicitly" in prompt
-    assert "A blocker link alone does not bring an issue into scope." in prompt
+    assert "follows the open blockers of that tree" in prompt
 
 
 @then(parsers.parse("`workdash info` shows the {ordinal} issue developing in group `project`"))
@@ -226,6 +226,37 @@ def server_blocker_chain(dashboard_dispatch, scenario_state, monkeypatch, issue,
     monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
     _install_cli(monkeypatch, session)
+
+
+@given(parsers.parse("an autodispatch server with issue `{issue}` blocked by `{blocker}`"))
+def server_blocked_issue(dashboard_dispatch, scenario_state, monkeypatch, issue, blocker):
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.pull_requests.clear()
+    github.add_issue(blocker)
+    github.add_issue(issue, blocked_by=(blocker,))
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_launch_context", lambda _: {"state": "OPEN"}
+    )
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    _install_cli(monkeypatch, session)
+
+
+@given(parsers.parse("issue `{issue}` has an approved pull request `{pr}` with passing checks"))
+def approved_pull_request_for_issue(scenario_state, monkeypatch, issue, pr):
+    github = scenario_state["github"]
+    session = scenario_state["dashboard_session"]
+    repo, _, number = pr.rpartition("#")
+    pull_request = github.add_pull_request(pr, closes=(issue,), review_decision="APPROVED")
+
+    def merge(merge_repo, merge_number, head):
+        assert (merge_repo, merge_number) == (repo, int(number))
+        pull_request["state"] = "MERGED"
+        for issue_ref in pull_request["closes"]:
+            github.issues[issue_ref]["state"] = "CLOSED"
+
+    monkeypatch.setattr(session.backend.github_client, "merge_pull_request", merge)
 
 
 @then(parsers.parse("`workdash info` shows the session working on `{item_id}`"))
