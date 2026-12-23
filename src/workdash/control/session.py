@@ -1777,12 +1777,14 @@ class WorkdashSession:
         """
 
         with self._blocking("Checking ready work..."):
-            return {
+            readiness = self._ready(scope, fail_unconfirmed)
+            result: dict[str, object] = {
                 "scope": scope,
-                "items": [
-                    _ready_work_payload(work) for work in self._ready(scope, fail_unconfirmed).items
-                ],
+                "items": [_ready_work_payload(work) for work in readiness.items],
             }
+            if readiness.blockers:
+                result["blockers"] = _blockers_payload(readiness.blockers)
+            return result
 
     def _ready(
         self,
@@ -1876,7 +1878,7 @@ class WorkdashSession:
                     for claim in work.claims
                 )
             ]
-        return ScopedReadyWork(unclaimed, readiness.scope_issue)
+        return ScopedReadyWork(unclaimed, readiness.scope_issue, readiness.blockers)
 
     def start_autodispatch(
         self,
@@ -2311,6 +2313,8 @@ class WorkdashSession:
         ):
             item = readiness.scope_issue.item
             result["blocked_issue"] = (item.repo, item.number)
+        if readiness.blockers:
+            result["blockers"] = _blockers_payload(readiness.blockers)
         return result
 
     def pane_content(self, *, pane_id: str, full: bool = False) -> dict[str, object]:
@@ -2631,6 +2635,13 @@ def _work_items_payload(
             }
         )
     return {"items": items}
+
+
+def _blockers_payload(
+    blockers: tuple[tuple[str, tuple[str, ...]], ...],
+) -> list[dict[str, object]]:
+    """Format the open blockers of a scope with no ready work for API clients."""
+    return [{"issue": issue, "blocked_by": list(refs)} for issue, refs in blockers]
 
 
 def _ready_work_payload(work: ReadyWork) -> dict[str, object]:

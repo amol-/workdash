@@ -192,9 +192,10 @@ Feature: Find ready work
     Then ready shows only `owner/repo#ISSUE-1`
 
   @id:F-READY-S037
-  Scenario: Leave a blocked issue unlisted when its blocker needs a human
+  Scenario: Report the blocker when a blocked issue's blocker needs a human
     Given a server-backed Workdash session is ready to answer
     And GitHub issue `owner/repo#1` is open and blocked by `other/lib#2`
     And GitHub issue `other/lib#2` is open and closed by authored open pull request `other/lib#5`
     When the user runs `workdash ready owner/repo#1`
-    Then the system prints `No ready work found.`
+    Then the system prints a line `No ready work found.`
+    And the system prints a line `owner/repo#1 is blocked by other/lib#2`

@@ -19,7 +19,11 @@ from gh_work_state_fake import (
     thread,
 )
 from workdash.control.session import format_work_item_id
-from workdash.github_client import _PULL_REQUESTS_PER_QUERY, GitHubClient
+from workdash.github_client import (
+    _PULL_REQUESTS_PER_QUERY,
+    BlockerLookupError,
+    GitHubClient,
+)
 from workdash.models import WorkItemKind
 
 PR = "owner/repo#51"
@@ -743,8 +747,12 @@ def test_issue_scope_reports_a_blocker_that_cannot_be_inspected(monkeypatch) -> 
     github.add_issue("other/lib#2")
     github.failures["IssueBlockers"] = failure("GraphQL: Resource not accessible by integration")
 
-    with pytest.raises(RuntimeError, match="Could not identify blockers for owner/repo#1"):
+    with pytest.raises(
+        BlockerLookupError, match="Could not identify blockers for owner/repo#1"
+    ) as excinfo:
         _ready_issue_scope("owner/repo", 1)
+    # The deferred error keeps the original type and chained cause for debugging.
+    assert excinfo.value.__cause__ is not None
 
 
 def test_issue_scope_keeps_other_ready_work_when_a_blocker_cannot_be_inspected(
@@ -776,9 +784,9 @@ def test_issue_scope_defers_an_oserror_from_a_blocker_lookup(monkeypatch) -> Non
     ready = _ready_issue_scope("owner/repo", 1)
     assert [format_work_item_id(work.item) for work in ready] == ["owner/repo#ISSUE-3"]
 
-    # With no other work in scope, the deferred error surfaces as a RuntimeError.
+    # With no other work in scope, the deferred error surfaces with its subject.
     github.issues["owner/repo#3"]["state"] = "CLOSED"
-    with pytest.raises(RuntimeError, match="Too many open files"):
+    with pytest.raises(RuntimeError, match="Could not inspect owner/repo#1: Too many open files"):
         _ready_issue_scope("owner/repo", 1)
 
 
@@ -809,6 +817,38 @@ def test_issue_scope_reuses_a_blockers_existing_pull_request_only_with_automerge
     # Without automerge it stays open for a human and the open PR does not unblock #1.
     assert ready(None) == []
     assert ready(False) == []
+
+
+def test_issue_scope_names_the_blockers_when_no_work_can_proceed(monkeypatch) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))
+    github.add_issue("other/lib#2", blocked_by=("other/lib#3",))
+    github.add_issue("other/lib#3")
+    github.add_pull_request("other/lib#5", closes=("other/lib#3",), author="someone-else")
+
+    readiness = GitHubClient().find_ready_work(
+        issue=("owner/repo", 1), github_username="testuser", todo_repository="testuser/todos"
+    )
+
+    assert readiness.items == []
+    # Every blocked issue of the chain is named with its open blockers.
+    assert readiness.blockers == (
+        ("owner/repo#1", ("other/lib#2",)),
+        ("other/lib#2", ("other/lib#3",)),
+    )
+
+
+def test_issue_scope_reports_no_blockers_when_work_is_ready(monkeypatch) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))
+    github.add_issue("other/lib#2")
+
+    readiness = GitHubClient().find_ready_work(
+        issue=("owner/repo", 1), github_username="testuser", todo_repository="testuser/todos"
+    )
+
+    assert [format_work_item_id(work.item) for work in readiness.items] == ["other/lib#ISSUE-2"]
+    assert readiness.blockers == ()
 
 
 def test_a_ready_pull_request_is_listed_once_for_eligible_issues_in_scope(monkeypatch) -> None:

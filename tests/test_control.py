@@ -1202,6 +1202,21 @@ def test_ready_exact_leaf_scope_does_not_fall_back_to_the_repository(
     )
 
 
+def test_ready_reports_the_blockers_of_an_issue_scope_with_no_ready_work(
+    monkeypatch, ready_session
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#2")
+    # A pull request of another author keeps the blocker from being workable.
+    github.add_pull_request("owner/repo#3", closes=("owner/repo#2",), author="someone-else")
+    github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
+
+    result = ready_session.ready(scope="owner/repo#1")
+
+    assert result["items"] == []
+    assert result["blockers"] == [{"issue": "owner/repo#1", "blocked_by": ["owner/repo#2"]}]
+
+
 @pytest.mark.parametrize("state", ["OPEN", "CLOSED"])
 def test_ready_scopes_open_descendants_of_an_open_or_closed_parent(
     monkeypatch, ready_session, state
@@ -9702,7 +9717,7 @@ def test_close_todo_api_updates_tui_table():
     asyncio.run(exercise())
 
 
-def test_dispatch_api_does_not_expose_blocked_scope_metadata(monkeypatch, tmp_path):
+def test_dispatch_api_reports_blockers_and_keeps_blocked_issue_internal(monkeypatch, tmp_path):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#2")
     # A pull request of another author keeps the blocker from being dispatchable.
@@ -9722,6 +9737,7 @@ def test_dispatch_api_does_not_expose_blocked_scope_metadata(monkeypatch, tmp_pa
     assert json.loads(response.text)["result"] == {
         "status": "no_ready_task",
         "scope": "owner/repo#1",
+        "blockers": [{"issue": "owner/repo#1", "blocked_by": ["owner/repo#2"]}],
     }
 
 

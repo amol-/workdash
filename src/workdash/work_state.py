@@ -173,10 +173,16 @@ class ReadyWork:
 
 @dataclass(frozen=True, slots=True)
 class ScopedReadyWork:
-    """Ready candidates and the issue defining their scope, if any."""
+    """Ready candidates, the issue defining their scope, and what blocks an empty one.
+
+    ``blockers`` pairs each blocked issue of the scope with its open blockers, and
+    is filled only when an issue scope produced no ready work, so the caller can
+    name what the scope is waiting on.
+    """
 
     items: list[ReadyWork]
     scope_issue: IssueWorkState | None = None
+    blockers: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def select_ready_work(

@@ -329,6 +329,17 @@ class BlockerLookupError(RuntimeError):
     """An open blocked issue's blockers could not be identified."""
 
 
+def _lookup_error(subject: str, error: RuntimeError | OSError) -> RuntimeError:
+    """Return the lookup failure to defer, keeping a RuntimeError intact.
+
+    A raw OSError carries no subject, so it is wrapped in one that names the
+    issue or blocker the lookup was for.
+    """
+    if isinstance(error, RuntimeError):
+        return error
+    return RuntimeError(f"Could not inspect {subject}: {error}")
+
+
 class MergeHeadChangedError(RuntimeError):
     """A SHA-pinned merge was rejected because the head changed."""
 
@@ -1313,10 +1324,11 @@ class GitHubClient:
             return [self.confirm_ready_ci(state) for state in evaluated]
 
         blocker_error = None
+        blockers: tuple[tuple[str, tuple[str, ...]], ...] = ()
         if issue is not None:
             issues = self.resolve_issue_scope(*issue, todo_repository=todo_repository)
             scope_issue = issues[0]
-            issues, blocker_error = self._follow_open_blockers(
+            issues, blocker_error, blockers = self._follow_open_blockers(
                 issues, todo_repository=todo_repository
             )
         else:
@@ -1417,7 +1429,7 @@ class GitHubClient:
         )
         if not selected and blocker_error is not None:
             raise blocker_error
-        return ScopedReadyWork(selected, scope_issue)
+        return ScopedReadyWork(selected, scope_issue, () if selected else blockers)
 
     @staticmethod
     def project_issue_details(
@@ -1546,29 +1558,34 @@ class GitHubClient:
 
     def _follow_open_blockers(
         self, issues: list[IssueWorkState], *, todo_repository: str
-    ) -> tuple[list[IssueWorkState], RuntimeError | None]:
+    ) -> tuple[list[IssueWorkState], RuntimeError | None, tuple[tuple[str, tuple[str, ...]], ...]]:
         """Expand an issue scope with the open blockers of its issues, recursively.
 
         Each blocker brings its own sub-issues, and a blocker shared by several
         issues is resolved once per pass. A blocker that cannot be inspected is
         left out and returned as the error, so the caller can report it when no
-        other work in scope can proceed; the issue it blocks stays blocked.
+        other work in scope can proceed; the issue it blocks stays blocked. The
+        open blockers of each blocked issue are returned as well, so the caller
+        can name what an empty scope is waiting on.
         """
 
         expanded = list(issues)
         seen = {(entry.item.repo.lower(), entry.item.number) for entry in expanded}
         error = None
+        blockers = []
         index = 0
         while index < len(expanded):
             entry = expanded[index]
             index += 1
             if not entry.is_open or not entry.blocked:
                 continue
+            subject = f"{entry.item.repo}#{entry.item.number}"
             try:
                 refs = self.open_issue_blockers(entry.item.repo, entry.item.number)
             except (RuntimeError, OSError) as lookup_error:
-                error = error or RuntimeError(str(lookup_error))
+                error = error or _lookup_error(subject, lookup_error)
                 continue
+            blockers.append((subject, tuple(refs)))
             for ref in refs:
                 repo, _, number = ref.rpartition("#")
                 key = (repo.lower(), int(number))
@@ -1579,7 +1596,7 @@ class GitHubClient:
                         repo, int(number), todo_repository=todo_repository
                     )
                 except (RuntimeError, OSError) as lookup_error:
-                    error = error or RuntimeError(str(lookup_error))
+                    error = error or _lookup_error(ref, lookup_error)
                     seen.add(key)
                     continue
                 for state in branch:
@@ -1587,7 +1604,7 @@ class GitHubClient:
                     if state_key not in seen:
                         seen.add(state_key)
                         expanded.append(state)
-        return expanded, error
+        return expanded, error, tuple(blockers)
 
     def evaluate_pull_requests(
         self,

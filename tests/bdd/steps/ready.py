@@ -395,6 +395,11 @@ def _prints_text(scenario_state: dict[str, Any], text: str) -> None:
     assert scenario_state["stdout"] == f"{text}\n"
 
 
+@then(parsers.parse("the system prints a line `{text}`"))
+def _prints_line(scenario_state: dict[str, Any], text: str) -> None:
+    assert text in scenario_state["stdout"].splitlines()
+
+
 @given(
     parsers.parse(
         "GitHub issue `{issue}` is open and closed by authored pull request `{pr}` which has passing CI and is mergeable"

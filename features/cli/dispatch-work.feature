@@ -76,3 +76,12 @@ Feature: Dispatch one ready issue
     And GitHub issue `owner/repo#1` is open and blocked by `owner/repo#2`
     When the user runs `workdash dispatch owner/repo#1`
     Then dispatch reports launching `owner/repo#ISSUE-2` to `implement`
+
+  @id:F-DISPATCH-S014
+  Scenario: Report the blocker when dispatch finds only work a human can do
+    Given a server-backed Workdash session is ready to answer
+    And GitHub issue `owner/repo#1` is open and blocked by `owner/repo#2`
+    And GitHub issue `owner/repo#2` is open and closed by open pull request `owner/repo#5` of another author
+    When the user runs `workdash dispatch owner/repo#1`
+    Then the system prints a line `No ready work found.`
+    And the system prints a line `owner/repo#1 is blocked by owner/repo#2`
