@@ -829,8 +829,7 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         ):
             print(f"Workdash is already running at {address}; use that dashboard.", flush=True)
             return 0
-        if os.environ.pop("WORKDASH_RESTORE_PLUGIN", None) == "1":
-            launcher.zellij.load_plugin_on_dashboard_restart(session)
+        launcher.zellij.prepare_dashboard_session(session)
         if not options.persistent_pane and (pane := os.getenv("ZELLIJ_PANE_ID")):
             launcher.zellij.name_dashboard_pane(session, pane)
     except RuntimeError as error:

@@ -205,7 +205,7 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
                 sys.executable,
                 "-c",
                 "import json,sys; from pathlib import Path; from workdash.launcher import zellij; "
-                "zellij.load_plugin_on_dashboard_restart(sys.argv[1]);"
+                "zellij._load_missing_workdash_plugin(sys.argv[1]);"
                 "result=zellij.move_live_panes_to_group_tab(sys.argv[1],[sys.argv[2]],'project',context='test');"
                 "Path(sys.argv[3]).write_text(json.dumps(result))",
                 name,

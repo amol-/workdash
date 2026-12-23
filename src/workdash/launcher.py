@@ -59,6 +59,7 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
 _GROUP_TAB_LOCK = threading.Lock()
 _WORKDASH_PLUGIN_TIMEOUT_SECONDS = 20.0
+_RESTORE_PLUGIN_ENV = "WORKDASH_RESTORE_PLUGIN"
 _MOVE_PANES_TIMEOUT_SECONDS = 20.0
 _MOVE_PANES_POLL_SECONDS = 0.2
 
@@ -1530,8 +1531,12 @@ class Zellij:
                 f"Failed to close Zellij pane {pane_id} in {session}: {details or error.returncode}"
             ) from error
 
-    def load_plugin_on_dashboard_restart(self, session: str) -> None:
-        """Load the plugin if it is missing when the launcher restarts the dashboard."""
+    def prepare_dashboard_session(self, session: str) -> None:
+        """Finish deferred session setup when the launcher restarts a dashboard."""
+        if os.environ.pop(_RESTORE_PLUGIN_ENV, None) == "1":
+            self._load_missing_workdash_plugin(session)
+
+    def _load_missing_workdash_plugin(self, session: str) -> None:
         context = f"Failed to restart Workdash for {session!r}"
         url = _workdash_plugin_url(context)
         if any(p.get("plugin_url") == url for p in self.load_zellij_panes(session)):
@@ -1840,7 +1845,7 @@ class Zellij:
                 [
                     "env",
                     f"WORKDASH_HOST={address}",
-                    "WORKDASH_RESTORE_PLUGIN=1",
+                    f"{_RESTORE_PLUGIN_ENV}=1",
                     *workdash_command,
                 ],
                 context="Failed to start dashboard in Zellij",

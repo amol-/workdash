@@ -650,18 +650,22 @@ def test_grouped_agent_launches_in_new_and_existing_tabs(tmp_path, monkeypatch, 
 def _wait_for_plugin_permission_prompt(action) -> None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        screen = action("dump-screen", check=False).stdout.lower()
+        dump = action("dump-screen", check=False)
+        screen = dump.stdout.lower()
         if "permission" in screen and "plugin" in screen:
             return
         time.sleep(0.1)
-    pytest.fail("Zellij did not show the first-use plugin permission prompt")
+    pytest.fail(
+        f"Zellij did not show the first-use plugin permission prompt; "
+        f"dump-screen exit={dump.returncode}, stdout={dump.stdout!r}, stderr={dump.stderr!r}"
+    )
 
 
 def _workdash_plugin_panes(panes: list[dict[str, object]]) -> list[dict[str, object]]:
     return [
         pane
         for pane in panes
-        if pane.get("is_plugin") and "workdash.wasm" in str(pane.get("title") or "")
+        if pane.get("is_plugin") and str(pane.get("plugin_url") or "").endswith("/workdash.wasm")
     ]
 
 
@@ -711,17 +715,31 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
 
-        def action(*args, check=True):
+        def action(*args, check=True, timeout=15):
             return subprocess.run(
                 [zellij, "--session", name, "action", *args],
                 capture_output=True,
                 text=True,
                 check=check,
-                timeout=15,
+                timeout=timeout,
             )
 
-        _wait_for_plugin_permission_prompt(action)
-        [plugin] = _workdash_plugin_panes(zellij_client.load_zellij_panes(name))
+        # Startup needs the plugin loaded, not focused in the attached client.
+        deadline = time.monotonic() + 10
+        while (remaining := deadline - time.monotonic()) > 0:
+            listing = action("list-panes", "--json", "--all", check=False, timeout=remaining)
+            if listing.returncode == 0:
+                with suppress(json.JSONDecodeError):
+                    plugins = _workdash_plugin_panes(json.loads(listing.stdout))
+                    if len(plugins) == 1:
+                        [plugin] = plugins
+                        break
+            time.sleep(0.1)
+        else:
+            pytest.fail(
+                f"Expected one loaded Workdash plugin pane; list-panes exit={listing.returncode}, "
+                f"stdout={listing.stdout!r}, stderr={listing.stderr!r}"
+            )
         if preexisting_tab:
             action("new-tab", "--name=project", "--no-focus")
 
@@ -868,7 +886,7 @@ def test_move_live_panes_to_group_tab_can_be_approved_after_plugin_reload(tmp_pa
         )
 
         for answer in ("n", "y"):
-            zellij_client.load_plugin_on_dashboard_restart(name)
+            zellij_client._load_missing_workdash_plugin(name)
             outcome: dict[str, object] = {}
 
             def move():
@@ -927,7 +945,7 @@ def test_move_live_panes_to_group_tab_reports_failed_move_after_permission_appro
                 timeout=15,
             )
 
-        zellij_client.load_plugin_on_dashboard_restart(name)
+        zellij_client._load_missing_workdash_plugin(name)
         action("new-tab", "--name=project", "--no-focus")
 
         stop = tmp_path / "stop"
@@ -1007,7 +1025,7 @@ def test_move_live_panes_to_group_tab_after_tab_closure_refuses_diverged_target(
 
         monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
 
-        zellij_client.load_plugin_on_dashboard_restart(name)
+        zellij_client._load_missing_workdash_plugin(name)
 
         action("new-tab", "--name=to-close", "--no-focus")
         action("new-tab", "--name=project", "--no-focus")
@@ -1096,7 +1114,7 @@ def test_move_live_panes_to_group_tab_tab_changes_while_waiting_refuses_diverged
 
         monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
 
-        zellij_client.load_plugin_on_dashboard_restart(name)
+        zellij_client._load_missing_workdash_plugin(name)
 
         action("new-tab", "--name=to-close-1", "--no-focus")
         action("new-tab", "--name=to-close-2", "--no-focus")
@@ -1169,7 +1187,7 @@ def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
 
-        zellij_client.load_plugin_on_dashboard_restart(name)
+        zellij_client._load_missing_workdash_plugin(name)
 
         stop = tmp_path / "stop"
         launch = zellij_client.launch_pane(
@@ -2794,7 +2812,7 @@ def test_move_live_plugin_pane_preserves_identity(monkeypatch):
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
-        zellij_client.load_plugin_on_dashboard_restart(name)
+        zellij_client._load_missing_workdash_plugin(name)
 
         def action(*args, check=True):
             return subprocess.run(
