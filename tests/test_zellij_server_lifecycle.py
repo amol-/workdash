@@ -849,6 +849,9 @@ def exited_dashboard(tmp_path):
                     run=run,
                     client=client,
                     reopen=reopen,
+                    attach=lambda: clients.append(
+                        _start_dashboard_terminal(zellij, env, "attach", name)
+                    ),
                     stop=stop_for_resurrection,
                     runs=runs,
                     saved_pid=saved_pid,

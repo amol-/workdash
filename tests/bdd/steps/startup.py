@@ -25,6 +25,7 @@ from test_zellij_integration import (
     _start_dashboard_terminal,
     _temporary_home,
     _wait_for_initial_pty_output,
+    _workdash_plugin_panes,
     dashboard_address_recovery,
     dashboard_restart,
     live_zellij_session,
@@ -743,7 +744,18 @@ def _reopen_from_restored_work_tab(exited_dashboard, restored_shell, tmp_path):
                 )
             time.sleep(0.1)
     assert info["session"] == session.name
-    return _run_info_in_new_pane(session, tmp_path)
+    clients = session.run(*action, "list-clients")
+    assert clients.returncode == 0 and not clients.stdout.splitlines()[1:], clients
+    pane_info = _run_info_in_new_pane(session, tmp_path)
+    session.attach()
+    deadline = time.monotonic() + 10
+    while True:
+        panes = session.run(*action, "list-panes", "--json", "--all")
+        if panes.returncode == 0 and len(_workdash_plugin_panes(json.loads(panes.stdout))) == 1:
+            break
+        assert time.monotonic() < deadline, f"Workdash plugin did not start: {panes}"
+        time.sleep(0.1)
+    return pane_info
 
 
 @given(

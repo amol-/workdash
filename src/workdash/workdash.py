@@ -675,6 +675,7 @@ class WorkdashCommands:
                         previous=previous,
                     )
                 )
+                lifetime.enter_context(launcher.zellij.prepare_dashboard_session(zellij_session))
             except RuntimeError as error:
                 print(f"Error: {error}", file=sys.stderr, flush=True)
                 return 1
@@ -829,7 +830,6 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         ):
             print(f"Workdash is already running at {address}; use that dashboard.", flush=True)
             return 0
-        launcher.zellij.prepare_dashboard_session(session)
         if not options.persistent_pane and (pane := os.getenv("ZELLIJ_PANE_ID")):
             launcher.zellij.name_dashboard_pane(session, pane)
     except RuntimeError as error:

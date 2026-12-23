@@ -45,8 +45,11 @@ from zellij_pane_launch import mark_pane_started, pane_launch
 
 
 @pytest.fixture(autouse=True)
-def _fake_dashboard_server(monkeypatch):
+def _fake_dashboard_services(monkeypatch):
     monkeypatch.setattr(app_module, "WorkdashControlServer", MagicMock())
+    monkeypatch.setattr(
+        workdash_module.launcher.zellij, "prepare_dashboard_session", lambda session: nullcontext()
+    )
 
 
 @pytest.fixture(autouse=True)

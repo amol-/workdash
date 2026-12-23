@@ -59,7 +59,6 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
 _GROUP_TAB_LOCK = threading.Lock()
 _WORKDASH_PLUGIN_TIMEOUT_SECONDS = 20.0
-_RESTORE_PLUGIN_ENV = "WORKDASH_RESTORE_PLUGIN"
 _MOVE_PANES_TIMEOUT_SECONDS = 20.0
 _MOVE_PANES_POLL_SECONDS = 0.2
 
@@ -562,7 +561,6 @@ def _zellij_startup_layout(
         "disable_session_metadata false\n"
         "show_startup_tips false\n"
         "attach_to_session false\n"
-        f"load_plugins {{ {plugin}; }}\n"
         "layout {\n"
         "    default_tab_template {\n"
         "        pane size=1 borderless=true {\n"
@@ -574,6 +572,9 @@ def _zellij_startup_layout(
         "        }\n"
         "    }\n"
         '    tab name="dashboard" {\n'
+        "        floating_panes {\n"
+        f"            pane {{ plugin location={plugin}; }}\n"
+        "        }\n"
         '        pane split_direction="horizontal" {\n'
         f'            pane name="workdash tui" command={command} size="75%" close_on_exit=true {{\n'
         f"                args {args}\n"
@@ -1520,10 +1521,24 @@ class Zellij:
                 f"Failed to close Zellij pane {pane_id} in {session}: {details or error.returncode}"
             ) from error
 
-    def prepare_dashboard_session(self, session: str) -> None:
-        """Finish deferred session setup when the launcher restarts a dashboard."""
-        if os.environ.pop(_RESTORE_PLUGIN_ENV, None) == "1":
-            self._load_missing_workdash_plugin(session)
+    @contextmanager
+    def prepare_dashboard_session(self, session: str) -> Iterator[None]:
+        """Restore a missing plugin after attachment without delaying the dashboard."""
+        stopped = threading.Event()
+
+        def load() -> None:
+            try:
+                self._load_missing_workdash_plugin(session, stopped=stopped)
+            except RuntimeError as error:
+                logger.error("%s", error)
+
+        worker = threading.Thread(target=load, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stopped.set()
+            worker.join()
 
     def move_live_panes_to_group_tab(
         self,
@@ -1611,33 +1626,39 @@ class Zellij:
             f"to tab {group!r}."
         )
 
-    def _load_missing_workdash_plugin(self, session: str) -> None:
+    def _load_missing_workdash_plugin(
+        self, session: str, *, stopped: threading.Event | None = None
+    ) -> None:
         context = f"Failed to restart Workdash for {session!r}"
         url = _workdash_plugin_url(context)
-        if _find_workdash_plugin(self.load_zellij_panes(session), url) is not None:
+        if _find_workdash_plugin(_read_zellij_panes(session), url) is not None:
             return
-        # Native pane launch requires an attached client. The dashboard pane
-        # starts before the outer launcher attaches the user's terminal.
+        # Native pane launch requires a client, which may attach after the dashboard starts.
         prefix = [_resolve_zellij_binary(), "--session", session]
-        deadline = time.monotonic() + _ZELLIJ_COMMAND_TIMEOUT_SECONDS
-        while (remaining := deadline - time.monotonic()) > 0:
+        while True:
             clients = _run_launch_command(
-                [*prefix, "action", "list-clients"], context=context, timeout=remaining
+                [*prefix, "action", "list-clients"],
+                context=context,
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
             )
             if clients.stdout.splitlines()[1:]:
-                result = _run_launch_command(
-                    [*prefix, "action", "launch-plugin", "--floating", "--no-focus", url],
-                    context=f"{context}: failed to load the Zellij workdash plugin",
-                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                break
+            if stopped is None:
+                raise RuntimeError(
+                    f"{context}: no Zellij client attached to load the workdash plugin."
                 )
-                pane_id = result.stdout.strip()
-                if not re.fullmatch(r"plugin_\d+", pane_id):
-                    raise RuntimeError(
-                        f"{context}: the Zellij workdash plugin did not start: {pane_id}"
-                    )
+            if stopped.wait(0.5):
                 return
-            time.sleep(max(0, min(deadline - time.monotonic(), _ZELLIJ_PANE_POLL_SECONDS)))
-        raise RuntimeError(f"{context}: no Zellij client attached to load the workdash plugin.")
+        if stopped is not None and stopped.is_set():
+            return
+        result = _run_launch_command(
+            [*prefix, "action", "launch-plugin", "--floating", "--no-focus", url],
+            context=f"{context}: failed to load the Zellij workdash plugin",
+            timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+        )
+        pane_id = result.stdout.strip()
+        if not re.fullmatch(r"plugin_\d+", pane_id):
+            raise RuntimeError(f"{context}: the Zellij workdash plugin did not start: {pane_id}")
 
     def _move_panes_with_workdash_plugin(
         self,
@@ -1674,17 +1695,34 @@ class Zellij:
                 _, pane_id, *_ = clients[0].split()
                 if pane_id.startswith("terminal_"):
                     previous_focus = pane_id
-            try:
-                _run_launch_command(
-                    [*prefix, "action", "focus-pane-id", plugin_id],
-                    context=f"{context}: failed to show the Zellij workdash plugin",
-                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-                )
-            except RuntimeError as error:
-                # Zellij may already have focused its native permission prompt.
-                if not str(error).endswith(f"Pane Plugin({plugin['id']}) is already focused"):
-                    raise
+            if not any(row.split()[1:2] == [plugin_id] for row in clients):
+                try:
+                    _run_launch_command(
+                        [*prefix, "action", "focus-pane-id", plugin_id],
+                        context=f"{context}: failed to show the Zellij workdash plugin",
+                        timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                    )
+                except RuntimeError as error:
+                    # Zellij may already have focused its native permission prompt.
+                    if not str(error).endswith(f"Pane Plugin({plugin['id']}) is already focused"):
+                        raise
         try:
+            if visible:
+                # Zellij releases shared-plugin pipes while permissions are pending.
+                # Wait for the native prompt to close before sending the mutation.
+                deadline = time.monotonic() + _WORKDASH_PLUGIN_TIMEOUT_SECONDS
+                url = str(plugin["plugin_url"])
+                while (remaining := deadline - time.monotonic()) > 0:
+                    with suppress(RuntimeError):
+                        current = _find_workdash_plugin(_read_zellij_panes(session), url)
+                        if current is not None and current.get("is_suppressed"):
+                            break
+                    time.sleep(min(_ZELLIJ_PANE_POLL_SECONDS, remaining))
+                else:
+                    _close_workdash_plugin(prefix, plugin_id)
+                    raise RuntimeError(
+                        f"{context}: timed out waiting for the Zellij workdash plugin. {retry}"
+                    )
             try:
                 result = subprocess.run(
                     [
@@ -1704,12 +1742,8 @@ class Zellij:
                     timeout=_WORKDASH_PLUGIN_TIMEOUT_SECONDS,
                 )
             except subprocess.TimeoutExpired as error:
-                if visible:
-                    # Zellij can deliver queued requests after the CLI has timed out.
-                    _close_workdash_plugin(prefix, plugin_id)
                 raise RuntimeError(
                     f"{context}: timed out waiting for the Zellij workdash plugin."
-                    + (f" {retry}" if visible else "")
                 ) from error
             except subprocess.CalledProcessError as error:
                 details = error.stderr.strip() or error.stdout.strip() or str(error.returncode)
@@ -1837,7 +1871,6 @@ class Zellij:
                 [
                     "env",
                     f"WORKDASH_HOST={address}",
-                    f"{_RESTORE_PLUGIN_ENV}=1",
                     *workdash_command,
                 ],
                 context="Failed to start dashboard in Zellij",

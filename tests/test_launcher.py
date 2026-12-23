@@ -2654,6 +2654,9 @@ def test_move_live_panes_to_group_tab_can_use_already_focused_plugin(monkeypatch
     instance._group_tab_id = MagicMock(return_value="2")
     plugin = _workdash_plugin_pane(suppressed=False)
     instance.load_zellij_panes = MagicMock(side_effect=[[_pane(6, 1), plugin], [_pane(6, 2)]])
+    monkeypatch.setattr(
+        launcher_module, "_read_zellij_panes", lambda *a, **k: [_workdash_plugin_pane()]
+    )
     _install_fake_zellij(monkeypatch)
     run = subprocess.run
 
@@ -2678,17 +2681,18 @@ def test_move_live_panes_to_group_tab_reports_pending_permission(
     monkeypatch: pytest.MonkeyPatch,
 ):
     def fake_run(command, **kwargs):
-        if "pipe" in command:
-            raise subprocess.TimeoutExpired(command, 20)
+        assert "pipe" not in command
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
+    monkeypatch.setattr(launcher_module, "_WORKDASH_PLUGIN_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(subprocess, "run", fake_run)
     instance = launcher_module.Zellij()
     instance._group_tab_id = MagicMock(return_value="2")
     instance.load_zellij_panes = MagicMock(
         return_value=[_pane(6, 1), _workdash_plugin_pane(suppressed=False)]
     )
+    monkeypatch.setattr(launcher_module, "_read_zellij_panes", instance.load_zellij_panes)
 
     with pytest.raises(
         RuntimeError, match="timed out waiting for the Zellij workdash plugin.*restart Workdash"

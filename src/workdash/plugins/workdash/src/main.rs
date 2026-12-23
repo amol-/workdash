@@ -2,17 +2,21 @@ use std::collections::BTreeMap;
 
 use zellij_tile::prelude::*;
 
-register_plugin!(WorkdashPlugin);
+register_shared_plugin!(WorkdashPlugin);
 
 #[derive(Default)]
 struct WorkdashPlugin {
-    permission_granted: Option<bool>,
-    pending: Vec<(String, String)>,
+    slot_id: SlotId,
+    permission_granted: bool,
 }
 
-impl ZellijPlugin for WorkdashPlugin {
+impl ZellijSharedPlugin for WorkdashPlugin {
     fn load(&mut self, _configuration: BTreeMap<String, String>) {
         subscribe(&[EventType::PermissionRequestResult]);
+    }
+
+    fn slot_added(&mut self, slot: Slot) {
+        self.slot_id = slot.id;
         request_permission(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
@@ -20,49 +24,33 @@ impl ZellijPlugin for WorkdashPlugin {
         ]);
     }
 
-    fn update(&mut self, event: Event) -> bool {
+    fn update(&mut self, event: Event, _context: EventContext) -> RenderResponse {
         if let Event::PermissionRequestResult(status) = event {
-            self.permission_granted = Some(matches!(status, PermissionStatus::Granted));
-            hide_self();
-            for (pipe_id, payload) in std::mem::take(&mut self.pending) {
-                self.respond(&pipe_id, &payload);
-            }
-            return true;
+            self.permission_granted = matches!(status, PermissionStatus::Granted);
+            let _ = hide_slot(self.slot_id);
+            return RenderResponse::All;
         }
-        false
+        RenderResponse::Nothing
     }
 
-    fn pipe(&mut self, message: PipeMessage) -> bool {
+    fn pipe(&mut self, message: PipeMessage, _context: EventContext) -> RenderResponse {
         // The entire request is a single CLI argument, not a stream.
-        if let (PipeSource::Cli(pipe_id), Some(payload)) = (message.source, message.payload) {
-            if self.permission_granted.is_some() {
-                self.respond(&pipe_id, &payload);
-            } else {
-                // Zellij drops host calls while a permission prompt is pending.
-                self.pending.push((pipe_id, payload));
+        if self.permission_granted {
+            if let (PipeSource::Cli(pipe_id), Some(payload)) = (message.source, message.payload) {
+                block_cli_pipe_input(&pipe_id);
+                let response = match payload.strip_suffix('\n') {
+                    Some(line) => execute(line),
+                    None => error_response("invalid_request"),
+                };
+                cli_pipe_output(&pipe_id, &format!("{response}\n"));
+                unblock_cli_pipe_input(&pipe_id);
             }
         }
-        false
+        RenderResponse::Nothing
     }
 
-    fn render(&mut self, _rows: usize, _cols: usize) {
+    fn render(&mut self, _rows: usize, _cols: usize, _slot_id: SlotId, _client_id: ClientId) {
         print_text("workdash plugin: idle".into());
-    }
-}
-
-impl WorkdashPlugin {
-    fn respond(&self, pipe_id: &str, payload: &str) {
-        block_cli_pipe_input(pipe_id);
-        let response = if self.permission_granted == Some(true) {
-            match payload.strip_suffix('\n') {
-                Some(line) => execute(line),
-                None => error_response("invalid_request"),
-            }
-        } else {
-            error_response("permission_refused")
-        };
-        cli_pipe_output(pipe_id, &format!("{response}\n"));
-        unblock_cli_pipe_input(pipe_id);
     }
 }
 

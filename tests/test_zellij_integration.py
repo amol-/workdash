@@ -676,6 +676,30 @@ def _workdash_plugin_panes(panes: list[dict[str, object]]) -> list[dict[str, obj
     ]
 
 
+def _approve_workdash_plugin(run):
+    """Set up a permission-ready dashboard for tests of other interactions."""
+
+    def list_plugins():
+        panes = run("list-panes", "--json", "--all")
+        return _workdash_plugin_panes(json.loads(panes.stdout)) if panes.returncode == 0 else []
+
+    deadline = time.monotonic() + 15
+    while not (plugins := list_plugins()):
+        assert time.monotonic() < deadline, "dashboard did not load the Workdash plugin"
+        time.sleep(0.1)
+    [plugin] = plugins
+    if not plugin["is_focused"]:
+        focus = run("focus-pane-id", f"plugin_{plugin['id']}")
+        assert focus.returncode == 0, focus
+    _wait_for_plugin_permission_prompt(lambda *args, check: run(*args))
+    approved = run("write-chars", "y")
+    assert approved.returncode == 0, approved
+    deadline = time.monotonic() + 5
+    while not any(plugin["is_suppressed"] for plugin in list_plugins()):
+        assert time.monotonic() < deadline, "Workdash plugin did not hide after approval"
+        time.sleep(0.1)
+
+
 def _assert_workdash_plugin_hidden(zellij_client, session: str) -> int:
     """The plugin stays loaded after a call; it must end hidden and unfocused."""
     deadline = time.monotonic() + 5
@@ -698,6 +722,28 @@ def _assert_workdash_plugin_gone(zellij_client, session: str) -> None:
         time.sleep(0.1)
     panes = zellij_client.load_zellij_panes(session)
     assert not _workdash_plugin_panes(panes)
+
+
+@pytest.mark.private_zellij_server
+def test_workdash_layout_preserves_configured_background_plugins(tmp_path, monkeypatch):
+    from workdash.launcher import _zellij_startup_layout
+    from workdash.launcher import zellij as zellij_client
+
+    config = tmp_path / "zellij.kdl"
+    config.write_text(ZELLIJ_TEST_CONFIG + 'load_plugins { "zellij:strider"; }\n')
+    layout = _zellij_startup_layout(
+        ["/bin/sh", "-i"],
+        session_name="workdash-layout",
+        agent_command=["sleep", "120"],
+        workdir=str(tmp_path),
+    )
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, config, layout=layout) as (name, _),
+    ):
+        panes = zellij_client.load_zellij_panes(name)
+        assert len(_workdash_plugin_panes(panes)) == 1
+        assert any(pane.get("plugin_url") == "zellij:strider" for pane in panes)
 
 
 @pytest.mark.private_zellij_server
@@ -829,25 +875,35 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
             )
             + "\n"
         )
-        reply = subprocess.run(
-            [
-                zellij,
-                "--session",
-                name,
-                "pipe",
-                "--plugin",
-                plugin["plugin_url"],
-                "--name",
-                "test-label-not-the-pipe-id",
-                "--",
-                request,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=5,
-        )
+        env = {**os.environ, "TERM": "xterm-256color"}
+        second, second_fd = _start_dashboard_terminal(zellij, env, "attach", name)
+        try:
+            deadline = time.monotonic() + 10
+            while len(action("list-clients").stdout.splitlines()[1:]) != 2:
+                assert time.monotonic() < deadline, "second terminal did not attach"
+                time.sleep(0.1)
+            reply = subprocess.run(
+                [
+                    zellij,
+                    "--session",
+                    name,
+                    "pipe",
+                    "--plugin",
+                    plugin["plugin_url"],
+                    "--name",
+                    "test-label-not-the-pipe-id",
+                    "--",
+                    request,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=5,
+            )
+        finally:
+            os.close(second_fd)
+            os.waitpid(second, 0)
         assert reply.stdout.endswith("\n")
         assert len(reply.stdout.splitlines()) == 1
         assert json.loads(reply.stdout) == {"ok": True}
@@ -859,6 +915,18 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
             if pane["tab_id"] == plugin["tab_id"] and not pane["is_plugin"]
         }
         assert set(moved["pane_ids"]) <= moved_ids
+
+        action("detach")
+        deadline = time.monotonic() + 5
+        while action("list-clients").stdout.splitlines()[1:]:
+            assert time.monotonic() < deadline, "last client did not detach"
+            time.sleep(0.1)
+        assert (
+            zellij_client.move_live_panes_to_group_tab(
+                name, moved["pane_ids"], "project", context="test"
+            )
+            == moved
+        )
         for _, stop, _ in launches:
             stop.touch()
 
@@ -2374,7 +2442,10 @@ def test_restart_uses_current_host_in_existing_zellij_session(
             )
         assert received.read_text() == address
         assert result["session"] == name
-        assert len(_workdash_plugin_panes(zellij_client.load_zellij_panes(name))) == 1
+        deadline = time.monotonic() + 10
+        while len(_workdash_plugin_panes(zellij_client.load_zellij_panes(name))) != 1:
+            assert time.monotonic() < deadline, "restart did not load the Workdash plugin"
+            time.sleep(0.1)
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
@@ -2465,6 +2536,7 @@ def test_dashboard_analysis_focuses_viewer_in_real_zellij(tmp_path, keys, prefer
         if b"Test issue" not in output:
             result = action("dump-screen")
             pytest.fail(f"dashboard did not start: stderr={result.stderr!r}, PTY={output!r}")
+        _approve_workdash_plugin(action)
         assert action("write-chars", "a").returncode == 0
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:

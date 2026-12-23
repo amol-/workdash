@@ -28,9 +28,11 @@ zellij --session SESSION pipe --plugin file:/abs/path/workdash.wasm \
     < /dev/null
 ```
 
-Send one newline-terminated JSON object in one CLI argument; streaming input
-is not supported. The plugin writes one newline-terminated JSON object to
-stdout, then the CLI exits. Responses are `{"ok":true}` or
+After approving the plugin, send one newline-terminated JSON object in one CLI
+argument; streaming input is not supported. Zellij routes the call to one
+session-wide shared instance, even with multiple terminals attached. The plugin
+writes one newline-terminated JSON object to stdout, then the CLI exits.
+Responses are `{"ok":true}` or
 `{"ok":false,"error":"<code>"}`. The label supplied with `--name` is not the
 pipe ID: the plugin blocks, writes to, and unblocks the exact `PipeSource::Cli`
 ID from Zellij.
@@ -47,18 +49,17 @@ to verify the move rather than trusting the instruction acknowledgment.
 
 ## Loading and permissions
 
-New sessions load the plugin through Zellij's `load_plugins` configuration.
-When the launcher restarts a dashboard in a live or restored session, it loads
-any missing instance once a client attaches. The move command requires the
-plugin to already be loaded. The plugin requests `ReadCliPipes`,
-`ReadApplicationState`, and `ChangeApplicationState`. Workdash focuses Zellij's
-native prompt if a move is requested before it is answered. The plugin hides
-after the permission result; approved instances are reused, and grants are
-cached by plugin URL.
+New sessions load Workdash in a floating plugin pane in the dashboard tab,
+without replacing the user's configured background plugins. A reopened dashboard
+loads any missing Workdash plugin pane once a terminal attaches, including when
+reopened from a restored work pane. The move command requires the plugin to be
+loaded. The plugin requests `ReadCliPipes`, `ReadApplicationState`, and
+`ChangeApplicationState`. Workdash focuses the native prompt if needed and waits
+for it to close before sending the move. The plugin hides after the permission
+result; approved instances are reused, and grants are cached by plugin URL.
 
-Without `ReadCliPipes`, Zellij can return no output after denial. Workdash
-reports an error and unloads the plugin, as it does when a move times out with
-a permission prompt open. Quit the dashboard but keep its terminal attached to
-Zellij. Restart Workdash at the same address from another terminal outside Zellij,
-then retry the move and approve the prompt. The plugin only
-listens for the permission handshake; there is no persistent channel or push.
+If Zellij returns no output after denial, or the prompt times out, Workdash
+reports an error and unloads the plugin. Quit the dashboard but keep its terminal
+attached to Zellij. Restart Workdash at the same address from another terminal
+outside Zellij, then retry the move and approve the prompt. There is no
+persistent channel or push.
