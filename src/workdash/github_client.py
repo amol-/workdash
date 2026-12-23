@@ -1556,56 +1556,6 @@ class GitHubClient:
             visit(root)
             return issues
 
-    def _follow_open_blockers(
-        self, issues: list[IssueWorkState], *, todo_repository: str
-    ) -> tuple[list[IssueWorkState], RuntimeError | None, tuple[tuple[str, tuple[str, ...]], ...]]:
-        """Expand an issue scope with the open blockers of its issues, recursively.
-
-        Each blocker brings its own sub-issues, and a blocker shared by several
-        issues is resolved once per pass. A blocker that cannot be inspected is
-        left out and returned as the error, so the caller can report it when no
-        other work in scope can proceed; the issue it blocks stays blocked. The
-        open blockers of each blocked issue are returned as well, so the caller
-        can name what an empty scope is waiting on.
-        """
-
-        expanded = list(issues)
-        seen = {(entry.item.repo.lower(), entry.item.number) for entry in expanded}
-        error = None
-        blockers = []
-        index = 0
-        while index < len(expanded):
-            entry = expanded[index]
-            index += 1
-            if not entry.is_open or not entry.blocked:
-                continue
-            subject = f"{entry.item.repo}#{entry.item.number}"
-            try:
-                refs = self.open_issue_blockers(entry.item.repo, entry.item.number)
-            except (RuntimeError, OSError) as lookup_error:
-                error = error or _lookup_error(subject, lookup_error)
-                continue
-            blockers.append((subject, tuple(refs)))
-            for ref in refs:
-                repo, _, number = ref.rpartition("#")
-                key = (repo.lower(), int(number))
-                if key in seen:
-                    continue
-                try:
-                    branch = self.resolve_issue_scope(
-                        repo, int(number), todo_repository=todo_repository
-                    )
-                except (RuntimeError, OSError) as lookup_error:
-                    error = error or _lookup_error(ref, lookup_error)
-                    seen.add(key)
-                    continue
-                for state in branch:
-                    state_key = (state.item.repo.lower(), state.item.number)
-                    if state_key not in seen:
-                        seen.add(state_key)
-                        expanded.append(state)
-        return expanded, error, tuple(blockers)
-
     def evaluate_pull_requests(
         self,
         pull_requests: Sequence[tuple[str, int]],
@@ -2854,6 +2804,56 @@ class GitHubClient:
             f"{repo}#{number}",
         )
         return data["repository"]["issue"]
+
+    def _follow_open_blockers(
+        self, issues: list[IssueWorkState], *, todo_repository: str
+    ) -> tuple[list[IssueWorkState], RuntimeError | None, tuple[tuple[str, tuple[str, ...]], ...]]:
+        """Expand an issue scope with the open blockers of its issues, recursively.
+
+        Each blocker brings its own sub-issues, and a blocker shared by several
+        issues is resolved once per pass. A blocker that cannot be inspected is
+        left out and returned as the error, so the caller can report it when no
+        other work in scope can proceed; the issue it blocks stays blocked. The
+        open blockers of each blocked issue are returned as well, so the caller
+        can name what an empty scope is waiting on.
+        """
+
+        expanded = list(issues)
+        seen = {(entry.item.repo.lower(), entry.item.number) for entry in expanded}
+        error = None
+        blockers = []
+        index = 0
+        while index < len(expanded):
+            entry = expanded[index]
+            index += 1
+            if not entry.is_open or not entry.blocked:
+                continue
+            subject = f"{entry.item.repo}#{entry.item.number}"
+            try:
+                refs = self.open_issue_blockers(entry.item.repo, entry.item.number)
+            except (RuntimeError, OSError) as lookup_error:
+                error = error or _lookup_error(subject, lookup_error)
+                continue
+            blockers.append((subject, tuple(refs)))
+            for ref in refs:
+                repo, _, number = ref.rpartition("#")
+                key = (repo.lower(), int(number))
+                if key in seen:
+                    continue
+                try:
+                    branch = self.resolve_issue_scope(
+                        repo, int(number), todo_repository=todo_repository
+                    )
+                except (RuntimeError, OSError) as lookup_error:
+                    error = error or _lookup_error(ref, lookup_error)
+                    seen.add(key)
+                    continue
+                for state in branch:
+                    state_key = (state.item.repo.lower(), state.item.number)
+                    if state_key not in seen:
+                        seen.add(state_key)
+                        expanded.append(state)
+        return expanded, error, tuple(blockers)
 
     def _owner_repositories(self, owner: str) -> list[str]:
         nodes = self._all_nodes(
