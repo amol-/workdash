@@ -65,6 +65,26 @@ Feature: Control autodispatch from the dashboard
     When the user presses Shift+Tab and s on the failed session
     Then the failed session disappears from progress
 
+  @id:F-AUTODISPATCH-S071
+  Scenario: Retry a failed session from dashboard progress
+    Given a failed autodispatch session with its own agent, group, and automerge is visible in progress
+    When the user presses Shift+Tab and r on the failed session
+    Then the progress shows the replacement session instead of the failure
+    And the replacement keeps the failed session's scope, agent, group, and automerge
+
+  @id:F-AUTODISPATCH-S072
+  Scenario: Retry resumes the whole scope of a session that failed on one of its items
+    Given a failed autodispatch session that was working on an item within its scope
+    When the user presses Shift+Tab and r on the failed session
+    Then the replacement session keeps the original scope instead of narrowing to that item
+
+  @id:F-AUTODISPATCH-S073
+  Scenario: Retry stays available when the retried session fails again
+    Given a failed autodispatch session whose retry fails again with a new error
+    When the user presses Shift+Tab and r on the failed session and the retry fails again
+    Then the progress shows the new error instead of the old one
+    And the progress actions still offer Retry
+
   @id:F-AUTODISPATCH-S034
   Scenario: Change automerge for the session selected in progress
     Given the work table has an issue selected and progress shows its session and another issue's session

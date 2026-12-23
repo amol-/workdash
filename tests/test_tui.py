@@ -5004,12 +5004,66 @@ def test_progress_command_hint_tracks_selection_and_focus():
             assert not table_footer.display
             assert progress_footer.display
             assert progress_footer.render().plain == "(f)ocus (m)erge off (s)top"
-            for _ in range(2):
-                await pilot.press("down")
-                assert progress_footer.render().plain == "(f)ocus (m)erge (s)top"
+            await pilot.press("down")
+            assert progress_footer.render().plain == "(f)ocus (m)erge (s)top"
+            await pilot.press("down")
+            assert progress_footer.render().plain == "(f)ocus (m)erge (s)top (r)etry"
             await pilot.press("tab")
             assert table_footer.display and "(d)ispatch" in table_footer.render().plain
             assert not progress_footer.display
+
+    asyncio.run(run())
+
+
+def test_progress_r_retries_only_the_selected_failed_session():
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    running = {
+        "id": "running",
+        "status": "running",
+        "scope": "owner/repo#1",
+        "current_item": "owner/repo#1",
+        "selected_group": None,
+        "stage": "developing",
+        "launch_reason": None,
+        "iteration": 1,
+        "elapsed_seconds": 0,
+        "error": None,
+        "automerge": False,
+    }
+    failed = {
+        **running,
+        "id": "failed",
+        "status": "failed",
+        "scope": "owner/repo#2",
+        "current_item": "owner/repo#9",
+        "error": "boom",
+        "group": "project",
+        "agent": "pi",
+        "automerge": True,
+    }
+    session.autodispatch_sessions = MagicMock(return_value=[running, failed])
+    session.start_autodispatch = MagicMock(return_value={**failed, "id": "replacement"})
+    app = WorkdashApp(session=session)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await pilot.press("shift+tab")
+            # The running session is selected first: r stays the Refresh key.
+            await pilot.press("r")
+            session.start_autodispatch.assert_not_called()
+            assert app.query_one("#status-footer", Static).render().plain == "Refresh skipped."
+            # Selecting the failed session makes r retry it with its own settings.
+            await pilot.press("down", "r")
+            session.start_autodispatch.assert_called_once_with(
+                scope="owner/repo#2", group="project", agent="pi", automerge=True
+            )
 
     asyncio.run(run())
 

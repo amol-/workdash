@@ -157,7 +157,17 @@ class AutodispatchPanel(Vertical):
 
     def on_key(self, event: events.Key) -> None:
         scroll = self.query_one("#autodispatch-scroll", VerticalScroll)
-        if not scroll.has_focus or event.key not in {"up", "down"}:
+        if not scroll.has_focus:
+            return
+        if event.key == "r":
+            # "r" retries only a failed session; otherwise it stays the Refresh key.
+            entry = self._selected_failed_session()
+            if entry is not None:
+                event.prevent_default()
+                event.stop()
+                self._retry_failed_session(entry)
+            return
+        if event.key not in {"up", "down"}:
             return
         count = len(self._progress_entries)
         self._progress_index = max(
@@ -167,6 +177,35 @@ class AutodispatchPanel(Vertical):
         self._redraw()
         event.prevent_default()
         event.stop()
+
+    def _selected_failed_session(self) -> dict[str, object] | None:
+        """The failed session selected in progress, if the selection is one."""
+        entries = self._progress_entries[self._progress_index : self._progress_index + 1]
+        if entries and not entries[0].get("standalone") and entries[0].get("status") == "failed":
+            return entries[0]
+        return None
+
+    def _retry_failed_session(self, entry: dict[str, object]) -> None:
+        """Re-run autodispatch on the failed session's scope with its own settings.
+
+        The server replaces the same-scope session, so the failed row gives way to
+        the replacement instead of duplicating it. The scope is the session's own,
+        never the item it failed on, so a tree scope resumes the whole tree.
+        """
+        try:
+            started = self._session.start_autodispatch(
+                scope=str(entry["scope"]),
+                group=str(entry["group"]) if entry.get("group") else None,
+                agent=str(entry["agent"]) if entry.get("agent") else None,
+                automerge=bool(entry.get("automerge")),
+            )
+        except Exception as error:
+            self.app.update_status(f"Retry failed: {error}")
+            return
+        self._queue_dispatch_notice(str(started["id"]), str(started["scope"]))
+        # The server already replaced the failed session; refresh now, not at the next poll.
+        self._autodispatch_sessions = self._session.autodispatch_sessions()
+        self._redraw()
 
     def action_stop_blocked(self) -> None:
         entries = self._progress_entries
@@ -304,7 +343,8 @@ class AutodispatchPanel(Vertical):
             hint = Text("(f)ocus")
         else:
             action = "(m)erge off" if entries and entries[0].get("automerge") else "(m)erge"
-            hint = Text(f"(f)ocus {action} (s)top")
+            retry = " (r)etry" if entries and entries[0].get("status") == "failed" else ""
+            hint = Text(f"(f)ocus {action} (s)top{retry}")
         for match in re.finditer(r"\((.)\)", hint.plain):
             hint.stylize("bold", match.start() + 1, match.end() - 1)
         footer = self.query_one("#autodispatch-footer", Static)
