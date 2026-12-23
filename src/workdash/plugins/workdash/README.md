@@ -58,6 +58,7 @@ cached by plugin URL.
 
 Without `ReadCliPipes`, Zellij can return no output after denial. Workdash
 reports an error and unloads the plugin, as it does when a move times out with
-a permission prompt open. Quit the dashboard, restart it from outside Zellij
-at the same address, and retry the move to approve the prompt. The plugin only
+a permission prompt open. Quit the dashboard but keep its terminal attached to
+Zellij. Restart Workdash at the same address from another terminal outside Zellij,
+then retry the move and approve the prompt. The plugin only
 listens for the permission handshake; there is no persistent channel or push.

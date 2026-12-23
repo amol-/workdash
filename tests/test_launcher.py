@@ -1226,22 +1226,21 @@ def detached_startup(monkeypatch, tmp_path, startup_ready):
     monkeypatch.delenv("ZELLIJ_CONFIG_DIR", raising=False)
     monkeypatch.delenv("ZELLIJ_CONFIG_FILE", raising=False)
     layout = []
-    layout_path = None
+    source = None
     session_visible = False
     budget = 5
     elapsed = 0.0
 
     def run(command, **kwargs):
-        nonlocal layout_path, session_visible, elapsed
+        nonlocal source, session_visible, elapsed
         if command[1:] == ["--version"]:
             return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
-        if command[1] == "--layout":
+        if command[1] == "--layout-string":
             assert command[3:] == ["attach", "-b", "workdash-8765"]
             assert kwargs["env"]["WORKDASH_HOST"] == "127.0.0.1:8765"
             assert kwargs["env"]["WORKDASH_SESSION_ADDRESS"] == "127.0.0.1:8765"
-            layout_path = Path(command[2])
+            source = command[2]
         elif "list-panes" in command:
-            source = layout_path.read_text(encoding="utf-8")
             timeout = kwargs["timeout"]
             assert 0 < timeout <= budget - elapsed
             elapsed += min(0.1, timeout)
@@ -1267,8 +1266,6 @@ def detached_startup(monkeypatch, tmp_path, startup_ready):
         launcher_module, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep)
     )
     yield layout
-    if layout_path is not None:
-        assert not layout_path.exists()
     if not startup_ready:
         assert elapsed == budget
 
@@ -1276,12 +1273,10 @@ def detached_startup(monkeypatch, tmp_path, startup_ready):
 @pytest.mark.parametrize("startup_ready", [True, False], ids=["ready", "timeout"])
 def test_exec_zellij_wrapped_workdash_creates_layout_then_attaches(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
     startup_config,
     detached_startup,
     startup_ready,
 ) -> None:
-    monkeypatch.setattr(launcher_module.tempfile, "tempdir", str(tmp_path))
     exec_calls: list[tuple[str, list[str]]] = []
 
     def fake_which(command: str) -> str | None:
@@ -1290,7 +1285,6 @@ def test_exec_zellij_wrapped_workdash_creates_layout_then_attaches(
         return None
 
     def fake_execvp(file: str, args: list[str]) -> None:
-        assert not list(tmp_path.glob("workdash-zellij-*.kdl"))
         exec_calls.append((file, args))
         raise SystemExit(0)
 
@@ -2653,6 +2647,31 @@ def test_move_live_panes_to_group_tab_reports_refused_permission(
         )
     # The refusing instance is dropped so dashboard startup can show a fresh prompt.
     assert any("close-pane" in command for command in commands)
+
+
+def test_move_live_panes_to_group_tab_can_use_already_focused_plugin(monkeypatch):
+    instance = launcher_module.Zellij()
+    instance._group_tab_id = MagicMock(return_value="2")
+    plugin = _workdash_plugin_pane(suppressed=False)
+    instance.load_zellij_panes = MagicMock(side_effect=[[_pane(6, 1), plugin], [_pane(6, 2)]])
+    _install_fake_zellij(monkeypatch)
+    run = subprocess.run
+
+    def focus_already_done(command, **kwargs):
+        if "focus-pane-id" in command:
+            raise subprocess.CalledProcessError(
+                1, command, output=f"Pane Plugin({plugin['id']}) is already focused\n", stderr=""
+            )
+        if "list-clients" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", focus_already_done)
+
+    result = instance.move_live_panes_to_group_tab(
+        "workdash-main", ["terminal_6"], "project", context="Failed"
+    )
+    assert result == {"pane_ids": ["terminal_6"], "tab_name": "project", "tab_id": "2"}
 
 
 def test_move_live_panes_to_group_tab_reports_pending_permission(
