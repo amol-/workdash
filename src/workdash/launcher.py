@@ -1626,9 +1626,7 @@ class Zellij:
             f"to tab {group!r}."
         )
 
-    def _load_missing_workdash_plugin(
-        self, session: str, *, stopped: threading.Event | None = None
-    ) -> None:
+    def _load_missing_workdash_plugin(self, session: str, *, stopped: threading.Event) -> None:
         context = f"Failed to restart Workdash for {session!r}"
         url = _workdash_plugin_url(context)
         if _find_workdash_plugin(_read_zellij_panes(session), url) is not None:
@@ -1643,13 +1641,9 @@ class Zellij:
             )
             if clients.stdout.splitlines()[1:]:
                 break
-            if stopped is None:
-                raise RuntimeError(
-                    f"{context}: no Zellij client attached to load the workdash plugin."
-                )
             if stopped.wait(0.5):
                 return
-        if stopped is not None and stopped.is_set():
+        if stopped.is_set():
             return
         result = _run_launch_command(
             [*prefix, "action", "launch-plugin", "--floating", "--no-focus", url],

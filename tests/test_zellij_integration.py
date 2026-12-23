@@ -927,6 +927,13 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
             )
             == moved
         )
+        panes = json.loads(action("list-panes", "-a", "-j").stdout)
+        project_ids = {
+            f"terminal_{pane['id']}"
+            for pane in panes
+            if pane["tab_name"] == "project" and not pane["is_plugin"]
+        }
+        assert set(moved["pane_ids"]) <= project_ids
         for _, stop, _ in launches:
             stop.touch()
 
@@ -995,7 +1002,16 @@ def test_move_live_panes_to_group_tab_reports_failed_move_after_permission_appro
     from workdash import launcher as launcher_module
     from workdash.launcher import zellij as zellij_client
 
-    with private_live_zellij_session(monkeypatch) as name:
+    layout = launcher_module._zellij_startup_layout(
+        ["/bin/sh", "-i"],
+        session_name="workdash-layout",
+        agent_command=["sleep", "120"],
+        workdir=str(tmp_path),
+    )
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, None, layout=layout) as (name, _),
+    ):
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
@@ -1009,7 +1025,6 @@ def test_move_live_panes_to_group_tab_reports_failed_move_after_permission_appro
                 timeout=15,
             )
 
-        zellij_client._load_missing_workdash_plugin(name)
         action("new-tab", "--name=project", "--no-focus")
 
         stop = tmp_path / "stop"
@@ -1073,7 +1088,16 @@ def test_move_live_panes_to_group_tab_after_tab_closure_refuses_diverged_target(
     from workdash import launcher as launcher_module
     from workdash.launcher import zellij as zellij_client
 
-    with private_live_zellij_session(monkeypatch) as name:
+    layout = launcher_module._zellij_startup_layout(
+        ["/bin/sh", "-i"],
+        session_name="workdash-layout",
+        agent_command=["sleep", "120"],
+        workdir=str(tmp_path),
+    )
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, None, layout=layout) as (name, _),
+    ):
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
@@ -1088,8 +1112,6 @@ def test_move_live_panes_to_group_tab_after_tab_closure_refuses_diverged_target(
             )
 
         monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
-
-        zellij_client._load_missing_workdash_plugin(name)
 
         action("new-tab", "--name=to-close", "--no-focus")
         action("new-tab", "--name=project", "--no-focus")
@@ -1162,7 +1184,16 @@ def test_move_live_panes_to_group_tab_tab_changes_while_waiting_refuses_diverged
     from workdash import launcher as launcher_module
     from workdash.launcher import zellij as zellij_client
 
-    with private_live_zellij_session(monkeypatch) as name:
+    layout = launcher_module._zellij_startup_layout(
+        ["/bin/sh", "-i"],
+        session_name="workdash-layout",
+        agent_command=["sleep", "120"],
+        workdir=str(tmp_path),
+    )
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, None, layout=layout) as (name, _),
+    ):
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
@@ -1177,8 +1208,6 @@ def test_move_live_panes_to_group_tab_tab_changes_while_waiting_refuses_diverged
             )
 
         monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
-
-        zellij_client._load_missing_workdash_plugin(name)
 
         action("new-tab", "--name=to-close-1", "--no-focus")
         action("new-tab", "--name=to-close-2", "--no-focus")
@@ -1246,12 +1275,19 @@ def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path
     from workdash import launcher as launcher_module
     from workdash.launcher import zellij as zellij_client
 
-    with private_live_zellij_session(monkeypatch) as name:
+    layout = launcher_module._zellij_startup_layout(
+        ["/bin/sh", "-i"],
+        session_name="workdash-layout",
+        agent_command=["sleep", "120"],
+        workdir=str(tmp_path),
+    )
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, None, layout=layout) as (name, _),
+    ):
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
-
-        zellij_client._load_missing_workdash_plugin(name)
 
         stop = tmp_path / "stop"
         launch = zellij_client.launch_pane(
@@ -2882,14 +2918,23 @@ def test_attach_after_last_client_detaches_from_other_tab(tmp_path, attempt):
 
 
 @pytest.mark.private_zellij_server
-def test_move_live_plugin_pane_preserves_identity(monkeypatch):
+def test_move_live_plugin_pane_preserves_identity(tmp_path, monkeypatch):
+    from workdash.launcher import _zellij_startup_layout
     from workdash.launcher import zellij as zellij_client
 
-    with private_live_zellij_session(monkeypatch) as name:
+    layout = _zellij_startup_layout(
+        ["/bin/sh", "-i"],
+        session_name="workdash-layout",
+        agent_command=["sleep", "120"],
+        workdir=str(tmp_path),
+    )
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, None, layout=layout) as (name, _),
+    ):
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
-        zellij_client._load_missing_workdash_plugin(name)
 
         def action(*args, check=True):
             return subprocess.run(

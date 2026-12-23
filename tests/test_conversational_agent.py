@@ -171,14 +171,29 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
     import sys
     import time
 
-    from test_zellij_integration import private_live_zellij_session
+    from test_zellij_integration import _private_zellij_env, _start_live_zellij_session
     from workdash.launcher import zellij as zellij_client
 
     installed = _build_and_install_distribution(tmp_path)
+    layout = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from workdash.launcher import _zellij_startup_layout; "
+            "print(_zellij_startup_layout(['/bin/sh', '-i'], session_name='workdash-layout', "
+            "agent_command=['sleep', '120'], workdir=sys.argv[1]))",
+            str(tmp_path),
+        ],
+        env={**os.environ, "PYTHONPATH": str(installed)},
+        text=True,
+    )
 
     zellij = shutil.which("zellij")
     assert zellij is not None
-    with private_live_zellij_session(monkeypatch) as name:
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, None, layout=layout) as (name, _),
+    ):
         stop = tmp_path / "stop"
         launch = zellij_client.launch_pane(
             str(tmp_path),
@@ -194,7 +209,6 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
                 sys.executable,
                 "-c",
                 "import json,sys; from pathlib import Path; from workdash.launcher import zellij; "
-                "zellij._load_missing_workdash_plugin(sys.argv[1]);"
                 "result=zellij.move_live_panes_to_group_tab(sys.argv[1],[sys.argv[2]],'project',context='test');"
                 "Path(sys.argv[3]).write_text(json.dumps(result))",
                 name,
