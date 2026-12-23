@@ -58,6 +58,7 @@ _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
 _GROUP_TAB_LOCK = threading.Lock()
+_WORKDASH_PLUGIN_TIMEOUT_SECONDS = 20.0
 _MOVE_PANES_TIMEOUT_SECONDS = 20.0
 _MOVE_PANES_POLL_SECONDS = 0.2
 
@@ -1589,15 +1590,30 @@ class Zellij:
         if all(str(pane.get("tab_id")) == target_tab_id for pane in live_panes):
             return result
 
-        self._request_plugin_move(
+        response = self._request_workdash_plugin(
             session,
-            requested,
-            target_tab_id,
-            group,
+            json.dumps(
+                {
+                    "command": "move_panes",
+                    "pane_ids": requested,
+                    "target_tab_id": int(target_tab_id),
+                }
+            ),
             plugin_id=plugin_id,
             visible=visible,
             context=context,
         )
+        if not response["ok"]:
+            error = response["error"]
+            if error == "target_missing":
+                raise RuntimeError(f"{context}: target tab {group!r} no longer exists.")
+            if error == "target_diverged":
+                raise RuntimeError(
+                    f"{context}: cannot move panes to tab {group!r}: Zellij tab ID differs "
+                    "from its position; panes were not moved."
+                )
+            raise RuntimeError(f"{context}: the Zellij workdash plugin refused the move: {error}")
+
         # The plugin reports the instruction result; verify the move actually happened.
         deadline = time.monotonic() + _MOVE_PANES_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
@@ -1636,24 +1652,17 @@ class Zellij:
             "Quit the dashboard and restart Workdash from outside Zellij."
         )
 
-    def _request_plugin_move(
+    def _request_workdash_plugin(
         self,
         session: str,
-        pane_ids: list[str],
-        target_tab_id: str,
-        group: str,
+        payload: str,
         *,
         plugin_id: str,
         visible: bool,
         context: str,
-    ) -> None:
+    ) -> dict[str, object]:
         prefix = [_resolve_zellij_binary(), "--session", session]
         url = _workdash_plugin_url(context)
-        request = {
-            "command": "move_panes",
-            "pane_ids": pane_ids,
-            "target_tab_id": int(target_tab_id),
-        }
         retry = (
             "Quit the dashboard and restart Workdash from outside Zellij, then approve the prompt."
         )
@@ -1687,13 +1696,13 @@ class Zellij:
                         "--name",
                         "workdash",
                         "--",
-                        json.dumps(request) + "\n",
+                        payload + "\n",
                     ],
                     stdin=subprocess.DEVNULL,
                     check=True,
                     capture_output=True,
                     text=True,
-                    timeout=_MOVE_PANES_TIMEOUT_SECONDS,
+                    timeout=_WORKDASH_PLUGIN_TIMEOUT_SECONDS,
                 )
             except subprocess.TimeoutExpired as error:
                 if visible:
@@ -1731,19 +1740,9 @@ class Zellij:
                 raise RuntimeError(invalid_response) from error
             if not isinstance(response, dict) or type(response.get("ok")) is not bool:
                 raise RuntimeError(invalid_response)
-            if response["ok"]:
-                return
-            error = response.get("error")
-            if not isinstance(error, str):
+            if not response["ok"] and not isinstance(response.get("error"), str):
                 raise RuntimeError(invalid_response)
-            if error == "target_missing":
-                raise RuntimeError(f"{context}: target tab {group!r} no longer exists.")
-            if error == "target_diverged":
-                raise RuntimeError(
-                    f"{context}: cannot move panes to tab {group!r}: Zellij tab ID differs "
-                    "from its position; panes were not moved."
-                )
-            raise RuntimeError(f"{context}: the Zellij workdash plugin refused the move: {error}")
+            return response
         finally:
             if previous_focus is not None:
                 with suppress(OSError, RuntimeError):

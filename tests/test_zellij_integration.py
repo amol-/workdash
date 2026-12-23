@@ -840,9 +840,7 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
 
 
 @pytest.mark.private_zellij_server
-def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
-    tmp_path, monkeypatch
-):
+def test_move_live_panes_to_group_tab_can_be_approved_after_plugin_reload(tmp_path, monkeypatch):
     from workdash.launcher import zellij as zellij_client
 
     with private_live_zellij_session(monkeypatch) as name:
@@ -1183,7 +1181,7 @@ def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path
             group=None,
         )
 
-        monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 0.6)
+        monkeypatch.setattr(launcher_module, "_WORKDASH_PLUGIN_TIMEOUT_SECONDS", 0.6)
         monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
 
         with pytest.raises(
