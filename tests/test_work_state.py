@@ -921,6 +921,51 @@ def test_issue_scope_reports_no_blockers_when_work_is_ready(monkeypatch) -> None
     assert readiness.blockers == ()
 
 
+def _close_blocker_mid_pass(monkeypatch, github, blocker: str):
+    """Close a blocker between the tree query and the blocker lookup of a pass."""
+    lookup = GitHubClient.open_issue_blockers
+
+    def close_then_lookup(self, repo, number):
+        github.issues[blocker]["state"] = "CLOSED"
+        return lookup(self, repo, number)
+
+    monkeypatch.setattr(GitHubClient, "open_issue_blockers", close_then_lookup)
+
+
+def test_issue_scope_treats_a_blocker_that_closed_mid_pass_as_resolved(monkeypatch) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))
+    github.add_issue("other/lib#2")
+    _close_blocker_mid_pass(monkeypatch, github, "other/lib#2")
+
+    readiness = GitHubClient().find_ready_work(
+        issue=("owner/repo", 1), github_username="testuser", todo_repository="testuser/todos"
+    )
+
+    # The closed blocker counts as resolved, so the scope issue is ready this pass.
+    assert [format_work_item_id(work.item) for work in readiness.items] == ["owner/repo#ISSUE-1"]
+    assert readiness.blockers == ()
+
+
+def test_issue_scope_reports_no_empty_blockers_when_a_blocker_closed_mid_pass(
+    monkeypatch,
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))
+    github.add_issue("other/lib#2")
+    # Another author's open pull request keeps the issue from being ready.
+    github.add_pull_request("owner/repo#9", closes=("owner/repo#1",), author="someone-else")
+    _close_blocker_mid_pass(monkeypatch, github, "other/lib#2")
+
+    readiness = GitHubClient().find_ready_work(
+        issue=("owner/repo", 1), github_username="testuser", todo_repository="testuser/todos"
+    )
+
+    assert readiness.items == []
+    # The resolved blocker is not reported as an empty "is blocked by" line.
+    assert readiness.blockers == ()
+
+
 def test_a_ready_pull_request_is_listed_once_for_eligible_issues_in_scope(monkeypatch) -> None:
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#100")

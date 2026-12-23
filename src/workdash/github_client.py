@@ -2847,9 +2847,10 @@ class GitHubClient:
         Each blocker brings its own sub-issues, and a blocker shared by several
         issues is resolved once per pass. A blocker that cannot be inspected is
         left out and returned as the error, so the caller can report it when no
-        other work in scope can proceed; the issue it blocks stays blocked. The
-        open blockers of each blocked issue are returned as well, so the caller
-        can name what an empty scope is waiting on.
+        other work in scope can proceed; the issue it blocks stays blocked. An
+        issue whose blockers all closed since the tree query counts as unblocked.
+        The open blockers of each blocked issue are returned as well, so the
+        caller can name what an empty scope is waiting on.
         """
 
         expanded = list(issues)
@@ -2867,6 +2868,10 @@ class GitHubClient:
                 refs = self.open_issue_blockers(entry.item.repo, entry.item.number)
             except (RuntimeError, OSError) as lookup_error:
                 error = error or _lookup_error(subject, lookup_error)
+                continue
+            if not refs:
+                # Every blocker closed since the tree query: the issue is unblocked now.
+                expanded[index - 1] = replace(entry, blocked=False)
                 continue
             blockers.append((subject, tuple(refs)))
             for ref in refs:
