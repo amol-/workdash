@@ -685,8 +685,7 @@ def _wait_for_plugin_permission_prompt(action) -> None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         dump = action("dump-screen", check=False)
-        screen = dump.stdout.lower()
-        if "permission" in screen and "plugin" in screen:
+        if "asks permission" in dump.stdout and "workdash.wasm" in dump.stdout:
             return
         time.sleep(0.1)
     pytest.fail(

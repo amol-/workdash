@@ -10,7 +10,7 @@ Feature: Start and reopen a persistent dashboard
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S037 @private_zellij_server
   Scenario: Recover an exited session whose address Workdash does not know
-    Given an exited Workdash Zellij session has no known original address
+    Given an exited Workdash Zellij session has no known original address and the user has not granted Workdash plugin permissions
     When the user tries to reopen that session with `workdash --host`
     Then Workdash refuses, leaves the session exited, and explains how to restore it at its original address or delete it to start fresh
     When the user restores the session with Zellij using the original address

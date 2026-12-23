@@ -25,6 +25,7 @@ from test_zellij_integration import (
     _start_dashboard_terminal,
     _temporary_home,
     _wait_for_initial_pty_output,
+    _wait_for_plugin_permission_prompt,
     _workdash_plugin_panes,
     dashboard_address_recovery,
     dashboard_restart,
@@ -570,8 +571,11 @@ def _exited_dashboard_with_known_address(exited_dashboard, tmp_path):
     _configure_conflicting_default_layout(exited_dashboard, tmp_path)
 
 
-@given("an exited Workdash Zellij session has no known original address")
+@given(
+    "an exited Workdash Zellij session has no known original address and the user has not granted Workdash plugin permissions"
+)
 def _exited_dashboard_with_unknown_address(exited_dashboard, tmp_path):
+    assert not any(Path(exited_dashboard.env["XDG_CACHE_HOME"]).rglob("permissions.kdl"))
     _configure_conflicting_default_layout(exited_dashboard, tmp_path)
     records = Path(exited_dashboard.env["HOME"]) / ".config/workdash/sessions"
     next(records.rglob(f"{exited_dashboard.name}.json")).unlink()
@@ -765,17 +769,24 @@ def _select_reopened_dashboard_tab(exited_dashboard):
 @then("Zellij opens the Workdash permission pane in that tab")
 def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard):
     session = exited_dashboard
+    action = ("--session", session.name, "action")
     deadline = time.monotonic() + 10
     while True:
-        panes = session.run("--session", session.name, "action", "list-panes", "--json", "--all")
+        panes = session.run(*action, "list-panes", "--json", "--all")
         if panes.returncode == 0:
             plugins = _workdash_plugin_panes(json.loads(panes.stdout))
             if plugins:
                 [plugin] = plugins
                 assert plugin["tab_name"] == "work"
-                return
+                break
         assert time.monotonic() < deadline, "Workdash permission pane did not open"
         time.sleep(0.1)
+
+    shown = session.run(*action, "show-floating-panes")
+    assert shown.returncode in (0, 2), shown
+    focused = session.run(*action, "focus-pane-id", f"plugin_{plugin['id']}")
+    assert focused.returncode == 0, focused
+    _wait_for_plugin_permission_prompt(lambda *args, check: session.run(*action, *args))
 
 
 @given(
