@@ -556,6 +556,51 @@ def test_autodispatch_dispatches_the_scope_issue_after_merging_a_blockers_pr(
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")
+def test_autodispatch_finishes_instead_of_relaunching_a_merged_blocker_whose_issue_stays_open(
+    scenario_state, monkeypatch
+):
+    from .steps.autodispatch import wait_for
+
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.issues.clear()
+    github.pull_requests.clear()
+    github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
+    github.add_issue("owner/repo#2")
+    pr = github.add_pull_request(
+        "owner/repo#9", closes=("owner/repo#2",), review_decision="APPROVED"
+    )
+
+    def merge(repo, number, head):
+        assert (repo, number) == ("owner/repo", 9)
+        # The merge lands, but the issue closure lags past the one-minute wait.
+        pr["state"] = "MERGED"
+
+    monkeypatch.setattr(session.backend.github_client, "merge_pull_request", merge)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+    # Jump the post-merge closure wait past its one-minute deadline.
+    real_monotonic = time.monotonic
+    offset = [0.0]
+
+    def monotonic():
+        offset[0] += 120.0
+        return real_monotonic() + offset[0]
+
+    monkeypatch.setattr("workdash.autodispatch.time", SimpleNamespace(monotonic=monotonic))
+
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    wait_for(lambda: pr["state"] == "MERGED")
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    entry = session.autodispatch_sessions()[0]
+    # No coding agent launches on the blocker whose pull request just merged:
+    # that would open a duplicate pull request while its closure is pending.
+    assert not scenario_state.get("agent_launches")
+    assert "owner/repo#PR-9" in entry["outcome"]
+    assert "owner/repo#2" in entry["outcome"]
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
 @pytest.mark.parametrize("json_output", [False, True])
 def test_blocker_lookup_failure_is_reported(scenario_state, monkeypatch, capsys, json_output):
     from workdash.control.httpserver.app import make_control_app

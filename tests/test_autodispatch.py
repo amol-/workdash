@@ -5868,11 +5868,13 @@ def test_automerge_waits_at_most_a_minute_for_linked_issues(
 
     monkeypatch.setattr(entry.stop_event, "wait", wait)
     item = _issue_item(2)
-    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == "merged"
+    expected = "merged_unclosed" if outcome == "timeout" else "merged"
+    assert entry._attempt_merge(item, HEAD_SHA, None, require_approval=False) == expected
     github.merge_pull_request.assert_called_once_with("owner/repo", 2, HEAD_SHA)
     if outcome == "timeout":
         assert clock[0] == 60
         assert "other/repo" in caplog.text and "owner/repo#2" in caplog.text
+        assert entry._unclosed_merge_issues == (("other/repo", 7),)
     elif outcome == "stopped":
         assert clock[0] == 1
     else:
