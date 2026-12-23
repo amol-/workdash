@@ -375,14 +375,48 @@ def test_open_markdown_uses_open_when_xdg_open_is_unavailable(
     assert captured["command"] == ["open", markdown_path.with_suffix(".html").as_uri()]
 
 
-def test_workdash_local_bin_is_prepended_to_path_so_pinned_tools_win() -> None:
+def test_workdash_local_bin_is_appended_to_path_without_displacing_global_bins() -> None:
     existing_path = f"/usr/local/bin{launcher_module.os.pathsep}/usr/bin"
 
     updated_path = launcher_module._path_with_workdash_local_bin(existing_path)
 
-    assert updated_path.startswith(str(launcher_module._WORKDASH_LOCAL_BIN))
-    assert updated_path.endswith(existing_path)
+    assert updated_path.startswith(existing_path)
+    assert updated_path.endswith(str(launcher_module._WORKDASH_LOCAL_BIN))
     assert launcher_module._path_with_workdash_local_bin(updated_path) == updated_path
+
+
+def test_resolve_zellij_binary_prefers_the_managed_binary_over_path(tmp_path, monkeypatch) -> None:
+    managed_bin = tmp_path / "bin"
+    managed_bin.mkdir()
+    managed = managed_bin / "zellij"
+    managed.write_text("#!/bin/sh\n")
+    managed.chmod(0o755)
+    monkeypatch.setattr(launcher_module, "_WORKDASH_LOCAL_BIN", managed_bin)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(launcher_module.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    assert launcher_module._resolve_zellij_binary() == str(managed)
+
+
+def test_resolve_zellij_binary_falls_back_to_path_when_managed_is_missing(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(launcher_module, "_WORKDASH_LOCAL_BIN", tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(launcher_module.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    assert launcher_module._resolve_zellij_binary() == "/usr/bin/zellij"
+
+
+def test_resolve_zellij_binary_reports_missing_zellij(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher_module, "_WORKDASH_LOCAL_BIN", tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(launcher_module.shutil, "which", lambda name: None)
+
+    with pytest.raises(
+        RuntimeError, match="zellij is not installed. Run 'workdash --dependencies'"
+    ):
+        launcher_module._resolve_zellij_binary()
 
 
 def test_list_workdash_sessions_ignores_exited_resurrectable_sessions(

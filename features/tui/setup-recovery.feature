@@ -23,3 +23,14 @@ Feature: Get to the dashboard after repairing setup
     Then the wizard reports a usable local installation of Zellij
     When the user runs `workdash` to open the dashboard again
     Then the dashboard shows the tracked issue "Fix the issue"
+
+  @id:F-SETUP-RECOVERY-S002
+  Scenario: Update an outdated managed Zellij and open the dashboard
+    Given the user already has a complete configuration with agents
+    And the managed Zellij binary is outdated
+    When the user runs `workdash` to open the dashboard
+    Then Workdash directs them to `workdash --dependencies`
+    When the user runs `workdash --dependencies`
+    Then the wizard reports a usable local installation of Zellij
+    When the user runs `workdash` to open the dashboard again
+    Then the dashboard shows the tracked issue "Fix the issue"

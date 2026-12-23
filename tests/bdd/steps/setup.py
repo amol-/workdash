@@ -536,12 +536,8 @@ def _fake_zellij_download(setup_cli, monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", release_response)
 
 
-def _missing_dependency(setup_cli, monkeypatch, command, *, real_zellij=False):
-    if real_zellij:
-        if not setup_cli["real_zellij"]:
-            pytest.skip("Zellij is not installed on the test host")
-        payload = Path(setup_cli["real_zellij"]).read_bytes()
-    elif command == "zellij":
+def _missing_dependency(setup_cli, monkeypatch, command):
+    if command == "zellij":
         payload = (
             f'#!/bin/sh\nif [ "$1" = --version ]; then echo "zellij {config.ZELLIJ_VERSION}"; '
             'else [ "$*" = "list-sessions --no-formatting" ]; fi\n'
@@ -623,7 +619,7 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
 
     if not setup_cli["real_zellij"]:
         pytest.skip("Zellij is not installed on the test host")
-    # The managed bin is prepended to PATH, so the real Zellij must live there.
+    # Zellij resolution prefers the managed binary, so the real Zellij must live there.
     zellij = setup_cli["path"].parent / "bin" / "zellij"
     zellij.parent.mkdir(parents=True, exist_ok=True)
     zellij.unlink(missing_ok=True)

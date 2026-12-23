@@ -304,17 +304,21 @@ def _path_with_workdash_local_bin(env_path: str | None = None) -> str:
     parts = path.split(os.pathsep)
     if local_bin in parts:
         return path
-    return os.pathsep.join([local_bin, path])
+    return os.pathsep.join([path, local_bin])
 
 
 def inject_workdash_local_bin_into_path() -> None:
-    """Prepend workdash's local bin directory to PATH so its pinned tools win."""
+    """Add workdash's local bin directory to PATH without displacing global tools."""
 
     os.environ["PATH"] = _path_with_workdash_local_bin()
 
 
 def _resolve_zellij_binary() -> str:
     inject_workdash_local_bin_into_path()
+    # The managed binary wins by explicit path, so PATH order cannot shadow it.
+    managed = _WORKDASH_LOCAL_BIN / "zellij"
+    if managed.exists():
+        return str(managed)
     zellij = shutil.which("zellij")
     if zellij is None:
         raise ZellijBinaryUnavailableError(
