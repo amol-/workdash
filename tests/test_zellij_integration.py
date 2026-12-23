@@ -13,17 +13,22 @@ import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import termios
 import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
-from typing import NamedTuple
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from zellij_test_teardown import private_zellij_socket_dir as _private_socket_dir
+from zellij_test_teardown import (
+    teardown_zellij_sessions,
+    zellij_cache_dir,
+)
 
 ZELLIJ_TEST_CONFIG = "show_setup_screen false\nshow_release_notes false\nshow_startup_tips false\n"
 _SHELL_READY = "workdash-test-ready> "
@@ -42,62 +47,21 @@ def _temporary_home(tmp_path) -> str:
 def _cleanup_sessions(zellij, env, sessions, *, previously_owned=None):
     if not sessions:
         return
-    by_name = {}
-    for name, pid, fd in sessions:
-        by_name.setdefault(name, set()).add(pid)
-    owned = dict(previously_owned or {})
-    pane_groups = {}
     interrupted = False
 
     def defer_interrupt(signum, frame):
         nonlocal interrupted
         interrupted = True
 
-    # Defer Ctrl+C in pytest; run cleanup commands outside its foreground group.
+    # Defer Ctrl+C until both session teardown and PTY disposal finish.
     previous_handler = signal.signal(signal.SIGINT, defer_interrupt)
     try:
-        try:
-            # Record descendants before Zellij can hang them up and orphan them.
-            discovery_deadline = time.monotonic() + 1
-            while True:
-                try:
-                    current = _session_processes(
-                        zellij,
-                        env,
-                        by_name,
-                        pane_groups=pane_groups,
-                        deadline=discovery_deadline,
-                        previously_owned=previously_owned,
-                    )
-                    break
-                except subprocess.TimeoutExpired:
-                    if time.monotonic() >= discovery_deadline:
-                        raise
-            owned.update(current)
-            # Stop startup/attach clients so they cannot launch a server during deletion.
-            for (pid, _), name in current.items():
-                if pid in by_name[name]:
-                    with suppress(ProcessLookupError, PermissionError):
-                        os.kill(pid, signal.SIGKILL)
-            owned.update(
-                _session_processes(
-                    zellij, env, by_name, pane_groups=pane_groups, previously_owned=previously_owned
-                )
-            )
-            for name in by_name:
-                with suppress(subprocess.TimeoutExpired):
-                    subprocess.run(
-                        [zellij, "delete-session", "--force", name],
-                        env=env,
-                        capture_output=True,
-                        timeout=1,
-                        start_new_session=True,
-                    )
-            owned.update(
-                _session_processes(zellij, env, by_name, previously_owned=previously_owned)
-            )
-        finally:
-            _kill_and_verify_owned_processes(owned, pane_groups)
+        teardown_zellij_sessions(
+            zellij,
+            env,
+            ((name, pid) for name, pid, _ in sessions),
+            previously_owned=previously_owned,
+        )
     finally:
         try:
             for _, pid, fd in sessions:
@@ -110,208 +74,10 @@ def _cleanup_sessions(zellij, env, sessions, *, previously_owned=None):
                 signal.raise_signal(signal.SIGINT)
 
 
-def _kill_and_verify_owned_processes(owned, pane_groups=None):
-    deadline = time.monotonic() + 1
-    signaled = set()
-    remaining = 1
-    survivors = {}
-    while True:
-        try:
-            live = _live_processes(timeout=min(0.5, remaining))
-        except subprocess.TimeoutExpired as error:
-            timeout = error
-        else:
-            timeout = None
-            # An orphan still belongs to its pane group after the leader exits.
-            # A different live leader means the group ID has been reused.
-            live_groups = {
-                pgid: name
-                for (pgid, started), name in (pane_groups or {}).items()
-                if pgid not in live or live[pgid].started == started
-            }
-            survivors = {}
-            for pid, process in live.items():
-                identity = pid, process.started
-                name = owned.get(identity) or live_groups.get(process.pgid)
-                if name is not None:
-                    survivors[identity] = f"{name}: PID {pid} ({process.command})"
-            if not survivors:
-                break
-            for pid, started in survivors.keys() - signaled:
-                with suppress(ProcessLookupError, PermissionError):
-                    os.kill(pid, signal.SIGKILL)
-                signaled.add((pid, started))
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(0.05, remaining))
-            remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if survivors:
-                raise AssertionError(
-                    "Zellij cleanup left live processes: " + "; ".join(survivors.values())
-                ) from timeout
-            raise timeout
-
-
-def _session_processes(
-    zellij, env, sessions, *, pane_groups=None, deadline=None, previously_owned=None
-):
-    """Find the server by its private socket path, even if Workdash started it."""
-
-    def ps_timeout():
-        if deadline is None:
-            return 1
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired("Zellij process discovery", 1)
-        return min(0.3, remaining)
-
-    live = _live_processes(timeout=ps_timeout())
-    socket_dir = (
-        Path(env["ZELLIJ_SOCKET_DIR"])
-        if "ZELLIJ_SOCKET_DIR" in env
-        else Path(env["XDG_RUNTIME_DIR"]) / "zellij"
-    ).resolve()
-    listing = subprocess.run(
-        ["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=", "-o", "args="],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=True,
-        timeout=ps_timeout(),
-        start_new_session=True,
-    ).stdout
-    candidates = set()
-    for line in listing.splitlines():
-        if " --server " in line and f"/{socket_dir.name}/" in line:
-            pid = line.split(maxsplit=1)[0]
-            if pid.isdecimal() and int(pid) in live:
-                candidates.add(int(pid))
-
-    servers = {}
-    for pid in candidates:
-        # Re-read candidates by PID: multiline arguments can look like rows in the bulk listing.
-        if sys.platform == "linux":
-            # ps can rewrite non-ASCII paths and lose argument boundaries.
-            try:
-                argv = Path(f"/proc/{pid}/cmdline").read_bytes().removesuffix(b"\0").split(b"\0")
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                continue
-            if len(argv) < 3 or argv[1] != b"--server" or not os.path.isabs(argv[0]):
-                continue
-            socket_arg = os.fsdecode(argv[2])
-        else:
-            args = subprocess.run(
-                ["ps", "-ww", "-p", str(pid), "-o", "args="],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=ps_timeout(),
-                start_new_session=True,
-            ).stdout.strip()
-            executable, flag, socket_arg = args.partition(" --server ")
-            # With flattened argv, require the known binary to reject embedded matches.
-            if not flag or executable not in {os.path.abspath(zellij), os.path.realpath(zellij)}:
-                continue
-        socket = Path(socket_arg)
-        if not socket.is_absolute() or not socket.resolve().parent.is_relative_to(socket_dir):
-            continue
-        name = socket.name
-        if name not in sessions and sys.platform == "linux":
-            # Newer Zellij names sockets by an opaque ID, but starts each server
-            # with ZELLIJ_SESSION_NAME set to the name used by its client.
-            with suppress(FileNotFoundError, ProcessLookupError, PermissionError):
-                server_env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-                name = next(
-                    (
-                        session
-                        for session in sessions
-                        if b"ZELLIJ_SESSION_NAME=" + os.fsencode(session) in server_env
-                    ),
-                    name,
-                )
-        if name in sessions:
-            servers[name] = pid
-
-    owned = {}
-    for name, clients in sessions.items():
-        roots = {pid for pid in clients if pid in live and live[pid].parent == os.getpid()}
-        roots.update(
-            pid
-            for (pid, started), owner in (previously_owned or {}).items()
-            if owner == name and pid in live and live[pid].started == started
-        )
-        if name in servers:
-            roots.add(servers[name])
-        pids = roots.copy()
-        while descendants := {pid for pid, proc in live.items() if proc.parent in pids} - pids:
-            pids.update(descendants)
-        owned.update({(pid, live[pid].started): name for pid in pids})
-        if pane_groups is not None:
-            # Only follow groups led by owned descendants, not the client's or server's group.
-            pane_groups.update(
-                {(pid, live[pid].started): name for pid in pids - roots if live[pid].pgid == pid}
-            )
-    return owned
-
-
-class _LiveProcess(NamedTuple):
-    parent: int
-    started: tuple[str, ...]
-    command: str
-    pgid: int
-
-
-def _live_processes(*, timeout=1):
-    # Start times keep snapshots taken before a mid-test kill from targeting reused PIDs.
-    result = subprocess.run(
-        [
-            "ps",
-            "-U",
-            str(os.getuid()),
-            "-o",
-            "pid=",
-            "-o",
-            "ppid=",
-            "-o",
-            "pgid=",
-            "-o",
-            "stat=",
-            "-o",
-            "lstart=",
-            "-o",
-            "ucomm=",
-        ],
-        env={**os.environ, "LC_ALL": "C"},
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=True,
-        timeout=timeout,
-        start_new_session=True,
-    )
-    processes = {}
-    for line in result.stdout.splitlines():
-        fields = line.split(maxsplit=9)
-        if len(fields) >= 9 and all(field.isdigit() for field in fields[:3]):
-            pid, parent, pgid, state, *started = fields[:9]
-            if not state.startswith("Z"):
-                processes[int(pid)] = _LiveProcess(
-                    int(parent), tuple(started), fields[9] if len(fields) == 10 else "", int(pgid)
-                )
-    return processes
-
-
-def _private_socket_dir():
-    # Unix socket paths have a short length limit, even when TMPDIR is long.
-    return tempfile.TemporaryDirectory(prefix="wd-zellij-", dir="/tmp")
-
-
 class _SharedSocketDir:
     """Handle to the one socket dir shared by the whole pytest session.
 
-    Cleanup is a no-op: the session-scoped fixture in conftest.py owns the
-    directory and reaps any leftover sessions and the server at session end.
+    Cleanup is a no-op: the run reaper owns the directory and its server.
     """
 
     def __init__(self, path):
@@ -348,10 +114,7 @@ def _private_zellij_env(monkeypatch):
 def _shared_zellij_env(monkeypatch):
     # ZELLIJ_SOCKET_DIR already points at the shared session dir (conftest.py);
     # only the cache stays per test so tests cannot see each other's files.
-    with (
-        tempfile.TemporaryDirectory(prefix="wd-zcache-", dir="/tmp") as cache,
-        monkeypatch.context() as env,
-    ):
+    with zellij_cache_dir() as cache, monkeypatch.context() as env:
         for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
             env.delenv(key, raising=False)
         env.setenv("XDG_CACHE_HOME", cache)
@@ -388,6 +151,10 @@ def test_zellij_cleanup_does_not_signal_pid_from_multiline_args(tmp_path, monkey
     kill = Mock(side_effect=AssertionError("cleanup signaled the unrelated process"))
     monkeypatch.setattr(subprocess, "run", run)
     if sys.platform == "linux":
+        monkeypatch.setattr(
+            "zellij_test_teardown.read_linux_process",
+            lambda path: SimpleNamespace(parent=1, pgid=1, started=1),
+        )
         monkeypatch.setattr(Path, "read_bytes", lambda path: b"/bin/sleep\x00120\0")
     monkeypatch.setattr(os, "kill", kill)
     fd = os.open(os.devnull, os.O_RDONLY)
@@ -398,26 +165,39 @@ def test_zellij_cleanup_does_not_signal_pid_from_multiline_args(tmp_path, monkey
 def test_zellij_cleanup_follows_only_matching_recorded_processes(tmp_path, monkeypatch):
     session = "test-session"
     started = ("Mon", "Jan", "1", "00:00:00", "2024")
-    shim, child, reused_pid, unrelated_child = range(12345, 12349)
+    shim, child, reused_pid, unrelated_child, replaced_at_signal = range(12345, 12350)
     live = {
-        shim: _LiveProcess(1, started, "shim", shim),
-        child: _LiveProcess(shim, started, "child", shim),
-        reused_pid: _LiveProcess(1, (*started[:-1], "2025"), "unrelated", reused_pid),
-        unrelated_child: _LiveProcess(reused_pid, started, "child", reused_pid),
+        shim: f"{shim} 1 {shim} S Mon Jan 1 00:00:00 2024 shim",
+        child: f"{child} {shim} {shim} S Mon Jan 1 00:00:00 2024 child",
+        reused_pid: f"{reused_pid} 1 {reused_pid} S Mon Jan 1 00:00:00 2025 unrelated",
+        unrelated_child: f"{unrelated_child} {reused_pid} {reused_pid} S Mon Jan 1 00:00:00 2024 child",
+        replaced_at_signal: f"{replaced_at_signal} 1 1 S Mon Jan 1 00:00:00 2024 pane",
     }
 
-    monkeypatch.setattr(f"{__name__}._live_processes", lambda **kwargs: live.copy())
-    monkeypatch.setattr(
-        subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "")
-    )
+    def run(command, **kwargs):
+        stdout = ""
+        if "-p" in command:
+            pid = int(command[command.index("-p") + 1])
+            if pid == replaced_at_signal:
+                live[pid] = f"{pid} 1 1 S Mon Jan 1 00:00:00 2025 replacement"
+            stdout = live[pid].rsplit(" ", 1)[0]
+        elif "ucomm=" in command:
+            stdout = "\n".join(live.values())
+        return subprocess.CompletedProcess(command, 0, stdout)
+
+    for module in ("zellij_test_teardown", "capture.zellij_teardown"):
+        monkeypatch.setattr(f"{module}.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(os, "kill", lambda pid, sig: live.pop(pid))
     _cleanup_sessions(
         "zellij",
         {"ZELLIJ_SOCKET_DIR": str(tmp_path)},
         [(session, os.getpid(), os.open(os.devnull, os.O_RDONLY))],
-        previously_owned={(shim, started): session, (reused_pid, started): session},
+        previously_owned={
+            (pid, started): session for pid in (shim, reused_pid, replaced_at_signal)
+        },
     )
-    assert set(live) == {reused_pid, unrelated_child}
+    assert set(live) == {reused_pid, unrelated_child, replaced_at_signal}
 
 
 @pytest.mark.parametrize(
@@ -443,7 +223,10 @@ def test_zellij_cleanup_kills_and_verifies_recorded_pids_after_ps_timeout(
         if command[0] == "zellij":
             assert command[1:] == ["delete-session", "--force", session]
             deleted = True
-        elif (timeout_at == "initial-discovery" and elapsed < 1) or (
+        elif "-p" in command:
+            assert command[command.index("-p") + 1] == str(pid)
+            stdout = f"{pid} 1 1 S Mon Jan 1 00:00:00 2024\n"
+        elif (timeout_at == "initial-discovery" and elapsed < 5) or (
             deleted
             and (
                 (timeout_at == "discovery" and not timeouts)
@@ -477,6 +260,8 @@ def test_zellij_cleanup_kills_and_verifies_recorded_pids_after_ps_timeout(
         assert (target, sig) == (pid, signal.SIGKILL)
         killed = True
 
+    for module in ("zellij_test_teardown", "capture.zellij_teardown"):
+        monkeypatch.setattr(f"{module}.sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(time, "monotonic", lambda: elapsed)
     monkeypatch.setattr(time, "sleep", advance)
     monkeypatch.setattr(subprocess, "run", run)
@@ -497,24 +282,24 @@ def test_zellij_cleanup_kills_and_verifies_recorded_pids_after_ps_timeout(
         )
     if timeout_at == "survivor":
         assert error.value.__cause__ is timeouts[-1]
-        assert killed and elapsed == pytest.approx(1)
+        assert killed and elapsed == pytest.approx(5)
         return
     if error is not None:
         assert error.value is timeouts[-1]
     if timeout_at == "persistent":
         assert len(timeouts) > 1
-        assert elapsed == pytest.approx(1)
+        assert elapsed == pytest.approx(5)
         assert not killed and not verified
     elif timeout_at == "initial-discovery":
         assert len(timeouts) > 2
-        assert sum(timeout.timeout for timeout in timeouts) == pytest.approx(1)
+        assert sum(timeout.timeout for timeout in timeouts) == pytest.approx(5)
         assert not deleted
         assert killed and verified
     else:
         assert len(timeouts) == 1
         assert killed and verified
         if timeout_at == "kill":
-            assert elapsed < 1
+            assert elapsed < 5
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
@@ -763,7 +548,7 @@ def _wait_for_initial_pty_output(fd, marker, *, timeout):
 
 
 @contextmanager
-def _start_live_zellij_session(session_env, config, *, name=None, width=120):
+def _start_live_zellij_session(session_env, config, *, name=None, width=120, debug=False):
     """Start one uniquely-named session in the given Zellij env and clean it up.
 
     Cleanup deletes only this session and its owned pane processes; it never
@@ -784,7 +569,10 @@ def _start_live_zellij_session(session_env, config, *, name=None, width=120):
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
-        os.execve(zellij, [zellij, "--session", name], env)
+        command = [zellij, "--session", name]
+        if debug:
+            command.append("--debug")
+        os.execve(zellij, command, env)
     try:
         _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
         yield name

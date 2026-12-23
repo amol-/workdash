@@ -383,6 +383,8 @@ def test_cli_start_json_reports_cross_repository_blocker_without_zellij(
 
     github = scenario_state["github"]
     github.add_issue("another/repo#5")
+    # A pull request of another author keeps the cross-repository blocker from being workable.
+    github.add_pull_request("another/repo#6", closes=("another/repo#5",), author="someone-else")
     github.issues["other/repo#3"]["blocked_by"] = ("another/repo#5",)
     app = make_control_app(scenario_state["dashboard_session"])
 
@@ -415,6 +417,8 @@ def test_blocker_is_reported_by_cli_and_info(scenario_state, capsys, monkeypatch
     github = scenario_state["github"]
     github.add_issue("other/repo#4", state="CLOSED")
     github.add_issue("another/repo#5")
+    # A pull request of another author keeps the open blocker from being workable.
+    github.add_pull_request("another/repo#6", closes=("another/repo#5",), author="someone-else")
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4", "another/repo#5")
     github.page_size = 1
     start = session.start_autodispatch
@@ -486,6 +490,8 @@ def test_no_ready_issue_reports_blocker_check_failure(scenario_state, monkeypatc
 
 @pytest.mark.usefixtures("dashboard_dispatch")
 def test_blockers_clear_after_readiness(scenario_state, monkeypatch):
+    from .steps.autodispatch import wait_for
+
     session = scenario_state["dashboard_session"]
     github = scenario_state["github"]
     github.add_issue("other/repo#4")
@@ -503,8 +509,95 @@ def test_blockers_clear_after_readiness(scenario_state, monkeypatch):
         assert time.monotonic() < deadline
         time.sleep(0.01)
         result = session.autodispatch_sessions()[0]
-    assert result["status"] == "finished"
-    assert result["outcome"] is None
+    # The cleared blocker leaves the scope issue's pull request repairable, so
+    # the session keeps working it instead of finishing.
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    entry = session.autodispatch_sessions()[0]
+    assert entry["status"] == "running"
+    assert entry["current_item"] == "other/repo#ISSUE-3"
+    assert entry["launch_reason"] == "fix_merge_conflicts"
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_autodispatch_dispatches_the_scope_issue_after_merging_a_blockers_pr(
+    scenario_state, monkeypatch
+):
+    from .steps.autodispatch import wait_for
+
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.issues.clear()
+    github.pull_requests.clear()
+    github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
+    github.add_issue("owner/repo#2")
+    pr = github.add_pull_request(
+        "owner/repo#9", closes=("owner/repo#2",), review_decision="APPROVED"
+    )
+
+    def merge(repo, number, head):
+        assert (repo, number) == ("owner/repo", 9)
+        pr["state"] = "MERGED"
+        for issue_ref in pr["closes"]:
+            github.issues[issue_ref]["state"] = "CLOSED"
+
+    monkeypatch.setattr(session.backend.github_client, "merge_pull_request", merge)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    wait_for(lambda: pr["state"] == "MERGED")
+    assert github.issues["owner/repo#2"]["state"] == "CLOSED"
+    # The merge unblocks the scope issue, so the session dispatches it next
+    # instead of finishing with the issue still open.
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    entry = session.autodispatch_sessions()[0]
+    assert entry["status"] == "running"
+    assert entry["current_item"] == "owner/repo#ISSUE-1"
+
+
+@pytest.mark.usefixtures("dashboard_dispatch")
+def test_autodispatch_finishes_instead_of_relaunching_a_merged_blocker_whose_issue_stays_open(
+    scenario_state, monkeypatch
+):
+    from .steps.autodispatch import wait_for
+
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.issues.clear()
+    github.pull_requests.clear()
+    github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
+    github.add_issue("owner/repo#2")
+    pr = github.add_pull_request(
+        "owner/repo#9", closes=("owner/repo#2",), review_decision="APPROVED"
+    )
+
+    def merge(repo, number, head):
+        assert (repo, number) == ("owner/repo", 9)
+        # The merge lands, but the issue closure lags past the one-minute wait.
+        pr["state"] = "MERGED"
+
+    monkeypatch.setattr(session.backend.github_client, "merge_pull_request", merge)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+    # Jump the post-merge closure wait past its one-minute deadline.
+    real_monotonic = time.monotonic
+    offset = [0.0]
+
+    def monotonic():
+        offset[0] += 120.0
+        return real_monotonic() + offset[0]
+
+    monkeypatch.setattr("workdash.autodispatch.time", SimpleNamespace(monotonic=monotonic))
+
+    session.start_autodispatch(scope="owner/repo#ISSUE-1", automerge=True)
+    wait_for(lambda: pr["state"] == "MERGED")
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    entry = session.autodispatch_sessions()[0]
+    # No coding agent launches on the blocker whose pull request just merged:
+    # that would open a duplicate pull request while its closure is pending.
+    assert not scenario_state.get("agent_launches")
+    assert "owner/repo#PR-9" in entry["outcome"]
+    assert "owner/repo#2" in entry["outcome"]
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")
@@ -547,6 +640,8 @@ def test_cli_session_blocker_reaches_dashboard_status_once(
     session = scenario_state["dashboard_session"]
     github = scenario_state["github"]
     github.add_issue("other/repo#4")
+    # A pull request of another author keeps the blocker from being workable.
+    github.add_pull_request("other/repo#6", closes=("other/repo#4",), author="someone-else")
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4",)
     app = WorkdashApp(session=session)
     # Only the explicit polls below should observe the session.

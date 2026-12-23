@@ -346,6 +346,7 @@ class WorkdashCommands:
             print(json.dumps(result, ensure_ascii=True, indent=2))
         elif result["status"] == "no_ready_task":
             print("No ready work found.")
+            _print_blockers(result)
         else:
             _print_code_result(result)
             print(f"Action: {result['action']}")
@@ -1562,10 +1563,17 @@ def _print_work_items_result(result: dict[str, object]) -> None:
         print(f"{display_type:7} {item['id']:24} {str(item['updated_at'])[:10]} {title}")
 
 
+def _print_blockers(result: dict[str, object]) -> None:
+    """Name the open blockers that left an issue scope without ready work."""
+    for entry in result.get("blockers") or []:
+        print(f"{entry['issue']} is blocked by {', '.join(entry['blocked_by'])}")
+
+
 def _print_ready_result(result: dict[str, object]) -> None:
     items = result["items"]
     if not items:
         print("No ready work found.")
+        _print_blockers(result)
         return
     for item in items:
         issue = f" (issue {item['issue_id']})" if item["type"] == "pr" and item["issue_id"] else ""
