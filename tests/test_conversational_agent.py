@@ -1,6 +1,8 @@
+import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -52,6 +54,28 @@ def test_new_session_layout_launches_agent_with_prompt_in_workdir(tmp_path, monk
     assert 'command="/bin/bash"' in layout
     assert 'args "-ic"' in layout
     assert str(tmp_path / ".agents/skills/workdash-control/SKILL.md") in layout
+
+
+def test_zellij_layout_keeps_plugin_locations_separate_for_distinct_installs(tmp_path, monkeypatch):
+    from workdash import launcher
+
+    monkeypatch.setattr(launcher, "CONFIG_PATH", tmp_path / "config" / "config.json")
+    locations = {}
+    for directory in ("install #one", "install #two", "install three"):
+        package = tmp_path / directory / "workdash"
+        plugin = package / "plugins" / "workdash.wasm"
+        plugin.parent.mkdir(parents=True)
+        plugin.touch()
+        monkeypatch.setattr(launcher, "__file__", str(package / "launcher.py"))
+        layout = _zellij_startup_layout(
+            ["workdash"], session_name="workdash-1", agent_command=["agent"], workdir=str(tmp_path)
+        )
+        [url] = re.findall(r'plugin location="(file:[^"]+)"', layout)
+        locations[plugin] = Path(unquote(urlsplit(url).path))
+
+    assert len(set(locations.values())) == len(locations), locations
+    assert locations[plugin] == plugin
+    assert all(location.resolve() == source for source, location in locations.items())
 
 
 def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
@@ -183,6 +207,9 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(
     from workdash.launcher import zellij as zellij_client
 
     installed = _build_and_install_distribution(tmp_path, install_dir)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     layout = subprocess.check_output(
         [
             sys.executable,

@@ -2,6 +2,9 @@
 Feature: Open the dashboard in Zellij
 
   First launch works even when the Workdash installation path contains `#`.
+  If the Zellij session is saved before the first permission prompt is answered,
+  the restored dashboard shows a working permission prompt.
+  Approving permissions for one Workdash installation does not approve another.
 
   @id:F-TUI-STARTUP-S007
   Scenario: Approve Workdash's Zellij permissions on first launch

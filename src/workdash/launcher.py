@@ -1,5 +1,6 @@
 """External launcher helpers."""
 
+import hashlib
 import html
 import json
 import logging
@@ -24,7 +25,7 @@ import markdown
 import nh3
 
 from .agent_context import render_github_context
-from .config import LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
+from .config import CONFIG_PATH, LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
 from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
@@ -1073,7 +1074,29 @@ def _workdash_plugin_path(context: str) -> Path:
             f"{context}: Zellij expands '$' in plugin paths after URL decoding. "
             f"Cannot load {path}. Reinstall Workdash in a directory without '$' in its path."
         )
-    return path
+    if "#" not in str(path):
+        return path
+
+    # Zellij saves the decoded path, so a literal '#' would become a URL fragment on restore.
+    # Keep Zellij's permission grants separate for each installed copy.
+    install_key = hashlib.sha256(os.fsencode(path)).hexdigest()
+    staged = CONFIG_PATH.parent / "plugins" / install_key / path.name
+    if any(char in str(staged) for char in "#$"):
+        raise RuntimeError(
+            f"{context}: cannot save the Zellij plugin path {staged}; it contains '#' or '$'."
+        )
+    try:
+        if not staged.is_symlink() or staged.readlink() != path:
+            staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=staged.parent) as directory:
+                link = Path(directory) / path.name
+                link.symlink_to(path)
+                link.replace(staged)
+    except OSError as error:
+        raise RuntimeError(
+            f"{context}: cannot stage the Zellij plugin at {staged}: {error}"
+        ) from error
+    return staged
 
 
 def _find_workdash_plugin(panes: list[dict[str, object]], path: Path) -> dict[str, object] | None:

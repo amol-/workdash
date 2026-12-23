@@ -5,6 +5,7 @@ resurrection, so each runs against its own private socket dir instead of the
 session-wide shared server used by the rest of the suite.
 """
 
+import errno
 import json
 import os
 import shlex
@@ -32,6 +33,7 @@ from test_zellij_integration import (
     _dashboard_startup_environment,
     _private_socket_dir,
     _private_zellij_env,
+    _select_workdash_plugin_prompt,
     _session_name_for_address,
     _shared_zellij_env,
     _start_dashboard_terminal,
@@ -732,6 +734,115 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
             signal.signal(signal.SIGINT, original_handler)
         if owned or fallback:
             reap_owned_zellij_processes(owned | fallback)
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+@pytest.mark.parametrize(
+    "install_dir", ["install workdash", "install #workdash"], ids=["space", "hash"]
+)
+def test_resurrected_dashboard_keeps_its_pending_permission_prompt(tmp_path, install_dir):
+    from workdash import launcher
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
+
+    zellij = shutil.which("zellij")
+    installed = tmp_path / install_dir
+    shutil.copytree(
+        Path(launcher.__file__).parent,
+        installed / "workdash",
+        ignore=shutil.ignore_patterns("target", "__pycache__"),
+    )
+    with _private_socket_dir() as sockets:
+        script, env = _dashboard_startup_environment(tmp_path, sockets)
+        env["PYTHONPATH"] = str(installed)
+        imported = subprocess.check_output(
+            [sys.executable, "-c", "from workdash import launcher; print(launcher.__file__)"],
+            env=env,
+            text=True,
+            timeout=5,
+        )
+        assert Path(imported.strip()) == installed / "workdash" / "launcher.py"
+        address = env["WORKDASH_HOST"]
+        name = _session_name_for_address(address)
+        clients = []
+        client = WorkdashControlClient(address)
+
+        def dashboard_running():
+            try:
+                assert client.dashboard_session(timeout=2) == name
+            except WorkdashControlError as error:
+                if error.code == "server_unreachable":
+                    return False
+                raise
+            return True
+
+        def run(*args, check=True):
+            return subprocess.run(
+                [zellij, *args], env=env, capture_output=True, text=True, timeout=5, check=check
+            )
+
+        def action(*args):
+            return run("--session", name, "action", *args)
+
+        def start():
+            pid, fd = _start_dashboard_terminal(script, env)
+            clients.append((pid, fd))
+            output = b""
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                result = run("--session", name, "action", "list-clients", check=False)
+                if (
+                    result.stdout.startswith("CLIENT_ID")
+                    and result.stdout.splitlines()[1:]
+                    and dashboard_running()
+                ):
+                    return
+                try:
+                    output = (output + os.read(fd, 65536))[-2000:]
+                except BlockingIOError:
+                    pass
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                time.sleep(0.1)
+            pytest.fail(f"Workdash did not attach to {name}: {result}; PTY: {output!r}")
+
+        def plugin_panes():
+            return [
+                pane
+                for pane in json.loads(action("list-panes", "--json", "--all").stdout)
+                if pane["is_plugin"] and not pane["plugin_url"].startswith("zellij:")
+            ]
+
+        try:
+            with zellij_resurrection_stops(zellij, env, name, clients) as stop_session:
+                start()
+                _select_workdash_plugin_prompt(action)
+                [pending] = plugin_panes()
+                stop_session()
+                deadline = time.monotonic() + 10
+                while (
+                    f"{name} [Created"
+                    not in (sessions := run("list-sessions", "--no-formatting").stdout)
+                    or "(EXITED" not in sessions
+                    or dashboard_running()
+                ):
+                    assert time.monotonic() < deadline, sessions
+                    time.sleep(0.1)
+                [saved] = Path(env["XDG_CACHE_HOME"]).rglob("session-layout.kdl")
+                assert pending["plugin_url"] in saved.read_text()
+
+                start()
+                _approve_workdash_plugin(action)
+                screen = action("dump-screen").stdout
+                assert "ERROR IN PLUGIN" not in screen, screen
+                restored = plugin_panes()
+                assert len(restored) == 1, restored
+                assert restored[0]["plugin_url"] == pending["plugin_url"]
+                assert restored[0]["is_suppressed"]
+        finally:
+            _cleanup_sessions(zellij, env, [(name, pid, fd) for pid, fd in clients])
 
 
 @pytest.fixture
