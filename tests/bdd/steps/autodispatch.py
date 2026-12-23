@@ -1333,6 +1333,9 @@ def retry_failed_from_progress(autodispatch_state, monkeypatch):
         await pilot.press("shift+tab")
         autodispatch_state["progress_before_retry"] = progress.render().plain
         await pilot.press("r")
+        # Retry runs off the UI thread under a busy screen; the failure row leaves
+        # progress only once the replacement session is fetched and redrawn.
+        await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
         autodispatch_state["progress_after_retry"] = progress.render().plain
         autodispatch_state["sessions_after_retry"] = session.autodispatch_sessions()
 

@@ -5015,7 +5015,7 @@ def test_progress_command_hint_tracks_selection_and_focus():
     asyncio.run(run())
 
 
-def test_progress_r_retries_only_the_selected_failed_session():
+def test_progress_r_retries_only_the_selected_failed_session(monkeypatch):
     session = WorkdashSession(
         config=_DEFAULT_TUI_CONFIG,
         backend=MagicMock(),
@@ -5048,9 +5048,18 @@ def test_progress_r_retries_only_the_selected_failed_session():
         "agent": "pi",
         "automerge": True,
     }
+    replacement = {**failed, "id": "replacement", "status": "running", "error": None}
     session.autodispatch_sessions = MagicMock(return_value=[running, failed])
-    session.start_autodispatch = MagicMock(return_value={**failed, "id": "replacement"})
+
+    def start_autodispatch(**kwargs):
+        # The server replaces the failed session with the running replacement.
+        session.autodispatch_sessions.return_value = [running, replacement]
+        return replacement
+
+    session.start_autodispatch = MagicMock(side_effect=start_autodispatch)
     app = WorkdashApp(session=session)
+    # Keep the 1s poll from refreshing progress behind the retry's own refresh.
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
 
     async def run():
         async with app.run_test() as pilot:
@@ -5061,6 +5070,9 @@ def test_progress_r_retries_only_the_selected_failed_session():
             assert app.query_one("#status-footer", Static).render().plain == "Refresh skipped."
             # Selecting the failed session makes r retry it with its own settings.
             await pilot.press("down", "r")
+            # Retry runs off the UI thread under a busy screen; wait for its redraw.
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
             session.start_autodispatch.assert_called_once_with(
                 scope="owner/repo#2", group="project", agent="pi", automerge=True
             )

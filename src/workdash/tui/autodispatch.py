@@ -165,7 +165,7 @@ class AutodispatchPanel(Vertical):
             if entry is not None:
                 event.prevent_default()
                 event.stop()
-                self._retry_failed_session(entry)
+                asyncio.create_task(self._retry_failed_session(entry))
             return
         if event.key not in {"up", "down"}:
             return
@@ -185,7 +185,7 @@ class AutodispatchPanel(Vertical):
             return entries[0]
         return None
 
-    def _retry_failed_session(self, entry: dict[str, object]) -> None:
+    async def _retry_failed_session(self, entry: dict[str, object]) -> None:
         """Re-run autodispatch on the failed session's scope with its own settings.
 
         The server replaces the same-scope session, so the failed row gives way to
@@ -193,18 +193,21 @@ class AutodispatchPanel(Vertical):
         never the item it failed on, so a tree scope resumes the whole tree.
         """
         try:
-            started = self._session.start_autodispatch(
-                scope=str(entry["scope"]),
-                group=str(entry["group"]) if entry.get("group") else None,
-                agent=str(entry["agent"]) if entry.get("agent") else None,
-                automerge=bool(entry.get("automerge")),
+            started = await self.app.run_with_busy_screen(
+                message="Retrying autodispatch...",
+                callback=lambda: self._session.start_autodispatch(
+                    scope=str(entry["scope"]),
+                    group=str(entry["group"]) if entry.get("group") else None,
+                    agent=str(entry["agent"]) if entry.get("agent") else None,
+                    automerge=bool(entry.get("automerge")),
+                ),
             )
         except Exception as error:
             self.app.update_status(f"Retry failed: {error}")
             return
         self._queue_dispatch_notice(str(started["id"]), str(started["scope"]))
         # The server already replaced the failed session; refresh now, not at the next poll.
-        self._autodispatch_sessions = self._session.autodispatch_sessions()
+        self._autodispatch_sessions = await asyncio.to_thread(self._session.autodispatch_sessions)
         self._redraw()
 
     def action_stop_blocked(self) -> None:
