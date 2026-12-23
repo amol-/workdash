@@ -10,6 +10,15 @@ Feature: Open the dashboard in Zellij
     And approves Workdash's first Zellij permission prompt
     Then the permission prompt closes and the dashboard is ready to use
 
+  @private_zellij_server @id:F-TUI-STARTUP-S008
+  Scenario: Get another Zellij permission prompt after declining the first
+    Given the user is outside Zellij and has configured a conversational agent
+    When the user starts a new Workdash session
+    And declines Workdash's first Zellij permission prompt
+    And the user presses `q` in the dashboard and runs `workdash` from another terminal
+    And selects the reopened dashboard tab
+    Then the Workdash permission prompt is available again in that tab
+
   @id:F-STARTUP-ZELLIJ-WRAPPER-S002
   Scenario: Open a populated dashboard in the current pane
     Given the user is in a Zellij session with a Workdash address and has a tracked issue titled "Fix the issue"

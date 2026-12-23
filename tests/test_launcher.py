@@ -9,6 +9,7 @@ import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -3059,6 +3060,41 @@ def test_attach_waits_for_delayed_client_before_focusing(monkeypatch, attaches):
     if not attaches:
         assert lookups == 21
     client.wait.assert_called_once()
+
+
+def test_plugin_recovery_retries_a_transient_initial_pane_listing(monkeypatch):
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
+    dashboard = {"id": 3, "is_plugin": False, "tab_id": 0}
+    plugin = {"id": 10, "is_plugin": True, "tab_id": 0}
+    plugin_launched = Event()
+    listings = 0
+
+    def run(command, **kwargs):
+        nonlocal listings
+        assert kwargs["timeout"] > 0
+        match command[4]:
+            case "list-panes":
+                listings += 1
+                if listings == 1:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                output = json.dumps(
+                    [dashboard, plugin] if plugin_launched.is_set() else [dashboard]
+                )
+            case "current-tab-info":
+                assert listings >= 2, "Recovery checked the active tab without a successful listing"
+                output = json.dumps({"tab_id": 0})
+            case "launch-plugin":
+                assert command[5:7] == ["--floating", "--no-focus"]
+                plugin_launched.set()
+                output = "plugin_10\n"
+            case _:
+                pytest.fail(f"Unexpected command {command}")
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(launcher_module.subprocess, "run", run)
+    with launcher_module.zellij.prepare_dashboard_session("workdash-9999"):
+        assert plugin_launched.wait(3), "Workdash did not restore the plugin after Zellij recovered"
 
 
 def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):

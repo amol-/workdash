@@ -292,8 +292,13 @@ def _return_does_not_run_setup(returning_cli_output, moved_config_path):
     "the user is outside Zellij and has configured a conversational agent",
     target_fixture="dashboard_lifecycle",
 )
-def _before_first_launch(tmp_path):
-    with _shared_socket_dir() as sockets:
+def _before_first_launch(tmp_path, request):
+    sockets_dir = (
+        _private_socket_dir
+        if request.node.get_closest_marker("private_zellij_server")
+        else _shared_socket_dir
+    )
+    with sockets_dir() as sockets:
         yield from dashboard_restart(tmp_path, sockets)
 
 
@@ -359,6 +364,38 @@ def _approve_plugin(dashboard_lifecycle):
     dashboard_lifecycle["approve_plugin"]()
 
 
+@when("declines Workdash's first Zellij permission prompt")
+def _deny_plugin(dashboard_lifecycle):
+    dashboard_lifecycle["answer_plugin_prompt"]("n")
+    dashboard_lifecycle["wait_for"](
+        lambda: dashboard_lifecycle["action"]("dump-screen", check=False),
+        lambda text: "Loaded 0 item(s)." in text and "asks permission" not in text,
+        "Workdash permission prompt did not close after declining",
+    )
+
+
+@when("selects the reopened dashboard tab")
+def _select_reopened_dashboard_tab(dashboard_lifecycle):
+    dashboard_lifecycle["action"]("go-to-tab-name", "dashboard")
+
+
+@then("the Workdash permission prompt is available again in that tab")
+def _verify_new_plugin_prompt(dashboard_lifecycle):
+    action = dashboard_lifecycle["action"]
+    [plugin] = dashboard_lifecycle["wait_for"](
+        lambda: _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all"))),
+        lambda plugins: any(not plugin["is_suppressed"] for plugin in plugins),
+        "Workdash did not reopen its permission pane",
+    )
+    assert plugin["tab_name"] == "dashboard"
+    action("focus-pane-id", f"plugin_{plugin['id']}")
+    dashboard_lifecycle["wait_for"](
+        lambda: action("dump-screen", check=False),
+        lambda text: "asks permission" in text and "workdash.wasm" in text,
+        "Zellij did not ask for Workdash's permissions again",
+    )
+
+
 @then("the permission prompt closes and the dashboard is ready to use")
 def _plugin_prompt_closes(dashboard_lifecycle):
     dashboard_lifecycle["verify_plugin_prompt_closed"]()
@@ -369,6 +406,10 @@ def _dashboard_and_agent_are_usable(dashboard_lifecycle, original_panes):
     dashboard_lifecycle["verify_dashboard_and_agent"](original_panes)
 
 
+@when(
+    "the user presses `q` in the dashboard and runs `workdash` from another terminal",
+    target_fixture="reopened_panes",
+)
 @when(
     "the user presses `q` in the dashboard and runs `workdash --debug` from another terminal",
     target_fixture="reopened_panes",

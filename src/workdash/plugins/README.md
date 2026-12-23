@@ -7,5 +7,5 @@ supported Zellij versions, protocol, and capability list.
 Expected SHA-256 for the checked-in artifact:
 
 ```text
-e46774dc57fdd6a5ac40b560e0aff0c179864a2a1ee4785bbac59b773fc0fe33
+fd12b0ddbb890f6861dba859950708b256fe000f296722d3008cccc044a85543
 ```

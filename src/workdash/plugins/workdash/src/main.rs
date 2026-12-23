@@ -6,7 +6,7 @@ register_shared_plugin!(WorkdashPlugin);
 
 #[derive(Default)]
 struct WorkdashPlugin {
-    slot_id: SlotId,
+    permission_slot: Option<SlotId>,
     permission_granted: bool,
 }
 
@@ -16,18 +16,32 @@ impl ZellijSharedPlugin for WorkdashPlugin {
     }
 
     fn slot_added(&mut self, slot: Slot) {
-        self.slot_id = slot.id;
-        request_permission(&[
-            PermissionType::ReadApplicationState,
-            PermissionType::ChangeApplicationState,
-            PermissionType::ReadCliPipes,
-        ]);
+        if self.permission_slot.is_none() {
+            self.permission_slot = Some(slot.id);
+            subscribe(&[EventType::Timer]);
+            // Let Zellij enqueue the new pane before we ask it to show the prompt.
+            set_timeout(0.0);
+        }
     }
 
     fn update(&mut self, event: Event, _context: EventContext) -> RenderResponse {
-        if let Event::PermissionRequestResult(status) = event {
+        if let Event::Timer(_) = event {
+            unsubscribe(&[EventType::Timer]);
+            request_permission(&[
+                PermissionType::ReadApplicationState,
+                PermissionType::ChangeApplicationState,
+                PermissionType::ReadCliPipes,
+            ]);
+        }
+        if let (Event::PermissionRequestResult(status), Some(slot_id)) =
+            (event, self.permission_slot)
+        {
             self.permission_granted = matches!(status, PermissionStatus::Granted);
-            let _ = hide_slot(self.slot_id);
+            if self.permission_granted {
+                let _ = hide_slot(slot_id);
+            } else {
+                let _ = close_slot(slot_id);
+            }
             return RenderResponse::All;
         }
         RenderResponse::Nothing

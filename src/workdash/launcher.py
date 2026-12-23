@@ -1643,7 +1643,15 @@ class Zellij:
     def _load_missing_workdash_plugin(self, session: str, *, stopped: threading.Event) -> None:
         context = f"Failed to restart Workdash for {session!r}"
         path = _workdash_plugin_path(context)
-        panes = _read_zellij_panes(session)
+        while not stopped.is_set():
+            try:
+                panes = _read_zellij_panes(session)
+            except RuntimeError:
+                stopped.wait(0.5)
+            else:
+                break
+        else:
+            return
         if _find_workdash_plugin(panes, path) is not None:
             return
         dashboard_pane_id = os.environ.get("ZELLIJ_PANE_ID")
@@ -1738,11 +1746,19 @@ class Zellij:
             # Zellij releases shared-plugin pipes while permissions are pending.
             deadline = time.monotonic() + _WORKDASH_PLUGIN_TIMEOUT_SECONDS
             while (remaining := deadline - time.monotonic()) > 0:
-                with suppress(RuntimeError):
-                    current = find_zellij_pane(
-                        _read_zellij_panes(session, timeout=remaining), plugin_id
-                    )
-                    if current is not None and current.get("is_suppressed"):
+                try:
+                    panes = _read_zellij_panes(session, timeout=remaining)
+                except RuntimeError:
+                    pass
+                else:
+                    current = find_zellij_pane(panes, plugin_id)
+                    if current is None:
+                        # A URL pipe would relaunch the vanished plugin.
+                        raise RuntimeError(
+                            f"{context}: the Zellij workdash plugin closed before permission was "
+                            f"approved. {retry}"
+                        )
+                    if current.get("is_suppressed"):
                         break
                 time.sleep(min(_ZELLIJ_PANE_POLL_SECONDS, remaining))
             else:
@@ -1783,13 +1799,9 @@ class Zellij:
             ) from error
 
         if not result.stdout:
-            # Without ReadCliPipes, Zellij drops the denial response. Unload the
-            # refused instance so restarting the dashboard can prompt again.
+            # Reset an unresponsive instance so the dashboard can reload it.
             _close_workdash_plugin(prefix, plugin_id)
-            raise RuntimeError(
-                f"{context}: the Zellij workdash plugin gave no response; "
-                f"its permission was refused or it failed to load. {retry}"
-            )
+            raise RuntimeError(f"{context}: the Zellij workdash plugin gave no response. {retry}")
         invalid_response = f"{context}: the Zellij workdash plugin gave an invalid response."
         line, newline, trailing = result.stdout.partition("\n")
         if not newline or trailing:

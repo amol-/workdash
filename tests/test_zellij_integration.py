@@ -723,7 +723,7 @@ def _assert_workdash_plugin_hidden(zellij_client, session: str) -> int:
 
 
 def _assert_workdash_plugin_gone(zellij_client, session: str) -> None:
-    """A refused permission makes the launcher close the plugin pane."""
+    """A denied or expired prompt leaves no Workdash plugin pane."""
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         panes = zellij_client.load_zellij_panes(session)
@@ -987,16 +987,17 @@ def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
                 name, [agent], target_group, context="test"
             )
 
-        lifecycle["answer_plugin_prompt"]("n")
-        assert _assert_workdash_plugin_hidden(zellij_client, name) == refused_plugin["id"]
-        with pytest.raises(
-            RuntimeError,
-            match=r"permission was refused.*Quit the dashboard, leave its terminal attached, "
-            r"and restart Workdash from outside Zellij in another terminal\. "
-            r"Select the dashboard tab and approve the prompt\.",
-        ):
-            move()
-        _assert_workdash_plugin_gone(zellij_client, name)
+        group_tab_id = zellij_client._group_tab_id
+
+        def deny_after_pane_snapshot(*args, **kwargs):
+            lifecycle["answer_plugin_prompt"]("n")
+            _assert_workdash_plugin_gone(zellij_client, name)
+            return group_tab_id(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(zellij_client, "_group_tab_id", deny_after_pane_snapshot)
+            with pytest.raises(RuntimeError, match="closed before permission was approved"):
+                move()
         with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
             move()
         assert (
@@ -1014,7 +1015,6 @@ def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
         )
         [plugin] = response
         assert plugin["id"] != refused_plugin["id"]
-        group_tab_id = zellij_client._group_tab_id
 
         def approve_after_pane_snapshot(*args, **kwargs):
             assert not plugin["is_suppressed"]
