@@ -3622,9 +3622,17 @@ def test_chat_cli_forwards_remote_host_and_launch_options(monkeypatch, capsys):
         "backend": "codeberg.org",
         "cwd": "/server/owner_repo",
     }
-    client = MagicMock()
-    client.return_value.request.return_value = result
-    monkeypatch.setattr(workdash_module, "WorkdashControlClient", client)
+    handle = {"job_id": "chat-job"}
+    responses = iter((handle, result))
+    requests = []
+
+    def reply(request, timeout=None):
+        requests.append((request.get_method(), request.full_url, json.loads(request.data)))
+        response = io.BytesIO(json.dumps({"ok": True, "result": next(responses)}).encode())
+        response.geturl = lambda: request.full_url
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", reply)
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
 
     assert (
@@ -3644,10 +3652,11 @@ def test_chat_cli_forwards_remote_host_and_launch_options(monkeypatch, capsys):
         == 0
     )
 
-    client.assert_called_once_with("dashboard.lan")
-    client.return_value.request.assert_called_once_with(
-        "chat", {"project": result["project"], "agent": "pi", "group": "planning"}
-    )
+    url = "http://dashboard.lan:8765/api/v0/chat"
+    assert requests == [
+        ("POST", url, {"project": result["project"], "agent": "pi", "group": "planning"}),
+        ("POST", url, handle),
+    ]
     assert json.loads(capsys.readouterr().out) == result
 
 

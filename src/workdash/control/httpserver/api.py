@@ -126,7 +126,9 @@ class V0Controller(TGController):
 
     @json_action
     def chat(self, payload):
-        return self._session.chat(
+        if "job_id" in payload:
+            return self._session.poll_chat(_required_text(payload, "job_id"))
+        return self._session.start_chat(
             project=_required_text(payload, "project"),
             agent=_optional_text(payload, "agent"),
             **({"group": _required_text(payload, "group")} if "group" in payload else {}),

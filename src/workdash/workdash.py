@@ -322,11 +322,8 @@ class WorkdashCommands:
     ) -> int:
         """Launch a project chat through the Workdash server."""
 
-        payload: dict[str, object] = {"project": project, "agent": agent}
-        if group is not None:
-            payload["group"] = group
         try:
-            result = self._client.request("chat", payload)
+            result = self._client.open_chat(project, agent=agent, group=group)
         except WorkdashControlError as error:
             _print_control_error(error)
             return 1

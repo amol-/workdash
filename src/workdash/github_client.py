@@ -20,6 +20,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
@@ -1970,12 +1971,18 @@ class GitHubClient:
                 f"Failed to create linked branch {branch} for {repo}#{number}."
             ) from exc
 
-    def clone_repository(self, repo: str, target: Path, *, noninteractive: bool = False) -> None:
+    def clone_repository(
+        self,
+        repo: str,
+        target: Path,
+        *,
+        unattended: Event | None = None,
+    ) -> None:
         try:
             git.run_repository_clone(
                 ["gh", "repo", "clone", repo, str(target)],
                 repository=repo,
-                noninteractive=noninteractive,
+                unattended=unattended,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(

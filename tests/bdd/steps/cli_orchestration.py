@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
+from webob import Request
 
+import workdash.git as git_module
 import workdash.github_client as github_client_module
 from gh_work_state_fake import failure, install_fake_github
 from workdash.backend import compute_suggestion_markers
 from workdash.config import AgentConfig, WorkdashConfig
+from workdash.control.client import WorkdashControlClient
+from workdash.control.httpserver import app as app_module
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 from .common import NOW_UTC, ensure_api_session, install_zellij_agent_fakes, make_work_item
@@ -41,6 +49,7 @@ def _run_workdash(
     capsys: pytest.CaptureFixture[str],
     *,
     real_worktree: bool = False,
+    chat_app=None,
 ) -> None:
     import workdash.control.session as control_module
     import workdash.workdash as workdash_module
@@ -112,7 +121,7 @@ def _run_workdash(
 
     if scenario_state.get("api_session") is not None:
 
-        class FakeControlClient:
+        class FakeControlClient(WorkdashControlClient):
             def __init__(self, host="127.0.0.1") -> None:
                 assert host == (argv[argv.index("--host") + 1] if "--host" in argv else "127.0.0.1")
 
@@ -153,7 +162,17 @@ def _run_workdash(
                         group=payload.get("group"),
                     )
                 if endpoint == "chat":
-                    return scenario_state["api_session"].chat(**payload)
+                    assert chat_app is not None
+                    response = Request.blank(
+                        "/api/v0/chat",
+                        environ={"REMOTE_ADDR": "127.0.0.1"},
+                        headers={"X-Workdash": scenario_state["api_session"].version},
+                        method="POST",
+                        content_type="application/json",
+                        body=json.dumps(payload).encode(),
+                    ).get_response(chat_app)
+                    assert response.status_int == 200, response.text
+                    return response.json["result"]
                 if endpoint == "ready":
                     return scenario_state["api_session"].ready(scope=payload["scope"])
                 if endpoint == "block":
@@ -438,19 +457,215 @@ def _run_action_with_agent(
         scenario_state,
         monkeypatch,
         capsys,
+        real_worktree=scenario_state.get("real_worktree", False),
     )
+
+
+@given("the dashboard defaults to a GitHub Enterprise host")
+def _github_enterprise_default(scenario_state, monkeypatch):
+    monkeypatch.setenv("GH_HOST", "enterprise.example")
+    clones = scenario_state["chat_clones"] = []
+
+    def clone(args, **kwargs):
+        ref, destination = args[-2:]
+        if ref.count("/") == 1:
+            ref = f"{os.environ['GH_HOST']}/{ref}"
+        clones.append(ref)
+        subprocess.run(["git", "init", "-q", destination], check=True)
+        subprocess.run(
+            ["git", "-C", destination, "remote", "add", "origin", f"https://{ref}"], check=True
+        )
+
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+
+
+@pytest.fixture
+def chat_app(scenario_state):
+    session = scenario_state["api_session"]
+    try:
+        yield app_module.make_control_app(session)
+    finally:
+        session.stop_chat_jobs()
 
 
 @when("the user runs `workdash chat owner/repo`")
-def _run_chat(scenario_state, monkeypatch, capsys):
+def _run_chat(scenario_state, monkeypatch, capsys, chat_app):
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
+    _run_workdash(
+        ["chat", "owner/repo"],
+        scenario_state,
+        monkeypatch,
+        capsys,
+        real_worktree=True,
+        chat_app=chat_app,
+    )
+
+
+@when("the user runs `workdash info` while `workdash chat owner/repo` is downloading the project")
+def _inspect_during_chat(scenario_state, monkeypatch, capsys, tmp_path):
+    from workdash.workdash import main
+
+    session = scenario_state["api_session"]
+    session.primary_address = ("127.0.0.1", 0)
+    install_zellij_agent_fakes(scenario_state, monkeypatch)
+    monkeypatch.setattr(app_module, "SERVER_LOG_PATH", tmp_path / "dashboard.log")
+    clone_started, release_clone = Event(), Event()
+
+    def clone(args, **kwargs):
+        clone_started.set()
+        assert release_clone.wait(5), "info did not respond while the download was in progress"
+        subprocess.run(["git", "init", "-q", args[-1]], check=True)
+        subprocess.run(
+            ["git", "-C", args[-1], "remote", "add", "origin", "https://github.com/owner/repo"],
+            check=True,
+        )
+
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    try:
+        _, port = server._httpds[0].server_address
+        monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            chat = pool.submit(main, ["chat", "owner/repo"])
+            try:
+                assert clone_started.wait(5), "the download did not start"
+                assert main(["info"]) == 0
+                scenario_state["info_output"] = capsys.readouterr().out
+                assert not chat.done()
+                assert not scenario_state.get("agent_launches")
+            finally:
+                release_clone.set()
+            scenario_state["exit_code"] = chat.result(timeout=5)
+            assert len(scenario_state.get("agent_launches", [])) == 1
+        captured = capsys.readouterr()
+        scenario_state.update(stdout=captured.out, stderr=captured.err)
+    finally:
+        server.stop()
+        session.autoclose._worker.join(timeout=5)
+        assert not session.autoclose._worker.is_alive()
+
+
+@then("the listing reports the Workdash session before the download finishes")
+def _info_responded_during_chat(scenario_state):
+    assert "Session: workdash-main" in scenario_state["info_output"]
+
+
+@given("the mirror and its GitHub counterpart are available")
+def _mirror_is_available(scenario_state, monkeypatch, tmp_path):
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
+    mirror = "https://codeberg.org/owner/repo.git"
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(seed),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
+        check=True,
+    )
+
+    subprocess.run(["git", "-C", str(seed), "branch", "issue-1"], check=True)
+
+    def clone(args, *, repository, unattended):
+        origin = "https://github.com/owner/repo" if repository == "owner/repo" else repository
+        subprocess.run(["git", "clone", "-q", origin, args[-1]], check=True)
+
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    for index, origin in enumerate(("https://github.com/owner/repo", mirror)):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", f"url.{seed}.insteadOf")
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", origin)
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    scenario_state["real_worktree"] = True
+
+
+@given("todo #110 targets the mirror")
+def _mirror_todo(scenario_state):
+    scenario_state["github"].add_issue(
+        "testuser/todos#110",
+        body='Update the mirror\n\n```json\n{"target": "https://codeberg.org/owner/repo.git"}\n```',
+    )
+
+
+@given(
+    "`https://codeberg.org/owner/repo.git` is already checked out locally but its host is offline"
+)
+def _existing_offline_mirror(scenario_state, monkeypatch):
     checkout = Path(scenario_state["api_session"].config.workdir) / "owner_repo"
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     subprocess.run(
-        ["git", "-C", str(checkout), "remote", "add", "origin", "https://github.com/owner/repo"],
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "remote",
+            "add",
+            "origin",
+            "https://codeberg.org/owner/repo.git",
+        ],
         check=True,
     )
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("The remote host is offline")
+
+    monkeypatch.setattr(git_module, "run_repository_clone", offline)
+    scenario_state["offline_checkout"] = checkout
+
+
+@when("the user opens a chat about `https://codeberg.org/owner/repo.git`")
+def _chat_about_mirror(scenario_state, monkeypatch, capsys, chat_app):
+    mirror = "https://codeberg.org/owner/repo.git"
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
-    _run_workdash(["chat", "owner/repo"], scenario_state, monkeypatch, capsys, real_worktree=True)
+    _run_workdash(
+        ["chat", mirror], scenario_state, monkeypatch, capsys, real_worktree=True, chat_app=chat_app
+    )
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    assert f"Project: {mirror}" in scenario_state["stdout"]
+    if "mirror_checkout" not in scenario_state:
+        scenario_state["mirror_checkout"] = Path(
+            next(
+                line.removeprefix("Cwd: ")
+                for line in scenario_state["stdout"].splitlines()
+                if line.startswith("Cwd: ")
+            )
+        )
+
+
+@then("the issue opens in its GitHub worktree")
+def _issue_uses_github_worktree(scenario_state):
+    worktree = Path(scenario_state["api_session"].config.workdir) / "owner_repo_1"
+    assert f"Cwd: {worktree}" in scenario_state["stdout"].splitlines()
+    assert git_module.GitHelper().remote_url(worktree, "origin") == "https://github.com/owner/repo"
+
+
+@then("the todo opens a worktree from the mirror checkout")
+def _todo_uses_mirror_checkout(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    checkout = scenario_state["mirror_checkout"]
+    worktree = Path(scenario_state["api_session"].config.workdir) / "owner_repo_todo_110"
+    assert f"Cwd: {worktree}" in scenario_state["stdout"].splitlines()
+    assert git_module.GitHelper().find_worktree_for_branch(checkout, "wt-110") == worktree
+
+
+@then("the chat reopens in the same mirror checkout")
+def _chat_reuses_mirror_checkout(scenario_state):
+    assert f"Cwd: {scenario_state['mirror_checkout']}" in scenario_state["stdout"].splitlines()
+
+
+@then("the chat opens in the existing local checkout")
+def _chat_reuses_offline_checkout(scenario_state):
+    assert f"Cwd: {scenario_state['offline_checkout']}" in scenario_state["stdout"].splitlines()
 
 
 @when("the user runs `workdash terminal owner/repo#ISSUE-1`")
@@ -672,6 +887,7 @@ def _reports_markdown_link(scenario_state: dict[str, Any]) -> None:
     } <= set(scenario_state["stdout"].splitlines())
 
 
+@then("the chat command identifies the new pane once the project is ready")
 @then("the command identifies the new chat pane and shared checkout for `owner/repo`")
 def _identifies_chat_and_checkout(scenario_state):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
@@ -682,6 +898,22 @@ def _identifies_chat_and_checkout(scenario_state):
         "Pane title: chat_owner_repo",
         "Pane id: terminal_23",
     } <= set(scenario_state["stdout"].splitlines())
+
+
+@then("the checkout is for `https://github.com/owner/repo`")
+def _chat_checks_out_github_com(scenario_state):
+    checkout = Path(scenario_state["agent_launches"][-1][0])
+    git = scenario_state["api_session"].git
+    assert git.remote_url(checkout, "origin") == "https://github.com/owner/repo"
+
+
+@then("the command reuses the same checkout")
+def _chat_reuses_checkout(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    first, second = scenario_state["agent_launches"]
+    assert f"Cwd: {first[0]}" in scenario_state["stdout"].splitlines()
+    assert first[0] == second[0]
+    assert len(scenario_state["chat_clones"]) == 1
 
 
 @then("the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`")

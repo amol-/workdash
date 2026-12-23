@@ -168,6 +168,7 @@ def test_fast_forward_default_branch_reports_git_failure(
         ("https://github.com/Owner/Repo.git", "owner/repo", True),
         ("https://github.com/Owner/Other.git", "owner/repo", False),
         ("https://example.com/Owner/Repo.git", "https://example.com/owner/repo", False),
+        ("alice@git.example:owner/repo.git", "bob@git.example:owner/repo.git", False),
     ],
 )
 def test_branch_tracking_verifies_repository_identity(tmp_path, remote_url, head_repo, matches):

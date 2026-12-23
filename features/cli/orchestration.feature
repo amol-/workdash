@@ -45,10 +45,54 @@ Feature: CLI orchestration commands
     Then the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`
 
   @id:F-CLI-ORCHESTRATION-S051
-  Scenario: Open a chat about a project without picking an issue
+  Scenario: Open a GitHub.com project chat when the dashboard defaults to GitHub Enterprise
     Given a server-backed Workdash session is ready to answer
+    And the dashboard defaults to a GitHub Enterprise host
     When the user runs `workdash chat owner/repo`
     Then the command identifies the new chat pane and shared checkout for `owner/repo`
+    And the checkout is for `https://github.com/owner/repo`
+    When the user runs `workdash chat owner/repo`
+    Then the command reuses the same checkout
+
+  @id:F-CLI-ORCHESTRATION-S052
+  Scenario: Inspect the dashboard while opening a project chat
+    Given a server-backed Workdash session is ready to answer
+    When the user runs `workdash info` while `workdash chat owner/repo` is downloading the project
+    Then the listing reports the Workdash session before the download finishes
+    And the chat command identifies the new pane once the project is ready
+
+  @id:F-CLI-ORCHESTRATION-S053
+  Scenario: Start GitHub work after chatting about a mirror
+    Given a server-backed Workdash session is ready to answer
+    And GitHub repository `owner/repo` has open issue #1
+    And the mirror and its GitHub counterpart are available
+    And todo #110 targets the mirror
+    When the user opens a chat about `https://codeberg.org/owner/repo.git`
+    And the user runs `workdash code owner/repo#ISSUE-1 --agent pi`
+    Then the command reports that pi launched in a pane for `owner/repo#ISSUE-1`
+    And the issue opens in its GitHub worktree
+    When the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the todo opens a worktree from the mirror checkout
+    When the user opens a chat about `https://codeberg.org/owner/repo.git`
+    Then the chat reopens in the same mirror checkout
+
+  @id:F-CLI-ORCHESTRATION-S055
+  Scenario: Start GitHub work after coding a mirror Todo
+    Given a server-backed Workdash session is ready to answer
+    And GitHub repository `owner/repo` has open issue #1
+    And the mirror and its GitHub counterpart are available
+    And todo #110 targets the mirror
+    When the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the command reports that pi launched in a pane for `owner/repo#ISSUE-WT110`
+    When the user runs `workdash code owner/repo#ISSUE-1 --agent pi`
+    Then the issue opens in its GitHub worktree
+
+  @id:F-CLI-ORCHESTRATION-S054
+  Scenario: Open a project chat from an existing checkout while its host is offline
+    Given a server-backed Workdash session is ready to answer
+    And `https://codeberg.org/owner/repo.git` is already checked out locally but its host is offline
+    When the user opens a chat about `https://codeberg.org/owner/repo.git`
+    Then the chat opens in the existing local checkout
 
   @id:F-CLI-ORCHESTRATION-S019
   Scenario: Check the output of a work terminal

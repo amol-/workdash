@@ -3,9 +3,11 @@
 import json
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,7 +18,9 @@ from workdash.git import GitHelper
 from workdash.github_client import GitHubClient, todo_target_from_body
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, display_repo
 from workdash.repo_worktree import (
+    ensure_project_checkout,
     ensure_worktree,
+    existing_worktree_for_branch,
     existing_worktree_path,
     main_repo_path,
     worktree_path,
@@ -104,9 +108,10 @@ def test_main_repo_path_uses_owner_underscore_repo() -> None:
     assert result == Path("~/wrk").expanduser() / "owner_repo"
 
 
-def test_main_repo_path_rejects_invalid_repo() -> None:
+@pytest.mark.parametrize("repo", ["badformat", "http://forge.example/owner/repo"])
+def test_main_repo_path_rejects_invalid_repo(repo: str) -> None:
     with pytest.raises(ValueError, match="Invalid repo format"):
-        main_repo_path("~/wrk", "badformat")
+        main_repo_path("~/wrk", repo)
 
 
 def test_worktree_path_appends_number() -> None:
@@ -473,10 +478,13 @@ def test_ensure_worktree_creates_a_target_clone_branch_for_a_targeted_todo(
     result = ensure_worktree(str(tmp_path), make_targeted_todo(target=target))
 
     assert result == str(tmp_path / "owner_repo_todo_110")
-    assert [*clone_command, target, str(tmp_path / "owner_repo")] in calls
+    clone = Path(next(cmd[-1] for cmd in calls if cmd[:-1] == [*clone_command, target]))
     assert not any(cmd[:3] == ["gh", "issue", "view"] for cmd in calls)
     if clone_command[0] == "git":
+        assert clone.is_relative_to(tmp_path / ".workdash-chat")
         assert not any(cmd[0] == "gh" for cmd in calls)
+    else:
+        assert clone == tmp_path / "owner_repo"
     wt_add = next(cmd for cmd in calls if cmd[:3] == ["git", "worktree", "add"])
     assert "wt-110" in wt_add
     assert "origin/HEAD" in wt_add
@@ -1445,6 +1453,7 @@ def test_ensure_new_issue_worktree_fast_forwards_parent_and_child_to_origin_defa
         ("https://github.com/owner/repo", "git@github.com:Owner/Repo.git", True),
         ("https://codeberg.org/owner/repo", "git@codeberg.org:Owner/Repo.git", False),
         ("https://gitlab.com/group/owner/repo", "https://gitlab.com/other/owner/repo", False),
+        ("alice@git.example:owner/repo.git", "bob@git.example:owner/repo.git", False),
     ],
 )
 def test_targeted_todo_discovery_requires_host_and_full_path(
@@ -1587,6 +1596,172 @@ def test_targeted_todo_worktree_casing_depends_on_host(
         assert pulls == [path]
 
 
+@pytest.fixture
+def clone_seed(tmp_path, monkeypatch):
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "-qb", "main", str(seed)], check=True)
+    (seed / "README.md").write_text("project files")
+    subprocess.run(["git", "add", "README.md"], cwd=seed, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+        cwd=seed,
+        check=True,
+    )
+    subprocess.run(["git", "branch", "issue-1"], cwd=seed, check=True)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{seed}.insteadOf")
+
+
+@pytest.mark.parametrize(
+    "coding_first, mirror",
+    [
+        pytest.param(True, False, id="coding-first"),
+        pytest.param(False, False, id="chat-first"),
+        pytest.param(True, True, id="mirror-todo-first"),
+        pytest.param(False, True, id="mirror-chat-first"),
+    ],
+)
+def test_chat_reuses_the_ordinary_checkout_without_blocking_ordinary_work(
+    tmp_path, monkeypatch, clone_seed, coding_first, mirror
+):
+    workdir = str(tmp_path / "work")
+    project = "https://codeberg.org/owner/repo.git" if mirror else "owner/repo"
+    origin = project if mirror else "https://github.com/owner/repo"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    git = GitHelper()
+    github = GitHubClient()
+    first_clone_started, finish_first_clone = Event(), Event()
+    chat_started = Event()
+    chat_stop = Event()
+    clones = []
+
+    def clone(repo, target, *, unattended=None):
+        coding = unattended is None
+        clones.append("coding" if coding else "chat")
+        if coding == coding_first:
+            target.mkdir(exist_ok=True)
+            first_clone_started.set()
+            assert finish_first_clone.wait(10)
+        subprocess.run(["git", "clone", "-q", origin, str(target)], check=True)
+        (target / "local.md").write_text("coding" if coding else "chat")
+
+    monkeypatch.setattr(git if mirror else github, "clone_repository", clone)
+    target = git.resolve_repository(project)
+    assert target is not None
+
+    def prepare_chat():
+        chat_started.set()
+        return ensure_project_checkout(
+            workdir,
+            target,
+            git=git,
+            github_client=github,
+            unattended=chat_stop,
+        )
+
+    item = make_targeted_todo(target=project) if mirror else make_issue(1)
+
+    def prepare_code():
+        return Path(ensure_worktree(workdir, item, git=git, github_client=github))
+
+    first, second = (prepare_code, prepare_chat) if coding_first else (prepare_chat, prepare_code)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        blocked = pool.submit(first)
+        try:
+            assert first_clone_started.wait(5)
+            overlapping = pool.submit(second)
+            if coding_first:
+                assert chat_started.wait(5)
+                with pytest.raises(TimeoutError):
+                    overlapping.result(timeout=0.5)
+            else:
+                worktree = overlapping.result(timeout=5)
+            finish_first_clone.set()
+            if coding_first:
+                worktree = blocked.result(timeout=5)
+                base = overlapping.result(timeout=5)
+            else:
+                base = blocked.result(timeout=5)
+        finally:
+            finish_first_clone.set()
+            chat_stop.set()
+
+    assert clones == (["coding"] if coding_first else ["chat", "coding"])
+    assert main_repo_path(workdir, project) == base
+    legacy = Path(workdir) / "owner_repo"
+    if mirror:
+        assert not legacy.exists()
+        assert base.is_relative_to(Path(workdir) / ".workdash-chat")
+        chat_stop = Event()
+        assert prepare_chat() == base
+        assert clones == (["coding"] if coding_first else ["chat", "coding"])
+        assert set(base.parent.iterdir()) == {base}
+    else:
+        assert base == legacy
+        assert set(Path(workdir).iterdir()) == {base, worktree}
+    assert git.repository_matches(base, project)
+    assert (base / "local.md").read_text() == "coding"
+    assert (worktree / "README.md").read_text() == "project files"
+    assert (
+        existing_worktree_for_branch(
+            workdir, project, f"wt-{item.number}" if mirror else "issue-1", git=git
+        )
+        == worktree
+    )
+
+
+def test_cancelling_chat_does_not_wait_for_an_ordinary_clone(tmp_path, monkeypatch, clone_seed):
+    workdir = str(tmp_path / "work")
+    origin = "https://github.com/owner/repo"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    git, github = GitHelper(), GitHubClient()
+    target = git.resolve_repository("owner/repo")
+    assert target is not None
+    clone_started, release_clone, chat_started, chat_stop = Event(), Event(), Event(), Event()
+
+    def clone(repo, destination, *, unattended=None):
+        assert unattended is None
+        destination.mkdir()
+        clone_started.set()
+        assert release_clone.wait(10)
+        subprocess.run(["git", "clone", "-q", origin, str(destination)], check=True)
+
+    def prepare_chat():
+        chat_started.set()
+        return ensure_project_checkout(
+            workdir, target, git=git, github_client=github, unattended=chat_stop
+        )
+
+    monkeypatch.setattr(github, "clone_repository", clone)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ordinary = pool.submit(
+            ensure_worktree, workdir, make_issue(1), git=git, github_client=github
+        )
+        try:
+            assert clone_started.wait(5)
+            chat = pool.submit(prepare_chat)
+            assert chat_started.wait(5)
+            with pytest.raises(TimeoutError):
+                chat.result(timeout=0.5)
+            chat_stop.set()
+            with pytest.raises(RuntimeError, match="server is stopping"):
+                chat.result(timeout=2)
+            assert not ordinary.done()
+        finally:
+            chat_stop.set()
+            release_clone.set()
+        assert (Path(ordinary.result(timeout=5)) / "README.md").read_text() == "project files"
+
+
 @pytest.mark.parametrize("occupied", ["main", "worktree", "branch"])
 def test_targeted_todo_conflicts_never_mutate_another_repository(tmp_path, monkeypatch, occupied):
     main = tmp_path / "owner_repo"
@@ -1598,14 +1773,15 @@ def test_targeted_todo_conflicts_never_mutate_another_repository(tmp_path, monke
     marker = candidate / "work.txt"
     marker.write_text("uncommitted work")
     item = make_targeted_todo()
-    item.todo_target = "https://codeberg.org/owner/repo.git"
+    host = "github.com" if occupied == "main" else "codeberg.org"
+    item.todo_target = f"https://{host}/owner/repo.git"
     calls = []
 
     def fake_run(command, **kwargs):
         calls.append(command)
         if command == ["git", "config", "--local", "--get", "remote.origin.url"]:
             wrong = kwargs["cwd"] == (main if occupied == "main" else candidate)
-            origin = "https://github.com/owner/repo" if wrong else item.todo_target
+            origin = "https://gitlab.com/owner/repo" if wrong else item.todo_target
             return subprocess.CompletedProcess(command, 0, stdout=origin, stderr="")
         if command == ["git", "rev-parse", "--show-toplevel"]:
             return _git_show_toplevel(command, kwargs["cwd"])
@@ -1623,10 +1799,19 @@ def test_targeted_todo_conflicts_never_mutate_another_repository(tmp_path, monke
     assert all(command[0] == "git" for command in calls)
 
 
-def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monkeypatch):
-    # Redirect Git transport to a disposable local origin; no forge is contacted.
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+@pytest.mark.parametrize("legacy", [False, True], ids=["new-scoped-base", "existing-legacy-base"])
+def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monkeypatch, legacy):
+    # Only the final checkout directory opts into the local transport rewrite.
+    workdir = tmp_path / "workdir"
+    scoped = workdir / ".workdash-chat"
+    legacy_base = workdir / "owner_repo"
+    checkout = legacy_base if legacy else scoped / "*" / "owner_repo"
+    config = tmp_path / "gitconfig"
+    rewrite = tmp_path / "rewrite.gitconfig"
+    config.write_text(f'[includeIf "gitdir:{checkout}/.git"]\n    path = {rewrite}\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     origin = tmp_path / "origin"
     subprocess.run(["git", "init", "-b", "main", str(origin)], check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=origin, check=True)
@@ -1635,9 +1820,7 @@ def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monk
     subprocess.run(["git", "add", "."], cwd=origin, check=True)
     subprocess.run(["git", "commit", "-m", "initial"], cwd=origin, check=True, capture_output=True)
     target = "https://gitlab.com/group/owner/repo.git"
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", target)
+    rewrite.write_text(f'[url "{origin}"]\n    insteadOf = {target}\n')
     real_run = subprocess.run
     issue_bodies = []
 
@@ -1658,7 +1841,9 @@ def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monk
     item.todo_target = todo_target_from_body(issue_bodies[0])
     assert item.todo_target == target
     assert display_repo(item) == "owner/repo"
-    workdir = tmp_path / "workdir"
+    if legacy:
+        workdir.mkdir()
+        subprocess.run(["git", "clone", "-q", target, str(legacy_base)], check=True)
 
     worktree = Path(ensure_worktree(str(workdir), item))
 
@@ -1666,13 +1851,18 @@ def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monk
     assert (worktree / "source.py").read_text() == "value = 42\n"
     assert existing_worktree_path(str(workdir), item) == worktree
     assert ensure_worktree(str(workdir), item) == str(worktree)
-    item.todo_target = "https://github.com/group/owner/repo.git"
+    item.todo_target = "https://gitlab.com/other-group/owner/repo.git"
     assert existing_worktree_path(str(workdir), item) is None
     with pytest.raises(RuntimeError, match="belongs to a different repository"):
         ensure_worktree(str(workdir), item)
     assert (worktree / "source.py").read_text() == "value = 42\n"
     item.todo_target = target
-    main = workdir / "owner_repo"
+    if legacy:
+        assert not scoped.exists()
+        main = legacy_base
+    else:
+        assert not legacy_base.exists()
+        main = next(scoped.glob("*/owner_repo"))
     subprocess.run(
         ["git", "symbolic-ref", "--delete", "refs/remotes/origin/HEAD"], cwd=main, check=True
     )
@@ -1701,7 +1891,8 @@ def test_url_clone_failures_have_context_and_preserve_cause(tmp_path, monkeypatc
     item.todo_target = "https://forge.example/owner/repo.git"
 
     def fake_run(command, **kwargs):
-        assert command == ["git", "clone", item.todo_target, str(tmp_path / "owner_repo")]
+        assert command[:-1] == ["git", "clone", item.todo_target]
+        assert Path(command[-1]).is_relative_to(tmp_path / ".workdash-chat")
         raise failure
 
     monkeypatch.setattr(subprocess, "run", fake_run)

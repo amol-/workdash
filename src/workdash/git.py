@@ -1,11 +1,16 @@
 """Git command helpers for Workdash-owned repositories."""
 
+from __future__ import annotations
+
 import os
 import re
 import signal
 import subprocess
+import time
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from urllib.parse import urlsplit
 
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
@@ -18,6 +23,26 @@ class BinaryFileError(ValueError):
 
     def __init__(self, filepath: str) -> None:
         super().__init__(f"{filepath} is a binary file")
+
+
+@dataclass(frozen=True)
+class RepositoryTarget:
+    """Parsed repository coordinates and the key used to prove checkout identity."""
+
+    reference: str
+    host: str
+    path: str
+    key: str
+    shorthand: bool
+    has_embedded_credentials: bool
+
+    @property
+    def clone_reference(self) -> str:
+        return f"{self.host}/{self.path}" if self.shorthand else self.reference
+
+    @property
+    def repository_url(self) -> str:
+        return f"https://{self.clone_reference}" if self.shorthand else self.reference
 
 
 class GitHelper:
@@ -498,11 +523,6 @@ class GitHelper:
             )
         except (OSError, ValueError):
             return False
-        actual = self.repository_identity(self.remote_url(candidate, remote) or "")
-        expected = self.repository_identity(repo)
-        if actual and expected and actual[0] == expected[0] == "github.com":
-            actual = (actual[0], actual[1].lower())
-            expected = (expected[0], expected[1].lower())
         return (
             result.returncode == 0
             and upstream.returncode == 0
@@ -511,37 +531,39 @@ class GitHelper:
             and merge.stdout.splitlines() == [ref]
             and configured_remote.returncode == 0
             and configured_remote.stdout.splitlines() == [remote]
-            and expected is not None
-            and actual == expected
+            and self._remote_matches_repository(candidate, remote, repo)
         )
 
     def repository_matches(
-        self, candidate: Path, target: str, *, directory: Path | None = None
+        self, candidate: Path, target: str | RepositoryTarget, *, directory: Path | None = None
     ) -> bool:
         """Prove repository identity using the origin host and full repository path."""
-        if not self.is_worktree_root(directory or candidate):
-            return False
-        origin = self.remote_url(directory or candidate, "origin")
-        identity = self.repository_identity(target)
-        origin_identity = self.repository_identity(origin or "")
-        if identity is None or origin_identity is None or identity[0] != origin_identity[0]:
-            return False
-        if identity[0] == "github.com":
-            return identity[1].lower() == origin_identity[1].lower()
-        return identity[1] == origin_identity[1]
+        checkout = directory or candidate
+        return self.is_worktree_root(checkout) and self._remote_matches_repository(
+            checkout, "origin", target
+        )
 
-    @staticmethod
-    def repository_identity(target: str) -> tuple[str, str] | None:
-        """Normalize supported remote syntaxes without conflating hosts or nested paths."""
-        if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", target):
-            return "github.com", target
+    @classmethod
+    def resolve_repository(cls, target: str) -> RepositoryTarget | None:
+        """Resolve repository coordinates and the canonical checkout key."""
+        if _REPOSITORY_RE.fullmatch(target):
+            return RepositoryTarget(
+                target,
+                "github.com",
+                target,
+                f"github.com/{target.lower()}",
+                shorthand=True,
+                has_embedded_credentials=False,
+            )
         if not target or any(char.isspace() for char in target):
             return None
         if "://" not in target:
-            match = re.fullmatch(r"[^/@:]+@([^/:]+):(.+)", target)
+            match = re.fullmatch(r"([^/@:]+)@([^/:]+):(.+)", target)
             if match is None:
                 return None
-            host, path = match.groups()
+            login, host, server_path = match.groups()
+            transport = "scp"
+            has_embedded_credentials = False
         else:
             try:
                 url = urlsplit(target)
@@ -549,27 +571,58 @@ class GitHelper:
                     return None
                 if url.query or url.fragment:
                     return None
-                host, path = url.netloc.rsplit("@", 1)[-1], url.path.lstrip("/")
+                host, server_path = url.netloc.rsplit("@", 1)[-1], url.path
+                transport, login = url.scheme, url.username
+                has_embedded_credentials = login is not None and (
+                    transport != "ssh" or url.password is not None
+                )
             except ValueError:
                 return None
+        host = host.lower()
+        path = server_path if transport == "scp" else server_path.lstrip("/")
         path = path.rstrip("/").removesuffix(".git")
         parts = path.split("/")
         if len(parts) < 2 or any(part in {"", ".", ".."} for part in parts):
             return None
-        return host.lower(), path
+        if host in {"github.com", "gitlab.com", "codeberg.org"}:
+            key = f"{host}/{path.lower() if host == 'github.com' else path}"
+        elif transport == "scp":
+            key = f"{login}@{host}:{server_path}"
+        else:
+            # Other servers may serve distinct repositories by login, transport, or literal path.
+            authority = f"{login}@{host}" if login is not None else host
+            key = f"{transport}://{authority}{server_path}"
+        return RepositoryTarget(
+            target,
+            host,
+            path,
+            key,
+            shorthand=False,
+            has_embedded_credentials=has_embedded_credentials,
+        )
+
+    @classmethod
+    def repository_identity(cls, target: str) -> tuple[str, str] | None:
+        """Normalize supported remote syntaxes without conflating hosts or nested paths."""
+        resolved = cls.resolve_repository(target)
+        return (resolved.host, resolved.path) if resolved is not None else None
 
     def clone_github_repository(self, repo: str, target: Path, *, github_client) -> None:
         github_client.clone_repository(repo, target)
 
     def clone_repository(
-        self, url: str, destination: Path, *, noninteractive: bool = False
+        self,
+        url: str,
+        destination: Path,
+        *,
+        unattended: Event | None = None,
     ) -> None:
         """Clone a URL target with Git rather than a hosting-service CLI."""
         try:
             run_repository_clone(
                 ["git", "clone", url, str(destination)],
                 repository=url,
-                noninteractive=noninteractive,
+                unattended=unattended,
             )
         except FileNotFoundError as error:
             raise RuntimeError(
@@ -870,6 +923,13 @@ class GitHelper:
             return ""
         return f"{parts[-2]}/{parts[-1]}"
 
+    def _remote_matches_repository(
+        self, candidate: Path, remote: str, target: str | RepositoryTarget
+    ) -> bool:
+        origin = self.resolve_repository(self.remote_url(candidate, remote) or "")
+        expected = self.resolve_repository(target) if isinstance(target, str) else target
+        return origin is not None and expected is not None and origin.key == expected.key
+
 
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
@@ -885,11 +945,18 @@ def is_todo_target(value: str) -> bool:
     return is_repository_name(value) or GitHelper.repository_identity(value) is not None
 
 
-def run_repository_clone(command: list[str], *, repository: str, noninteractive: bool) -> None:
-    """Run Git or GitHub CLI cloning, bounding unattended clones on the dashboard."""
-    if not noninteractive:
+def run_repository_clone(
+    command: list[str],
+    *,
+    repository: str,
+    unattended: Event | None = None,
+) -> None:
+    """Run an ordinary clone, or an unattended clone with a dashboard stop signal."""
+    if unattended is None:
         subprocess.run(command, check=True, capture_output=True, text=True)
         return
+    if unattended.is_set():
+        raise RuntimeError("The Workdash server is stopping.")
 
     with subprocess.Popen(
         command,
@@ -907,11 +974,22 @@ def run_repository_clone(command: list[str], *, repository: str, noninteractive:
         text=True,
         start_new_session=True,
     ) as process:
+        deadline = time.monotonic() + _CLONE_TIMEOUT_SECONDS
         try:
-            _, stderr = process.communicate(timeout=_CLONE_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired as error:
+            while not unattended.is_set():
+                try:
+                    _, stderr = process.communicate(timeout=min(0.1, deadline - time.monotonic()))
+                    break
+                except subprocess.TimeoutExpired as error:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"Timed out cloning {repository} on the dashboard."
+                        ) from error
+            else:
+                raise RuntimeError("The Workdash server is stopping.")
+        except BaseException:
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
-            raise RuntimeError(f"Timed out cloning {repository} on the dashboard.") from error
+            raise
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command, stderr=stderr)

@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -21,7 +21,6 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from shlex import quote
 from typing import cast
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .. import agent_execution, launcher
@@ -97,6 +96,7 @@ _LAUNCH_VISIBILITY_INTERVAL_SECONDS = 0.5
 # An unconfirmed launch may still have started an agent, so the worktree refuses
 # new launches for this long unless its pane shows up first.
 _UNCONFIRMED_LAUNCH_TTL_SECONDS = 60.0
+_CHAT_JOB_TTL_SECONDS = 10 * 60
 # The merge-state read behind the review round count is optional, so it gets one
 # shared monotonic deadline that disables retry: a rate-limited dispatch skips
 # the count instead of stalling the launch.
@@ -247,6 +247,10 @@ class WorkdashSession:
             git=self._git,
             github_client=getattr(backend, "github_client", None),
         )
+        self._chat_jobs_lock = threading.Lock()
+        self._chat_jobs: dict[str, tuple[Future[dict[str, object]], float | None]] = {}
+        self._chat_stop = threading.Event()
+        self._chat_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="workdash-chat")
         self._review_lock = threading.Lock()
         self._active_reviews: dict[
             tuple[str, int], tuple[dict[str, object], Future[dict[str, object]]]
@@ -1782,77 +1786,124 @@ class WorkdashSession:
                 "pane_id": launch.pane_id,
             }
 
-    def chat(
+    def start_chat(
         self, *, project: str, agent: str | None = None, group: str | None = None
     ) -> dict[str, object]:
-        """Start a project conversation without claiming or updating a checkout."""
+        """Open a chat without blocking the dashboard listener."""
+        job_id = uuid4().hex
+        with self._chat_jobs_lock:
+            self._require_chat_running()
+            now = time.monotonic()
+            for key, (_, expires_at) in list(self._chat_jobs.items()):
+                if expires_at is not None and expires_at <= now:
+                    del self._chat_jobs[key]
+            future = self._chat_executor.submit(
+                self._open_chat, project=project, agent=agent, group=group
+            )
+            self._chat_jobs[job_id] = (future, None)
 
+        def mark_completed(completed):
+            with self._chat_jobs_lock:
+                if job_id in self._chat_jobs:
+                    self._chat_jobs[job_id] = (completed, time.monotonic() + _CHAT_JOB_TTL_SECONDS)
+
+        # A completed future can invoke the callback immediately.
+        future.add_done_callback(mark_completed)
+        return {"job_id": job_id}
+
+    def poll_chat(self, job_id: str) -> dict[str, object]:
+        """Return the pending handle or collect the outcome once."""
+        with self._chat_jobs_lock:
+            job = self._chat_jobs.get(job_id)
+            if job is None:
+                raise WorkdashControlError("not_found", "Chat job not found.", status=404)
+            future, _ = job
+            if not future.done():
+                return {"job_id": job_id}
+            del self._chat_jobs[job_id]
+        return future.result()
+
+    def stop_chat_jobs(self) -> None:
+        """Cancel active clones, drain chat work, and discard outstanding handles."""
+        with self._chat_jobs_lock:
+            self._chat_stop.set()
+        self._chat_executor.shutdown(cancel_futures=True)
+        with self._chat_jobs_lock:
+            self._chat_jobs.clear()
+
+    def _open_chat(
+        self, *, project: str, agent: str | None, group: str | None
+    ) -> dict[str, object]:
         _validate_group(group)
         project = project.strip()
-        identity = self.git.repository_identity(project)
+        target = self.git.resolve_repository(project)
         if parse_item_target(project) is not None or (
-            identity is not None and _is_forge_item_path(*identity)
+            target is not None and _is_forge_item_path(target.host, target.path)
         ):
             raise WorkdashControlError(
                 "bad_request",
                 "Chat requires a project, not an issue or pull request.",
                 status=HTTPStatus.BAD_REQUEST,
             )
-        if identity is None:
+        if target is None:
             raise WorkdashControlError(
                 "bad_request",
                 "Chat project must be a GitHub owner/repo or a supported Git URL.",
                 status=HTTPStatus.BAD_REQUEST,
             )
-        if "://" in project:
-            url = urlsplit(project)
-            if url.username is not None and (url.scheme != "ssh" or url.password is not None):
-                raise WorkdashControlError(
-                    "bad_request",
-                    "Chat does not accept embedded credentials in project URLs; "
-                    "configure Git credentials on the dashboard.",
-                    status=HTTPStatus.BAD_REQUEST,
-                )
-        backend, path = identity
+        if target.has_embedded_credentials:
+            raise WorkdashControlError(
+                "bad_request",
+                "Chat does not accept embedded credentials in project URLs; "
+                "configure Git credentials on the dashboard.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
         selected_agent = self.config.conversational_agent if agent is None else agent
         if selected_agent not in self.config.configured_code_agents():
             raise self._unusable_agent_error(selected_agent, "chat", "launch")
         command = self.config.code_agent_launch_command_tokens(selected_agent)
 
-        repository_url = f"https://github.com/{path}" if is_repository_name(project) else project
         skill = Path(self.config.workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md"
         prompt = render_prompt(
             "project_chat.txt",
             assistant_prompt=render_prompt("conversational_agent.txt", skill_path=skill).strip(),
-            repository_url=repository_url,
-            backend=backend,
+            repository_url=target.repository_url,
+            backend=target.host,
             todo_target=quote(project),
         )
+        checkout = ensure_project_checkout(
+            self.config.workdir,
+            target,
+            git=self.git,
+            github_client=self.backend.github_client,
+            unattended=self._chat_stop,
+        )
         with self._lock:
-            checkout = ensure_project_checkout(
-                self.config.workdir,
-                project,
-                git=self.git,
-                github_client=self.backend.github_client,
-            )
+            self._require_chat_running()
             launch = agent_execution.executor.launch(
                 str(checkout),
                 prompt,
                 command,
                 work_action="chat",
                 zellij_session=self.zellij_session,
-                group=group or path.rsplit("/", 1)[-1],
+                group=group or target.path.rsplit("/", 1)[-1],
             )
             self._confirm_agent_pane(
                 launch, f"chat agent for {project}", info_command="workdash info --all"
             )
         return {
             "project": project,
-            "backend": backend,
+            "backend": target.host,
             "cwd": launch.cwd,
             "pane_title": launch.pane_title,
             "pane_id": launch.pane_id,
         }
+
+    def _require_chat_running(self) -> None:
+        if self._chat_stop.is_set():
+            raise WorkdashControlError(
+                "server_stopping", "The Workdash server is stopping.", status=503
+            )
 
     def ready(self, *, scope: str, fail_unconfirmed: bool = False) -> dict[str, object]:
         """Report the ready work of a scope, ready pull requests first.
