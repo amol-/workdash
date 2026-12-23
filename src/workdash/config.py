@@ -577,11 +577,6 @@ def _write_executable(destination: Path, binary: bytes, *, atomic: bool) -> str:
                 )
     destination.parent.mkdir(parents=True, exist_ok=True)
     execute_bits = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-    if not atomic:
-        destination.write_bytes(binary)
-        destination.chmod(destination.stat().st_mode | execute_bits)
-        return str(destination)
-
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         staged = Path(directory) / destination.name
         staged.write_bytes(binary)

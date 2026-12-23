@@ -2012,10 +2012,21 @@ def test_configure_repairs_zellij_from_pinned_platform_archive(
             create_only=create_only,
         )
 
-        assert previous_install.read() == (previous_bytes if create_only else payload)
-    assert destination.is_symlink() == symlinked
+        # Replaced, not truncated in place: a running executable can be updated
+        # and an open handle keeps the old bytes.
+        assert previous_install.read() == previous_bytes
+    assert not destination.is_symlink()
     assert destination.read_bytes() == payload
-    assert destination.stat().st_mode & 0o777 == 0o751
+    if symlinked:
+        # The link itself is replaced; its target is left untouched.
+        assert target.read_bytes() == previous_bytes
+        assert target.stat().st_mode & 0o777 == 0o640
+        new_file = tmp_path / "new-file"
+        new_file.touch()
+        expected_mode = (new_file.stat().st_mode & 0o777) | 0o111
+    else:
+        expected_mode = 0o751
+    assert destination.stat().st_mode & 0o777 == expected_mode
     assert client.download_release.call_args.args[0] == (
         f"https://github.com/zellij-org/zellij/releases/download/v{ZELLIJ_VERSION}/"
         "zellij-aarch64-apple-darwin.tar.gz"
@@ -2111,13 +2122,15 @@ def test_automatic_setup_refuses_symlinked_directory(
     client.download_release.return_value = archive_bytes.getvalue()
     monkeypatch.setattr("workdash.config.platform.machine", lambda: "x86_64")
     monkeypatch.setattr("workdash.config.platform.system", lambda: "Linux")
-    monkeypatch.setattr(
-        "workdash.config.tempfile.TemporaryDirectory",
-        MagicMock(side_effect=AssertionError("Dependency staging must not start")),
-    )
-
-    with pytest.raises(RuntimeError, match="workdash --configure") as refusal:
-        configure(config_path, which_fn=_on_path(on_path), github_client=client, create_only=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "workdash.config.tempfile.TemporaryDirectory",
+            MagicMock(side_effect=AssertionError("Dependency staging must not start")),
+        )
+        with pytest.raises(RuntimeError, match="workdash --configure") as refusal:
+            configure(
+                config_path, which_fn=_on_path(on_path), github_client=client, create_only=True
+            )
 
     assert f"symlinked directory {linked_dir}." in str(refusal.value)
     assert linked_dir.readlink() == original_target
