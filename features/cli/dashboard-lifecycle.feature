@@ -111,6 +111,7 @@ Feature: Start and reopen a persistent dashboard
     Then Workdash refuses, names both addresses, and leaves the original dashboard running
     When the user presses `q` in the dashboard and retries the same launch
     Then Workdash still refuses, names both addresses, and leaves the existing panes unchanged
+    And `workdash info` cannot reach the stopped dashboard
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S035
   Scenario: Reopen a dashboard from its original session after upgrading

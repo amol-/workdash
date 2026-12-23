@@ -1832,6 +1832,80 @@ def test_plugin_recovery_follows_the_running_dashboard(tmp_path, monkeypatch, re
         assert dashboard["info"](address).returncode == 0
 
 
+@pytest.mark.private_zellij_server
+def test_quit_stops_serving_while_plugin_recovery_is_waiting_on_zellij(tmp_path):
+    with (
+        _private_socket_dir() as sockets,
+        contextmanager(dashboard_restart)(tmp_path, sockets) as dashboard,
+    ):
+        env = dashboard["env"]
+        address = env["WORKDASH_HOST"]
+        script = tmp_path / "workdash"
+        query_pending = tmp_path / "query-pending"
+        release = tmp_path / "release-query"
+        script.write_text(
+            script.read_text().replace(
+                "raise SystemExit(cli.main())",
+                "import threading, time\nfrom pathlib import Path\n"
+                "from workdash import launcher\n"
+                "recover_plugin = launcher.zellij._load_missing_workdash_plugin\n"
+                "read_panes = launcher._read_zellij_panes\n"
+                "def recover(session, *, stopped):\n"
+                "    worker = threading.current_thread()\n"
+                "    def read(*args, **kwargs):\n"
+                f"        pending, release = Path({str(query_pending)!r}), Path({str(release)!r})\n"
+                "        if threading.current_thread() is worker and not pending.exists():\n"
+                "            pending.touch()\n"
+                "            deadline = time.monotonic() + 60\n"
+                "            while not release.exists():\n"
+                "                assert time.monotonic() < deadline, 'test did not release query'\n"
+                "                time.sleep(0.05)\n"
+                "        return read_panes(*args, **kwargs)\n"
+                "    launcher._read_zellij_panes = read\n"
+                "    recover_plugin(session, stopped=stopped)\n"
+                "launcher.zellij._load_missing_workdash_plugin = recover\n"
+                "raise SystemExit(cli.main())",
+            )
+        )
+        action = dashboard["action"]
+        wait_for = dashboard["wait_for"]
+        try:
+            pane, _ = dashboard["launch_legacy_dashboard"]()
+            wait_for(query_pending.exists, bool, "plugin recovery did not query Zellij")
+            assert not _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all")))
+            record_dir = Path(env["HOME"]) / ".config/workdash/sessions"
+            [record] = record_dir.rglob(f"{_session_name_for_address(address)}.json")
+            assert json.loads(record.read_text())["dashboard"]["pid"] is not None
+
+            def info():
+                return subprocess.run(
+                    [script, "info"], env=env, capture_output=True, text=True, timeout=5
+                )
+
+            assert info().returncode == 0
+            action("write-chars", "--pane-id", pane, "q")
+            wait_for(
+                info,
+                lambda result: (
+                    result.returncode == 1 and "No Workdash server is reachable" in result.stderr
+                ),
+                "quit left the dashboard serving",
+            )
+            assert json.loads(record.read_text())["dashboard"] == {
+                "pid": None,
+                "address": address,
+                "pane_id": None,
+            }
+            assert "Dashboard exited." not in action("dump-screen", "--pane-id", pane)
+        finally:
+            release.touch()
+        wait_for(
+            lambda: action("dump-screen", "--pane-id", pane),
+            lambda screen: "Dashboard exited." in screen,
+            "dashboard did not finish quitting after the query returned",
+        )
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Zellij uses XDG_RUNTIME_DIR on Linux")
 def test_implicit_zellij_socket_directories_keep_separate_dashboard_addresses(tmp_path):
     with (

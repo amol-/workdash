@@ -551,9 +551,14 @@ def _stopped_dashboard_conflict_is_reported(address_recovery, stopped_dashboard_
     assert refusal.returncode == 1, refusal.stderr
     assert original_address in refusal.stderr
     assert _same_port_address(address_recovery) in refusal.stderr
-    original = address_recovery["info"](original_address)
-    assert original.returncode != 0, original.stdout
     assert panes == address_recovery["terminal_panes"]()
+
+
+@then("`workdash info` cannot reach the stopped dashboard")
+def _dashboard_no_longer_reachable(address_recovery):
+    result = address_recovery["info"](address_recovery["env"]["WORKDASH_HOST"])
+    assert result.returncode == 1, result.stdout
+    assert "No Workdash server is reachable" in result.stderr, result.stderr
 
 
 @given(
