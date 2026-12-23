@@ -553,7 +553,7 @@ def _zellij_startup_layout(
         skill_path=Path(workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md",
     ).strip()
     agent = build_agent_command_line(agent_command, prompt)
-    plugin = _quote_kdl_string(_workdash_plugin_url("Failed to start Workdash"))
+    plugin = _quote_kdl_string(_workdash_plugin_path("Failed to start Workdash").as_uri())
     return (
         f"session_name {_quote_kdl_string(session_name)}\n"
         'on_force_close "detach"\n'
@@ -1064,16 +1064,19 @@ def _read_zellij_panes(
     return [pane for pane in panes if isinstance(pane, dict)]
 
 
-def _workdash_plugin_url(context: str) -> str:
+def _workdash_plugin_path(context: str) -> Path:
     path = Path(__file__).with_name("plugins") / "workdash.wasm"
     if not path.is_file():
         raise RuntimeError(f"{context}: missing required Zellij workdash plugin {path}.")
-    return f"file:{path}"
+    return path
 
 
-def _find_workdash_plugin(panes: list[dict[str, object]], url: str) -> dict[str, object] | None:
+def _find_workdash_plugin(panes: list[dict[str, object]], path: Path) -> dict[str, object] | None:
+    # Zellij lists local plugin locations as decoded paths with a file: prefix.
+    location = f"file:{path}"
     return next(
-        (pane for pane in panes if pane.get("is_plugin") and pane.get("plugin_url") == url), None
+        (pane for pane in panes if pane.get("is_plugin") and pane.get("plugin_url") == location),
+        None,
     )
 
 
@@ -1571,7 +1574,8 @@ class Zellij:
                 raise RuntimeError(f"{context}: pane {pane_id} is not a live pane.")
             live_panes.append(pane)
 
-        plugin = _find_workdash_plugin(panes, _workdash_plugin_url(context))
+        plugin_path = _workdash_plugin_path(context)
+        plugin = _find_workdash_plugin(panes, plugin_path)
         if plugin is None:
             raise RuntimeError(
                 f"{context}: missing required Zellij workdash plugin in session {session!r}. "
@@ -1587,7 +1591,12 @@ class Zellij:
             return result
 
         rejection = self._move_panes_with_workdash_plugin(
-            session, requested, target_tab_id, plugin=plugin, context=context
+            session,
+            requested,
+            target_tab_id,
+            plugin=plugin,
+            plugin_url=plugin_path.as_uri(),
+            context=context,
         )
         if rejection == "target_missing":
             raise RuntimeError(f"{context}: target tab {group!r} no longer exists.")
@@ -1628,9 +1637,9 @@ class Zellij:
 
     def _load_missing_workdash_plugin(self, session: str, *, stopped: threading.Event) -> None:
         context = f"Failed to restart Workdash for {session!r}"
-        url = _workdash_plugin_url(context)
+        path = _workdash_plugin_path(context)
         panes = _read_zellij_panes(session)
-        if _find_workdash_plugin(panes, url) is not None:
+        if _find_workdash_plugin(panes, path) is not None:
             return
         dashboard_pane_id = os.environ.get("ZELLIJ_PANE_ID")
         prefix = [_resolve_zellij_binary(), "--session", session, "action"]
@@ -1666,7 +1675,7 @@ class Zellij:
             if active_tab != dashboard_pane["tab_id"] or stopped.is_set():
                 continue
             result = _run_launch_command(
-                [*prefix, "launch-plugin", "--floating", "--no-focus", url],
+                [*prefix, "launch-plugin", "--floating", "--no-focus", path.as_uri()],
                 context=f"{context}: failed to load the Zellij workdash plugin",
                 timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
             )
@@ -1698,6 +1707,7 @@ class Zellij:
         target_tab_id: str,
         *,
         plugin: dict[str, object],
+        plugin_url: str,
         context: str,
     ) -> str | None:
         payload = {
@@ -1733,7 +1743,7 @@ class Zellij:
                     *prefix,
                     "pipe",
                     "--plugin",
-                    str(plugin["plugin_url"]),
+                    plugin_url,
                     "--name",
                     "workdash",
                     "--",

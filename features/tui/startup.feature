@@ -1,6 +1,8 @@
 @feature:F-TUI-STARTUP
 Feature: Open the dashboard in Zellij
 
+  First launch works even when the Workdash installation path contains `#`.
+
   @id:F-TUI-STARTUP-S007
   Scenario: Approve Workdash's Zellij permissions on first launch
     Given the user is outside Zellij and has configured a conversational agent

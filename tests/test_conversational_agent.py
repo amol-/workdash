@@ -83,7 +83,7 @@ def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
     assert "it's $(false)" in args[0]
 
 
-def _build_and_install_distribution(tmp_path):
+def _build_and_install_distribution(tmp_path, install_dir="installed"):
     import subprocess
     import sys
 
@@ -107,7 +107,7 @@ def _build_and_install_distribution(tmp_path):
         ],
         check=True,
     )
-    installed = tmp_path / "installed"
+    installed = tmp_path / install_dir
     subprocess.run(
         [
             sys.executable,
@@ -164,7 +164,12 @@ configure(Path("config.json"), input_fn=lambda prompt: "" if prompt.startswith((
 
 @pytest.mark.private_zellij_server
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
-def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "install_dir", ["install workdash", "install #workdash"], ids=["space", "hash"]
+)
+def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(
+    tmp_path, monkeypatch, install_dir
+):
     import json
     import os
     import subprocess
@@ -177,7 +182,7 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
     )
     from workdash.launcher import zellij as zellij_client
 
-    installed = _build_and_install_distribution(tmp_path)
+    installed = _build_and_install_distribution(tmp_path, install_dir)
     layout = subprocess.check_output(
         [
             sys.executable,
