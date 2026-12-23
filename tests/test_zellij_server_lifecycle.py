@@ -626,9 +626,10 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
             with (
                 expected as cleanup_error,
                 monkeypatch.context() as fault,
-                _start_live_zellij_session(
-                    session_env, config, debug=case == "debug-server"
-                ) as name,
+                _start_live_zellij_session(session_env, config, debug=case == "debug-server") as (
+                    name,
+                    _,
+                ),
             ):
                 socket_dir = os.environ["ZELLIJ_SOCKET_DIR"]
                 assert socket_dir != previous_socket_dir

@@ -548,7 +548,9 @@ def _wait_for_initial_pty_output(fd, marker, *, timeout):
 
 
 @contextmanager
-def _start_live_zellij_session(session_env, config, *, name=None, width=120, debug=False):
+def _start_live_zellij_session(
+    session_env, config, *, name=None, width=120, debug=False, layout_path=None
+):
     """Start one uniquely-named session in the given Zellij env and clean it up.
 
     Cleanup deletes only this session and its owned pane processes; it never
@@ -569,13 +571,17 @@ def _start_live_zellij_session(session_env, config, *, name=None, width=120, deb
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
-        command = [zellij, "--session", name]
+        command = [zellij]
         if debug:
             command.append("--debug")
+        if layout_path is None:
+            command.extend(["--session", name])
+        else:
+            command.extend(["--layout", layout_path, "attach", "--create", name])
         os.execve(zellij, command, env)
     try:
         _wait_for_initial_pty_output(fd, _SHELL_READY.encode(), timeout=15)
-        yield name
+        yield name, fd
     finally:
         _cleanup_sessions(zellij, env, [(name, pid, fd)])
 
@@ -584,7 +590,7 @@ def _start_live_zellij_session(session_env, config, *, name=None, width=120, deb
 def live_zellij_session(monkeypatch, *, config=None, name=None):
     """A uniquely-named session on the shared per-session Zellij server."""
     with _shared_zellij_env(monkeypatch) as session_env:
-        with _start_live_zellij_session(session_env, config, name=name) as session:
+        with _start_live_zellij_session(session_env, config, name=name) as (session, _):
             yield session
 
 
@@ -592,7 +598,7 @@ def live_zellij_session(monkeypatch, *, config=None, name=None):
 def private_live_zellij_session(monkeypatch, *, config=None, width=120):
     """A uniquely-named session on a private per-test Zellij server."""
     with _private_zellij_env(monkeypatch) as session_env:
-        with _start_live_zellij_session(session_env, config, width=width) as name:
+        with _start_live_zellij_session(session_env, config, width=width) as (name, _):
             yield name
 
 
@@ -709,37 +715,31 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
     )
     layout = shutil.move(layout, tmp_path / "layout.kdl")
     config = tmp_path / "zellij.kdl"
-    config.write_text(ZELLIJ_TEST_CONFIG + f'default_layout "{layout}"\n')
-    with private_live_zellij_session(monkeypatch, config=config) as name:
+    # Zellij needs a layout directory even for an absolute path on a fresh home.
+    config.write_text(ZELLIJ_TEST_CONFIG + f'layout_dir "{tmp_path}"\n')
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, config, layout_path=layout) as (name, fd),
+    ):
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
 
-        def action(*args, check=True, timeout=15):
+        def action(*args, check=True):
             return subprocess.run(
                 [zellij, "--session", name, "action", *args],
                 capture_output=True,
                 text=True,
                 check=check,
-                timeout=timeout,
+                timeout=15,
             )
 
-        # Startup needs the plugin loaded, not focused in the attached client.
-        deadline = time.monotonic() + 10
-        while (remaining := deadline - time.monotonic()) > 0:
-            listing = action("list-panes", "--json", "--all", check=False, timeout=remaining)
-            if listing.returncode == 0:
-                with suppress(json.JSONDecodeError):
-                    plugins = _workdash_plugin_panes(json.loads(listing.stdout))
-                    if len(plugins) == 1:
-                        [plugin] = plugins
-                        break
-            time.sleep(0.1)
-        else:
-            pytest.fail(
-                f"Expected one loaded Workdash plugin pane; list-panes exit={listing.returncode}, "
-                f"stdout={listing.stdout!r}, stderr={listing.stderr!r}"
-            )
+        # Zellij needs input from the attached client before CLI focus targets it.
+        os.write(fd, b" ")
+
+        panes = zellij_client.load_zellij_panes(name)
+        assert {pane["tab_name"] for pane in panes} == {"dashboard"}
+        [plugin] = _workdash_plugin_panes(panes)
         if preexisting_tab:
             action("new-tab", "--name=project", "--no-focus")
 
@@ -774,6 +774,14 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
             pid_file.exists() and pid_file.read_text().strip() for _, _, pid_file in launches
         )
         pids = [int(pid_file.read_text().strip()) for _, _, pid_file in launches]
+        other_tab_id = int(action("new-tab", "--name=other", "--no-focus").stdout)
+        other_terminal = next(
+            pane
+            for pane in zellij_client.load_zellij_panes(name)
+            if pane["tab_id"] == other_tab_id and not pane["is_plugin"]
+        )
+        focused_pane = f"terminal_{other_terminal['id']}"
+        action("focus-pane-id", focused_pane)
 
         outcome: dict[str, object] = {}
 
@@ -799,8 +807,9 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
         moved = outcome["result"]
         assert isinstance(moved, dict)
         assert moved["tab_name"] == "project"
+        assert action("list-clients").stdout.splitlines()[1].split()[1] == focused_pane
         panes = zellij_client.load_zellij_panes(name)
-        assert {pane["tab_name"] for pane in panes} == {"dashboard", "project"}
+        assert {pane["tab_name"] for pane in panes} == {"dashboard", "project", "other"}
         for launch, _, _ in launches:
             pane = next(
                 pane
