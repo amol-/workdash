@@ -35,6 +35,7 @@ from test_zellij_integration import (
     _session_processes,
     _start_dashboard_terminal,
     _wait_for_initial_pty_output,
+    _workdash_plugin_panes,
 )
 from test_zellij_integration import (
     private_live_zellij_session as live_zellij_session,
@@ -762,6 +763,8 @@ def exited_dashboard(tmp_path):
             while not run("--session", name, "action", "list-clients").stdout.splitlines()[1:]:
                 assert time.monotonic() < deadline, "the first terminal did not attach"
                 time.sleep(0.1)
+            panes = run("--session", name, "action", "list-panes", "--json", "--all")
+            [plugin] = _workdash_plugin_panes(json.loads(panes.stdout))
             tab = run(
                 "--session", name, "action", "new-tab", "--name", "work", "--cwd", str(tmp_path)
             )
@@ -786,6 +789,9 @@ def exited_dashboard(tmp_path):
                 assert time.monotonic() < deadline, "saved command did not start"
                 time.sleep(0.1)
             saved_pid = int(runs.read_text())
+            closed = run("--session", name, "action", "close-pane", "-p", f"plugin_{plugin['id']}")
+            assert closed.returncode == 0, closed.stderr
+            assert "workdash.wasm" not in run("--session", name, "action", "dump-layout").stdout
             stop_for_resurrection()
             assert saved_pid in _live_processes(), "the saved pane did not survive the session stop"
             yield SimpleNamespace(
@@ -847,10 +853,22 @@ def test_resurrected_work_panes_and_later_tabs_survive_another_exit(tmp_path, ex
             for line in run("list-sessions", "--no-formatting").stdout.splitlines()
         )
         assert session.config.read_text() == conflicting
+
+    def recovered_panes():
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            panes = json.loads(
+                run("--session", name, "action", "list-panes", "--json", "--all").stdout
+            )
+            if len(_workdash_plugin_panes(panes)) == 1:
+                return panes
+            time.sleep(0.1)
+        pytest.fail(f"Expected a single Workdash plugin after attaching: {panes!r}")
+
     session.config.write_text(recovery_config)
     session.reopen()
     assert session.client.request("list")["items"] == []
-    panes = json.loads(run("--session", name, "action", "list-panes", "--json", "--all").stdout)
+    panes = recovered_panes()
     assert runs.read_text().splitlines() == [str(saved_pid)]
     assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
     work = next(
@@ -913,7 +931,7 @@ def test_resurrected_work_panes_and_later_tabs_survive_another_exit(tmp_path, ex
     time.sleep(4)
     session.stop(save=False)
     session.reopen()
-    panes = json.loads(run("--session", name, "action", "list-panes", "--json", "--all").stdout)
+    panes = recovered_panes()
     assert any(p["tab_name"] == "work" for p in panes)
     assert not any(p["tab_name"] == "unsaved-work" for p in panes)
 

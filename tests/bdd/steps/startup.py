@@ -352,6 +352,16 @@ def _launch_dashboard(dashboard_lifecycle):
     return dashboard_lifecycle["launch_dashboard"]()
 
 
+@when("approves Workdash's first Zellij permission prompt")
+def _approve_plugin(dashboard_lifecycle):
+    dashboard_lifecycle["approve_plugin"]()
+
+
+@then("the permission prompt closes and the dashboard is ready to use")
+def _plugin_prompt_closes(dashboard_lifecycle):
+    dashboard_lifecycle["verify_plugin_prompt_closed"]()
+
+
 @then("the dashboard responds to `/` and the user types text in the conversational agent pane")
 def _dashboard_and_agent_are_usable(dashboard_lifecycle, original_panes):
     dashboard_lifecycle["verify_dashboard_and_agent"](original_panes)

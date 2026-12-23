@@ -869,23 +869,36 @@ def _wait_for_plugin_permission_prompt(action) -> None:
     pytest.fail("Zellij did not show the first-use plugin permission prompt")
 
 
-def _workdash_move_plugin_panes(panes: list[dict[str, object]]) -> list[dict[str, object]]:
+def _workdash_plugin_panes(panes: list[dict[str, object]]) -> list[dict[str, object]]:
     return [
         pane
         for pane in panes
-        if pane.get("is_plugin") and pane.get("title") == "workdash-move-panes"
+        if pane.get("is_plugin") and "workdash.wasm" in str(pane.get("title") or "")
     ]
 
 
-def _assert_move_plugin_cleanup(zellij_client, session: str) -> None:
+def _assert_workdash_plugin_hidden(zellij_client, session: str) -> int:
+    """The plugin stays loaded after a call; it must end hidden and unfocused."""
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         panes = zellij_client.load_zellij_panes(session)
-        if not _workdash_move_plugin_panes(panes):
+        plugins = _workdash_plugin_panes(panes)
+        if len(plugins) == 1 and plugins[0]["is_suppressed"] and not plugins[0]["is_focused"]:
+            return plugins[0]["id"]
+        time.sleep(0.1)
+    pytest.fail(f"Expected one hidden Workdash plugin pane, got {plugins!r}")
+
+
+def _assert_workdash_plugin_gone(zellij_client, session: str) -> None:
+    """A refused permission makes the launcher close the plugin pane."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        panes = zellij_client.load_zellij_panes(session)
+        if not _workdash_plugin_panes(panes):
             return
         time.sleep(0.1)
     panes = zellij_client.load_zellij_panes(session)
-    assert not _workdash_move_plugin_panes(panes)
+    assert not _workdash_plugin_panes(panes)
 
 
 @pytest.mark.private_zellij_server
@@ -893,9 +906,19 @@ def _assert_move_plugin_cleanup(zellij_client, session: str) -> None:
 def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
     tmp_path, monkeypatch, preexisting_tab
 ):
+    from workdash.launcher import _write_zellij_startup_layout
     from workdash.launcher import zellij as zellij_client
 
-    with private_live_zellij_session(monkeypatch) as name:
+    layout = _write_zellij_startup_layout(
+        ["/bin/sh", "-i"],
+        session_name="workdash-layout",
+        agent_command=["sleep", "120"],
+        workdir=str(tmp_path),
+    )
+    layout = shutil.move(layout, tmp_path / "layout.kdl")
+    config = tmp_path / "zellij.kdl"
+    config.write_text(ZELLIJ_TEST_CONFIG + f'default_layout "{layout}"\n')
+    with private_live_zellij_session(monkeypatch, config=config) as name:
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
@@ -909,8 +932,8 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
                 timeout=15,
             )
 
-        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
-        permissions.unlink(missing_ok=True)
+        _wait_for_plugin_permission_prompt(action)
+        [plugin] = _workdash_plugin_panes(zellij_client.load_zellij_panes(name))
         if preexisting_tab:
             action("new-tab", "--name=project", "--no-focus")
 
@@ -971,6 +994,7 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
         assert isinstance(moved, dict)
         assert moved["tab_name"] == "project"
         panes = zellij_client.load_zellij_panes(name)
+        assert {pane["tab_name"] for pane in panes} == {"dashboard", "project"}
         for launch, _, _ in launches:
             pane = next(
                 pane
@@ -981,13 +1005,56 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
             assert pane["tab_name"] == "project"
         for pid in pids:
             os.kill(pid, 0)
-        _assert_move_plugin_cleanup(zellij_client, name)
+        plugin_id = _assert_workdash_plugin_hidden(zellij_client, name)
+        assert plugin_id == plugin["id"]
+        request = (
+            json.dumps(
+                {
+                    "command": "move_panes",
+                    "pane_ids": moved["pane_ids"],
+                    "target_tab_id": plugin["tab_id"],
+                }
+            )
+            + "\n"
+        )
+        reply = subprocess.run(
+            [
+                zellij,
+                "--session",
+                name,
+                "pipe",
+                "--plugin",
+                plugin["plugin_url"],
+                "--name",
+                "test-label-not-the-pipe-id",
+                "--",
+                request,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        assert reply.stdout.endswith("\n")
+        assert len(reply.stdout.splitlines()) == 1
+        assert json.loads(reply.stdout) == {"ok": True}
+        assert _assert_workdash_plugin_hidden(zellij_client, name) == plugin_id
+        panes = zellij_client.load_zellij_panes(name)
+        moved_ids = {
+            f"terminal_{pane['id']}"
+            for pane in panes
+            if pane["tab_id"] == plugin["tab_id"] and not pane["is_plugin"]
+        }
+        assert set(moved["pane_ids"]) <= moved_ids
         for _, stop, _ in launches:
             stop.touch()
 
 
 @pytest.mark.private_zellij_server
-def test_move_live_panes_to_group_tab_retry_after_refusal_can_be_approved(tmp_path, monkeypatch):
+def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
+    tmp_path, monkeypatch
+):
     from workdash.launcher import zellij as zellij_client
 
     with private_live_zellij_session(monkeypatch) as name:
@@ -1014,73 +1081,42 @@ def test_move_live_panes_to_group_tab_retry_after_refusal_can_be_approved(tmp_pa
             group=None,
         )
 
-        first_outcome: dict[str, object] = {}
+        for answer in ("n", "y"):
+            zellij_client.load_plugin_on_dashboard_restart(name)
+            outcome: dict[str, object] = {}
 
-        def refuse_once():
-            try:
-                zellij_client.move_live_panes_to_group_tab(
-                    name,
-                    [launch.pane_id],
-                    "project",
-                    context="test",
-                )
-            except Exception as error:  # noqa: BLE001
-                first_outcome["error"] = error
+            def move():
+                try:
+                    outcome["result"] = zellij_client.move_live_panes_to_group_tab(
+                        name, [launch.pane_id], "project", context="test"
+                    )
+                except RuntimeError as error:
+                    outcome["error"] = error
 
-        first_thread = threading.Thread(target=refuse_once)
-        first_thread.start()
-        _wait_for_plugin_permission_prompt(action)
-        action("write-chars", "n")
-        first_thread.join(timeout=20)
+            thread = threading.Thread(target=move)
+            thread.start()
+            _wait_for_plugin_permission_prompt(action)
+            action("write-chars", answer)
+            thread.join(timeout=20)
+            assert not thread.is_alive()
 
-        assert not first_thread.is_alive()
-        first_error = first_outcome.get("error")
-        assert isinstance(first_error, RuntimeError)
-        assert "permission was refused" in str(first_error)
-
-        panes = zellij_client.load_zellij_panes(name)
-        original = next(
-            pane
-            for pane in panes
-            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
-            and not pane.get("is_plugin")
-        )
-        assert original["tab_name"] != "project"
-        _assert_move_plugin_cleanup(zellij_client, name)
-
-        second_outcome: dict[str, object] = {}
-
-        def approve_retry():
-            try:
-                second_outcome["result"] = zellij_client.move_live_panes_to_group_tab(
-                    name,
-                    [launch.pane_id],
-                    "project",
-                    context="test",
-                )
-            except Exception as error:  # noqa: BLE001
-                second_outcome["error"] = error
-
-        second_thread = threading.Thread(target=approve_retry)
-        second_thread.start()
-        _wait_for_plugin_permission_prompt(action)
-        action("write-chars", "y")
-        second_thread.join(timeout=20)
-
-        assert not second_thread.is_alive()
-        assert "error" not in second_outcome
-        moved = second_outcome["result"]
-        assert isinstance(moved, dict)
-        assert moved["tab_name"] == "project"
-        panes = zellij_client.load_zellij_panes(name)
-        moved_pane = next(
-            pane
-            for pane in panes
-            if pane.get("id") == int(launch.pane_id.removeprefix("terminal_"))
-            and not pane.get("is_plugin")
-        )
-        assert moved_pane["tab_name"] == "project"
-        _assert_move_plugin_cleanup(zellij_client, name)
+            panes = zellij_client.load_zellij_panes(name)
+            pane = next(
+                p for p in panes if f"terminal_{p['id']}" == launch.pane_id and not p["is_plugin"]
+            )
+            if answer == "n":
+                assert "permission was refused" in str(outcome["error"])
+                assert "restart Workdash from outside Zellij" in str(outcome["error"])
+                assert pane["tab_name"] != "project"
+                _assert_workdash_plugin_gone(zellij_client, name)
+                with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
+                    zellij_client.move_live_panes_to_group_tab(
+                        name, [launch.pane_id], "project", context="test"
+                    )
+            else:
+                assert outcome["result"]["pane_ids"] == [launch.pane_id]
+                assert pane["tab_name"] == "project"
+                _assert_workdash_plugin_hidden(zellij_client, name)
         stop.touch()
 
 
@@ -1105,8 +1141,7 @@ def test_move_live_panes_to_group_tab_reports_failed_move_after_permission_appro
                 timeout=15,
             )
 
-        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
-        permissions.unlink(missing_ok=True)
+        zellij_client.load_plugin_on_dashboard_restart(name)
         action("new-tab", "--name=project", "--no-focus")
 
         stop = tmp_path / "stop"
@@ -1124,7 +1159,6 @@ def test_move_live_panes_to_group_tab_reports_failed_move_after_permission_appro
             for pane in zellij_client.load_zellij_panes(name)
             if pane.get("tab_name") == "project" and not pane.get("is_plugin")
         )
-        monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 1.0)
         monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
 
         outcome: dict[str, object] = {}
@@ -1160,7 +1194,7 @@ def test_move_live_panes_to_group_tab_reports_failed_move_after_permission_appro
             and not pane.get("is_plugin")
         )
         assert pane["tab_name"] != "project"
-        _assert_move_plugin_cleanup(zellij_client, name)
+        _assert_workdash_plugin_hidden(zellij_client, name)
         stop.touch()
 
 
@@ -1185,11 +1219,9 @@ def test_move_live_panes_to_group_tab_after_tab_closure_refuses_diverged_target(
                 timeout=15,
             )
 
-        monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 1.0)
         monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
 
-        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
-        permissions.unlink(missing_ok=True)
+        zellij_client.load_plugin_on_dashboard_restart(name)
 
         action("new-tab", "--name=to-close", "--no-focus")
         action("new-tab", "--name=project", "--no-focus")
@@ -1251,7 +1283,7 @@ def test_move_live_panes_to_group_tab_after_tab_closure_refuses_diverged_target(
             and not pane.get("is_plugin")
         )
         assert moved_pane["tab_name"] not in {"project", "wrong-target"}
-        _assert_move_plugin_cleanup(zellij_client, name)
+        _assert_workdash_plugin_hidden(zellij_client, name)
         stop.touch()
 
 
@@ -1276,11 +1308,9 @@ def test_move_live_panes_to_group_tab_tab_changes_while_waiting_refuses_diverged
                 timeout=15,
             )
 
-        monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 1.0)
         monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.1)
 
-        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
-        permissions.unlink(missing_ok=True)
+        zellij_client.load_plugin_on_dashboard_restart(name)
 
         action("new-tab", "--name=to-close-1", "--no-focus")
         action("new-tab", "--name=to-close-2", "--no-focus")
@@ -1339,7 +1369,7 @@ def test_move_live_panes_to_group_tab_tab_changes_while_waiting_refuses_diverged
             and not pane.get("is_plugin")
         )
         assert moved_pane["tab_name"] not in {"project", "wrong-target"}
-        _assert_move_plugin_cleanup(zellij_client, name)
+        _assert_workdash_plugin_hidden(zellij_client, name)
         stop.touch()
 
 
@@ -1353,8 +1383,7 @@ def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
 
-        permissions = Path(os.environ["XDG_CACHE_HOME"]) / "zellij" / "permissions.kdl"
-        permissions.unlink(missing_ok=True)
+        zellij_client.load_plugin_on_dashboard_restart(name)
 
         stop = tmp_path / "stop"
         launch = zellij_client.launch_pane(
@@ -1371,7 +1400,7 @@ def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path
 
         with pytest.raises(
             RuntimeError,
-            match="retry and respond to the new plugin permission prompt",
+            match="timed out waiting for the Zellij workdash plugin.*restart Workdash",
         ):
             zellij_client.move_live_panes_to_group_tab(
                 name,
@@ -1388,7 +1417,7 @@ def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path
             and not pane.get("is_plugin")
         )
         assert original["tab_name"] != "project"
-        _assert_move_plugin_cleanup(zellij_client, name)
+        _assert_workdash_plugin_gone(zellij_client, name)
         stop.touch()
 
 
@@ -1744,6 +1773,21 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
         )
         return f"terminal_{dashboard['id']}", f"terminal_{shell['id']}"
 
+    def approve_plugin():
+        wait_for(
+            lambda: action("dump-screen", check=False),
+            lambda text: "asks permission" in text and "workdash.wasm" in text,
+            "Workdash permission prompt did not open",
+        )
+        action("write-chars", "y")
+
+    def verify_plugin_prompt_closed():
+        wait_for(
+            lambda: action("dump-screen", check=False),
+            lambda text: "Loaded 0 item(s)." in text and "asks permission" not in text,
+            "dashboard not visible after permission approval",
+        )
+
     def launch_legacy_dashboard():
         layout = tmp_path / "legacy.kdl"
         layout.write_text(
@@ -1941,6 +1985,8 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
 
     try:
         yield {
+            "approve_plugin": approve_plugin,
+            "verify_plugin_prompt_closed": verify_plugin_prompt_closed,
             "close_first_terminal": close_first_terminal,
             "verify_dashboard_and_panes_survived": verify_dashboard_and_panes_survived,
             "verify_agent_layout": verify_agent_layout,
@@ -2448,6 +2494,7 @@ def test_restart_uses_current_host_in_existing_zellij_session(
     from workdash.control.client import WorkdashControlClient
     from workdash.control.session import WorkdashControlError
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
+    from workdash.launcher import zellij as zellij_client
 
     # Patch the launcher's default to avoid the real server on port 8765.
     address = _free_dashboard_address()
@@ -2512,6 +2559,7 @@ def test_restart_uses_current_host_in_existing_zellij_session(
             )
         assert received.read_text() == address
         assert result["session"] == name
+        assert len(_workdash_plugin_panes(zellij_client.load_zellij_panes(name))) == 1
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
@@ -2954,6 +3002,7 @@ def test_move_live_plugin_pane_preserves_identity(monkeypatch):
         zellij = shutil.which("zellij")
         assert zellij is not None
         _require_zellij_move_test_support(zellij)
+        zellij_client.load_plugin_on_dashboard_restart(name)
 
         def action(*args, check=True):
             return subprocess.run(
@@ -2996,4 +3045,4 @@ def test_move_live_plugin_pane_preserves_identity(monkeypatch):
         target = next(p for p in panes if p.get("is_plugin") and p.get("id") == targets[0]["id"])
         assert target["title"] == "move-target"
         assert target["tab_name"] == "project"
-        _assert_move_plugin_cleanup(zellij_client, name)
+        _assert_workdash_plugin_hidden(zellij_client, name)

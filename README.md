@@ -83,6 +83,10 @@ From outside Zellij, this launches the dashboard in `workdash-8765` by default.
 To bind another non-wildcard IPv4 address, use `--host HOST[:PORT]` or `WORKDASH_HOST`, not both.
 Inside Zellij, the dashboard requires the address inherited from its launcher.
 
+When Zellij asks to grant permissions to the Workdash plugin, press `y` to allow live pane moves.
+If a move reports a denied or unanswered prompt, quit the dashboard with `q`, restart Workdash
+from outside Zellij at the same address, and retry the move to approve the prompt.
+
 Do not set `WORKDASH_HOST` or `WORKDASH_SESSION_ADDRESS` in the Zellij config or default layout.
 If you customize Zellij's socket directory, export the setting in the launching terminal, not in the pane configuration.
 Changing these settings through a live Zellij configuration reload is unsupported.

@@ -12,6 +12,7 @@ Feature: Get to the dashboard after repairing setup
       | Analysis viewer | Enter  |
     Then the wizard offers and saves `workdash view` as the replacement
     When the user runs `workdash` to open the dashboard again
+    And the user approves the Workdash permission prompt in Zellij
     Then the dashboard shows the tracked issue "Fix the issue"
 
   @id:F-SETUP-RECOVERY-S001
@@ -22,4 +23,5 @@ Feature: Get to the dashboard after repairing setup
     When the user completes `workdash --configure`
     Then the wizard reports a usable local installation of Zellij
     When the user runs `workdash` to open the dashboard again
+    And the user approves the Workdash permission prompt in Zellij
     Then the dashboard shows the tracked issue "Fix the issue"

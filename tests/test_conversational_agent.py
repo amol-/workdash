@@ -103,7 +103,7 @@ def _build_and_install_distribution(tmp_path):
     source.mkdir()
     for name in ("pyproject.toml", "README.md", "LICENSE"):
         shutil.copy(root / name, source / name)
-    shutil.copytree(root / "src", source / "src")
+    shutil.copytree(root / "src", source / "src", ignore=shutil.ignore_patterns("target"))
     dist = tmp_path / "dist"
     subprocess.run(
         [
@@ -136,6 +136,7 @@ def _build_and_install_distribution(tmp_path):
 
 
 def test_installed_distribution_configures_skill_link(tmp_path):
+    import hashlib
     import os
     import subprocess
     import sys
@@ -161,13 +162,15 @@ configure(Path("config.json"), input_fn=lambda prompt: "" if prompt.startswith((
     assert (skill / "SKILL.md").resolve() == installed / "workdash/skills/workdash-control/SKILL.md"
     assert "workdash" in (skill / "SKILL.md").read_text().lower()
 
-    plugin = installed / "workdash/plugins/move_panes.wasm"
-    assert plugin.is_file()
-    assert plugin.stat().st_size > 0
-    assert (installed / "workdash/plugins/README.md").is_file()
-    assert (installed / "workdash/plugins/move_panes/Cargo.toml").is_file()
-    assert (installed / "workdash/plugins/move_panes/Cargo.lock").is_file()
-    assert (installed / "workdash/plugins/move_panes/src/main.rs").is_file()
+    plugin = installed / "workdash/plugins/workdash.wasm"
+    digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
+    assert digest in (plugin.parent / "README.md").read_text().splitlines()
+    assert not (plugin.parent / "move_panes.wasm").exists()
+    assert (installed / "workdash/plugins/workdash/README.md").is_file()
+    assert (installed / "workdash/plugins/workdash/rust-toolchain.toml").is_file()
+    assert (installed / "workdash/plugins/workdash/Cargo.toml").is_file()
+    assert (installed / "workdash/plugins/workdash/Cargo.lock").is_file()
+    assert (installed / "workdash/plugins/workdash/src/main.rs").is_file()
 
 
 @pytest.mark.private_zellij_server
@@ -202,6 +205,7 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
                 sys.executable,
                 "-c",
                 "import json,sys; from pathlib import Path; from workdash.launcher import zellij; "
+                "zellij.load_plugin_on_dashboard_restart(sys.argv[1]);"
                 "result=zellij.move_live_panes_to_group_tab(sys.argv[1],[sys.argv[2]],'project',context='test');"
                 "Path(sys.argv[3]).write_text(json.dumps(result))",
                 name,
@@ -317,6 +321,9 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
             return subprocess.CompletedProcess(args, 0, "", "")
         if "list-panes" in args:
             return subprocess.CompletedProcess(args, 0, "[]", "")
+        if "pipe" in args:
+            # Session bootstrap warms up the workdash plugin with a ping.
+            return subprocess.CompletedProcess(args, 0, '{"ok": true}', "")
         assert args[1:] == ["list-sessions", "--no-formatting"]
         listing = "workdash-9432 [Created now]\n" if output.exists() else ""
         return subprocess.CompletedProcess(args, 0, listing, "")

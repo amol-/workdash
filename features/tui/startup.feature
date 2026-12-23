@@ -1,6 +1,13 @@
 @feature:F-TUI-STARTUP
 Feature: Open the dashboard in Zellij
 
+  @id:F-TUI-STARTUP-S007
+  Scenario: Approve Workdash's Zellij permissions on first launch
+    Given the user is outside Zellij and has configured a conversational agent
+    When the user starts a new Workdash session
+    And approves Workdash's first Zellij permission prompt
+    Then the permission prompt closes and the dashboard is ready to use
+
   @id:F-STARTUP-ZELLIJ-WRAPPER-S002
   Scenario: Open a populated dashboard in the current pane
     Given the user is in a Zellij session with a Workdash address and has a tracked issue titled "Fix the issue"

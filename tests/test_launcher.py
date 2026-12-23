@@ -2560,195 +2560,191 @@ def test_launch_pane_and_wait_reuses_an_existing_group_tab(
     assert commands[-1][4:9] == ["new-pane", "--tab-id", "2", "--name", "review_owner_repo_52"]
 
 
-def test_move_live_panes_to_group_tab_moves_existing_live_panes(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
-    commands = []
+def _pane(idx, tab_id):
+    return {"id": idx, "is_plugin": False, "tab_id": tab_id, "exited": False}
 
-    def fake_run(command, **kwargs):
-        commands.append(command)
-        if command[4] == "new-pane":
-            status_path = Path(command[command.index("--cwd") + 1]) / "status"
-            status_path.write_text("permission_granted", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0, stdout="plugin_13\n", stderr="")
-        if command[4] == "close-pane":
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        raise AssertionError(command)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    instance = launcher_module.Zellij()
-    instance._group_tab_id = MagicMock(return_value="2")
-    instance.load_zellij_panes = MagicMock(
-        side_effect=[
-            [{"id": 6, "is_plugin": False, "tab_id": 1}],
-            [
-                {"id": 6, "is_plugin": False, "tab_id": 1, "tab_position": 1},
-                {"id": 8, "is_plugin": False, "tab_id": 0, "tab_position": 0},
-                {
-                    "id": 9,
-                    "is_plugin": False,
-                    "tab_id": 2,
-                    "tab_position": 2,
-                    "tab_name": "project,pane_ids=999",
-                },
-            ],
-            [
-                {"id": 6, "is_plugin": False, "tab_id": 1, "tab_position": 1},
-                {"id": 8, "is_plugin": False, "tab_id": 0, "tab_position": 0},
-                {
-                    "id": 9,
-                    "is_plugin": False,
-                    "tab_id": 2,
-                    "tab_position": 2,
-                    "tab_name": "project,pane_ids=999",
-                },
-            ],
-            [{"id": 6, "is_plugin": False, "tab_id": 2, "tab_position": 2}],
-        ]
-    )
-
-    result = instance.move_live_panes_to_group_tab(
-        "workdash-main", ["terminal_6"], "project,pane_ids=999", context="Failed"
-    )
-
-    assert result == {
-        "pane_ids": ["terminal_6"],
-        "tab_name": "project,pane_ids=999",
-        "tab_id": "2",
+def _workdash_plugin_pane(*, suppressed=True):
+    return {
+        "id": 11,
+        "is_plugin": True,
+        "is_suppressed": suppressed,
+        "plugin_url": f"file:{Path(launcher_module.__file__).with_name('plugins') / 'workdash.wasm'}",
     }
-    assert any(
-        command[4:6] == ["new-pane", "--plugin"]
-        and command[6].startswith("file:")
-        and "--floating" in command
-        and "--cwd" in command
-        and any("pane_ids=terminal_6,target_tab_id=2" in part for part in command)
-        and all("target_tab_name" not in part for part in command)
-        for command in commands
-    )
-    assert any(command[4:7] == ["close-pane", "-p", "plugin_13"] for command in commands)
 
 
-def test_move_live_panes_to_group_tab_does_not_create_temporary_tabs(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
+def _install_fake_zellij(monkeypatch, pipe_stdout='{"ok": true}\n'):
+    """Fake subprocess.run for the workdash plugin RPC and pane listings."""
     commands = []
 
     def fake_run(command, **kwargs):
-        commands.append(command)
-        if command[4] == "new-pane":
-            status_path = Path(command[command.index("--cwd") + 1]) / "status"
-            status_path.write_text("permission_granted", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0, stdout="plugin_13\n", stderr="")
-        if command[4] == "close-pane":
+        commands.append(list(command))
+        if "pipe" in command:
+            assert kwargs["stdin"] == subprocess.DEVNULL
+            return subprocess.CompletedProcess(command, 0, stdout=pipe_stdout, stderr="")
+        if "focus-pane-id" in command or "close-pane" in command:
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         raise AssertionError(command)
 
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
     monkeypatch.setattr(subprocess, "run", fake_run)
+    return commands
+
+
+def test_move_live_panes_to_group_tab_moves_existing_live_panes(monkeypatch: pytest.MonkeyPatch):
+    panes_before = [_pane(6, 1), _pane(9, 2), _workdash_plugin_pane()]
+    panes_after = [_pane(6, 2), _pane(9, 2)]
+    commands = _install_fake_zellij(monkeypatch)
     instance = launcher_module.Zellij()
     instance._group_tab_id = MagicMock(return_value="2")
-    instance.load_zellij_panes = MagicMock(
-        side_effect=[
-            [{"id": 6, "is_plugin": False, "tab_id": 1}],
-            [
-                {"id": 6, "is_plugin": False, "tab_id": 1},
-                {"id": 8, "is_plugin": False, "tab_id": 0},
-                {"id": 9, "is_plugin": False, "tab_id": 2, "tab_name": "project"},
-            ],
-            [{"id": 6, "is_plugin": False, "tab_id": 2}],
-        ]
-    )
+    instance.load_zellij_panes = MagicMock(side_effect=[panes_before, panes_after])
 
     result = instance.move_live_panes_to_group_tab(
         "workdash-main", ["terminal_6"], "project", context="Failed"
     )
-    assert result["tab_id"] == "2"
-    assert not any(command[4:5] == ["new-tab"] for command in commands)
+
+    assert result == {"pane_ids": ["terminal_6"], "tab_name": "project", "tab_id": "2"}
+    pipe_commands = [c for c in commands if "pipe" in c]
+    assert len(pipe_commands) == 1
+    command = pipe_commands[0]
+    assert command[1:3] == ["--session", "workdash-main"]
+    assert command[3] == "pipe"
+    assert command[4] == "--plugin"
+    assert command[5].endswith("plugins/workdash.wasm")
+    assert command[5].startswith("file:")
+    payload = json.loads(command[command.index("--") + 1])
+    assert payload == {
+        "command": "move_panes",
+        "pane_ids": ["terminal_6"],
+        "target_tab_id": 2,
+    }
 
 
-def test_move_live_panes_to_group_tab_reports_refused_permission(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
-
-    def fake_run(command, **kwargs):
-        if command[4] == "new-pane":
-            status_path = Path(command[command.index("--cwd") + 1]) / "status"
-            status_path.write_text("permission_refused", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0, stdout="plugin_13\n", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+def test_move_live_panes_to_group_tab_requires_plugin_loaded_in_session(monkeypatch):
+    commands = _install_fake_zellij(monkeypatch)
     instance = launcher_module.Zellij()
+    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1)])
     instance._group_tab_id = MagicMock(return_value="2")
-    instance.load_zellij_panes = MagicMock(
-        return_value=[
-            {"id": 6, "is_plugin": False, "tab_id": 1, "tab_position": 1},
-            {"id": 8, "is_plugin": False, "tab_id": 0, "tab_position": 0},
-            {"id": 9, "is_plugin": False, "tab_id": 2, "tab_position": 2, "tab_name": "project"},
-        ]
-    )
 
-    with pytest.raises(RuntimeError, match="permission was refused"):
+    with pytest.raises(
+        RuntimeError, match="missing required Zellij workdash plugin in .*workdash-main"
+    ):
         instance.move_live_panes_to_group_tab(
             "workdash-main", ["terminal_6"], "project", context="Failed"
         )
 
-
-def test_move_live_panes_to_group_tab_reports_pending_permission(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
-    monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 0.0)
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda command, **kwargs: subprocess.CompletedProcess(
-            command,
-            0,
-            stdout="plugin_13\n" if command[4] == "new-pane" else "",
-            stderr="",
-        ),
-    )
-    instance = launcher_module.Zellij()
-    instance._group_tab_id = MagicMock(return_value="2")
-    instance.load_zellij_panes = MagicMock(
-        return_value=[
-            {"id": 6, "is_plugin": False, "tab_id": 1, "tab_position": 1},
-            {"id": 8, "is_plugin": False, "tab_id": 0, "tab_position": 0},
-            {"id": 9, "is_plugin": False, "tab_id": 2, "tab_position": 2, "tab_name": "project"},
-        ]
-    )
-
-    with pytest.raises(RuntimeError, match="timed out waiting for plugin permission approval"):
-        instance.move_live_panes_to_group_tab(
-            "workdash-main", ["terminal_6"], "project", context="Failed"
-        )
+    assert not commands
+    instance._group_tab_id.assert_not_called()
 
 
-def test_move_live_panes_to_group_tab_reports_failed_move_after_permission_approval(
+def test_move_live_panes_to_group_tab_reports_refused_permission(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
-    monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 0.0)
+    commands = _install_fake_zellij(monkeypatch, pipe_stdout="")
+    instance = launcher_module.Zellij()
+    instance._group_tab_id = MagicMock(return_value="2")
+    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
 
+    with pytest.raises(
+        RuntimeError, match="permission was refused.*restart Workdash from outside Zellij"
+    ):
+        instance.move_live_panes_to_group_tab(
+            "workdash-main", ["terminal_6"], "project", context="Failed"
+        )
+    # The refusing instance is dropped so dashboard startup can show a fresh prompt.
+    assert any("close-pane" in command for command in commands)
+
+
+def test_move_live_panes_to_group_tab_reports_pending_permission(
+    monkeypatch: pytest.MonkeyPatch,
+):
     def fake_run(command, **kwargs):
-        if command[4] == "new-pane":
-            status_path = Path(command[command.index("--cwd") + 1]) / "status"
-            status_path.write_text("permission_granted", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0, stdout="plugin_13\n", stderr="")
+        if "pipe" in command:
+            raise subprocess.TimeoutExpired(command, 20)
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
     monkeypatch.setattr(subprocess, "run", fake_run)
     instance = launcher_module.Zellij()
     instance._group_tab_id = MagicMock(return_value="2")
     instance.load_zellij_panes = MagicMock(
-        return_value=[
-            {"id": 6, "is_plugin": False, "tab_id": 1, "tab_position": 1},
-            {"id": 8, "is_plugin": False, "tab_id": 0, "tab_position": 0},
-            {"id": 9, "is_plugin": False, "tab_id": 2, "tab_position": 2, "tab_name": "project"},
-        ]
+        return_value=[_pane(6, 1), _workdash_plugin_pane(suppressed=False)]
     )
 
-    with pytest.raises(RuntimeError, match="approved plugin permission, but panes were not moved"):
+    with pytest.raises(
+        RuntimeError, match="timed out waiting for the Zellij workdash plugin.*restart Workdash"
+    ):
         instance.move_live_panes_to_group_tab(
             "workdash-main", ["terminal_6"], "project", context="Failed"
         )
+
+
+def test_move_live_panes_to_group_tab_reports_failed_move_after_approval(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.05)
+    _install_fake_zellij(monkeypatch)
+    instance = launcher_module.Zellij()
+    instance._group_tab_id = MagicMock(return_value="2")
+    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
+
+    with pytest.raises(RuntimeError, match="panes were not moved"):
+        instance.move_live_panes_to_group_tab(
+            "workdash-main", ["terminal_6"], "project", context="Failed"
+        )
+
+
+def test_move_live_panes_to_group_tab_reports_missing_target(monkeypatch: pytest.MonkeyPatch):
+    _install_fake_zellij(monkeypatch, pipe_stdout='{"ok": false, "error": "target_missing"}\n')
+    instance = launcher_module.Zellij()
+    instance._group_tab_id = MagicMock(return_value="2")
+    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
+
+    with pytest.raises(RuntimeError, match="target tab 'project' no longer exists"):
+        instance.move_live_panes_to_group_tab(
+            "workdash-main", ["terminal_6"], "project", context="Failed"
+        )
+
+
+def test_move_live_panes_to_group_tab_reports_diverged_target(monkeypatch: pytest.MonkeyPatch):
+    _install_fake_zellij(monkeypatch, pipe_stdout='{"ok": false, "error": "target_diverged"}\n')
+    instance = launcher_module.Zellij()
+    instance._group_tab_id = MagicMock(return_value="2")
+    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
+
+    with pytest.raises(RuntimeError, match="tab ID differs from its position"):
+        instance.move_live_panes_to_group_tab(
+            "workdash-main", ["terminal_6"], "project", context="Failed"
+        )
+
+
+def test_move_live_panes_to_group_tab_reports_missing_plugin(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
+    monkeypatch.setattr(launcher_module, "__file__", "/nonexistent/launcher.py")
+    instance = launcher_module.Zellij()
+    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1)])
+    instance._group_tab_id = MagicMock(return_value=2)
+
+    with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
+        instance.move_live_panes_to_group_tab(
+            "workdash-main", ["terminal_6"], "project", context="Failed"
+        )
+
+
+@pytest.mark.parametrize("stdout", ['{"ok": true}\n{"ok": true}\n', '{"ok": 1}\n'])
+def test_move_live_panes_rejects_malformed_plugin_response(monkeypatch, stdout):
+    commands = _install_fake_zellij(monkeypatch, pipe_stdout=stdout)
+    instance = launcher_module.Zellij()
+    instance._group_tab_id = MagicMock(return_value="2")
+    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
+
+    with pytest.raises(RuntimeError, match="invalid response"):
+        instance.move_live_panes_to_group_tab(
+            "workdash-main", ["terminal_6"], "project", context="Failed"
+        )
+    assert sum("pipe" in command for command in commands) == 1
+    assert not any("close-pane" in command for command in commands)
 
 
 def test_launch_pane_and_wait_reports_zellij_failures(
