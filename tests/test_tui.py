@@ -5044,19 +5044,17 @@ def test_progress_r_retries_only_the_selected_failed_session(monkeypatch):
         "scope": "owner/repo#2",
         "current_item": "owner/repo#9",
         "error": "boom",
-        "group": "project",
-        "agent": "pi",
         "automerge": True,
     }
     replacement = {**failed, "id": "replacement", "status": "running", "error": None}
     session.autodispatch_sessions = MagicMock(return_value=[running, failed])
 
-    def start_autodispatch(**kwargs):
+    def retry_autodispatch(session_id):
         # The server replaces the failed session with the running replacement.
         session.autodispatch_sessions.return_value = [running, replacement]
         return replacement
 
-    session.start_autodispatch = MagicMock(side_effect=start_autodispatch)
+    session.retry_autodispatch = MagicMock(side_effect=retry_autodispatch)
     app = WorkdashApp(session=session)
     # Keep the 1s poll from refreshing progress behind the retry's own refresh.
     monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
@@ -5066,16 +5064,14 @@ def test_progress_r_retries_only_the_selected_failed_session(monkeypatch):
             await pilot.press("shift+tab")
             # The running session is selected first: r stays the Refresh key.
             await pilot.press("r")
-            session.start_autodispatch.assert_not_called()
+            session.retry_autodispatch.assert_not_called()
             assert app.query_one("#status-footer", Static).render().plain == "Refresh skipped."
-            # Selecting the failed session makes r retry it with its own settings.
+            # Selecting the failed session makes r retry that session by id.
             await pilot.press("down", "r")
             # Retry runs off the UI thread under a busy screen; wait for its redraw.
             progress = app.query_one("#autodispatch-progress", Static)
             await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
-            session.start_autodispatch.assert_called_once_with(
-                scope="owner/repo#2", group="project", agent="pi", automerge=True
-            )
+            session.retry_autodispatch.assert_called_once_with("failed")
 
     asyncio.run(run())
 
@@ -5107,7 +5103,7 @@ def test_progress_r_ignores_a_second_press_while_retry_is_starting(monkeypatch):
     fetch_started = threading.Event()
     finish_fetch = threading.Event()
 
-    def start_autodispatch(**kwargs):
+    def retry_autodispatch(session_id):
         def blocked_sessions():
             # The snapshot fetch blocks on the session lock while the dashboard
             # is interactive again, the window a second "r" press could hit.
@@ -5118,7 +5114,7 @@ def test_progress_r_ignores_a_second_press_while_retry_is_starting(monkeypatch):
         session.autodispatch_sessions = MagicMock(side_effect=blocked_sessions)
         return replacement
 
-    session.start_autodispatch = MagicMock(side_effect=start_autodispatch)
+    session.retry_autodispatch = MagicMock(side_effect=retry_autodispatch)
     app = WorkdashApp(session=session)
     # Keep the 1s poll from refreshing progress behind the retry's own refresh.
     monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
@@ -5130,7 +5126,7 @@ def test_progress_r_ignores_a_second_press_while_retry_is_starting(monkeypatch):
             # The busy screen is gone and the failed row is still selected: a second
             # press must stay the Refresh key, not replace the just-started session.
             await pilot.press("r")
-            session.start_autodispatch.assert_called_once()
+            session.retry_autodispatch.assert_called_once()
             assert app.query_one("#status-footer", Static).render().plain == "Refresh skipped."
             finish_fetch.set()
             progress = app.query_one("#autodispatch-progress", Static)
@@ -5162,7 +5158,7 @@ def test_progress_retry_start_failure_notifies_and_offers_retry_again(monkeypatc
         "automerge": False,
     }
     session.autodispatch_sessions = MagicMock(return_value=[failed])
-    session.start_autodispatch = MagicMock(side_effect=RuntimeError("server unreachable"))
+    session.retry_autodispatch = MagicMock(side_effect=RuntimeError("server unreachable"))
     app = WorkdashApp(session=session)
     notifications = []
     app.notify = lambda message, **kwargs: notifications.append((message, kwargs.get("severity")))
@@ -5177,7 +5173,7 @@ def test_progress_retry_start_failure_notifies_and_offers_retry_again(monkeypatc
             # The failed start clears the in-flight guard, so r retries again.
             await pilot.press("r")
             await wait_for_ui(lambda: len(notifications) == 2)
-            assert session.start_autodispatch.call_count == 2
+            assert session.retry_autodispatch.call_count == 2
 
     asyncio.run(run())
 

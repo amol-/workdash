@@ -2729,6 +2729,58 @@ def test_starting_a_running_scope_replaces_it(monkeypatch):
             entry.thread.join(2)
 
 
+def test_retry_autodispatch_reruns_the_failed_session_with_its_settings_and_pin(monkeypatch):
+    session = WorkdashSession(
+        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
+    )
+    now = datetime.now(UTC)
+    pinned_pr = WorkItem(
+        kind=WorkItemKind.AUTHORED_PR,
+        item_type=WorkItemType.PR,
+        repo="owner/repo",
+        number=101,
+        title="Fix the thing",
+        created_at=now,
+        updated_at=now,
+        url="https://github.com/owner/repo/pull/101",
+        closing_issue_numbers=(1,),
+    )
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda *args, **kwargs: None)
+    monkeypatch.setattr(session, "dispatch_once", MagicMock(side_effect=RuntimeError("failed")))
+    stub_session_dispatch(monkeypatch, session)
+    first = session.start_autodispatch(
+        scope="owner/repo#ISSUE-1",
+        group="project",
+        agent="pi",
+        automerge=True,
+        _selected_pr=pinned_pr,
+    )
+    session._autodispatch[first["id"]].thread.join(2)
+    assert session.autodispatch_sessions()[0]["status"] == "failed"
+    monkeypatch.setattr(
+        session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
+    )
+    stub_session_dispatch(monkeypatch, session)
+    second = session.retry_autodispatch(first["id"])
+    session._autodispatch[second["id"]].thread.join(2)
+    # The retry replaces the failed session instead of duplicating it.
+    assert [entry["id"] for entry in session.autodispatch_sessions()] == [second["id"]]
+    replacement = session._autodispatch[second["id"]]
+    assert replacement.scope == "owner/repo#ISSUE-1"
+    assert replacement.group == "project"
+    assert replacement.agent == "pi"
+    assert replacement.automerge is True
+    # The pull-request row pin survives the retry, so the same PR resumes.
+    assert replacement.selected_pr is pinned_pr
+    with pytest.raises(WorkdashControlError):
+        session.retry_autodispatch("missing")
+
+
 def test_server_start_reports_an_unusable_log_path(monkeypatch, tmp_path):
     from workdash.control.httpserver.app import WorkdashControlServer
 

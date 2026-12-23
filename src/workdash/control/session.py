@@ -1967,6 +1967,27 @@ class WorkdashSession:
             _selected_pr=selected_pr,
         )
 
+    def retry_autodispatch(self, session_id: str) -> dict[str, object]:
+        """Re-run a failed session with its own settings, PR pin included.
+
+        The settings come from the live session, so the pull-request pin a row
+        dispatch set survives and the replacement resumes the same pull request.
+        The same-scope start replaces the failed session.
+        """
+        with self._autodispatch_lock:
+            entry = self._autodispatch.get(session_id)
+            if entry is None:
+                raise WorkdashControlError(
+                    "not_found", "Autodispatch session not found.", status=HTTPStatus.NOT_FOUND
+                )
+            return self.start_autodispatch(
+                scope=entry.scope,
+                group=entry.group,
+                agent=entry.agent,
+                automerge=entry.automerge,
+                _selected_pr=entry.selected_pr,
+            )
+
     def prepare_autodispatch(self, scope: str, *, take_over: bool = True) -> IssueWorkState | None:
         """Resolve an exact issue and take over ready implementation work.
 

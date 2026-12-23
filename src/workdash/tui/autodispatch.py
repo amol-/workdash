@@ -168,7 +168,7 @@ class AutodispatchPanel(Vertical):
                 event.prevent_default()
                 event.stop()
                 self._retry_pending = True
-                asyncio.create_task(self._retry_failed_session(entry))
+                asyncio.create_task(self._retry_failed_session(str(entry["id"])))
             return
         if event.key not in {"up", "down"}:
             return
@@ -190,22 +190,16 @@ class AutodispatchPanel(Vertical):
             return entries[0]
         return None
 
-    async def _retry_failed_session(self, entry: dict[str, object]) -> None:
-        """Re-run autodispatch on the failed session's scope with its own settings.
+    async def _retry_failed_session(self, session_id: str) -> None:
+        """Re-run the failed session with its own settings, PR pin included.
 
         The server replaces the same-scope session, so the failed row gives way to
-        the replacement instead of duplicating it. The scope is the session's own,
-        never the item it failed on, so a tree scope resumes the whole tree.
+        the replacement instead of duplicating it.
         """
         try:
             started = await self.app.run_with_busy_screen(
                 message="Retrying autodispatch...",
-                callback=lambda: self._session.start_autodispatch(
-                    scope=str(entry["scope"]),
-                    group=str(entry["group"]) if entry.get("group") else None,
-                    agent=str(entry["agent"]) if entry.get("agent") else None,
-                    automerge=bool(entry.get("automerge")),
-                ),
+                callback=lambda: self._session.retry_autodispatch(session_id),
             )
         except Exception as error:
             self.app.update_status(f"Retry failed: {error}")
