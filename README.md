@@ -24,10 +24,10 @@ uv tool install workdash
 
 ### First run
 
-On the first run, `workdash` starts an interactive setup wizard. If `gh` or
-`zellij` are not on your `PATH`, it downloads local copies automatically (run
-`gh auth login` to authenticate). Workdash always installs its own pinned Zellij
-at `~/.config/workdash/bin/zellij` and prefers it over any `PATH` executable.
+On the first run, `workdash` starts an interactive setup wizard. If `gh` is not
+on your `PATH`, it downloads a local copy automatically (run `gh auth login` to
+authenticate). Workdash always installs its own pinned Zellij at
+`~/.config/workdash/bin/zellij` and prefers it over any `PATH` executable.
 A typical first run looks like this
 (user input shown after the prompts):
 
