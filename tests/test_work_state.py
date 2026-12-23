@@ -761,6 +761,27 @@ def test_issue_scope_keeps_other_ready_work_when_a_blocker_cannot_be_inspected(
     assert [format_work_item_id(work.item) for work in ready] == ["owner/repo#ISSUE-3"]
 
 
+def test_issue_scope_defers_an_oserror_from_a_blocker_lookup(monkeypatch) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", blocked_by=("other/lib#2",))
+    github.add_issue("other/lib#2")
+    github.add_issue("owner/repo#3", parent="owner/repo#1")
+
+    def fail_with_oserror(self, repo, number):
+        raise OSError("Too many open files")
+
+    monkeypatch.setattr(GitHubClient, "open_issue_blockers", fail_with_oserror)
+
+    # The OSError is deferred: other ready work in scope is still returned.
+    ready = _ready_issue_scope("owner/repo", 1)
+    assert [format_work_item_id(work.item) for work in ready] == ["owner/repo#ISSUE-3"]
+
+    # With no other work in scope, the deferred error surfaces as a RuntimeError.
+    github.issues["owner/repo#3"]["state"] = "CLOSED"
+    with pytest.raises(RuntimeError, match="Too many open files"):
+        _ready_issue_scope("owner/repo", 1)
+
+
 def test_issue_scope_reuses_a_blockers_existing_pull_request_only_with_automerge(
     monkeypatch,
 ) -> None:

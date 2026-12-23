@@ -1566,8 +1566,8 @@ class GitHubClient:
                 continue
             try:
                 refs = self.open_issue_blockers(entry.item.repo, entry.item.number)
-            except RuntimeError as lookup_error:
-                error = error or lookup_error
+            except (RuntimeError, OSError) as lookup_error:
+                error = error or RuntimeError(str(lookup_error))
                 continue
             for ref in refs:
                 repo, _, number = ref.rpartition("#")
@@ -1578,8 +1578,8 @@ class GitHubClient:
                     branch = self.resolve_issue_scope(
                         repo, int(number), todo_repository=todo_repository
                     )
-                except RuntimeError as lookup_error:
-                    error = error or lookup_error
+                except (RuntimeError, OSError) as lookup_error:
+                    error = error or RuntimeError(str(lookup_error))
                     seen.add(key)
                     continue
                 for state in branch:
