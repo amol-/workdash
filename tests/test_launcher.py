@@ -1347,6 +1347,32 @@ def test_exec_zellij_wrapped_workdash_creates_layout_then_attaches(
     assert "compact-bar" not in layout
 
 
+def test_exec_zellij_wrapped_workdash_rejects_dollar_in_plugin_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, startup_config, detached_startup
+) -> None:
+    install = tmp_path / "install $HOME" / "workdash"
+    plugin = install / "plugins" / "workdash.wasm"
+    plugin.parent.mkdir(parents=True)
+    plugin.touch()
+    monkeypatch.setattr(launcher_module, "__file__", str(install / "launcher.py"))
+    monkeypatch.setattr(shutil, "which", lambda command: "/usr/bin/zellij")
+    run = MagicMock(wraps=subprocess.run)
+    monkeypatch.setattr(subprocess, "run", run)
+    attach = MagicMock(side_effect=SystemExit(0))
+    monkeypatch.setattr(launcher_module.os, "execvp", attach)
+
+    with pytest.raises(
+        RuntimeError, match=r"Reinstall Workdash in a directory without '\$'"
+    ) as error:
+        launcher_module.zellij.exec_zellij_wrapped_workdash(
+            [], lambda: startup_config, control_address=("127.0.0.1", 8765)
+        )
+
+    assert str(plugin) in str(error.value)
+    assert all(call.args[0][1] != "--layout-string" for call in run.call_args_list)
+    attach.assert_not_called()
+
+
 @pytest.mark.parametrize("source", ["home", "platform", "empty-directory"])
 def test_startup_checks_the_selected_zellij_config(
     monkeypatch, tmp_path, startup_config, detached_startup, source

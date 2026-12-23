@@ -1068,6 +1068,11 @@ def _workdash_plugin_path(context: str) -> Path:
     path = Path(__file__).with_name("plugins") / "workdash.wasm"
     if not path.is_file():
         raise RuntimeError(f"{context}: missing required Zellij workdash plugin {path}.")
+    if "$" in str(path):
+        raise RuntimeError(
+            f"{context}: Zellij expands '$' in plugin paths after URL decoding. "
+            f"Cannot load {path}. Reinstall Workdash in a directory without '$' in its path."
+        )
     return path
 
 
