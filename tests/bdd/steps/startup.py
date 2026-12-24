@@ -114,7 +114,9 @@ def _launcher_guidance(startup_result):
     assert "run 'workdash' outside Zellij" in error
 
 
-@then("Workdash refuses and tells the user to update Zellij and start a new session")
+@then(
+    "Workdash refuses and tells the user to run `workdash --dependencies` and start a new session from outside Zellij"
+)
 def _older_zellij_guidance(startup_result):
     status, error = startup_result
     assert status == 1
@@ -332,7 +334,7 @@ def _run_dashboard_launcher(capsys):
     return cli.main([]), capsys.readouterr().err
 
 
-@then("Workdash refuses to launch and tells the user to update Zellij")
+@then("Workdash refuses to launch and tells the user to run `workdash --dependencies`")
 def _reports_zellij_upgrade(startup_result):
     status, error = startup_result
     assert status == 1

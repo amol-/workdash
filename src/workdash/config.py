@@ -712,7 +712,7 @@ def install_gh_binary(
 
 
 def install_dependencies(path: Path = CONFIG_PATH) -> None:
-    """Install missing Zellij and GitHub CLI without reading Workdash settings."""
+    """Install the pinned Zellij if missing or outdated, and GitHub CLI if missing, without reading Workdash settings."""
 
     _install_dependencies(
         path.parent / "bin", which_fn=shutil.which, automatic=True, keep_local=True

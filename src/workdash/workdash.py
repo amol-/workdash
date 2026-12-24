@@ -1022,7 +1022,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
     parser.add_argument(
         "--dependencies",
         action="store_true",
-        help="Install missing Zellij and GitHub CLI without running setup.",
+        help="Install the pinned Zellij if missing or outdated, and GitHub CLI if missing, without running setup.",
     )
     parser.add_argument("--persistent-pane", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
