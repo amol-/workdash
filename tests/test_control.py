@@ -8364,24 +8364,38 @@ def test_terminal_panes_match_worktree_and_exclude_agents_and_exited_panes(tmp_p
     ]
 
 
-def test_terminal_lookup_ignores_a_viewer_in_the_worktree(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "viewer_command",
+    [
+        '/bin/sh -c # workdash-view\nclaim="$ZELLIJ_PANE_ID"; ',
+        '/bin/sh -c claim="$ZELLIJ_PANE_ID"; shift 2; exec "$@" '
+        "workdash-pane /tmp/workdash-pane-test/launch/pane-0 workdash workdash view analysis.md",
+        '/bin/sh -c "$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; } '
+        "workdash-view workdash view analysis.md",
+    ],
+    ids=["current", "legacy-outer", "legacy-viewer"],
+)
+def test_terminal_lookup_reuses_shells_but_not_wrapped_viewers(
+    tmp_path, monkeypatch, viewer_command
+):
     worktree = tmp_path / "owner_repo_1"
     worktree.mkdir()
     item = _work_item(number=1, title="Work")
     session = _terminal_session(tmp_path, item)
     session.git = MagicMock()
     session.git.worktree_proves_item.return_value = True
-    viewer = {
-        "id": 3,
-        "title": "view",
-        "pane_command": '/bin/sh -c claim="$ZELLIJ_PANE_ID"; ... '
-        "workdash-pane /tmp/workdash-pane-test/launch/pane workdash view analysis.md",
+    viewer = {"id": 3, "title": "view", "pane_command": viewer_command, "pane_cwd": str(worktree)}
+    shell = {
+        "id": 4,
+        "title": "shell",
+        "pane_command": "/bin/sh -c echo workdash-view ; exec /bin/sh -i",
+        "terminal_command": '/bin/sh -c # workdash-group-pane\nclaim="$ZELLIJ_PANE_ID"; ',
         "pane_cwd": str(worktree),
     }
-    list_panes = MagicMock(return_value=[viewer])
+    list_panes = MagicMock(return_value=[viewer, shell])
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", list_panes)
 
-    assert session.get_terminal_panes_for_item(item) == []
+    assert [p["pane_id"] for p in session.get_terminal_panes_for_item(item)] == ["terminal_4"]
     list_panes.assert_called_once_with("workdash")
 
 

@@ -65,6 +65,11 @@ _WORK_GROUP_PANE_WRAPPER_NAME = "workdash-group-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 _STANDALONE_VIEWER_ROLE = "workdash-viewer"
 _DASHBOARD_TUI_ROLE = "workdash-dashboard"
+_ITEM_VIEW_SCRIPT = '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }'
+_DASHBOARD_TUI_SCRIPT = (
+    '( . "$1" && command -p rm -f "$1" || exit 1; shift; exec "$@" ) '
+    '|| exit "$?"; exec "${SHELL:-/bin/sh}" -i'
+)
 # Terminal control sequences in text captured from a pane or an error message.
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
@@ -418,17 +423,10 @@ def is_live_zellij_pane(pane: dict[str, object]) -> bool:
 def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
     """Whether Zellij lists a shell rather than a command launched through our wrapper."""
     command = pane.get("pane_command")
-    if not isinstance(command, str) or not command.strip():
-        return False
-    if command.startswith("/bin/sh -c ") and any(
-        f" {wrapper} " in command
-        for wrapper in (
-            _PANE_WRAPPER_NAME,
-            _WORK_GROUP_PANE_WRAPPER_NAME,
-            _ITEM_VIEW_WRAPPER_NAME,
-            _STANDALONE_VIEWER_ROLE,
-            _DASHBOARD_TUI_ROLE,
-        )
+    if (
+        not isinstance(command, str)
+        or not command.strip()
+        or _pane_launch_role(command) is not None
     ):
         return False
     shells = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}
@@ -440,22 +438,42 @@ def _pane_launch_role_prefix(role: str) -> str:
     return f"# {role}\n"
 
 
-def _has_pane_launch_role(pane: dict[str, object], *roles: str) -> bool:
-    # Zellij flattens argv; only the outer script prefix declares the role.
-    return str(pane.get("terminal_command", "")).startswith(
-        tuple(f"/bin/sh -c {_pane_launch_role_prefix(role)}" for role in roles)
-    )
+def _pane_launch_role(command: object) -> str | None:
+    # Zellij flattens argv, so only markers at a known wrapper boundary count.
+    prefix = "/bin/sh -c "
+    if not isinstance(command, str) or not command.startswith(prefix):
+        return None
+    script = command[len(prefix) :]
+    for role in (
+        _WORK_GROUP_PANE_WRAPPER_NAME,
+        _ITEM_VIEW_WRAPPER_NAME,
+        _STANDALONE_VIEWER_ROLE,
+        _DASHBOARD_TUI_ROLE,
+        _DASHBOARD_ASSISTANT_ROLE,
+    ):
+        if script.startswith(_pane_launch_role_prefix(role)):
+            return role
+    if script.startswith('claim="$ZELLIJ_PANE_ID"; '):
+        _, _, arguments = script.partition('shift 2; exec "$@" ')
+        if arguments.startswith(f"{_PANE_WRAPPER_NAME} "):
+            return _PANE_WRAPPER_NAME
+    # The active command can be the inner wrapper after the launch handshake.
+    for body, role in (
+        (_ITEM_VIEW_SCRIPT, _ITEM_VIEW_WRAPPER_NAME),
+        (_DASHBOARD_TUI_SCRIPT, _DASHBOARD_TUI_ROLE),
+    ):
+        if script.startswith(f"{body} {role} "):
+            return role
+    return None
 
 
 def _is_protected_work_pane(pane: dict[str, object]) -> bool:
-    if _has_pane_launch_role(pane, _WORK_GROUP_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME):
-        return True
-    command = str(pane.get("terminal_command", ""))
-    if not command.startswith('/bin/sh -c claim="$ZELLIJ_PANE_ID"; '):
-        return False
     # Legacy launches did not distinguish work groups from other pane commands.
-    _, _, arguments = command.partition('shift 2; exec "$@" ')
-    return arguments.startswith(f"{_PANE_WRAPPER_NAME} ")
+    return _pane_launch_role(pane.get("terminal_command")) in {
+        _PANE_WRAPPER_NAME,
+        _WORK_GROUP_PANE_WRAPPER_NAME,
+        _ITEM_VIEW_WRAPPER_NAME,
+    }
 
 
 def _named_dashboard_tab(panes: list[dict[str, object]], source_tab: object) -> object:
@@ -1264,7 +1282,7 @@ class Zellij:
             command = [
                 "/bin/sh",
                 "-c",
-                '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }',
+                _ITEM_VIEW_SCRIPT,
                 _ITEM_VIEW_WRAPPER_NAME,
                 *command,
             ]
@@ -2076,7 +2094,8 @@ class Zellij:
             # Zellij can rehome the plugin when its dashboard tab closes.
             if candidate is not None and any(
                 p.get("tab_id") == candidate
-                and _has_pane_launch_role(p, _DASHBOARD_TUI_ROLE, _DASHBOARD_ASSISTANT_ROLE)
+                and _pane_launch_role(p.get("terminal_command"))
+                in {_DASHBOARD_TUI_ROLE, _DASHBOARD_ASSISTANT_ROLE}
                 for p in panes
             ):
                 original_tab = candidate
@@ -2120,8 +2139,7 @@ class Zellij:
                     f"WORKDASH_HOST={address}",
                     "/bin/sh",
                     "-c",
-                    '( . "$1" && command -p rm -f "$1" || exit 1; shift; exec "$@" ) '
-                    '|| exit "$?"; exec "${SHELL:-/bin/sh}" -i',
+                    _DASHBOARD_TUI_SCRIPT,
                     _DASHBOARD_TUI_ROLE,
                     str(auth_path),
                     *command,
@@ -2214,7 +2232,7 @@ class Zellij:
                 for p in panes
                 if p is not tui
                 and is_live_zellij_pane(p)
-                and _has_pane_launch_role(p, _DASHBOARD_ASSISTANT_ROLE)
+                and _pane_launch_role(p.get("terminal_command")) == _DASHBOARD_ASSISTANT_ROLE
             ),
             None,
         )
@@ -2254,7 +2272,7 @@ class Zellij:
                 for p in _terminal_zellij_panes(panes)
                 if p.get("tab_id") == tui.get("tab_id")
                 and p.get("exited") is True
-                and _has_pane_launch_role(p, _DASHBOARD_ASSISTANT_ROLE)
+                and _pane_launch_role(p.get("terminal_command")) == _DASHBOARD_ASSISTANT_ROLE
             ),
             None,
         )
