@@ -11,6 +11,11 @@ Feature: Start and reopen a persistent dashboard
   assistant has already exited when its pane opens, Workdash warns and
   leaves the pane open so the user can inspect its output.
 
+  Cleanup leaves existing Workdash groups intact, including a group named
+  `user`. If another terminal joins before a move, Workdash defers it.
+  Detaching while the dashboard starts returns to the launching terminal
+  without stopping the dashboard.
+
   @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
   Scenario: Use the CLI in a new pane after reopening an exited session
     Given a Workdash Zellij session has exited and Workdash knows its original address

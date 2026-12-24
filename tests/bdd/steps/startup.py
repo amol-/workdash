@@ -136,6 +136,12 @@ def _github_token(scenario_state):
     _gh_unauthenticated(scenario_state)
 
 
+@given("the session already has a GitHub token")
+def _inherited_github_token(scenario_state):
+    _gh_unauthenticated(scenario_state)
+    scenario_state["inherited_token"] = True
+
+
 @given(
     parsers.parse(
         'the user is in a Zellij session with a Workdash address and has a tracked issue titled "{title}"'
@@ -167,7 +173,8 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
     gh.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        f'  "auth status") test "${{GH_TOKEN-}}" = workdash-test-token || test -f {shlex.quote(str(signed_in))} '
+        '  "auth status") if test "${GH_TOKEN-}" = workdash-session-token; then echo "Session token"; exit 0; fi; '
+        f'test "${{GH_TOKEN-}}" = workdash-test-token || test -f {shlex.quote(str(signed_in))} '
         '|| { test "${GH_HOST-}" = github.example.test && test -f "${GH_CONFIG_DIR-}/hosts.yml"; } ;;\n'
         f'  "auth login") touch {shlex.quote(str(signed_in))} ;;\n'
         "  *) exit 1 ;;\nesac\n"
@@ -200,7 +207,10 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     address = _free_dashboard_address()
     monkeypatch.setenv("WORKDASH_HOST", address)
-    monkeypatch.delenv("GH_TOKEN", raising=False)
+    if scenario_state.get("inherited_token"):
+        monkeypatch.setenv("GH_TOKEN", "workdash-session-token")
+    else:
+        monkeypatch.delenv("GH_TOKEN", raising=False)
     with private_live_zellij_session(
         monkeypatch, name=_session_name_for_address(address)
     ) as session:
@@ -297,6 +307,12 @@ def _quit_and_check_auth(startup_pane):
 def _replacement_shell_has_no_token(startup_pane, dashboard_shell):
     _, wait_for_text = startup_pane
     wait_for_text("AUTH:1", pane=dashboard_shell)
+
+
+@then("the replacement shell uses the session's original GitHub token")
+def _replacement_shell_uses_session_token(startup_pane, dashboard_shell):
+    _, wait_for_text = startup_pane
+    wait_for_text("Session token", pane=dashboard_shell)
 
 
 @given(
@@ -1096,7 +1112,7 @@ def _cleanup_deferred(dashboard_lifecycle, second_terminal):
     dashboard_lifecycle["wait_for"](
         lambda: dashboard_lifecycle["cli_output"][second_terminal],
         lambda out: (
-            b"Warning: Dashboard cleanup deferred" in out
+            b"Dashboard cleanup deferred" in out
             and b"cannot restore the dashboard assistant" in out
         ),
         "cleanup and assistant deferral were not reported",
