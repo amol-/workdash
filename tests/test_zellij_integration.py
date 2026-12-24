@@ -2125,34 +2125,19 @@ def _vertical_split(tui, assistant):
     )
 
 
-def dashboard_restart(
-    tmp_path, sockets, *, quit_on_close=False, side_by_side=False, legacy_agent=False
-):
+def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, side_by_side=False):
     zellij = shutil.which("zellij")
     if zellij is None:
         pytest.skip("Zellij is not installed")
     script, env = _dashboard_startup_environment(tmp_path, sockets)
-    if side_by_side or legacy_agent:
-        changes = (
-            ".replace('pane split_direction=\"horizontal\"', 'pane split_direction=\"vertical\"', 1)"
-            if side_by_side
-            else ""
-        )
-        legacy_launch = ""
-        if legacy_agent:
-            legacy_launch = (
-                "assistant = launcher._dashboard_assistant_command\n"
-                "launcher._dashboard_assistant_command = lambda *a, **k: "
-                "(assistant(*a, **k)[0][4:], a[1])\n"
-            )
-            changes += ".replace(' [workdash-dashboard-assistant]', '').replace('name=\"workdash assistant\"', 'name=\"workdash agent\"')"
+    if side_by_side:
         script.write_text(
             script.read_text().replace(
                 "raise SystemExit(cli.main())",
                 "from workdash import launcher\n"
-                f"{legacy_launch}"
                 "startup = launcher._zellij_startup_layout\n"
-                f"launcher._zellij_startup_layout = lambda *a, **k: startup(*a, **k){changes}\n"
+                "launcher._zellij_startup_layout = lambda *a, **k: startup(*a, **k)"
+                ".replace('pane split_direction=\"horizontal\"', 'pane split_direction=\"vertical\"', 1)\n"
                 "raise SystemExit(cli.main())",
             )
         )
@@ -2297,19 +2282,36 @@ def dashboard_restart(
             "dashboard did not receive keyboard input after permission approval",
         )
 
-    def launch_legacy_dashboard(*, with_plugin=True):
+    def launch_legacy_dashboard(*, with_plugin=True, with_assistant=False):
         from workdash.launcher import _workdash_plugin_path
 
         plugin = ""
         if with_plugin:
             url = _workdash_plugin_path("test legacy layout").as_uri()
             plugin = f'  floating_panes {{\n    pane {{ plugin location="{url}"; }}\n  }}\n'
+        tui = f'pane name="workdash tui" command={json.dumps(str(script))} {{ args "--persistent-pane"; }}\n'
+        if with_assistant:
+            # Keep the pre-upgrade launch shape and prompt independent of the current launcher.
+            prompt = (
+                "Help manage Workdash projects as the conversational interface to Workdash. "
+                "Use the workdash CLI and workdash-control skill. "
+                f"Read the skill at {tmp_path / '.agents/skills/workdash-control/SKILL.md'}. "
+                "Introduce yourself in one or two short lines saying you are available and what you do; stay quiet otherwise."
+            )
+            command = shlex.join([str(tmp_path / "agent"), prompt])
+            terminals = (
+                'pane split_direction="vertical" {\n'
+                f"{tui}"
+                f'pane name="workdash agent" cwd={json.dumps(str(tmp_path))} command="/bin/sh" {{\n'
+                f'args "-ic" {json.dumps(command)}\n'
+                "}\n}\n"
+            )
+        else:
+            terminals = tui + 'pane command="/bin/sh"\n'
         layout = tmp_path / "legacy.kdl"
         layout.write_text(
             f'session_name "{name}"\nlayout {{\n tab name="dashboard" {{\n'
-            f"{plugin}"
-            f'  pane name="workdash tui" command="{script}" {{ args "--persistent-pane"; }}\n'
-            '  pane command="/bin/sh"\n }\n}\n'
+            f"{plugin}{terminals} }}\n}}\n"
         )
         legacy = tmp_path / "legacy"
         legacy.write_text(f'#!/bin/sh\nexec "{zellij}" --layout "{layout}"\n')
@@ -2885,14 +2887,12 @@ def test_restart_does_not_take_the_original_clients_project_focus(tmp_path, atte
 )
 def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arrangement):
     with _private_socket_dir() as sockets:
-        for run in dashboard_restart(
-            tmp_path,
-            sockets,
-            side_by_side=arrangement.endswith("side-by-side"),
-            legacy_agent=arrangement == "legacy-side-by-side",
-        ):
-            tui, assistant = run["launch_dashboard"]()
-            run["approve_plugin"]()
+        for run in dashboard_restart(tmp_path, sockets, side_by_side=arrangement == "side-by-side"):
+            if arrangement == "legacy-side-by-side":
+                tui, assistant = run["launch_legacy_dashboard"](with_assistant=True)
+            else:
+                tui, assistant = run["launch_dashboard"]()
+                run["approve_plugin"]()
             run["verify_dashboard_and_agent"]((tui, assistant))
             action, panes = run["action"], run["panes"]
             if arrangement == "legacy-side-by-side":
