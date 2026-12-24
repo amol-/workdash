@@ -459,6 +459,19 @@ def _is_protected_work_pane(pane: dict[str, object]) -> bool:
     return arguments.startswith(f"{_PANE_WRAPPER_NAME} ")
 
 
+def _named_dashboard_tab(panes: list[dict[str, object]], source_tab: object) -> object:
+    tab = next((p["tab_id"] for p in panes if p.get("tab_name") == "dashboard"), None)
+    if (
+        tab is not None
+        and tab != source_tab
+        and any(p.get("tab_id") == tab and _is_protected_work_pane(p) for p in panes)
+    ):
+        raise RuntimeError(
+            "the `dashboard` tab contains a Workdash work group; leaving it unchanged"
+        )
+    return tab
+
+
 def running_dashboard_in_session(
     session: str, *, control_address: tuple[str, int], session_id: str
 ) -> DashboardIdentity | None:
@@ -2058,16 +2071,19 @@ class Zellij:
         panes = self.load_zellij_panes(session)
         if _dashboard_session_at(address, session) is not None:
             raise RuntimeError(f"A Workdash dashboard started in {session!r}; retry.")
-        tab = next((p["tab_id"] for p in panes if p.get("tab_name") == "dashboard"), None)
-        if tab is None and (plugin := _find_workdash_plugin(panes)) is not None:
-            original = plugin.get("tab_id")
+        original_tab = None
+        if (plugin := _find_workdash_plugin(panes)) is not None:
+            candidate = plugin.get("tab_id")
             # Zellij can rehome the plugin when its dashboard tab closes.
-            if original is not None and any(
-                p.get("tab_id") == original
+            if candidate is not None and any(
+                p.get("tab_id") == candidate
                 and _has_pane_launch_role(p, _DASHBOARD_TUI_ROLE, _DASHBOARD_ASSISTANT_ROLE)
                 for p in panes
             ):
-                tab = original
+                original_tab = candidate
+        tab = _named_dashboard_tab(panes, original_tab)
+        if tab is None:
+            tab = original_tab
         action = [_resolve_zellij_binary(), "--session", session, "action"]
         if tab is None:
             action.extend(["new-tab", "--layout-string", _DASHBOARD_NEW_TAB_LAYOUT])
@@ -2082,7 +2098,8 @@ class Zellij:
             with os.fdopen(fd, "w", encoding="utf-8") as auth:
                 auth.write(f"unset {' '.join(_DASHBOARD_AUTH_KEYS)}\n")
                 auth.write(f"export {_DASHBOARD_AUTH_HANDOFF}=1\n")
-                for key in _DASHBOARD_AUTH_KEYS:
+                # Use the same tool lookup as the command that passed preflight.
+                for key in (*_DASHBOARD_AUTH_KEYS, "PATH"):
                     if key in os.environ:
                         auth.write(f"export {key}={shlex.quote(os.environ[key])}\n")
             pane_id = _launch_zellij_command(
@@ -2172,6 +2189,7 @@ class Zellij:
         tui = find_zellij_pane(panes, tui_id)
         if tui is None or not is_live_zellij_pane(tui):
             raise RuntimeError(f"TUI pane {tui_id} is not live")
+        destination = _named_dashboard_tab(panes, tui.get("tab_id"))
         plugin = _find_workdash_plugin(panes)
         # The plugin identifies the dashboard tab even if its terminals have changed.
         in_original_tab = (
@@ -2229,9 +2247,7 @@ class Zellij:
             ),
             None,
         )
-        rename_dashboard = in_original_tab and not any(
-            p.get("tab_name") == "dashboard" for p in panes
-        )
+        rename_dashboard = in_original_tab and destination is None
 
         def has_sole_client() -> bool:
             return focus_client is not None and self._dashboard_clients(zellij, session).keys() == {

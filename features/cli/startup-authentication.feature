@@ -1,6 +1,8 @@
 @feature:F-STARTUP-PREFLIGHT
 Feature: Sign in to GitHub before opening the dashboard
 
+  The dashboard uses the GitHub CLI selected by the launching terminal.
+
   @id:F-STARTUP-PREFLIGHT-S003
   Scenario: Sign in to GitHub and reopen Workdash
     Given the system is running inside a Zellij session

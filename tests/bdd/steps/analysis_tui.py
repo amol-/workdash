@@ -10,6 +10,7 @@ import urllib.request
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -251,8 +252,15 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
             await _wait_for(pilot, lambda: "terminal_31" in status.render().plain)
             return status.render().plain
 
+    run = subprocess.run
+
+    def run_with_offline_github(command, *args, **kwargs):
+        if Path(command[0]).name == "gh":
+            return offline_github(command, *args, **kwargs)
+        return run(command, *args, **kwargs)
+
     monkeypatch.setattr(view, "load_config", lambda: config)
-    monkeypatch.setattr(view.subprocess, "run", offline_github)
+    monkeypatch.setattr(subprocess, "run", run_with_offline_github)
     monkeypatch.setattr(
         urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request)
     )
