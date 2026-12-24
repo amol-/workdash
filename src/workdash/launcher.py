@@ -61,7 +61,7 @@ _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS = 5.0
 # Initial GitHub loading precedes control API startup.
 _DASHBOARD_READY_TIMEOUT_SECONDS = 180.0
 _PANE_WRAPPER_NAME = "workdash-pane"
-_DASHBOARD_PANE_WRAPPER_NAME = "workdash-dashboard"
+_WORK_GROUP_PANE_WRAPPER_NAME = "workdash-group-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 # Terminal control sequences in text captured from a pane or an error message.
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
@@ -425,7 +425,8 @@ def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
     if not isinstance(command, str) or not command.strip():
         return False
     if command.startswith("/bin/sh -c ") and any(
-        f" {wrapper} " in command for wrapper in (_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME)
+        f" {wrapper} " in command
+        for wrapper in (_PANE_WRAPPER_NAME, _WORK_GROUP_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME)
     ):
         return False
     shells = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}
@@ -433,11 +434,11 @@ def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
     return os.path.basename(command.split(maxsplit=1)[0]) in shells
 
 
-def _is_workdash_work_launch(pane: dict[str, object]) -> bool:
+def _is_managed_work_pane(pane: dict[str, object]) -> bool:
     command = str(pane.get("terminal_command", ""))
-    # Dashboard restarts use the generic wrapper, including after the TUI becomes a shell.
-    return f" {_DASHBOARD_PANE_WRAPPER_NAME} " not in command and any(
-        f" {wrapper} " in command for wrapper in (_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME)
+    return any(
+        f" {wrapper} " in command
+        for wrapper in (_WORK_GROUP_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME)
     )
 
 
@@ -681,7 +682,7 @@ def _launch_zellij_pane(
     zellij_session: str | None = None,
     cwd: str | None = None,
     name: str | None = None,
-    tab_id: object = None,
+    group_tab_id: str | None = None,
     floating: bool = False,
     blocking: bool = False,
     pane_callback: Callable[[str | None], None] | None = None,
@@ -694,7 +695,7 @@ def _launch_zellij_pane(
         "action",
         "new-pane",
         *(["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"] if floating else []),
-        *(["--tab-id", str(tab_id)] if tab_id is not None else []),
+        *(["--tab-id", group_tab_id] if group_tab_id is not None else []),
         *(["--name", name] if name is not None else []),
         *(["--cwd", cwd] if cwd is not None else []),
         "--close-on-exit",
@@ -706,6 +707,9 @@ def _launch_zellij_pane(
         blocking=blocking,
         pane_callback=pane_callback,
         checked_executable=checked_executable,
+        wrapper_name=_WORK_GROUP_PANE_WRAPPER_NAME
+        if group_tab_id is not None
+        else _PANE_WRAPPER_NAME,
     )
 
 
@@ -718,6 +722,7 @@ def _launch_zellij_command(
     pane_callback: Callable[[str | None], None] | None = None,
     checked_executable: str | None = None,
     attempts: int = _ZELLIJ_PANE_LAUNCH_ATTEMPTS,
+    wrapper_name: str = _PANE_WRAPPER_NAME,
 ) -> str | None:
     """Launch one Zellij pane and return its ID once the pane proves it started.
 
@@ -752,7 +757,7 @@ def _launch_zellij_command(
             # Find ln even under a restricted PATH, without changing the command's PATH.
             + '[ -n "$ZELLIJ_PANE_ID" ] && command -p ln -s "$claim" "$1" 2>/dev/null '
             '&& [ "$claim" != missing ] || exit 1; shift 2; exec "$@"',
-            _PANE_WRAPPER_NAME,
+            wrapper_name,
         ]
         last_timeout = None
         prefix = f"{context}: " if context else ""
@@ -1560,7 +1565,7 @@ class Zellij:
             cwd=repo_path,
             name=pane_title,
             checked_executable=command[0] if work_action in {"terminal", "diff", "edit"} else None,
-            tab_id=self._group_tab_id(
+            group_tab_id=self._group_tab_id(
                 _resolve_zellij_binary(), target_session, group, context=context
             ),
         )
@@ -1594,7 +1599,7 @@ class Zellij:
             zellij_session=target_session,
             cwd=repo_path,
             name=_zellij_pane_name_for_work_action(work_action, repo_path),
-            tab_id=self._group_tab_id(
+            group_tab_id=self._group_tab_id(
                 _resolve_zellij_binary(), target_session, group, context=context
             ),
             blocking=True,
@@ -2043,7 +2048,7 @@ class Zellij:
                     "-c",
                     '( . "$1" && command -p rm -f "$1" || exit 1; shift; exec "$@" ) '
                     '|| exit "$?"; exec "${SHELL:-/bin/sh}" -i',
-                    _DASHBOARD_PANE_WRAPPER_NAME,
+                    "workdash-dashboard",
                     str(auth_path),
                     *command,
                 ],
@@ -2290,7 +2295,7 @@ class Zellij:
             )
         ]
         inventory = [(pid, p) for pid, p in candidates if pid not in {tui_id, assistant_id}]
-        grouped = {pid for pid, p in inventory if _is_workdash_work_launch(p)}
+        grouped = {pid for pid, p in inventory if _is_managed_work_pane(p)}
         if grouped:
             print(
                 "Warning: Dashboard cleanup deferred: Workdash work group panes stay in the dashboard tab.",
@@ -2306,7 +2311,7 @@ class Zellij:
         if movable:
             try:
                 require_sole_client()
-                if any(p.get("tab_name") == "user" and _is_workdash_work_launch(p) for p in panes):
+                if any(p.get("tab_name") == "user" and _is_managed_work_pane(p) for p in panes):
                     raise RuntimeError("the `user` tab contains a Workdash work group")
                 if plugin is None and focus_client is not None:
                     self._focus_dashboard(session, tui_id, focus_client)

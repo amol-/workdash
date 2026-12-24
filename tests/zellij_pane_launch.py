@@ -10,15 +10,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-_PANE_MARKER_NAME = "workdash-pane"
+_PANE_WRAPPER_NAMES = {"workdash-pane", "workdash-group-pane"}
 
 
 def pane_marker(argv: list[str]) -> Path | None:
     """The marker path a launch's pane writes, or None when ``argv`` is not one."""
 
-    if _PANE_MARKER_NAME not in argv:
-        return None
-    return Path(argv[argv.index(_PANE_MARKER_NAME) + 1])
+    if "--" in argv:
+        command = argv[argv.index("--") + 1 :]
+        if len(command) >= 5 and command[3] in _PANE_WRAPPER_NAMES:
+            return Path(command[4])
+    return None
 
 
 def pane_launch(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -26,7 +28,7 @@ def pane_launch(argv: list[str]) -> tuple[list[str], list[str]]:
 
     marker = pane_marker(argv)
     assert marker is not None, argv
-    return argv[: argv.index("--")], argv[argv.index(_PANE_MARKER_NAME) + 3 :]
+    return argv[: argv.index("--")], argv[argv.index(str(marker)) + 2 :]
 
 
 def mark_pane_started(argv: list[str], pane_id: str = "17") -> None:

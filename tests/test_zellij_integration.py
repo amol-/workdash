@@ -3211,17 +3211,15 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
             run["approve_plugin"]()
             run["verify_dashboard_and_agent"]((tui, assistant))
             action, panes, wait = run["action"], run["panes"], run["wait_for"]
-            draft = action(
-                "new-pane",
-                "--tab-id",
-                str(panes()[tui]["tab_id"]),
-                "--no-focus",
-                *(["--floating"] if case == "dashboard-group" else []),
-            ).strip()
+            if case != "dashboard-group":
+                draft = action(
+                    "new-pane", "--tab-id", str(panes()[tui]["tab_id"]), "--no-focus"
+                ).strip()
             if case != "missing-plugin":
                 with monkeypatch.context() as patch:
                     for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
                         patch.setenv(key, run["env"][key])
+                    session = _session_name_for_address(run["env"]["WORKDASH_HOST"])
                     group = "dashboard" if case == "dashboard-group" else "user"
                     work = [
                         zellij_client.launch_pane(
@@ -3229,11 +3227,23 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                             ["/bin/sh"],
                             context="test",
                             work_action="terminal",
-                            zellij_session=_session_name_for_address(run["env"]["WORKDASH_HOST"]),
+                            zellij_session=session,
                             group=group,
                         ).pane_id
                         for _ in range(2)
                     ]
+                    if case == "dashboard-group":
+                        draft = zellij_client.open_viewer(
+                            session,
+                            ["/bin/sh", "-c", "echo VIEWER_READY; read -r line"],
+                            executable="/bin/sh",
+                        )
+                        wait(
+                            lambda: run["screen"](draft),
+                            lambda text: "VIEWER_READY" in text.splitlines(),
+                            "standalone viewer did not start",
+                        )
+                        assert panes()[draft]["tab_name"] == "dashboard"
                 before = {pid: panes()[pid] for pid in work}
             else:
                 action("new-tab", "--name", "project")
@@ -3275,7 +3285,7 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                     wait(
                         panes,
                         lambda ps: ps[draft]["tab_name"] == "user",
-                        "floating draft did not move",
+                        "standalone viewer did not move",
                     )
                     if case == "dashboard-group"
                     else panes()
