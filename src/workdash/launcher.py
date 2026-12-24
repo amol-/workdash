@@ -63,6 +63,8 @@ _DASHBOARD_READY_TIMEOUT_SECONDS = 180.0
 _PANE_WRAPPER_NAME = "workdash-pane"
 _WORK_GROUP_PANE_WRAPPER_NAME = "workdash-group-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
+_LEGACY_ITEM_VIEW_SCRIPT = '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }'
+_ITEM_VIEW_WRAPPER = ("/bin/sh", "-c", _LEGACY_ITEM_VIEW_SCRIPT, _ITEM_VIEW_WRAPPER_NAME)
 # Terminal control sequences in text captured from a pane or an error message.
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
@@ -85,14 +87,6 @@ _DASHBOARD_TAB_TEMPLATE = """\
 _ZELLIJ_TAB_CHROME = {"zellij:bars", "zellij:tab-bar", "zellij:status-bar", "zellij:compact-bar"}
 _DASHBOARD_SPLIT_LAYOUT = "workdash-dashboard"
 _DASHBOARD_ASSISTANT_ROLE = "workdash-assistant"
-_DASHBOARD_ASSISTANT_ROLE_PREFIX = f"# {_DASHBOARD_ASSISTANT_ROLE}\n"
-_DASHBOARD_ASSISTANT_WRAPPER = (
-    "/bin/sh",
-    "-c",
-    _DASHBOARD_ASSISTANT_ROLE_PREFIX
-    + '"$@" || { status=$?; printf \'\nWorkdash assistant failed (exit %s).\n\' "$status" >&2; exit "$status"; }',
-    _DASHBOARD_ASSISTANT_ROLE,
-)
 _LEGACY_DASHBOARD_ASSISTANT_PROMPT = (
     "Help manage Workdash projects as the conversational interface to Workdash. "
     "Use the workdash CLI and workdash-control skill."
@@ -186,13 +180,7 @@ def _run_browser_open(
             if built_in_viewer:
                 if resolved := shutil.which(executable):
                     executable = command_tokens[0] = os.path.abspath(resolved)
-                command_tokens = [
-                    "/bin/sh",
-                    "-c",
-                    '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }',
-                    _ITEM_VIEW_WRAPPER_NAME,
-                    *command_tokens,
-                ]
+                command_tokens = [*_ITEM_VIEW_WRAPPER, *command_tokens]
             pane_id = zellij.open_viewer(
                 session, [*command_tokens, *arguments], executable=executable
             )
@@ -442,11 +430,31 @@ def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
     return os.path.basename(command.split(maxsplit=1)[0]) in shells
 
 
+def _pane_launch_role_prefix(role: str) -> str:
+    return f"# {role}\n"
+
+
+def _has_pane_launch_role(pane: dict[str, object], *roles: str) -> bool:
+    # Zellij flattens argv; only the outer script prefix declares the role.
+    return str(pane.get("terminal_command", "")).startswith(
+        tuple(f"/bin/sh -c {_pane_launch_role_prefix(role)}" for role in roles)
+    )
+
+
 def _is_managed_work_pane(pane: dict[str, object]) -> bool:
+    if _has_pane_launch_role(pane, _WORK_GROUP_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME):
+        return True
     command = str(pane.get("terminal_command", ""))
-    return any(
-        f" {wrapper} " in command
-        for wrapper in (_WORK_GROUP_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME)
+    if not command.startswith('/bin/sh -c claim="$ZELLIJ_PANE_ID"; '):
+        return False
+    # Released item viewers nested their wrapper inside the generic launcher.
+    _, _, arguments = command.partition('shift 2; exec "$@" workdash-pane ')
+    return bool(
+        re.match(
+            r"\S*/workdash-pane-[^/\s]+/launch/pane-\d+ (?P<exe>(?:\S*/)?workdash) /bin/sh -c "
+            rf"{re.escape(_LEGACY_ITEM_VIEW_SCRIPT)} workdash-view (?P=exe) view ",
+            arguments,
+        )
     )
 
 
@@ -671,18 +679,15 @@ def _dashboard_assistant_command(tokens: Sequence[str], workdir: str) -> tuple[l
         skill_path=directory / ".agents/skills/workdash-control/SKILL.md",
     ).strip()
     return [
-        *_DASHBOARD_ASSISTANT_WRAPPER,
+        "/bin/sh",
+        "-c",
+        _pane_launch_role_prefix(_DASHBOARD_ASSISTANT_ROLE)
+        + '"$@" || { status=$?; printf \'\nWorkdash assistant failed (exit %s).\n\' "$status" >&2; exit "$status"; }',
+        _DASHBOARD_ASSISTANT_ROLE,
         os.environ.get("SHELL", "/bin/sh"),
         "-ic",
         build_agent_command_line(tokens, prompt),
     ], str(directory)
-
-
-def _has_dashboard_assistant_role(pane: dict[str, object]) -> bool:
-    # Zellij flattens argv; only the outer script prefix declares the role.
-    return str(pane.get("terminal_command", "")).startswith(
-        f"/bin/sh -c {_DASHBOARD_ASSISTANT_ROLE_PREFIX}"
-    )
 
 
 def _launch_zellij_pane(
@@ -697,6 +702,7 @@ def _launch_zellij_pane(
     blocking: bool = False,
     pane_callback: Callable[[str | None], None] | None = None,
     checked_executable: str | None = None,
+    wrapper_name: str = _PANE_WRAPPER_NAME,
 ) -> str | None:
     """Launch a terminal pane and return its ID once the pane proves it started."""
     action = [
@@ -717,9 +723,7 @@ def _launch_zellij_pane(
         blocking=blocking,
         pane_callback=pane_callback,
         checked_executable=checked_executable,
-        wrapper_name=_WORK_GROUP_PANE_WRAPPER_NAME
-        if group_tab_id is not None
-        else _PANE_WRAPPER_NAME,
+        wrapper_name=_WORK_GROUP_PANE_WRAPPER_NAME if group_tab_id is not None else wrapper_name,
     )
 
 
@@ -762,7 +766,7 @@ def _launch_zellij_command(
             "--",
             "/bin/sh",
             "-c",
-            (_DASHBOARD_ASSISTANT_ROLE_PREFIX if wrapper_name == _DASHBOARD_ASSISTANT_ROLE else "")
+            (_pane_launch_role_prefix(wrapper_name) if wrapper_name != _PANE_WRAPPER_NAME else "")
             + 'claim="$ZELLIJ_PANE_ID"; '
             + preflight
             # Find ln even under a restricted PATH, without changing the command's PATH.
@@ -1237,6 +1241,9 @@ class Zellij:
             name=Path(command[0]).name,
             floating=True,
             checked_executable=executable,
+            wrapper_name=_ITEM_VIEW_WRAPPER_NAME
+            if tuple(command[: len(_ITEM_VIEW_WRAPPER)]) == _ITEM_VIEW_WRAPPER
+            else _PANE_WRAPPER_NAME,
         )
         if pane_id is None:
             raise RuntimeError("Zellij did not return the viewer pane ID.")
@@ -2140,7 +2147,9 @@ class Zellij:
             (
                 p
                 for p in panes
-                if p is not tui and is_live_zellij_pane(p) and _has_dashboard_assistant_role(p)
+                if p is not tui
+                and is_live_zellij_pane(p)
+                and _has_pane_launch_role(p, _DASHBOARD_ASSISTANT_ROLE)
             ),
             None,
         )
@@ -2182,7 +2191,7 @@ class Zellij:
                 for p in _terminal_zellij_panes(panes)
                 if p.get("tab_id") == tui.get("tab_id")
                 and p.get("exited") is True
-                and _has_dashboard_assistant_role(p)
+                and _has_pane_launch_role(p, _DASHBOARD_ASSISTANT_ROLE)
             ),
             None,
         )

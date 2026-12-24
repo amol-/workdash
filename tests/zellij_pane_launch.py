@@ -10,7 +10,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-_PANE_WRAPPER_NAMES = {"workdash-pane", "workdash-group-pane", "workdash-assistant"}
+_PANE_WRAPPER_NAMES = {
+    "workdash-pane",
+    "workdash-group-pane",
+    "workdash-assistant",
+    "workdash-view",
+}
 
 
 def pane_marker(argv: list[str]) -> Path | None:

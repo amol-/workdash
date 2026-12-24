@@ -3229,6 +3229,7 @@ def test_reattach_does_not_move_another_clients_focused_shell(tmp_path, attempt)
 @pytest.mark.parametrize("attempt", range(2))
 @pytest.mark.parametrize("case", ["work-group", "dashboard-group", "missing-plugin"])
 def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, attempt, case):
+    from workdash import launcher
     from workdash.launcher import zellij as zellij_client
 
     with _private_socket_dir() as sockets:
@@ -3261,7 +3262,15 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                     if case == "dashboard-group":
                         draft = zellij_client.open_viewer(
                             session,
-                            ["/bin/sh", "-c", "echo VIEWER_READY; read -r line"],
+                            [
+                                "/bin/sh",
+                                "-c",
+                                "echo VIEWER_READY; read -r line",
+                                "workdash-view",
+                                "workdash-group-pane",
+                                "workdash-view",
+                                "argument",
+                            ],
                             executable="/bin/sh",
                         )
                         wait(
@@ -3270,6 +3279,43 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                             "standalone viewer did not start",
                         )
                         assert panes()[draft]["tab_name"] == "dashboard"
+                        document = tmp_path / "item.md"
+                        document.write_text("# Protected item document\n")
+                        executable = str(tmp_path / "workdash")
+                        if attempt == 0:
+                            before_view = panes()
+                            launcher.open_markdown(
+                                str(document),
+                                shlex.join([executable, "view"]),
+                                format="markdown",
+                                needs_pane=True,
+                                zellij_session=session,
+                            )
+                            (item,) = panes().keys() - before_view.keys()
+                            assert panes()[item]["terminal_command"].startswith(
+                                "/bin/sh -c # workdash-view\n"
+                            )
+                        else:
+                            # Released item viewers ran inside the generic pane wrapper.
+                            item = launcher._launch_zellij_pane(
+                                [
+                                    "/bin/sh",
+                                    "-c",
+                                    '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }',
+                                    "workdash-view",
+                                    executable,
+                                    "view",
+                                    document.as_uri(),
+                                ],
+                                zellij_session=session,
+                                floating=True,
+                                checked_executable=executable,
+                            )
+                        wait(
+                            lambda: run["screen"](item),
+                            lambda text: "Protected item document" in text,
+                            "item viewer did not render",
+                        )
                 before = {pid: panes()[pid] for pid in work}
             else:
                 action("new-tab", "--name", "project")
@@ -3318,6 +3364,9 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                 )
                 if case == "work-group":
                     assert current[draft]["tab_name"] == "dashboard"
+                else:
+                    assert current[item]["tab_name"] == "dashboard"
+                    assert "Protected item document" in run["screen"](item)
                 assert all(
                     current[pid][key] == before[pid][key]
                     for pid in work

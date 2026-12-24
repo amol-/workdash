@@ -14,9 +14,9 @@ Feature: Start and reopen a persistent dashboard
 
   Cleanup leaves existing Workdash groups intact, including groups named
   `user` or `dashboard`. A standalone viewer can move out of `dashboard`
-  without moving a work group. Shells left by earlier dashboard restarts
-  can still share the `user` tab. Workdash reuses a recognized assistant
-  in the dashboard after an upgrade or rename and leaves uncertain
+  while work groups and built-in item viewers stay in place. Shells left by
+  earlier dashboard restarts can still share the `user` tab. Workdash reuses
+  a recognized assistant after an upgrade or rename and leaves uncertain
   layouts alone. If another terminal joins before a move, Workdash
   defers it.
   Detaching while the dashboard starts returns to the launching terminal
