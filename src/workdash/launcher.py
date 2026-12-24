@@ -2269,12 +2269,11 @@ class Zellij:
             raise RuntimeError(f"TUI pane {tui_id} is not live")
         destination = _named_dashboard_tab(panes, tui.get("tab_id"))
         in_original_tab = _original_dashboard_tab(panes, tui=tui) is not None
+        live = [p for p in panes if p is not tui and is_live_zellij_pane(p)]
         assistants = [
             p
-            for p in panes
-            if p is not tui
-            and is_live_zellij_pane(p)
-            and _pane_launch_role(p.get("terminal_command")) == _DASHBOARD_ASSISTANT_ROLE
+            for p in live
+            if _pane_launch_role(p.get("terminal_command")) == _DASHBOARD_ASSISTANT_ROLE
         ]
         if len(assistants) > 1:
             raise RuntimeError(
@@ -2282,25 +2281,29 @@ class Zellij:
             )
         assistant = next(iter(assistants), None)
         if assistant is None:
-            same_tab = [
-                p
-                for p in panes
-                if p is not tui
-                and is_live_zellij_pane(p)
-                and tui.get("tab_id") is not None
-                and p.get("tab_id") == tui["tab_id"]
-            ]
-            if same_tab and tui.get("tab_name") != "dashboard" and not in_original_tab:
+            source = tui.get("tab_id")
+            if (
+                tui.get("tab_name") != "dashboard"
+                and not in_original_tab
+                and source is not None
+                and any(p.get("tab_id") == source for p in live)
+            ):
                 raise RuntimeError(
                     "could not identify the assistant outside the dashboard tab; its layout was left unchanged"
                 )
-            legacy = [p for p in same_tab if _is_legacy_dashboard_assistant(p)]
-            if legacy:
-                if len(legacy) != 1:
-                    raise RuntimeError(
-                        "could not identify the legacy assistant safely; its pane was left open"
-                    )
-                [assistant] = legacy
+            # Away from the dashboard, require its original title as well as launch evidence.
+            legacy = [
+                p
+                for p in live
+                if p.get("tab_id") is not None
+                and (p["tab_id"] == source or p.get("title") == "workdash agent")
+                and _is_legacy_dashboard_assistant(p)
+            ]
+            if len(legacy) > 1:
+                raise RuntimeError(
+                    "could not identify the legacy assistant safely; its panes were left open"
+                )
+            assistant = next(iter(legacy), None)
         assistant_id = _format_zellij_pane_id(assistant["id"]) if assistant else None
         # The launch role can identify an exited assistant even after a pane rename.
         paired = assistant or next(
@@ -2353,6 +2356,19 @@ class Zellij:
                     "Dashboard cleanup deferred: reopen with only one terminal attached to move panes between tabs."
                 )
 
+        def move_to_dashboard(pane: dict[str, object], pane_id: str, role: str) -> None:
+            require_sole_client()
+            if not pane.get("is_floating") and _has_protected_tiled_work(panes, pane.get("tab_id")):
+                raise RuntimeError(f"moving the dashboard {role} would resize protected work")
+            self._wait_for_plugin_pane(session, tui_id, focus_client, require_sole_client)
+            self._move_live_panes_to_group_tab(
+                session,
+                [pane_id],
+                "dashboard",
+                context=f"Failed to move the dashboard {role}",
+                before_dispatch=require_sole_client,
+            )
+
         if tui.get("tab_name") != "dashboard":
             if rename_dashboard:
                 _run_launch_command(
@@ -2361,33 +2377,18 @@ class Zellij:
                     timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
                 )
             else:
-                require_sole_client()
-                self._move_live_panes_to_group_tab(
-                    session,
-                    [tui_id],
-                    "dashboard",
-                    context="Failed to move the dashboard TUI",
-                    before_dispatch=require_sole_client,
-                )
+                move_to_dashboard(tui, tui_id, "TUI")
         tab_id, remaining = self._clean_dashboard_tab(
             session, tui_id, assistant_id, focus_client, require_sole_client
         )
 
         # Keep the source tab occupied during cleanup: closing it can shift the user tab's position.
-        if not remaining and assistant_id and assistant and assistant.get("tab_id") != tab_id:
-            require_sole_client()
-            if not assistant.get("is_floating") and _has_protected_tiled_work(
-                panes, assistant.get("tab_id")
-            ):
-                raise RuntimeError("moving the dashboard assistant would resize protected work")
-            self._wait_for_plugin_pane(session, tui_id, focus_client, require_sole_client)
-            self._move_live_panes_to_group_tab(
-                session,
-                [assistant_id],
-                "dashboard",
-                context="Failed to move the dashboard assistant",
-                before_dispatch=require_sole_client,
-            )
+        if assistant_id and assistant and assistant.get("tab_id") != tab_id:
+            if remaining:
+                raise RuntimeError(
+                    "cannot restore the dashboard assistant while other panes remain"
+                )
+            move_to_dashboard(assistant, assistant_id, "assistant")
         self._restore_dashboard_geometry(
             session,
             prefix,

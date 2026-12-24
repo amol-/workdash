@@ -3547,6 +3547,113 @@ def test_reattach_preserves_project_layout_when_dashboard_panes_are_moved_there(
 
 
 @pytest.mark.parametrize("attempt", range(2))
+def test_reattach_does_not_move_a_tiled_tui_out_of_protected_work(tmp_path, monkeypatch, attempt):
+    from workdash.launcher import zellij as zellij_client
+
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            with monkeypatch.context() as patch:
+                for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+                    patch.setenv(key, run["env"][key])
+                session = _session_name_for_address(run["env"]["WORKDASH_HOST"])
+                work = zellij_client.launch_pane(
+                    str(tmp_path),
+                    ["/bin/sh"],
+                    context="test",
+                    work_action="terminal",
+                    zellij_session=session,
+                    group="project",
+                ).pane_id
+                zellij_client.move_live_panes_to_group_tab(
+                    session, [tui], "project", context="test"
+                )
+            if panes()[tui]["is_floating"]:
+                action("toggle-pane-embed-or-floating", "--pane-id", tui)
+            before = wait(
+                panes,
+                lambda ps: ps[tui]["tab_id"] == ps[work]["tab_id"] and not ps[tui]["is_floating"],
+                "TUI did not tile beside the work pane",
+            )
+            run["detach"]()
+            fd = run["start"]()
+            current = wait(
+                panes,
+                lambda ps: (
+                    ps[tui]["tab_name"] != "project"
+                    or b"moving the dashboard TUI would resize protected work"
+                    in run["cli_output"][fd]
+                ),
+                "reattach did not consider moving the TUI",
+            )
+            geometry = ("tab_id", "pane_x", "pane_y", "pane_rows", "pane_columns")
+            assert all(current[work][key] == before[work][key] for key in geometry)
+            assert current[tui]["tab_id"] == before[tui]["tab_id"]
+            assert "(q)uit" in run["screen"](tui)
+
+
+@pytest.mark.parametrize("attempt", range(2))
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["unique", "ambiguous"])
+def test_reattach_recognizes_a_relocated_legacy_assistant(tmp_path, attempt, ambiguous):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_legacy_dashboard"](with_assistant=True)
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            action("focus-pane-id", assistant, check=False)
+            wait(
+                run["clients"],
+                lambda clients: list(clients.values()) == [assistant],
+                "assistant not focused",
+            )
+            run["press_key"](b"\x14b")
+            displaced = wait(
+                panes,
+                lambda ps: ps[assistant]["tab_id"] != ps[tui]["tab_id"],
+                "assistant did not move",
+            )
+            original = displaced[assistant]["tab_id"]
+            if ambiguous:
+                duplicate = action(
+                    "new-pane",
+                    "--tab-id",
+                    str(original),
+                    "--no-focus",
+                    "--name",
+                    "workdash agent",
+                    "--",
+                    *displaced[assistant]["terminal_command"].split(maxsplit=2),
+                ).strip()
+                wait(
+                    lambda: run["screen"](duplicate),
+                    lambda text: _SHELL_READY.rstrip() in text,
+                    "second legacy assistant did not start",
+                )
+
+            run["detach"]()
+            fd = run["start"]()
+            current = wait(
+                panes,
+                lambda ps: (
+                    ps[assistant]["tab_id"] == ps[tui]["tab_id"]
+                    or any(p["title"] == "workdash assistant" for p in ps.values())
+                    or b"could not identify the legacy assistant safely" in run["cli_output"][fd]
+                ),
+                "reattach did not consider the legacy assistant",
+            )
+            assert not any(p["title"] == "workdash assistant" for p in current.values())
+            if ambiguous:
+                assert current[assistant]["tab_id"] == current[duplicate]["tab_id"] == original
+                assert "(q)uit" in run["screen"](tui)
+            else:
+                run["wait_for_split"](tui, assistant)
+            assert "work-in-progress" in run["screen"](assistant)
+
+
+@pytest.mark.parametrize("attempt", range(2))
 def test_second_attach_keeps_the_failed_assistant_open(tmp_path, attempt):
     with _private_socket_dir() as sockets:
         for run in dashboard_restart(tmp_path, sockets):
