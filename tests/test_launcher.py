@@ -2634,12 +2634,16 @@ def test_move_live_panes_to_group_tab_moves_existing_live_panes(monkeypatch: pyt
     pipe_commands = [c for c in commands if "pipe" in c]
     assert len(pipe_commands) == 1
     command = pipe_commands[0]
-    assert command[1:3] == ["--session", "workdash-main"]
-    assert command[3] == "pipe"
-    assert command[4] == "--plugin"
-    assert command[5].endswith("plugins/workdash.wasm")
-    assert command[5].startswith("file:")
-    payload = json.loads(command[command.index("--") + 1])
+    assert command[1:-1] == [
+        "--session",
+        "workdash-main",
+        "pipe",
+        "--name",
+        "workdash:plugin_11",
+        "--",
+    ]
+    assert command[-1].endswith("\n")
+    payload = json.loads(command[-1])
     assert payload == {
         "command": "move_panes",
         "pane_ids": ["terminal_6"],
@@ -2655,7 +2659,7 @@ def test_move_live_panes_to_group_tab_requires_plugin_loaded_in_session(monkeypa
 
     with pytest.raises(
         RuntimeError,
-        match="missing required Zellij workdash plugin in .*workdash-main.*Select the dashboard tab",
+        match=r"missing required Zellij workdash plugin in .*workdash-main.*press Space there",
     ):
         instance.move_live_panes_to_group_tab(
             "workdash-main", ["terminal_6"], "project", context="Failed"

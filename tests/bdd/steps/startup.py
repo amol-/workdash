@@ -374,9 +374,16 @@ def _deny_plugin(dashboard_lifecycle):
     )
 
 
-@when("selects the reopened dashboard tab")
+@when("selects the reopened dashboard tab and presses Space there")
 def _select_reopened_dashboard_tab(dashboard_lifecycle):
-    dashboard_lifecycle["action"]("go-to-tab-name", "dashboard")
+    action = dashboard_lifecycle["action"]
+    dashboard_lifecycle["wait_for"](
+        lambda: action("list-clients", check=False),
+        lambda text: len(text.splitlines()[1:]) == 2,
+        "second terminal did not attach",
+    )
+    action("go-to-tab-name", "dashboard")
+    dashboard_lifecycle["press_key"](b" ")
 
 
 @then("the Workdash permission prompt is available again in that tab")
@@ -799,17 +806,20 @@ def _reopen_from_restored_work_tab(exited_dashboard, restored_shell, tmp_path):
     return _run_info_in_new_pane(session, tmp_path)
 
 
-@when("the user attaches to Zellij and selects the tab containing the reopened dashboard")
-def _select_reopened_dashboard_tab(exited_dashboard):
+@when(
+    "the user attaches to Zellij, selects the tab containing the reopened dashboard, and presses Space there"
+)
+def _select_dashboard_tab_after_restoring_session(exited_dashboard):
     session = exited_dashboard
     action = ("--session", session.name, "action")
-    session.attach()
+    terminal = session.attach()
     deadline = time.monotonic() + 10
     while not session.run(*action, "list-clients").stdout.splitlines()[1:]:
         assert time.monotonic() < deadline, "Zellij terminal did not attach"
         time.sleep(0.1)
     result = session.run(*action, "go-to-tab-name", "work")
     assert result.returncode == 0, result.stderr
+    os.write(terminal, b" ")
 
 
 @then("Zellij opens the Workdash permission pane in that tab")
@@ -831,7 +841,10 @@ def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard):
     shown = session.run(*action, "show-floating-panes")
     assert shown.returncode in (0, 2), shown
     focused = session.run(*action, "focus-pane-id", f"plugin_{plugin['id']}")
-    assert focused.returncode == 0, focused
+    assert focused.returncode == 0 or (
+        focused.returncode == 2
+        and focused.stderr.strip() == f"Pane Plugin({plugin['id']}) is already focused"
+    ), focused
     _wait_for_plugin_permission_prompt(lambda *args, check: session.run(*action, *args))
 
 

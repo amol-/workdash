@@ -21,7 +21,7 @@ Feature: Open the dashboard in Zellij
     When the user starts a new Workdash session
     And declines Workdash's first Zellij permission prompt
     And the user presses `q` in the dashboard and runs `workdash` from another terminal
-    And selects the reopened dashboard tab
+    And selects the reopened dashboard tab and presses Space there
     Then the Workdash permission prompt is available again in that tab
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S002

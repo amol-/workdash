@@ -1599,8 +1599,8 @@ class Zellij:
         if plugin is None:
             raise RuntimeError(
                 f"{context}: missing required Zellij workdash plugin in session {session!r}. "
-                "Select the dashboard tab and retry. If the plugin is still missing, restart "
-                "Workdash and select the dashboard tab."
+                "Select the dashboard tab, press Space there, and retry. If the plugin is "
+                "still missing, restart Workdash, select the dashboard tab, and press Space there."
             )
         target_tab_id = self._group_tab_id(
             _resolve_zellij_binary(), session, group, context=context
@@ -1615,7 +1615,6 @@ class Zellij:
             requested,
             target_tab_id,
             plugin_id=f"plugin_{plugin['id']}",
-            plugin_url=plugin_path.as_uri(),
             context=context,
         )
         if rejection == "target_missing":
@@ -1743,7 +1742,6 @@ class Zellij:
         target_tab_id: str,
         *,
         plugin_id: str,
-        plugin_url: str,
         context: str,
     ) -> str | None:
         payload = {
@@ -1751,15 +1749,14 @@ class Zellij:
             "pane_ids": pane_ids,
             "target_tab_id": int(target_tab_id),
         }
+        # A named broadcast cannot launch a replacement if the permission pane closes.
         command = [
             _resolve_zellij_binary(),
             "--session",
             session,
             "pipe",
-            "--plugin",
-            plugin_url,
             "--name",
-            "workdash",
+            f"workdash:{plugin_id}",
             "--",
             json.dumps(payload) + "\n",
         ]
@@ -1768,12 +1765,11 @@ class Zellij:
             while (remaining := deadline - time.monotonic()) > 0:
                 panes = _read_zellij_panes(session, timeout=remaining)
                 if find_zellij_pane(panes, plugin_id) is None:
-                    # A URL pipe would relaunch the vanished plugin.
                     raise RuntimeError(
                         f"{context}: the Zellij workdash plugin closed before permission was "
                         "approved. Quit the dashboard, leave its terminal attached, and restart "
                         "Workdash from outside Zellij in another terminal. Select the dashboard "
-                        "tab and approve the prompt."
+                        "tab, press Space there, and approve the prompt."
                     )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1793,7 +1789,8 @@ class Zellij:
             else:
                 raise RuntimeError(
                     f"{context}: timed out waiting for the Zellij workdash plugin. "
-                    "Select the dashboard tab, approve the prompt, and retry the move."
+                    "Select the dashboard tab, press Space there, approve the prompt, "
+                    "and retry the move."
                 )
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(

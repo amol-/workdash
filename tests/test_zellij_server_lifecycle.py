@@ -911,6 +911,11 @@ def exited_dashboard(tmp_path):
                 pass
             pytest.fail(f"dashboard did not start at {address}; PTY: {output[-4000:]!r}")
 
+        def attach():
+            pid, fd = _start_dashboard_terminal(zellij, env, "attach", name)
+            clients.append((pid, fd))
+            return fd
+
         try:
             with zellij_resurrection_stops(zellij, env, name, clients) as stop_session:
                 reopen()
@@ -962,9 +967,7 @@ def exited_dashboard(tmp_path):
                     run=run,
                     client=client,
                     reopen=reopen,
-                    attach=lambda: clients.append(
-                        _start_dashboard_terminal(zellij, env, "attach", name)
-                    ),
+                    attach=attach,
                     stop=stop_for_resurrection,
                     runs=runs,
                     saved_pid=saved_pid,

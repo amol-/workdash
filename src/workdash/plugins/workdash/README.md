@@ -23,15 +23,17 @@ Compare the result with the SHA-256 in [../README.md](../README.md).
 ## Protocol
 
 ```bash
-zellij --session SESSION pipe --plugin file:/abs/path/workdash.wasm \
-    --name workdash -- $'{"command":"move_panes","pane_ids":["terminal_6"],"target_tab_id":2}\n' \
-    < /dev/null
+zellij --session SESSION pipe --name workdash:plugin_8 -- \
+    $'{"command":"move_panes","pane_ids":["terminal_6"],"target_tab_id":2}\n' < /dev/null
 ```
 
 After approving the plugin, send one newline-terminated JSON object in one CLI
-argument; streaming input is not supported. Zellij routes the call to one
-session-wide shared instance, even with multiple terminals attached. The plugin
-writes one newline-terminated JSON object to stdout, then the CLI exits.
+argument; streaming input is not supported. Use `workdash:plugin_N`, where
+`plugin_N` is the permission pane's ID (in this example, `plugin_8`). A named
+broadcast without `--plugin` cannot start a replacement plugin. Only the
+instance with that exact name replies, once even with multiple terminals
+attached. It writes one newline-terminated JSON object to stdout, then the CLI
+exits.
 Responses are `{"ok":true}` or
 `{"ok":false,"error":"<code>"}`. The label supplied with `--name` is not the
 pipe ID: the plugin blocks, writes to, and unblocks the exact `PipeSource::Cli`
@@ -52,10 +54,12 @@ to verify the move rather than trusting the instruction acknowledgment.
 New sessions load Workdash in a floating plugin pane in the dashboard tab,
 without replacing the user's configured background plugins. A reopened dashboard
 can serve API requests while detached. To restore a missing plugin pane, attach
-and select the dashboard tab. Workdash leaves the clients' focus alone.
+and select the dashboard tab, then press Space there. With multiple attached
+clients, selecting the tab alone may leave Zellij's CLI targeting the last
+client that typed. Workdash leaves the clients' focus alone.
 
 The plugin requests `ReadCliPipes`, `ReadApplicationState`, and
-`ChangeApplicationState`. Select the dashboard tab to answer the native prompt;
+`ChangeApplicationState`. Answer the native prompt in the dashboard tab;
 if needed, show Zellij's floating panes and select the prompt. While permission
 is pending, Zellij completes the move command without a reply or moving panes.
 Workdash retries these empty replies for a limited time. Approved instances are
@@ -64,5 +68,6 @@ reused whether visible or hidden; grants are cached by plugin URL.
 If the wait expires, approve the existing prompt and retry the move. If you
 declined the prompt, quit the dashboard but keep its terminal attached to Zellij.
 Restart Workdash at the same address from another terminal outside Zellij, then
-select the dashboard tab and approve the new prompt before retrying the move.
+select the dashboard tab, press Space there, and approve the new prompt before
+retrying the move.
 There is no persistent channel or push.

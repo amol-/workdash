@@ -883,17 +883,15 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
             }
         )
 
-        def pipe(payload):
+        def pipe(payload, *, pipe_name=f"workdash:plugin_{plugin_id}"):
             return subprocess.run(
                 [
                     zellij,
                     "--session",
                     name,
                     "pipe",
-                    "--plugin",
-                    plugin["plugin_url"],
                     "--name",
-                    "test-label-not-the-pipe-id",
+                    pipe_name,
                     "--",
                     payload,
                 ],
@@ -911,6 +909,7 @@ def test_move_live_panes_to_group_tab_keeps_the_pane_processes_running(
             while len(action("list-clients").stdout.splitlines()[1:]) != 2:
                 assert time.monotonic() < deadline, "second terminal did not attach"
                 time.sleep(0.1)
+            assert pipe(request + "\n", pipe_name=f"workdash:plugin_{plugin_id}0") == ""
             reply = pipe(request)
             assert reply.endswith("\n")
             assert len(reply.splitlines()) == 1
@@ -989,15 +988,25 @@ def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
 
         group_tab_id = zellij_client._group_tab_id
 
-        def deny_after_pane_snapshot(*args, **kwargs):
-            lifecycle["answer_plugin_prompt"]("n")
-            _assert_workdash_plugin_gone(zellij_client, name)
-            return group_tab_id(*args, **kwargs)
+        run = subprocess.run
+
+        def deny_before_pipe(command, **kwargs):
+            if command[3:4] == ["pipe"]:
+                patch.setattr(subprocess, "run", run)
+                lifecycle["answer_plugin_prompt"]("n")
+                _assert_workdash_plugin_gone(zellij_client, name)
+                action = lifecycle["action"]
+                action("go-to-tab-name", target_group)
+                assert json.loads(action("current-tab-info", "--json"))["name"] == target_group
+            return run(command, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(zellij_client, "_group_tab_id", deny_after_pane_snapshot)
-            with pytest.raises(RuntimeError, match="closed before permission was approved"):
+            patch.setattr(subprocess, "run", deny_before_pipe)
+            with pytest.raises(RuntimeError) as error:
                 move()
+            assert not _workdash_plugin_panes(zellij_client.load_zellij_panes(name))
+            assert "closed before permission was approved" in str(error.value)
+            assert "press Space there" in str(error.value)
         with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
             move()
         assert (
@@ -1008,6 +1017,8 @@ def test_move_live_panes_to_group_tab_can_be_approved_after_dashboard_restart(
         target_group = "retry-project"
         reopened, _, _ = lifecycle["reopen_dashboard"](panes)
         lifecycle["close_first_terminal"]((reopened, agent))
+        lifecycle["action"]("go-to-tab-name", "dashboard")
+        lifecycle["press_key"](b" ")
         response = lifecycle["wait_for"](
             lambda: _workdash_plugin_panes(zellij_client.load_zellij_panes(name)),
             lambda plugins: len(plugins) == 1,
@@ -1608,6 +1619,74 @@ def test_plugin_recovery_waits_in_a_work_tab_before_first_keystroke(tmp_path, mo
         [recovered] = plugins
         assert recovered["tab_id"] == dashboard_tab
         assert not any("list-clients" in call.args[0] for call in run.call_args_list)
+
+
+@pytest.mark.private_zellij_server
+def test_plugin_recovery_requires_a_key_after_clicking_dashboard(tmp_path, monkeypatch):
+    from workdash import launcher
+
+    with (
+        _private_socket_dir() as sockets,
+        dashboard_address_recovery(tmp_path, sockets) as dashboard,
+    ):
+        action = dashboard["action"]
+
+        def panes():
+            return json.loads(action("list-panes", "--json", "--all", "--tab"))
+
+        [dashboard_pane] = [p for p in panes() if p["title"] == "workdash tui"]
+        [original] = _workdash_plugin_panes(panes())
+        action("close-pane", "-p", f"plugin_{original['id']}")
+        work_tab = int(action("new-tab", "--name", "other-work"))
+        second_fd = dashboard["attach"]()
+        _wait_for_initial_pty_output(second_fd, b" dashboard ", timeout=10)
+        os.write(dashboard["original_fd"], b" ")
+        _wait_for_initial_pty_output(
+            dashboard["original_fd"], _SHELL_READY.encode() + b" ", timeout=10
+        )
+        tabs = json.loads(action("list-tabs", "--json"))
+        [work] = [tab for tab in tabs if tab["tab_id"] == work_tab]
+        assert len(work["other_focused_clients"]) == 2, "both clients must start on the work tab"
+
+        for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+            monkeypatch.setenv(key, dashboard["env"][key])
+        monkeypatch.setenv("ZELLIJ_PANE_ID", str(dashboard_pane["id"]))
+        run = Mock(wraps=launcher._run_launch_command)
+        monkeypatch.setattr(launcher, "_run_launch_command", run)
+        name = _session_name_for_address(dashboard["env"]["WORKDASH_HOST"])
+        with launcher.zellij.prepare_dashboard_session(name):
+            # The dashboard is the first tab after the " Zellij (<session>) " prefix.
+            column = len(name) + 13
+            os.write(second_fd, f"\x1b[<0;{column};1M\x1b[<0;{column};1m".encode())
+            deadline = time.monotonic() + 10
+            while True:
+                tabs = json.loads(action("list-tabs", "--json"))
+                [tab] = [t for t in tabs if t["tab_id"] == dashboard_pane["tab_id"]]
+                if tab["other_focused_clients"]:
+                    break
+                assert time.monotonic() < deadline, ("click did not select the dashboard", tabs)
+                time.sleep(0.05)
+
+            polls = sum("current-tab-info" in call.args[0] for call in run.call_args_list)
+            while (
+                sum("current-tab-info" in call.args[0] for call in run.call_args_list) < polls + 2
+            ):
+                assert time.monotonic() < deadline, "recovery did not poll after the click"
+                time.sleep(0.05)
+            assert json.loads(action("current-tab-info", "--json"))["tab_id"] == work_tab
+            assert not any("launch-plugin" in call.args[0] for call in run.call_args_list)
+            assert not _workdash_plugin_panes(panes()), "click alone must not trigger recovery"
+
+            os.write(second_fd, b" ")
+            deadline = time.monotonic() + 10
+            while not (plugins := _workdash_plugin_panes(panes())):
+                assert time.monotonic() < deadline, "plugin did not recover after pressing Space"
+                time.sleep(0.05)
+            [recovered] = plugins
+            assert recovered["tab_id"] == dashboard_pane["tab_id"]
+            _select_workdash_plugin_prompt(
+                lambda *args: SimpleNamespace(stdout=action(*args), returncode=0)
+            )
 
 
 @pytest.mark.private_zellij_server
@@ -2360,6 +2439,7 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
             "wait_for": wait_for,
             "approve_plugin": lambda: answer_plugin_prompt("y"),
             "answer_plugin_prompt": answer_plugin_prompt,
+            "press_key": lambda key: os.write(clients[-1][1], key),
             "action": action,
             "verify_plugin_prompt_closed": verify_plugin_prompt_closed,
             "close_first_terminal": close_first_terminal,

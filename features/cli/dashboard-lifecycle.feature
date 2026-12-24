@@ -19,7 +19,7 @@ Feature: Start and reopen a persistent dashboard
     Then Workdash refuses to start at the different address
     When the user starts Workdash from the restored work tab and runs `workdash info` in a new pane without specifying an address
     Then `workdash info` reports the reopened session
-    When the user attaches to Zellij and selects the tab containing the reopened dashboard
+    When the user attaches to Zellij, selects the tab containing the reopened dashboard, and presses Space there
     Then Zellij opens the Workdash permission pane in that tab
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S038 @private_zellij_server

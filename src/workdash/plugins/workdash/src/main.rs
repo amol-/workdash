@@ -48,8 +48,11 @@ impl ZellijSharedPlugin for WorkdashPlugin {
     }
 
     fn pipe(&mut self, message: PipeMessage, _context: EventContext) -> RenderResponse {
-        // The entire request is a single CLI argument, not a stream.
-        if self.permission_granted {
+        let Some(slot_id) = self.permission_slot else {
+            return RenderResponse::Nothing;
+        };
+        if self.permission_granted && message.name == format!("workdash:plugin_{slot_id}") {
+            // The entire request is a single CLI argument, not a stream.
             if let (PipeSource::Cli(pipe_id), Some(payload)) = (message.source, message.payload) {
                 block_cli_pipe_input(&pipe_id);
                 let response = match payload.strip_suffix('\n') {
