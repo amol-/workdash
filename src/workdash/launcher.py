@@ -1,5 +1,6 @@
 """External launcher helpers."""
 
+import hashlib
 import html
 import json
 import logging
@@ -24,7 +25,7 @@ import markdown
 import nh3
 
 from .agent_context import render_github_context
-from .config import LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
+from .config import CONFIG_PATH, LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
 from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
@@ -58,6 +59,7 @@ _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
 _GROUP_TAB_LOCK = threading.Lock()
+_WORKDASH_PLUGIN_TIMEOUT_SECONDS = 20.0
 _MOVE_PANES_TIMEOUT_SECONDS = 20.0
 _MOVE_PANES_POLL_SECONDS = 0.2
 
@@ -542,7 +544,7 @@ def _require_unreserved_zellij_config() -> None:
             )
 
 
-def _write_zellij_startup_layout(
+def _zellij_startup_layout(
     workdash_command: Sequence[str],
     *,
     session_name: str,
@@ -562,7 +564,8 @@ def _write_zellij_startup_layout(
         skill_path=Path(workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md",
     ).strip()
     agent = build_agent_command_line(agent_command, prompt)
-    layout = (
+    plugin = _quote_kdl_string(_workdash_plugin_path("Failed to start Workdash").as_uri())
+    return (
         f"session_name {_quote_kdl_string(session_name)}\n"
         'on_force_close "detach"\n'
         "session_serialization true\n"
@@ -580,6 +583,9 @@ def _write_zellij_startup_layout(
         "        }\n"
         "    }\n"
         '    tab name="dashboard" {\n'
+        "        floating_panes {\n"
+        f"            pane {{ plugin location={plugin}; }}\n"
+        "        }\n"
         '        pane split_direction="horizontal" {\n'
         f'            pane name="workdash tui" command={command} size="75%" close_on_exit=true {{\n'
         f"                args {args}\n"
@@ -591,11 +597,6 @@ def _write_zellij_startup_layout(
         "    }\n"
         "}\n"
     )
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", prefix="workdash-zellij-", suffix=".kdl", delete=False
-    ) as layout_file:
-        layout_file.write(layout)
-        return layout_file.name
 
 
 def _launch_zellij_pane(
@@ -1074,6 +1075,49 @@ def _read_zellij_panes(
     return [pane for pane in panes if isinstance(pane, dict)]
 
 
+def _workdash_plugin_path(context: str) -> Path:
+    path = Path(__file__).with_name("plugins") / "workdash.wasm"
+    if not path.is_file():
+        raise RuntimeError(f"{context}: missing required Zellij workdash plugin {path}.")
+    if "$" in str(path):
+        raise RuntimeError(
+            f"{context}: Zellij expands '$' in plugin paths after URL decoding. "
+            f"Cannot load {path}. Reinstall Workdash in a directory without '$' in its path."
+        )
+    if "#" not in str(path):
+        return path
+
+    # Zellij saves the decoded path, so a literal '#' would become a URL fragment on restore.
+    # Keep Zellij's permission grants separate for each installed copy.
+    install_key = hashlib.sha256(os.fsencode(path)).hexdigest()
+    staged = CONFIG_PATH.parent / "plugins" / install_key / path.name
+    if any(char in str(staged) for char in "#$"):
+        raise RuntimeError(
+            f"{context}: cannot save the Zellij plugin path {staged}; it contains '#' or '$'."
+        )
+    try:
+        if not staged.is_symlink() or staged.readlink() != path:
+            staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=staged.parent) as directory:
+                link = Path(directory) / path.name
+                link.symlink_to(path)
+                link.replace(staged)
+    except OSError as error:
+        raise RuntimeError(
+            f"{context}: cannot stage the Zellij plugin at {staged}: {error}"
+        ) from error
+    return staged
+
+
+def _find_workdash_plugin(panes: list[dict[str, object]], path: Path) -> dict[str, object] | None:
+    # Zellij lists local plugin locations as decoded paths with a file: prefix.
+    location = f"file:{path}"
+    return next(
+        (pane for pane in panes if pane.get("is_plugin") and pane.get("plugin_url") == location),
+        None,
+    )
+
+
 class Zellij:
     """All Zellij interactions must go through this object."""
 
@@ -1510,6 +1554,25 @@ class Zellij:
                 f"Failed to close Zellij pane {pane_id} in {session}: {details or error.returncode}"
             ) from error
 
+    @contextmanager
+    def prepare_dashboard_session(self, session: str) -> Iterator[None]:
+        """Restore a missing plugin after attachment without delaying the dashboard."""
+        stopped = threading.Event()
+
+        def load() -> None:
+            try:
+                self._load_missing_workdash_plugin(session, stopped=stopped)
+            except RuntimeError as error:
+                logger.error("%s", error)
+
+        worker = threading.Thread(target=load, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stopped.set()
+            worker.join()
+
     def move_live_panes_to_group_tab(
         self,
         session: str,
@@ -1530,11 +1593,6 @@ class Zellij:
             raise RuntimeError(f"{context}: moving panes requires at least one valid pane id.")
         requested = [pane_id for pane_id in requested if pane_id is not None]
 
-        zellij = _resolve_zellij_binary()
-        plugin_path = Path(__file__).with_name("plugins") / "move_panes.wasm"
-        if not plugin_path.is_file():
-            raise RuntimeError(f"{context}: missing required Zellij move plugin {plugin_path}.")
-
         panes = self.load_zellij_panes(session)
         live_panes: list[dict[str, object]] = []
         for pane_id in requested:
@@ -1546,144 +1604,235 @@ class Zellij:
                 raise RuntimeError(f"{context}: pane {pane_id} is not a live pane.")
             live_panes.append(pane)
 
-        target_tab_id = self._group_tab_id(zellij, session, group, context=context)
+        plugin_path = _workdash_plugin_path(context)
+        plugin = _find_workdash_plugin(panes, plugin_path)
+        if plugin is None:
+            raise RuntimeError(
+                f"{context}: missing required Zellij workdash plugin in session {session!r}. "
+                "Select the dashboard tab, press Space there, and retry. If the plugin is "
+                "still missing, restart Workdash, select the dashboard tab, and press Space there."
+            )
+        target_tab_id = self._group_tab_id(
+            _resolve_zellij_binary(), session, group, context=context
+        )
         assert target_tab_id is not None
-        # The move plugin consumes Zellij's tab identifier from list-panes.
-        # tab_position can differ after tab closes, so do not derive one from the other.
+        result = {"pane_ids": requested, "tab_name": group, "tab_id": target_tab_id}
         if all(str(pane.get("tab_id")) == target_tab_id for pane in live_panes):
-            return {"pane_ids": requested, "tab_name": group, "tab_id": target_tab_id}
+            return result
 
-        def start_plugin(panes_to_move: Sequence[str], status_file: Path, status_dir: str) -> str:
-            status_file.unlink(missing_ok=True)
-            pane_numbers = []
-            for pane_id in panes_to_move:
-                prefix, _, suffix = pane_id.partition("_")
-                if prefix not in ("terminal", "plugin") or not suffix.isdecimal():
-                    raise RuntimeError(f"{context}: Invalid Zellij pane id {pane_id!r}.")
-                pane_numbers.append(pane_id)
+        rejection = self._move_panes_with_workdash_plugin(
+            session,
+            requested,
+            target_tab_id,
+            plugin_id=f"plugin_{plugin['id']}",
+            context=context,
+        )
+        if rejection == "target_missing":
+            raise RuntimeError(f"{context}: target tab {group!r} no longer exists.")
+        if rejection == "target_diverged":
+            raise RuntimeError(
+                f"{context}: cannot move panes to tab {group!r}: Zellij tab ID differs "
+                "from its position; panes were not moved."
+            )
+        if rejection is not None:
+            raise RuntimeError(
+                f"{context}: the Zellij workdash plugin refused the move: {rejection}"
+            )
+
+        # The plugin reports the instruction result; verify the move actually happened.
+        deadline = time.monotonic() + _MOVE_PANES_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            panes = self.load_zellij_panes(session)
+            moved = [find_zellij_pane(panes, pane_id) for pane_id in requested]
+            moved_panes = [
+                pane
+                for pane in moved
+                if pane is not None
+                and (
+                    is_live_zellij_pane(pane)
+                    or (pane.get("is_plugin") is True and pane.get("exited") is not True)
+                )
+            ]
+            if len(moved_panes) != len(requested):
+                raise RuntimeError(f"{context}: a pane disappeared while Workdash was moving it.")
+            if all(str(pane.get("tab_id")) == target_tab_id for pane in moved_panes):
+                return result
+            time.sleep(_MOVE_PANES_POLL_SECONDS)
+
+        raise RuntimeError(
+            f"{context}: the workdash plugin reported the move, but panes were not moved "
+            f"to tab {group!r}."
+        )
+
+    def _load_missing_workdash_plugin(self, session: str, *, stopped: threading.Event) -> None:
+        context = f"Failed to restart Workdash for {session!r}"
+        path = _workdash_plugin_path(context)
+        while not stopped.is_set():
             try:
-                plugin_launch = subprocess.run(
-                    [
-                        zellij,
-                        "--session",
-                        session,
-                        "action",
-                        "new-pane",
-                        "--plugin",
-                        f"file:{plugin_path}",
-                        "--floating",
-                        "--name",
-                        "workdash-move-panes",
-                        "--cwd",
-                        status_dir,
-                        "--skip-plugin-cache",
-                        "--configuration",
-                        "pane_ids=" + "|".join(pane_numbers) + f",target_tab_id={target_tab_id}",
-                    ],
+                panes = _read_zellij_panes(session)
+            except RuntimeError:
+                stopped.wait(0.5)
+            else:
+                break
+        else:
+            return
+        if _find_workdash_plugin(panes, path) is not None:
+            return
+        dashboard_pane_id = os.environ.get("ZELLIJ_PANE_ID")
+        prefix = [_resolve_zellij_binary(), "--session", session, "action"]
+        while not stopped.wait(0.5):
+            try:
+                current_tab = _run_launch_command(
+                    [*prefix, "current-tab-info", "--json"],
+                    context=context,
+                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                )
+            except RuntimeError as error:
+                if not str(error).endswith("No active tab found for current client"):
+                    raise
+                tabs = _run_launch_command(
+                    [*prefix, "list-tabs", "--json"],
+                    context=context,
+                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                )
+                # With no last-input client, Zellij launches for the lowest attached client ID.
+                _, active_tab = min(
+                    (
+                        (client, tab["tab_id"])
+                        for tab in json.loads(tabs.stdout)
+                        for client in tab["other_focused_clients"]
+                    ),
+                    default=(0, None),
+                )
+                if active_tab is None:
+                    continue
+            else:
+                active_tab = json.loads(current_tab.stdout)["tab_id"]
+
+            panes = _read_zellij_panes(session)
+            dashboard_pane = find_zellij_pane(panes, dashboard_pane_id)
+            if dashboard_pane is None or dashboard_pane.get("tab_id") is None:
+                raise RuntimeError(
+                    f"{context}: cannot load the Zellij workdash plugin without the dashboard pane's "
+                    f"tab (ZELLIJ_PANE_ID={dashboard_pane_id!r})."
+                )
+            # Zellij 0.46.1 launches plugins in the client's tab even with --tab-id.
+            if active_tab != dashboard_pane["tab_id"] or stopped.is_set():
+                continue
+            result = _run_launch_command(
+                [*prefix, "launch-plugin", "--floating", "--no-focus", path.as_uri()],
+                context=f"{context}: failed to load the Zellij workdash plugin",
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+            pane_id = result.stdout.strip()
+            if not pane_id:
+                # Zellij can return success without launching if the last client detached.
+                continue
+            if not re.fullmatch(r"plugin_\d+", pane_id):
+                raise RuntimeError(
+                    f"{context}: the Zellij workdash plugin did not start: {pane_id}"
+                )
+            panes = _read_zellij_panes(session)
+            plugin = find_zellij_pane(panes, pane_id)
+            if plugin is None:
+                continue
+            dashboard_pane = find_zellij_pane(panes, dashboard_pane_id)
+            if dashboard_pane is not None and plugin.get("tab_id") == dashboard_pane["tab_id"]:
+                return
+            _run_launch_command(
+                [*prefix, "close-pane", "-p", pane_id],
+                context=f"{context}: failed to remove workdash plugin {pane_id} from the wrong tab",
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+
+    def _move_panes_with_workdash_plugin(
+        self,
+        session: str,
+        pane_ids: list[str],
+        target_tab_id: str,
+        *,
+        plugin_id: str,
+        context: str,
+    ) -> str | None:
+        payload = {
+            "command": "move_panes",
+            "pane_ids": pane_ids,
+            "target_tab_id": int(target_tab_id),
+        }
+        # A named broadcast cannot launch a replacement if the permission pane closes.
+        command = [
+            _resolve_zellij_binary(),
+            "--session",
+            session,
+            "pipe",
+            "--name",
+            f"workdash:{plugin_id}",
+            "--",
+            json.dumps(payload) + "\n",
+        ]
+        deadline = time.monotonic() + _WORKDASH_PLUGIN_TIMEOUT_SECONDS
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                panes = _read_zellij_panes(session, timeout=remaining)
+                if find_zellij_pane(panes, plugin_id) is None:
+                    raise RuntimeError(
+                        f"{context}: the Zellij workdash plugin closed before permission was "
+                        "approved. Quit the dashboard, leave its terminal attached, and restart "
+                        "Workdash from outside Zellij in another terminal. Select the dashboard "
+                        "tab, press Space there, and approve the prompt."
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+                result = subprocess.run(
+                    command,
+                    stdin=subprocess.DEVNULL,
                     check=True,
                     capture_output=True,
                     text=True,
+                    timeout=remaining,
                 )
-            except subprocess.CalledProcessError as error:
-                details = (error.stderr or "").strip() or (error.stdout or "").strip()
+                if result.stdout:
+                    break
+                # Zellij completes the pipe without running the move while permission is pending.
+                time.sleep(min(_ZELLIJ_PANE_POLL_SECONDS, max(0, deadline - time.monotonic())))
+            else:
                 raise RuntimeError(
-                    f"{context}: failed to start the Zellij move plugin: {details or error.returncode}"
-                ) from error
-            launch_output = f"{plugin_launch.stdout}\n{plugin_launch.stderr}"
-            plugin_match = re.search(r"\bplugin_\d+\b", launch_output)
-            if plugin_match is not None:
-                return plugin_match.group(0)
-            numeric_match = re.search(r"\b\d+\b", launch_output)
-            if numeric_match is not None:
-                return f"plugin_{numeric_match.group(0)}"
-            return ""
-
-        def plugin_status(status_file: Path) -> str:
-            with suppress(OSError):
-                status = status_file.read_text(encoding="utf-8").strip().lower()
-                if status in {
-                    "permission_refused",
-                    "permission_granted",
-                    "waiting_permission",
-                    "target_missing",
-                    "target_diverged",
-                }:
-                    return status
-            return "waiting_permission"
-
-        with tempfile.TemporaryDirectory(prefix="workdash-move-status-") as status_dir:
-            status_file = Path(status_dir) / "status"
-
-            permission_plugin = ""
-            try:
-                permission_plugin = start_plugin([], status_file, status_dir)
-                deadline = time.monotonic() + _MOVE_PANES_TIMEOUT_SECONDS
-                while True:
-                    status = plugin_status(status_file)
-                    if status == "permission_granted":
-                        break
-                    if status == "permission_refused":
-                        raise RuntimeError(
-                            f"{context}: Zellij permission was refused; panes were not moved."
-                        )
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(
-                            f"{context}: Zellij timed out waiting for plugin permission approval; "
-                            "retry and respond to the new plugin permission prompt in the session."
-                        )
-                    time.sleep(_MOVE_PANES_POLL_SECONDS)
-            finally:
-                if permission_plugin:
-                    with suppress(RuntimeError):
-                        self.close_zellij_pane(session, permission_plugin)
-
-            move_plugin = ""
-            try:
-                move_plugin = start_plugin(requested, status_file, status_dir)
-                deadline = time.monotonic() + _MOVE_PANES_TIMEOUT_SECONDS
-                while time.monotonic() < deadline:
-                    panes = self.load_zellij_panes(session)
-                    moved = [find_zellij_pane(panes, pane_id) for pane_id in requested]
-                    moved_panes = [
-                        pane
-                        for pane in moved
-                        if pane is not None
-                        and (
-                            is_live_zellij_pane(pane)
-                            or (pane.get("is_plugin") is True and pane.get("exited") is not True)
-                        )
-                    ]
-                    if len(moved_panes) != len(requested):
-                        raise RuntimeError(
-                            f"{context}: a pane disappeared while Workdash was moving it."
-                        )
-                    if all(str(pane.get("tab_id")) == target_tab_id for pane in moved_panes):
-                        return {
-                            "pane_ids": requested,
-                            "tab_name": group,
-                            "tab_id": target_tab_id,
-                        }
-                    status = plugin_status(status_file)
-                    if status == "permission_refused":
-                        raise RuntimeError(
-                            f"{context}: Zellij permission was refused; panes were not moved."
-                        )
-                    if status == "target_missing":
-                        raise RuntimeError(f"{context}: target tab {group!r} no longer exists.")
-                    if status == "target_diverged":
-                        raise RuntimeError(
-                            f"{context}: cannot move panes to tab {group!r}: Zellij tab ID differs from its position; panes were not moved."
-                        )
-                    time.sleep(_MOVE_PANES_POLL_SECONDS)
-            finally:
-                if move_plugin:
-                    with suppress(RuntimeError):
-                        self.close_zellij_pane(session, move_plugin)
-
+                    f"{context}: timed out waiting for the Zellij workdash plugin. "
+                    "Select the dashboard tab, press Space there, approve the prompt, "
+                    "and retry the move."
+                )
+        except subprocess.TimeoutExpired as error:
             raise RuntimeError(
-                f"{context}: Zellij approved plugin permission, but panes were not moved "
-                f"to tab {group!r}."
-            )
+                f"{context}: timed out waiting for the Zellij workdash plugin. "
+                "Check whether the panes moved before retrying."
+            ) from error
+        except subprocess.CalledProcessError as error:
+            details = error.stderr.strip() or error.stdout.strip() or str(error.returncode)
+            raise RuntimeError(
+                f"{context}: the Zellij workdash plugin command failed: {details}"
+            ) from error
+        except OSError as error:
+            raise RuntimeError(
+                f"{context}: failed to run the Zellij workdash plugin: {error}"
+            ) from error
+
+        invalid_response = f"{context}: the Zellij workdash plugin gave an invalid response."
+        line, newline, trailing = result.stdout.partition("\n")
+        if not newline or trailing:
+            raise RuntimeError(invalid_response)
+        try:
+            response = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(invalid_response) from error
+        if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+            raise RuntimeError(invalid_response)
+        if response["ok"]:
+            return None
+        rejection = response.get("error")
+        if not isinstance(rejection, str):
+            raise RuntimeError(invalid_response)
+        return rejection
 
     @staticmethod
     def _verify_session_instance(
@@ -1718,33 +1867,13 @@ class Zellij:
         config: WorkdashConfig,
     ) -> None:
         try:
-            layout_path = _write_zellij_startup_layout(
+            layout = _zellij_startup_layout(
                 workdash_command,
                 session_name=session_name,
                 agent_command=config.code_agent_launch_command_tokens(config.conversational_agent),
                 workdir=config.workdir,
             )
-            try:
-                Zellij._start_detached_dashboard(
-                    zellij, session_name, address, layout_path=layout_path
-                )
-                # A pane response confirms the detached server has read the layout.
-                deadline = time.monotonic() + _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS
-                last_error: RuntimeError | None = None
-                while (remaining := deadline - time.monotonic()) > 0:
-                    try:
-                        _read_zellij_panes(session_name, timeout=remaining)
-                        return
-                    except RuntimeError as error:
-                        last_error = error
-                        time.sleep(
-                            max(0, min(deadline - time.monotonic(), _ZELLIJ_PANE_POLL_SECONDS))
-                        )
-                raise RuntimeError(
-                    f"Zellij session {session_name!r} did not become ready."
-                ) from last_error
-            finally:
-                Path(layout_path).unlink(missing_ok=True)
+            Zellij._start_detached_dashboard(zellij, session_name, address, layout=layout)
         except OSError as error:
             raise RuntimeError(f"Failed to start Workdash for {session_name!r}: {error}") from error
 
@@ -1808,14 +1937,13 @@ class Zellij:
 
     @staticmethod
     def _start_detached_dashboard(
-        zellij: str, session_name: str, address: str, *, layout_path: str | None = None
+        zellij: str, session_name: str, address: str, *, layout: str = "layout {}"
     ) -> None:
         _require_unreserved_zellij_config()
-        # Let Zellij restore the saved layout without applying the configured default layout.
-        layout = ["--layout", layout_path] if layout_path else ["--layout-string", "layout {}"]
+        # An inline layout bypasses Zellij's layout directory and its configured default.
         try:
             subprocess.run(
-                [zellij, *layout, "attach", "-b", session_name],
+                [zellij, "--layout-string", layout, "attach", "-b", session_name],
                 env={
                     **os.environ,
                     "WORKDASH_HOST": address,
@@ -1835,6 +1963,18 @@ class Zellij:
             raise RuntimeError(
                 f"Failed to start Zellij session {session_name!r}: {error}"
             ) from error
+
+        # A pane response confirms the detached server has read the layout.
+        deadline = time.monotonic() + _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS
+        last_error: RuntimeError | None = None
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                _read_zellij_panes(session_name, timeout=remaining)
+                return
+            except RuntimeError as error:
+                last_error = error
+                time.sleep(max(0, min(deadline - time.monotonic(), _ZELLIJ_PANE_POLL_SECONDS)))
+        raise RuntimeError(f"Zellij session {session_name!r} did not become ready.") from last_error
 
     @staticmethod
     def _attach_and_focus_dashboard(zellij: str, session_name: str, command: list[str]) -> None:

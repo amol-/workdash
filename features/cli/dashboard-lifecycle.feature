@@ -10,7 +10,7 @@ Feature: Start and reopen a persistent dashboard
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S037 @private_zellij_server
   Scenario: Recover an exited session whose address Workdash does not know
-    Given an exited Workdash Zellij session has no known original address
+    Given an exited Workdash Zellij session has no known original address and the user has not granted Workdash plugin permissions
     When the user tries to reopen that session with `workdash --host`
     Then Workdash refuses, leaves the session exited, and explains how to restore it at its original address or delete it to start fresh
     When the user restores the session with Zellij using the original address
@@ -19,6 +19,8 @@ Feature: Start and reopen a persistent dashboard
     Then Workdash refuses to start at the different address
     When the user starts Workdash from the restored work tab and runs `workdash info` in a new pane without specifying an address
     Then `workdash info` reports the reopened session
+    When the user attaches to Zellij, selects the tab containing the reopened dashboard, and presses Space there
+    Then Zellij opens the Workdash permission pane in that tab
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S038 @private_zellij_server
   Scenario: Remove a reserved address setting before opening Workdash
@@ -109,6 +111,7 @@ Feature: Start and reopen a persistent dashboard
     Then Workdash refuses, names both addresses, and leaves the original dashboard running
     When the user presses `q` in the dashboard and retries the same launch
     Then Workdash still refuses, names both addresses, and leaves the existing panes unchanged
+    And `workdash info` cannot reach the stopped dashboard
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S035
   Scenario: Reopen a dashboard from its original session after upgrading

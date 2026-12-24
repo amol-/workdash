@@ -45,8 +45,11 @@ from zellij_pane_launch import mark_pane_started, pane_launch
 
 
 @pytest.fixture(autouse=True)
-def _fake_dashboard_server(monkeypatch):
+def _fake_dashboard_services(monkeypatch):
     monkeypatch.setattr(app_module, "WorkdashControlServer", MagicMock())
+    monkeypatch.setattr(
+        workdash_module.launcher.zellij, "prepare_dashboard_session", lambda session: nullcontext()
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -1187,7 +1190,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
         local_zellij.write_text(
             '#!/bin/sh\ncase "$1" in\n'
             f'--version) echo "zellij {ZELLIJ_VERSION}" ;;\n'
-            f'--layout) : > "{session_marker}" ;;\n'
+            f'--layout-string) : > "{session_marker}" ;;\n'
             '--session) echo "[]" ;;\n'
             f'list-sessions) if [ -f "{session_marker}" ]; then '
             'echo "workdash-9432 [Created now]"; fi ;;\n'
@@ -2837,7 +2840,7 @@ def test_main_outside_zellij_reports_invalid_config_json(monkeypatch, capsys, st
     execvp.assert_not_called()
 
 
-def test_main_outside_zellij_reports_layout_write_failure(monkeypatch, capsys, startup_zellij):
+def test_main_outside_zellij_reports_layout_build_failure(monkeypatch, capsys, startup_zellij):
     sessions, execvp = startup_zellij
     sessions.return_value = ""
     monkeypatch.setattr(
@@ -2848,14 +2851,14 @@ def test_main_outside_zellij_reports_layout_write_failure(monkeypatch, capsys, s
         ),
     )
     monkeypatch.setattr(
-        workdash_module.launcher.tempfile,
-        "NamedTemporaryFile",
-        MagicMock(side_effect=OSError(errno.ENOSPC, "No space left on device")),
+        workdash_module.launcher,
+        "render_prompt",
+        MagicMock(side_effect=OSError(errno.EACCES, "Permission denied")),
     )
 
     assert workdash_module.main([]) == 1
     assert (
-        "Error: Failed to start Workdash for 'workdash-9999': [Errno 28] No space left on device"
+        "Error: Failed to start Workdash for 'workdash-9999': [Errno 13] Permission denied"
         in capsys.readouterr().err
     )
     execvp.assert_not_called()

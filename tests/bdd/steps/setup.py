@@ -683,6 +683,26 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
     setup_cli["dashboard"] = (zellij, env, fd, session)
 
 
+@when("the user approves the Workdash permission prompt in Zellij")
+def approve_workdash_plugin(setup_cli):
+    from test_zellij_integration import _wait_for_plugin_permission_prompt
+
+    zellij, env, _, session = setup_cli["dashboard"]
+
+    def action(*args, check=True):
+        return subprocess.run(
+            [zellij, "--session", session, "action", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=check,
+        )
+
+    _wait_for_plugin_permission_prompt(action)
+    action("write-chars", "y")
+
+
 @then(parsers.parse('the dashboard shows the tracked issue "{title}"'))
 def shows_tracked_issue(setup_cli, title):
     zellij, env, fd, session = setup_cli["dashboard"]

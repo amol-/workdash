@@ -5004,12 +5004,176 @@ def test_progress_command_hint_tracks_selection_and_focus():
             assert not table_footer.display
             assert progress_footer.display
             assert progress_footer.render().plain == "(f)ocus (m)erge off (s)top"
-            for _ in range(2):
-                await pilot.press("down")
-                assert progress_footer.render().plain == "(f)ocus (m)erge (s)top"
+            await pilot.press("down")
+            assert progress_footer.render().plain == "(f)ocus (m)erge (s)top"
+            await pilot.press("down")
+            assert progress_footer.render().plain == "(f)ocus (m)erge (s)top (r)etry"
             await pilot.press("tab")
             assert table_footer.display and "(d)ispatch" in table_footer.render().plain
             assert not progress_footer.display
+
+    asyncio.run(run())
+
+
+def test_progress_r_retries_only_the_selected_failed_session(monkeypatch):
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    running = {
+        "id": "running",
+        "status": "running",
+        "scope": "owner/repo#1",
+        "current_item": "owner/repo#1",
+        "selected_group": None,
+        "stage": "developing",
+        "launch_reason": None,
+        "iteration": 1,
+        "elapsed_seconds": 0,
+        "error": None,
+        "automerge": False,
+    }
+    failed = {
+        **running,
+        "id": "failed",
+        "status": "failed",
+        "scope": "owner/repo#2",
+        "current_item": "owner/repo#9",
+        "error": "boom",
+        "automerge": True,
+    }
+    replacement = {**failed, "id": "replacement", "status": "running", "error": None}
+    session.autodispatch_sessions = MagicMock(return_value=[running, failed])
+
+    def retry_autodispatch(session_id):
+        # The server replaces the failed session with the running replacement.
+        session.autodispatch_sessions.return_value = [running, replacement]
+        return replacement
+
+    session.retry_autodispatch = MagicMock(side_effect=retry_autodispatch)
+    app = WorkdashApp(session=session)
+    # Keep the 1s poll from refreshing progress behind the retry's own refresh.
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await pilot.press("shift+tab")
+            # The running session is selected first: r stays the Refresh key.
+            await pilot.press("r")
+            session.retry_autodispatch.assert_not_called()
+            assert app.query_one("#status-footer", Static).render().plain == "Refresh skipped."
+            # Selecting the failed session makes r retry that session by id.
+            await pilot.press("down", "r")
+            # Retry runs off the UI thread under a busy screen; wait for its redraw.
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
+            session.retry_autodispatch.assert_called_once_with("failed")
+
+    asyncio.run(run())
+
+
+def test_progress_r_ignores_a_second_press_while_retry_is_starting(monkeypatch):
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    failed = {
+        "id": "failed",
+        "status": "failed",
+        "scope": "owner/repo#2",
+        "current_item": "owner/repo#2",
+        "selected_group": None,
+        "stage": "developing",
+        "launch_reason": None,
+        "iteration": 1,
+        "elapsed_seconds": 0,
+        "error": "boom",
+        "automerge": False,
+    }
+    replacement = {**failed, "id": "replacement", "status": "running", "error": None}
+    session.autodispatch_sessions = MagicMock(return_value=[failed])
+    fetch_started = threading.Event()
+    finish_fetch = threading.Event()
+
+    def retry_autodispatch(session_id):
+        def blocked_sessions():
+            # The snapshot fetch blocks on the session lock while the dashboard
+            # is interactive again, the window a second "r" press could hit.
+            fetch_started.set()
+            finish_fetch.wait(timeout=5)
+            return [replacement]
+
+        session.autodispatch_sessions = MagicMock(side_effect=blocked_sessions)
+        return replacement
+
+    session.retry_autodispatch = MagicMock(side_effect=retry_autodispatch)
+    app = WorkdashApp(session=session)
+    # Keep the 1s poll from refreshing progress behind the retry's own refresh.
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await pilot.press("shift+tab", "r")
+            await wait_for_ui(lambda: fetch_started.is_set())
+            # The busy screen is gone and the failed row is still selected: a second
+            # press must stay the Refresh key, not replace the just-started session.
+            await pilot.press("r")
+            session.retry_autodispatch.assert_called_once()
+            assert app.query_one("#status-footer", Static).render().plain == "Refresh skipped."
+            finish_fetch.set()
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
+
+    asyncio.run(run())
+
+
+def test_progress_retry_start_failure_notifies_and_offers_retry_again(monkeypatch):
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    failed = {
+        "id": "failed",
+        "status": "failed",
+        "scope": "owner/repo#2",
+        "current_item": "owner/repo#2",
+        "selected_group": None,
+        "stage": "developing",
+        "launch_reason": None,
+        "iteration": 1,
+        "elapsed_seconds": 0,
+        "error": "boom",
+        "automerge": False,
+    }
+    session.autodispatch_sessions = MagicMock(return_value=[failed])
+    session.retry_autodispatch = MagicMock(side_effect=RuntimeError("server unreachable"))
+    app = WorkdashApp(session=session)
+    notifications = []
+    app.notify = lambda message, **kwargs: notifications.append((message, kwargs.get("severity")))
+    # Keep the 1s poll from refreshing progress behind the retry's own refresh.
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await pilot.press("shift+tab", "r")
+            await wait_for_ui(lambda: len(notifications) == 1)
+            assert notifications[0] == ("Retry failed: server unreachable", "error")
+            # The failed start clears the in-flight guard, so r retries again.
+            await pilot.press("r")
+            await wait_for_ui(lambda: len(notifications) == 2)
+            assert session.retry_autodispatch.call_count == 2
 
     asyncio.run(run())
 

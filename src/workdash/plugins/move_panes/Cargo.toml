@@ -1,7 +1,0 @@
-[package]
-name = "workdash_move_panes"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-zellij-tile = "0.46.1"

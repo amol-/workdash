@@ -25,6 +25,8 @@ from test_zellij_integration import (
     _start_dashboard_terminal,
     _temporary_home,
     _wait_for_initial_pty_output,
+    _wait_for_plugin_permission_prompt,
+    _workdash_plugin_panes,
     dashboard_address_recovery,
     dashboard_restart,
     live_zellij_session,
@@ -294,8 +296,13 @@ def _return_does_not_run_setup(returning_cli_output, moved_config_path):
     "the user is outside Zellij and has configured a conversational agent",
     target_fixture="dashboard_lifecycle",
 )
-def _before_first_launch(tmp_path):
-    with _shared_socket_dir() as sockets:
+def _before_first_launch(tmp_path, request):
+    sockets_dir = (
+        _private_socket_dir
+        if request.node.get_closest_marker("private_zellij_server")
+        else _shared_socket_dir
+    )
+    with sockets_dir() as sockets:
         yield from dashboard_restart(tmp_path, sockets)
 
 
@@ -358,11 +365,64 @@ def _launch_dashboard(dashboard_lifecycle):
     return dashboard_lifecycle["launch_dashboard"]()
 
 
+@when("approves Workdash's first Zellij permission prompt")
+def _approve_plugin(dashboard_lifecycle):
+    dashboard_lifecycle["approve_plugin"]()
+
+
+@when("declines Workdash's first Zellij permission prompt")
+def _deny_plugin(dashboard_lifecycle):
+    dashboard_lifecycle["answer_plugin_prompt"]("n")
+    dashboard_lifecycle["wait_for"](
+        lambda: dashboard_lifecycle["action"]("dump-screen", check=False),
+        lambda text: "Loaded 0 item(s)." in text and "asks permission" not in text,
+        "Workdash permission prompt did not close after declining",
+    )
+
+
+@when("selects the reopened dashboard tab and presses Space there")
+def _select_reopened_dashboard_tab(dashboard_lifecycle):
+    action = dashboard_lifecycle["action"]
+    dashboard_lifecycle["wait_for"](
+        lambda: action("list-clients", check=False),
+        lambda text: len(text.splitlines()[1:]) == 2,
+        "second terminal did not attach",
+    )
+    action("go-to-tab-name", "dashboard")
+    dashboard_lifecycle["press_key"](b" ")
+
+
+@then("the Workdash permission prompt is available again in that tab")
+def _verify_new_plugin_prompt(dashboard_lifecycle):
+    action = dashboard_lifecycle["action"]
+    [plugin] = dashboard_lifecycle["wait_for"](
+        lambda: _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all"))),
+        lambda plugins: any(not plugin["is_suppressed"] for plugin in plugins),
+        "Workdash did not reopen its permission pane",
+    )
+    assert plugin["tab_name"] == "dashboard"
+    action("focus-pane-id", f"plugin_{plugin['id']}")
+    dashboard_lifecycle["wait_for"](
+        lambda: action("dump-screen", check=False),
+        lambda text: "asks permission" in text and "workdash.wasm" in text,
+        "Zellij did not ask for Workdash's permissions again",
+    )
+
+
+@then("the permission prompt closes and the dashboard is ready to use")
+def _plugin_prompt_closes(dashboard_lifecycle):
+    dashboard_lifecycle["verify_plugin_prompt_closed"]()
+
+
 @then("the dashboard responds to `/` and the user types text in the conversational agent pane")
 def _dashboard_and_agent_are_usable(dashboard_lifecycle, original_panes):
     dashboard_lifecycle["verify_dashboard_and_agent"](original_panes)
 
 
+@when(
+    "the user presses `q` in the dashboard and runs `workdash` from another terminal",
+    target_fixture="reopened_panes",
+)
 @when(
     "the user presses `q` in the dashboard and runs `workdash --debug` from another terminal",
     target_fixture="reopened_panes",
@@ -504,9 +564,14 @@ def _stopped_dashboard_conflict_is_reported(address_recovery, stopped_dashboard_
     assert refusal.returncode == 1, refusal.stderr
     assert original_address in refusal.stderr
     assert _same_port_address(address_recovery) in refusal.stderr
-    original = address_recovery["info"](original_address)
-    assert original.returncode != 0, original.stdout
     assert panes == address_recovery["terminal_panes"]()
+
+
+@then("`workdash info` cannot reach the stopped dashboard")
+def _dashboard_no_longer_reachable(address_recovery):
+    result = address_recovery["info"](address_recovery["env"]["WORKDASH_HOST"])
+    assert result.returncode == 1, result.stdout
+    assert "No Workdash server is reachable" in result.stderr, result.stderr
 
 
 @given(
@@ -565,8 +630,11 @@ def _exited_dashboard_with_known_address(exited_dashboard, tmp_path):
     _configure_conflicting_default_layout(exited_dashboard, tmp_path)
 
 
-@given("an exited Workdash Zellij session has no known original address")
+@given(
+    "an exited Workdash Zellij session has no known original address and the user has not granted Workdash plugin permissions"
+)
 def _exited_dashboard_with_unknown_address(exited_dashboard, tmp_path):
+    assert not any(Path(exited_dashboard.env["XDG_CACHE_HOME"]).rglob("permissions.kdl"))
     _configure_conflicting_default_layout(exited_dashboard, tmp_path)
     records = Path(exited_dashboard.env["HOME"]) / ".config/workdash/sessions"
     next(records.rglob(f"{exited_dashboard.name}.json")).unlink()
@@ -739,7 +807,51 @@ def _reopen_from_restored_work_tab(exited_dashboard, restored_shell, tmp_path):
                 )
             time.sleep(0.1)
     assert info["session"] == session.name
+    clients = session.run(*action, "list-clients")
+    assert clients.returncode == 0 and not clients.stdout.splitlines()[1:], clients
     return _run_info_in_new_pane(session, tmp_path)
+
+
+@when(
+    "the user attaches to Zellij, selects the tab containing the reopened dashboard, and presses Space there"
+)
+def _select_dashboard_tab_after_restoring_session(exited_dashboard):
+    session = exited_dashboard
+    action = ("--session", session.name, "action")
+    terminal = session.attach()
+    deadline = time.monotonic() + 10
+    while not session.run(*action, "list-clients").stdout.splitlines()[1:]:
+        assert time.monotonic() < deadline, "Zellij terminal did not attach"
+        time.sleep(0.1)
+    result = session.run(*action, "go-to-tab-name", "work")
+    assert result.returncode == 0, result.stderr
+    os.write(terminal, b" ")
+
+
+@then("Zellij opens the Workdash permission pane in that tab")
+def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard):
+    session = exited_dashboard
+    action = ("--session", session.name, "action")
+    deadline = time.monotonic() + 10
+    while True:
+        panes = session.run(*action, "list-panes", "--json", "--all")
+        if panes.returncode == 0:
+            plugins = _workdash_plugin_panes(json.loads(panes.stdout))
+            if plugins:
+                [plugin] = plugins
+                assert plugin["tab_name"] == "work"
+                break
+        assert time.monotonic() < deadline, "Workdash permission pane did not open"
+        time.sleep(0.1)
+
+    shown = session.run(*action, "show-floating-panes")
+    assert shown.returncode in (0, 2), shown
+    focused = session.run(*action, "focus-pane-id", f"plugin_{plugin['id']}")
+    assert focused.returncode == 0 or (
+        focused.returncode == 2
+        and focused.stderr.strip() == f"Pane Plugin({plugin['id']}) is already focused"
+    ), focused
+    _wait_for_plugin_permission_prompt(lambda *args, check: session.run(*action, *args))
 
 
 @given(

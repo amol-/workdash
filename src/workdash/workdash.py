@@ -659,7 +659,8 @@ class WorkdashCommands:
         from .control.httpserver.app import WorkdashControlServer
 
         control_server = WorkdashControlServer(session)
-        with ExitStack() as lifetime:
+        # Stop serving and clear the registration before waiting for plugin recovery.
+        with ExitStack() as recovery, ExitStack() as lifetime:
             try:
                 control_server.start()
                 lifetime.callback(control_server.stop)
@@ -675,6 +676,7 @@ class WorkdashCommands:
                         previous=previous,
                     )
                 )
+                recovery.enter_context(launcher.zellij.prepare_dashboard_session(zellij_session))
             except RuntimeError as error:
                 print(f"Error: {error}", file=sys.stderr, flush=True)
                 return 1

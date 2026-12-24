@@ -67,10 +67,11 @@ workdash = [
     "skills/workdash-control/*",
     "plugins/*.wasm",
     "plugins/README.md",
-    "plugins/move_panes/Cargo.toml",
-    "plugins/move_panes/Cargo.lock",
-    "plugins/move_panes/rust-toolchain.toml",
-    "plugins/move_panes/src/*.rs",
+    "plugins/workdash/Cargo.toml",
+    "plugins/workdash/Cargo.lock",
+    "plugins/workdash/rust-toolchain.toml",
+    "plugins/workdash/README.md",
+    "plugins/workdash/src/*.rs",
 ]
 
 [tool.pytest.ini_options]
