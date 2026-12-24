@@ -34,7 +34,7 @@ from .work_instruction import work_prompt_fields
 from .work_state import PullRequestWorkState
 
 if TYPE_CHECKING:
-    from .control.client import _DashboardIdentity
+    from .control.client import DashboardIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -406,7 +406,7 @@ def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
 
 def running_dashboard_in_session(
     session: str, *, control_address: tuple[str, int], session_id: str
-) -> _DashboardIdentity | None:
+) -> DashboardIdentity | None:
     """Identify the serving dashboard, rejecting ownership conflicts."""
 
     host, port = control_address
@@ -428,7 +428,7 @@ def require_session_address(session: str, address: str, original: str | None) ->
         )
 
 
-def _dashboard_session_at(address: str, session: str) -> _DashboardIdentity | None:
+def _dashboard_session_at(address: str, session: str) -> DashboardIdentity | None:
     """Return the instance ID and primary address of a dashboard in the local namespace."""
 
     from .control.client import probe_dashboard_session
@@ -1214,7 +1214,7 @@ class Zellij:
                 for line in result.stdout.splitlines()
             }
 
-        def running_dashboard(exited: bool | None) -> _DashboardIdentity | None:
+        def running_dashboard(exited: bool | None) -> DashboardIdentity | None:
             dashboard = _dashboard_session_at(address, session_name)
             if dashboard is None:
                 return None

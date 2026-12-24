@@ -59,14 +59,13 @@ def test_the_store_publishes_the_approved_address_without_consulting_the_environ
 
 def test_changed_record_cannot_be_overwritten_or_cleared() -> None:
     records = DashboardRecords()
-    with records.dashboard_registration(
-        DashboardRecord("project", os.getpid(), "127.0.0.1:9432", "3"), previous=None
-    ):
-        original = records.load("project")
+    original = DashboardRecord("project", os.getpid(), "127.0.0.1:9432")
+    replacement = DashboardRecord("project", os.getpid() + 1, original.address)
+    with records.dashboard_registration(original, previous=None):
         registration = records.dashboard_registration(original, previous=original)
         path = dashboard_record.SESSIONS_DIR / "project.json"
         raw = json.loads(path.read_text())
-        raw["dashboard"]["pane_id"] = "4"
+        raw["dashboard"]["pid"] = replacement.pid
         path.write_text(json.dumps(raw))
 
         with (
@@ -74,9 +73,7 @@ def test_changed_record_cannot_be_overwritten_or_cleared() -> None:
             registration,
         ):
             pytest.fail("overwrote a changed record")
-    assert records.load("project") == DashboardRecord(
-        "project", original.pid, original.address, "4"
-    )
+    assert records.load("project") == replacement
 
 
 def test_a_failed_quit_time_cleanup_leaves_the_record_without_raising(monkeypatch) -> None:
@@ -150,14 +147,14 @@ def test_session_names_that_differ_only_in_separators_keep_their_own_records() -
         )
 
 
-def test_pane_id_round_trips_and_old_records_remain_usable():
+def test_legacy_record_with_a_pane_id_still_supplies_the_address():
     records = DashboardRecords()
-    with records.dashboard_registration(
-        DashboardRecord("project", os.getpid(), "a:1", "3"), previous=None
-    ):
-        assert records.load("project").pane_id == "3"
+    record = DashboardRecord("project", os.getpid(), "a:1")
+    with records.dashboard_registration(record, previous=None):
         path = dashboard_record.SESSIONS_DIR / "project.json"
         raw = json.loads(path.read_text())
-        del raw["dashboard"]["pane_id"]
+        assert "pane_id" not in raw["dashboard"]
+        raw["dashboard"]["pane_id"] = "3"
         path.write_text(json.dumps(raw))
-        assert records.load("project").pane_id is None
+        assert records.load("project") == record
+    assert records.load("project") == DashboardRecord("project", None, record.address)

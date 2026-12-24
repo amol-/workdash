@@ -3715,9 +3715,7 @@ def test_tui_records_the_serving_dashboard_for_its_session(monkeypatch, failing)
         assert _run_tui_pane(monkeypatch) == 0
 
     [(record, primary_address)] = recorded
-    assert record == DashboardRecord(
-        session=session, pid=os.getpid(), address=primary_address, pane_id="3"
-    )
+    assert record == DashboardRecord(session=session, pid=os.getpid(), address=primary_address)
     assert DashboardRecords().load(session) == DashboardRecord(
         session=session, pid=None, address=primary_address
     )
@@ -3741,11 +3739,11 @@ def test_tui_refuses_a_record_changed_during_startup(monkeypatch, capsys, during
     ):
         pass
     path = next(dashboard_record.SESSIONS_DIR.rglob(f"{session}.json"))
-    updated = DashboardRecord(session, os.getpid(), address, pane_id="7")
+    updated = DashboardRecord(session, os.getpid() + 1, address)
 
     def replace_record():
         raw = json.loads(path.read_text())
-        raw["dashboard"].update(pid=updated.pid, pane_id=updated.pane_id)
+        raw["dashboard"]["pid"] = updated.pid
         path.write_text(json.dumps(raw))
 
     def authenticate(self):

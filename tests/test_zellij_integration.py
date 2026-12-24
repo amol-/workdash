@@ -1973,7 +1973,6 @@ def test_quit_stops_serving_while_plugin_recovery_is_waiting_on_zellij(tmp_path)
             assert json.loads(record.read_text())["dashboard"] == {
                 "pid": None,
                 "address": address,
-                "pane_id": None,
             }
             assert "Dashboard exited." not in action("dump-screen", "--pane-id", pane)
         finally:

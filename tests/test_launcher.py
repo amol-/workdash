@@ -2775,6 +2775,7 @@ def test_plugin_recovery_retries_a_transient_initial_pane_listing(monkeypatch):
 
 
 def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
     monkeypatch.setattr(
         launcher_module,
         "_read_zellij_panes",
@@ -2791,21 +2792,24 @@ def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):
 
     def run(command, **kwargs):
         nonlocal lookups
-        commands.append(command)
+        commands.append(command[4:])
         output = "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n"
         if "list-clients" in command:
             lookups += 1
             if lookups >= 2:
                 output += "1 terminal_4 sh\n"
             if lookups >= 3:
+                assert ["focus-pane-id", "terminal_3"] in commands
                 output += "2 terminal_4 sh\n"
         return subprocess.CompletedProcess(command, 0, output, "")
 
     monkeypatch.setattr(launcher_module.subprocess, "run", run)
     zellij = launcher_module.Zellij()
+    monkeypatch.setattr(zellij, "_restore_dashboard_split", MagicMock())
     with pytest.raises(SystemExit):
         zellij._attach_dashboard("zellij", "project", ["zellij", "attach", "project"], "3")
-    assert not any("focus-next-pane" in command for command in commands)
+    assert lookups == 3
+    assert ["focus-next-pane"] not in commands
     client.wait.assert_called_once()
 
 

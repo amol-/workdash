@@ -672,7 +672,6 @@ class WorkdashCommands:
                             zellij_session,
                             os.getpid(),
                             f"{host}:{port}",
-                            os.getenv("ZELLIJ_PANE_ID"),
                         ),
                         previous=previous,
                     )

@@ -1,4 +1,4 @@
-"""Persisted Workdash addresses and dashboard identity by Zellij session."""
+"""Persisted Workdash addresses and process registrations by Zellij session."""
 
 from __future__ import annotations
 
@@ -21,12 +21,11 @@ _SCHEMA_VERSION = 1
 
 @dataclass(frozen=True)
 class DashboardRecord:
-    """The session address and, while running, its dashboard identity."""
+    """The session address and, while running, its dashboard process."""
 
     session: str
     pid: int | None
     address: str
-    pane_id: str | None = None
 
 
 class DashboardRecords:
@@ -96,10 +95,7 @@ class DashboardRecords:
             return None
         if not isinstance(address, str) or not address:
             return None
-        pane_id = dashboard.get("pane_id")
-        if not isinstance(pane_id, str) or not pane_id.isascii() or not pane_id.isdecimal():
-            pane_id = None
-        return DashboardRecord(session, pid, address, pane_id if pid is not None else None)
+        return DashboardRecord(session, pid, address)
 
     def require_unchanged(self, session: str, previous: DashboardRecord | None) -> None:
         if self.load(session) != previous:
@@ -134,7 +130,6 @@ class DashboardRecords:
                         "dashboard": {
                             "pid": record.pid,
                             "address": record.address,
-                            "pane_id": record.pane_id,
                         },
                     },
                     handle,
