@@ -533,7 +533,9 @@ def _seed_project(tmp_path, monkeypatch):
     return seed
 
 
-@given("the dashboard has a Git askpass script for `https://git.example/owner/private.git`")
+@given(
+    "the dashboard's Git config supplies an askpass script for `https://git.example/owner/private.git`"
+)
 def _configure_private_git(monkeypatch, tmp_path):
     seed = _seed_project(tmp_path, monkeypatch)
     subprocess.run(["git", "update-server-info"], cwd=seed, check=True)
@@ -554,7 +556,12 @@ def _configure_private_git(monkeypatch, tmp_path):
         'case "$1" in Username*) echo user;; Password*) echo token;; esac\n'
     )
     askpass.chmod(0o755)
-    monkeypatch.setenv("GIT_ASKPASS", str(askpass))
+    config = tmp_path / "gitconfig"
+    subprocess.run(
+        ["git", "config", "--file", str(config), "core.askPass", str(askpass)], check=True
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.delenv("GIT_ASKPASS", raising=False)
     monkeypatch.setenv("LC_ALL", "C")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
@@ -608,6 +615,20 @@ def _chat_offers_github_handoff(scenario_state):
     assert f"Repository URL: {url}" in prompt.splitlines()
     assert "workdash code <TODO_ID> --autostart --json" in prompt
     assert "opens a pull request" in prompt
+
+
+@then("the HTTPS chat reuses the SSH checkout without changing its remote")
+def _https_chat_reuses_ssh_checkout(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    first, second = scenario_state["agent_launches"]
+    assert f"Cwd: {first[0]}" in scenario_state["stdout"].splitlines()
+    assert first[0] == second[0]
+    assert (
+        subprocess.check_output(
+            ["git", "config", "--local", "--get", "remote.origin.url"], cwd=first[0], text=True
+        ).rstrip("\n")
+        == "ssh://git@ssh.github.com:443/OWNER/REPO.git"
+    )
 
 
 @given(
@@ -1035,10 +1056,14 @@ def _listing_identifies_work_panes(scenario_state: dict[str, Any]) -> None:
 
 
 @given(
-    "authored pull request `owner/repo#50` uses the `main` branch already open in the fork's shared checkout"
+    "authored pull request `owner/repo#50` uses the `main` branch already open in the fork's local clone"
 )
 def _pr_on_shared_branch(scenario_state, monkeypatch, tmp_path):
     _unlinked_authored_pr(scenario_state, monkeypatch, tmp_path, head=("main", "fork/repo"))
+    shared = Path(scenario_state["api_session"].config.workdir) / "fork_repo"
+    subprocess.run(["git", "commit", "--allow-empty", "-qm", "unpublished"], cwd=shared, check=True)
+    scenario_state["shared_head"] = git_module.GitHelper().get_head_sha(shared)
+    scenario_state["shared_config"] = (shared / ".git/config").read_text()
 
 
 @given("authored pull request `owner/repo#50` has a branch but no linked issue")
@@ -1076,10 +1101,17 @@ def _unlinked_authored_pr(scenario_state, monkeypatch, tmp_path, head=("pr-50", 
     git("branch", "pr-50")
     git("branch", "issue-1")
     git("clone", "--bare", ".", str(remote))
-    url = f"https://github.com/{repo}.git"
-    for name in {repo, "owner/repo"}:
-        git("config", "--add", f"url.{remote}.insteadOf", f"https://github.com/{name}.git")
-    git("remote", "add", "origin", url)
+    config = tmp_path / "gitconfig"
+    rules = f'[url "{remote}"]\n\tinsteadOf = https://github.com/{repo}.git\n'
+    if repo != "owner/repo":
+        upstream = tmp_path / "upstream.git"
+        git("clone", "--bare", ".", str(upstream))
+        rules += f'[url "{upstream}"]\n\tinsteadOf = https://github.com/owner/repo.git\n'
+    config.write_text(f"{rules}[user]\n\tname = Test\n\temail = test@example.com\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git("remote", "add", "origin", f"https://github.com/{repo}.git")
     git("fetch", "origin")
     git("remote", "set-head", "origin", "main")
     git("branch", "--set-upstream-to=origin/main", "main")
@@ -1098,15 +1130,20 @@ def _code_named_pr(scenario_state, monkeypatch, capsys, cli_control_app):
     )
 
 
-@then("the command reports that `main` is already checked out and does not launch a coding pane")
-def _code_refuses_shared_branch(scenario_state):
-    error = scenario_state["stderr"]
-    assert scenario_state["exit_code"] != 0
-    assert "main" in error and "already" in error and "fork_repo" in error, error
-    assert not scenario_state.get("agent_launches")
+@then(
+    "coding opens on the fork's `main` in a separate checkout and leaves the local clone unchanged"
+)
+def _code_uses_separate_pr_checkout(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    [(cwd, _, _, _)] = scenario_state["agent_launches"]
+    assert f"Cwd: {cwd}" in scenario_state["stdout"].splitlines()
     session = scenario_state["api_session"]
     shared = Path(session.config.workdir) / "fork_repo"
-    assert session.git.branch_tracks_repository(shared, "main", "fork/repo")
+    assert Path(cwd).resolve() != shared.resolve()
+    assert session.git.get_current_branch(Path(cwd)) == "main"
+    assert session.git.get_current_branch(shared) == "main"
+    assert session.git.get_head_sha(shared) == scenario_state["shared_head"]
+    assert (shared / ".git/config").read_text() == scenario_state["shared_config"]
 
 
 @then(parsers.parse("code opens in the checkout for `{checkout}`"))

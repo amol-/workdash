@@ -4204,6 +4204,14 @@ def test_overlapping_cold_chats_share_a_verified_checkout(monkeypatch, chat_sess
             id="different-ssh-logins",
         ),
         pytest.param(
+            (
+                "ssh://git@ssh.github.com:443/owner/repo.git",
+                "ssh://alice@ssh.github.com:443/owner/repo.git",
+            ),
+            2,
+            id="different-github-ssh-443-logins",
+        ),
+        pytest.param(
             ("alice@git.example:team/repo.git", "ssh://alice@git.example/team/repo.git"),
             2,
             id="relative-and-absolute-ssh-paths",
@@ -4512,7 +4520,7 @@ def test_chat_unconfirmed_launch_points_to_the_full_pane_list(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("project", ["owner/repo", "https://example.invalid/owner/repo.git"])
-def test_chat_clone_stays_unattended_without_git_askpass(
+def test_chat_clone_stays_unattended_when_git_askpass_helper_fails(
     monkeypatch, tmp_path, chat_session, project
 ):
     requested = Event()
@@ -4536,7 +4544,10 @@ def test_chat_clone_stays_unattended_without_git_askpass(
     helper_used = tmp_path / "helper-used"
     askpass = tmp_path / "askpass"
     invoked = tmp_path / "askpass-invoked"
-    askpass.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(invoked))}\nexit 1\n")
+    askpass.write_text(
+        f'#!/bin/sh\n[ "$GIT_TERMINAL_PROMPT" = 0 ] || exit 1\n'
+        f"touch {shlex.quote(str(invoked))}\nexit 1\n"
+    )
     askpass.chmod(0o755)
     monkeypatch.delenv("GIT_ASKPASS", raising=False)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -4566,7 +4577,7 @@ def test_chat_clone_stays_unattended_without_git_askpass(
 
     assert requested.is_set()
     assert helper_used.exists()
-    assert not invoked.exists()
+    assert invoked.exists()
     assert response.status_int == 500
     clone_target = f"github.com/{project}" if project == "owner/repo" else project
     assert f"Failed to clone {clone_target}" in response.json["error"]["message"]

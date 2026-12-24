@@ -1868,20 +1868,12 @@ class WorkdashSession:
             raise self._unusable_agent_error(selected_agent, "chat", "launch")
         command = self.config.code_agent_launch_command_tokens(selected_agent)
 
-        briefing_host = target.host
-        if (
-            target.host == "ssh.github.com:443"
-            and target.transport == "ssh"
-            and target.login == "git"
-            and is_repository_name(target.path)
-        ):
-            briefing_host = "github.com"
         skill = Path(self.config.workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md"
         prompt = render_prompt(
             "project_chat.txt",
             assistant_prompt=render_prompt("conversational_agent.txt", skill_path=skill).strip(),
             repository_url=target.repository_url,
-            backend=briefing_host,
+            backend=target.checkout_host,
             todo_target=quote(project),
         )
         try:

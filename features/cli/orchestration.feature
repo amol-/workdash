@@ -61,7 +61,7 @@ Feature: CLI orchestration commands
   @id:F-CLI-ORCHESTRATION-S061
   Scenario: Open a project chat with the dashboard's private Git credentials
     Given a server-backed Workdash session is ready to answer
-    And the dashboard has a Git askpass script for `https://git.example/owner/private.git`
+    And the dashboard's Git config supplies an askpass script for `https://git.example/owner/private.git`
     When the user runs `workdash chat https://git.example/owner/private.git`
     Then the chat opens with the private project's files without asking the user to sign in
 
@@ -71,13 +71,15 @@ Feature: CLI orchestration commands
     And `ssh://git@ssh.github.com:443/OWNER/REPO.git` is available
     When the user runs `workdash chat ssh://git@ssh.github.com:443/OWNER/REPO.git`
     Then the chat briefing explains how to hand off a change to a coding agent that opens a pull request
+    When the user runs `workdash chat https://github.com/OWNER/REPO.git`
+    Then the HTTPS chat reuses the SSH checkout without changing its remote
 
   @id:F-CLI-ORCHESTRATION-S056
-  Scenario: Keep coding out of a fork's project chat checkout
+  Scenario: Code a pull request from a fork's default branch without disturbing its local clone
     Given a server-backed Workdash session is ready to answer
-    And authored pull request `owner/repo#50` uses the `main` branch already open in the fork's shared checkout
+    And authored pull request `owner/repo#50` uses the `main` branch already open in the fork's local clone
     When the user runs `workdash code https://github.com/owner/repo/pull/50`
-    Then the command reports that `main` is already checked out and does not launch a coding pane
+    Then coding opens on the fork's `main` in a separate checkout and leaves the local clone unchanged
 
   @id:F-CLI-ORCHESTRATION-S052
   Scenario: Inspect the dashboard while opening a project chat

@@ -20,11 +20,13 @@ from workdash.git import GitHelper
 from workdash.github_client import GitHubClient, todo_target_from_body
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, display_repo
 from workdash.repo_worktree import (
+    CheckoutCloneInProgress,
     ensure_project_checkout,
     ensure_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
     main_repo_path,
+    select_pull_request_checkout,
     worktree_path,
 )
 
@@ -222,6 +224,8 @@ def test_ensure_worktree_fork_pr_clones_from_fork_and_fetches_upstream(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
+        if cmd == ["git", "rev-parse", "--symbolic-full-name", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
         if cmd == ["git", "switch", "main"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "merge", "--ff-only", "origin/HEAD"]:
@@ -846,6 +850,7 @@ def test_existing_worktree_path_finds_workdash_shaped_fork_pr_worktree(
 ) -> None:
     candidate = tmp_path / "contributor_repo-fork_42"
     candidate.mkdir()
+    (candidate / ".git").touch()
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -870,6 +875,7 @@ def test_existing_worktree_path_ignores_unrelated_renamed_fork_like_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "other_repo-fork_42").mkdir()
+    (tmp_path / "other_repo-fork_42" / ".git").touch()
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -913,8 +919,10 @@ def test_existing_worktree_path_ignores_unrelated_same_name_origin(
 def test_existing_worktree_path_returns_none_for_ambiguous_number_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "contributor_repo-fork_42").mkdir()
-    (tmp_path / "other_repo-fork_42").mkdir()
+    for name in ("contributor_repo-fork_42", "other_repo-fork_42"):
+        candidate = tmp_path / name
+        candidate.mkdir()
+        (candidate / ".git").touch()
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -1097,6 +1105,7 @@ def test_ensure_worktree_finds_fork_worktree_with_upstream_without_gh_call(
 ) -> None:
     """Existing fork worktree is found only when upstream proves the base repo."""
     (tmp_path / "contributor_repo_42").mkdir()
+    (tmp_path / "contributor_repo_42" / ".git").touch()
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -1545,17 +1554,16 @@ def test_same_repo_pr_reused_with_differently_cased_directory(tmp_path, monkeypa
     assert fetches == []
 
 
-def test_fork_worktree_reused_with_differently_cased_upstream(tmp_path, monkeypatch):
-    path = tmp_path / "contributor_repo_42"
-    subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "remote", "add", "origin", "git@github.com:contributor/repo.git"],
-        cwd=path,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "remote", "add", "upstream", "git@github.com:Owner/Repo.git"], cwd=path, check=True
-    )
+@pytest.mark.parametrize(
+    "upstream", ["git@github.com:Owner/Repo.git", "ssh://git@ssh.github.com:443/Owner/Repo.git"]
+)
+def test_fork_worktree_reused_with_differently_cased_upstream(
+    tmp_path, monkeypatch, fork_remotes, upstream
+):
+    _, _, shared = fork_remotes
+    path = tmp_path / "fork_repo_42"
+    _run_git(shared, "worktree", "add", "--track", "-b", "feature", str(path), "origin/feature")
+    _run_git(shared, "remote", "add", "upstream", upstream)
     monkeypatch.setattr(GitHelper, "pull_ff_only", lambda self, path: None)
     fetches = []
     monkeypatch.setattr(
@@ -1588,6 +1596,13 @@ def test_github_issue_reuses_worktree_with_mixed_casing(tmp_path, monkeypatch):
     ("target", "origin", "reused"),
     [
         ("https://github.com/OWNER/REPO.git", "git@github.com:owner/repo.git", True),
+        ("https://github.com/Owner/Repo.git", "ssh://git@ssh.github.com:443/Owner/Repo.git", True),
+        ("ssh://git@ssh.github.com:443/owner/repo.git", "https://github.com/Owner/Repo.git", True),
+        (
+            "https://github.com/Owner/Repo.git",
+            "ssh://user@ssh.github.com:443/Owner/Repo.git",
+            False,
+        ),
         ("https://codeberg.org/owner/repo.git", "git@codeberg.org:owner/repo.git", False),
         ("https://codeberg.org/Owner/Repo.git", "git@codeberg.org:owner/repo.git", False),
         ("https://github.com/Owner/Repo.git", "git@codeberg.org:owner/repo.git", False),
@@ -2192,6 +2207,367 @@ def test_branch_lookup_excludes_the_shared_checkout(tmp_path, monkeypatch, clone
 
 
 @pytest.mark.parametrize(
+    ("branch", "shared_branch"),
+    [("main", "main"), ("main", "shared-work"), ("feature", "shared-work")],
+)
+def test_fork_pr_only_isolates_the_default_branch(
+    tmp_path, clone_seed, fork_remotes, monkeypatch, branch, shared_branch
+):
+    origin, _, shared = fork_remotes
+    if shared_branch == "feature":
+        _run_git(shared, "switch", "feature")
+    elif shared_branch == "shared-work":
+        _run_git(shared, "switch", "-c", shared_branch)
+    if branch == "main":
+        _run_git(shared, "commit", "--allow-empty", "-m", "unpublished")
+    draft = shared / "draft.txt"
+    draft.write_text("local work")
+
+    git = GitHelper()
+    shared_head = git.get_head_sha(shared)
+    shared_refs = _run_git(shared, "for-each-ref")
+    _run_git(clone_seed, "switch", branch)
+    _run_git(clone_seed, "commit", "--allow-empty", "-m", "published PR update")
+    _run_git(clone_seed, "push", str(origin), branch)
+    published = _run_git(origin, "rev-parse", branch)
+    pr = make_linked_pr(50, 42)
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = (branch, "fork/repo")
+
+    if branch == "feature":
+        real_run = subprocess.run
+
+        def run_without_head_query(command, *args, **kwargs):
+            assert command != ["git", "ls-remote", "--symref", "origin", "HEAD"]
+            return real_run(command, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", run_without_head_query)
+
+    path = Path(ensure_worktree(str(tmp_path), pr, git=git, github_client=github))
+
+    assert path == (
+        tmp_path / ".workdash-pr" / "owner_repo_50"
+        if branch == "main"
+        else worktree_path(str(tmp_path), "fork/repo", 42)
+    )
+    common_dir = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    assert (_run_git(path, *common_dir) == _run_git(shared, *common_dir)) == (branch == "feature")
+    assert git.get_current_branch(path) == branch
+    assert git.get_head_sha(path) == published != shared_head
+    assert git.get_current_branch(shared) == ("main" if branch == "feature" else shared_branch)
+    assert draft.read_text() == "local work"
+    if branch == "main":
+        assert git.get_head_sha(shared) == shared_head
+        assert _run_git(shared, "for-each-ref") == shared_refs
+    if shared_branch == "shared-work":
+        _run_git(shared, "switch", "main")
+
+
+def test_fork_pr_clones_and_fetches_with_checkout_scoped_config(tmp_path, fork_remotes):
+    origin, upstream, shared = fork_remotes
+    checkout = tmp_path / ".workdash-pr" / "owner_repo_50"
+    config = tmp_path / "gitconfig"
+    scoped = tmp_path / "upstream-config"
+    for remote, url in (
+        (origin, GitHelper().remote_url(shared, "origin")),
+        (upstream, "https://github.com/owner/repo.git"),
+    ):
+        rewrite = f"url.{remote}.insteadOf"
+        _run_git(tmp_path, "config", "--file", str(config), "--unset", rewrite)
+        _run_git(tmp_path, "config", "--file", str(scoped), "--add", rewrite, url)
+    _run_git(
+        tmp_path, "config", "--file", str(config), f"includeIf.gitdir:{checkout}/.path", str(scoped)
+    )
+    pr = make_linked_pr(50, 42)
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("main", "fork/repo")
+
+    assert ensure_worktree(str(tmp_path), pr, github_client=github) == str(checkout)
+    assert _run_git(checkout, "rev-parse", "upstream/main") == _run_git(
+        upstream, "rev-parse", "main"
+    )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_fork_pr_readers_refuse_a_clone_before_it_is_ready(tmp_path, fork_remotes, fail):
+    git = GitHelper()
+    issue, pr, head = make_issue(), make_linked_pr(50, 42), ("main", "fork/repo")
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = head
+    checkout = tmp_path / ".workdash-pr" / "owner_repo_50"
+    fetch = git.fetch_remote
+
+    def fetch_upstream(path, remote):
+        assert path == checkout and remote == "upstream"
+        assert git.branch_tracks_repository(path, *head)
+        with pytest.raises(CheckoutCloneInProgress):
+            existing_worktree_path(str(tmp_path), pr, git=git)
+        with pytest.raises(CheckoutCloneInProgress):
+            select_pull_request_checkout(str(tmp_path), issue, pr, head, explicit=True, git=git)
+        if fail:
+            # Simulate the clone no longer being owned by this attempt at cleanup time.
+            _run_git(path, "config", "--unset", "workdash.cloneAttempt")
+            raise RuntimeError("upstream failed")
+        fetch(path, remote)
+
+    git.fetch_remote = fetch_upstream
+    if fail:
+        with pytest.raises(RuntimeError, match="upstream failed"):
+            ensure_worktree(str(tmp_path), pr, git=git, github_client=github)
+        assert git.branch_tracks_repository(checkout, *head)
+        with pytest.raises(RuntimeError, match="incomplete checkout"):
+            existing_worktree_path(str(tmp_path), pr, git=git)
+        with pytest.raises(RuntimeError, match="incomplete checkout"):
+            select_pull_request_checkout(str(tmp_path), issue, pr, head, explicit=True, git=git)
+    else:
+        assert ensure_worktree(str(tmp_path), pr, git=git, github_client=github) == str(checkout)
+        assert existing_worktree_path(str(tmp_path), pr, git=git) == checkout
+
+
+def test_standalone_fork_pr_checkout_publishes_pulls_and_reopens(tmp_path, fork_remotes):
+    origin, upstream, shared = fork_remotes
+    git = GitHelper()
+    upstream_head = git.get_head_sha(upstream)
+    issue, pr, head = make_issue(), make_linked_pr(50, 42), ("main", "fork/repo")
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = head
+
+    path = Path(ensure_worktree(str(tmp_path), pr, git=git, github_client=github))
+    published = git.get_head_sha(path)
+    assert git.get_upstream(path) == "origin/main"
+    assert git.remote_url(path, "origin") == git.remote_url(shared, "origin")
+    assert git.remote_repo(path, "upstream") == "owner/repo"
+
+    _run_git(path, "commit", "--allow-empty", "-m", "PR work")
+    pushed = git.get_head_sha(path)
+    _run_git(path, "push")
+    assert git.get_head_sha(origin) == pushed
+    assert git.get_head_sha(upstream) == upstream_head
+    _run_git(path, "reset", "--hard", published)
+    _run_git(path, "pull", "--ff-only")
+    assert git.get_head_sha(path) == pushed
+
+    assert existing_worktree_path(str(tmp_path), pr, git=git) == path
+    fork_issue = make_issue(42, "fork/repo")
+    assert existing_worktree_path(str(tmp_path), fork_issue, git=git) is None
+    _run_git(origin, "branch", "issue-42")
+    issue_checkout = Path(ensure_worktree(str(tmp_path), fork_issue, git=git, github_client=github))
+    assert issue_checkout != path
+    assert git.branch_tracks_repository(issue_checkout, "issue-42", "fork/repo")
+    resumed = select_pull_request_checkout(str(tmp_path), issue, pr, head, explicit=True, git=git)
+    assert resumed.prepare(github_client=github) == str(path)
+    with ExitStack() as pinned:
+        candidate, fd = existing_worktree_path(str(tmp_path), pr, pinned=pinned, git=git)
+        assert candidate == path
+        assert Path(f"/dev/fd/{fd}").samefile(path)
+    _run_git(path, "branch", "--unset-upstream")
+    assert existing_worktree_path(str(tmp_path), pr, git=git) is None
+
+
+def test_resumed_default_fork_checkout_leaves_issue_path_available(tmp_path, fork_remotes):
+    _, upstream, _ = fork_remotes
+    git = GitHelper()
+    issue, pr, head = make_issue(), make_linked_pr(50, 42), ("main", "fork/repo")
+    github = MagicMock(spec=GitHubClient)
+    canonical = worktree_path(str(tmp_path), issue.repo, issue.number)
+    fork_path = tmp_path / ".workdash-pr" / "owner_repo_50"
+
+    resumed = select_pull_request_checkout(str(tmp_path), issue, pr, head, explicit=True, git=git)
+    assert resumed.path == canonical
+    assert resumed.claim_paths == (canonical, fork_path)
+    assert resumed.prepare(github_client=github) == str(fork_path)
+    resumed.verify()
+    assert resumed.path == fork_path
+    assert not canonical.exists()
+    published = git.get_head_sha(fork_path)
+    assert not resumed.has_unpublished_work(published, allow_behind=False)
+    (fork_path / "draft.txt").write_text("unpublished work")
+    assert resumed.has_unpublished_work(published, allow_behind=False)
+
+    # Normal review and terminal both prepare the PR through ensure_worktree.
+    assert (
+        existing_worktree_path(str(tmp_path), make_pr(pr.number, "Owner/Repo"), git=git)
+        == fork_path
+    )
+    assert ensure_worktree(str(tmp_path), pr, git=git, github_client=github) == str(fork_path)
+    assert fork_path in resumed.claim_paths
+
+    replacement = make_linked_pr(51, 42)
+    different_fork_head = ("feature", "fork/repo")
+    selection = select_pull_request_checkout(
+        str(tmp_path), issue, replacement, different_fork_head, explicit=True, git=git
+    )
+    assert selection.path == canonical
+
+    _run_git(upstream, "branch", "issue-42")
+    _run_git(tmp_path, "clone", "https://github.com/owner/repo.git", str(tmp_path / "owner_repo"))
+    assert ensure_worktree(str(tmp_path), issue, git=git, github_client=github) == str(canonical)
+    assert existing_worktree_path(str(tmp_path), pr, git=git) == fork_path
+    assert ensure_worktree(str(tmp_path), pr, git=git, github_client=github) == str(fork_path)
+    with ExitStack() as pinned:
+        candidate, fd = existing_worktree_path(str(tmp_path), pr, pinned=pinned, git=git)
+        assert candidate == fork_path
+        assert Path(f"/dev/fd/{fd}").samefile(fork_path)
+
+    selection = select_pull_request_checkout(
+        str(tmp_path), issue, replacement, ("issue-42", "owner/repo"), explicit=True, git=git
+    )
+    assert selection.prepare(github_client=github) == str(canonical)
+    resumed = select_pull_request_checkout(str(tmp_path), issue, pr, head, explicit=True, git=git)
+    assert resumed.path == fork_path
+    assert resumed.prepare(github_client=github) == str(fork_path)
+    assert (fork_path / "draft.txt").read_text() == "unpublished work"
+
+    _run_git(canonical, "remote", "add", "fork", "ssh://git@ssh.github.com:443/Fork/Repo.git")
+    _run_git(canonical, "fetch", "fork")
+    _run_git(canonical, "branch", "--set-upstream-to=fork/main")
+    resumed = select_pull_request_checkout(str(tmp_path), issue, pr, head, explicit=True, git=git)
+    assert resumed.path == canonical
+    assert resumed.claim_paths == (canonical, fork_path)
+
+    pr_worktree = worktree_path(str(tmp_path), pr.repo, pr.number)
+    _run_git(
+        canonical, "worktree", "add", "--track", "-b", "feature", str(pr_worktree), "origin/feature"
+    )
+    assert existing_worktree_path(str(tmp_path), pr, git=git) == pr_worktree
+    assert ensure_worktree(str(tmp_path), pr, git=git, github_client=github) == str(pr_worktree)
+    _run_git(canonical, "worktree", "remove", str(pr_worktree))
+    assert existing_worktree_path(str(tmp_path), pr, git=git) == fork_path
+    _run_git(fork_path, "branch", "--unset-upstream")
+    assert existing_worktree_path(str(tmp_path), pr, git=git) == canonical
+
+
+def test_fork_pr_does_not_infer_pr_ownership_from_a_fork_checkout(tmp_path, fork_remotes):
+    _, _, shared = fork_remotes
+    issue, pr, head = make_issue(), make_linked_pr(50, 42), ("main", "fork/repo")
+    git = GitHelper()
+    checkout = worktree_path(str(tmp_path), "fork/repo", pr.number)
+    _run_git(tmp_path, "clone", git.remote_url(shared, "origin"), str(checkout))
+    git.ensure_upstream_remote(checkout, pr.repo)
+
+    assert existing_worktree_path(str(tmp_path), pr, git=git) is None
+    resumed = select_pull_request_checkout(str(tmp_path), issue, pr, head, explicit=True, git=git)
+    assert resumed.path == worktree_path(str(tmp_path), issue.repo, issue.number)
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = head
+    assert ensure_worktree(str(tmp_path), pr, git=git, github_client=github) == str(
+        tmp_path / ".workdash-pr" / "owner_repo_50"
+    )
+    assert git.branch_tracks_repository(checkout, *head)
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["ensure", "resume"])
+def test_fork_pr_rejects_occupied_linked_path_before_fetching(tmp_path, fork_remotes, resume):
+    origin, _, shared = fork_remotes
+    _run_git(origin, "branch", "newly-published")
+    refs = _run_git(shared, "for-each-ref")
+    git = GitHelper()
+    issue, pr, head = make_issue(), make_linked_pr(50, 42), ("feature", "fork/repo")
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = head
+    workdir = str(tmp_path)
+    checkout = worktree_path(workdir, issue.repo if resume else head[1], issue.number)
+    checkout.symlink_to(tmp_path / "missing")
+
+    with pytest.raises(RuntimeError, match="belongs to a different repository") as error:
+        if resume:
+            selection = select_pull_request_checkout(
+                workdir, issue, pr, head, explicit=True, git=git
+            )
+            selection.prepare(github_client=github)
+        else:
+            ensure_worktree(workdir, pr, git=git, github_client=github)
+
+    assert str(checkout) in str(error.value)
+    assert _run_git(shared, "for-each-ref") == refs
+
+
+def test_fork_pr_isolates_new_default_already_checked_out_when_old_default_still_exists(
+    tmp_path, fork_remotes
+):
+    origin, _, shared = fork_remotes
+    _run_git(origin, "symbolic-ref", "HEAD", "refs/heads/feature")
+    _run_git(shared, "switch", "feature")
+    assert _run_git(shared, "rev-parse", "--abbrev-ref", "origin/HEAD") == "origin/main"
+    _run_git(shared, "commit", "--allow-empty", "-m", "local work")
+    git = GitHelper()
+    shared_head = git.get_head_sha(shared)
+    pr = make_linked_pr(50, 42)
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("feature", "fork/repo")
+
+    checkout = Path(ensure_worktree(str(tmp_path), pr, git=git, github_client=github))
+
+    assert checkout == tmp_path / ".workdash-pr" / "owner_repo_50"
+    assert git.branch_tracks_repository(checkout, "feature", "fork/repo")
+    assert git.get_head_sha(checkout) == _run_git(origin, "rev-parse", "feature")
+    assert git.get_current_branch(shared) == "feature"
+    assert git.get_head_sha(shared) == shared_head
+
+
+@pytest.mark.parametrize(
+    ("cached_head", "branch"), [("missing", "feature"), ("stale", "feature"), ("stale", "main")]
+)
+def test_fork_pr_isolates_either_default(tmp_path, fork_remotes, cached_head, branch):
+    origin, _, shared = fork_remotes
+    _run_git(origin, "symbolic-ref", "HEAD", "refs/heads/feature")
+    _run_git(shared, "branch", "feature", "origin/feature")
+    _run_git(shared, "update-ref", "-d", "refs/remotes/origin/feature")
+    if cached_head == "missing":
+        _run_git(shared, "remote", "set-head", "origin", "--delete")
+    elif branch == "feature":
+        _run_git(origin, "update-ref", "-d", "refs/heads/main")
+        assert _run_git(shared, "rev-parse", "--abbrev-ref", "origin/HEAD") == "origin/main"
+    git = GitHelper()
+    shared_head = git.get_head_sha(shared)
+    shared_refs = _run_git(shared, "for-each-ref")
+    pr = make_pr(50)
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = (branch, "fork/repo")
+
+    path = Path(ensure_worktree(str(tmp_path), pr, git=git, github_client=github))
+
+    assert git.branch_tracks_repository(path, branch, "fork/repo")
+    assert (path / ".git").is_dir()
+    assert git.get_current_branch(shared) == "main"
+    assert git.get_head_sha(shared) == shared_head
+    if (cached_head, branch) == ("stale", "feature"):
+        assert _run_git(shared, "for-each-ref", "refs/remotes/origin/main") == ""
+        assert _run_git(shared, "rev-parse", "origin/feature") == git.get_head_sha(origin)
+    else:
+        assert _run_git(shared, "for-each-ref") == shared_refs
+
+
+@pytest.fixture
+def fork_remotes(tmp_path, monkeypatch, clone_seed):
+    origin, upstream, shared = (
+        tmp_path / name for name in ("fork.git", "upstream.git", "fork_repo")
+    )
+    url = "ssh://git@ssh.github.com:443/Fork/Repo.git"
+    config = tmp_path / "gitconfig"
+    config.write_text(
+        f'[url "{origin}"]\n\tinsteadOf = {url}\n'
+        f'[url "{upstream}"]\n\tinsteadOf = https://github.com/owner/repo.git\n'
+        "[user]\n\tname = Test\n\temail = test@example.com\n"
+    )
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    _run_git(clone_seed, "branch", "feature")
+    for remote in (origin, upstream):
+        _run_git(tmp_path, "clone", "--bare", str(clone_seed), str(remote))
+    _run_git(tmp_path, "clone", url, str(shared))
+    return origin, upstream, shared
+
+
+def _run_git(cwd, *args):
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize(
     "origin, edited_origin",
     [
         (
@@ -2755,6 +3131,12 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
         def fetch_remote(self, main, remote):
             self.fetches.append(remote)
 
+        def resolve_origin_head(self, main, *, refresh=True):
+            return "origin/main"
+
+        def get_current_branch(self, main):
+            return "main"
+
         def fast_forward_default_branch(self, main):
             pass
 
@@ -2808,6 +3190,7 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
         zellij_session=None,
         primary_address=("127.0.0.1", 18765),
     )
+
     monkeypatch.setattr(
         subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected process")
     )

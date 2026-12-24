@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -32,7 +32,9 @@ def main_repo_path(workdir: str, repo: str | RepositoryTarget) -> Path:
     name = "_".join(target.path.rsplit("/", 2)[-2:])
     # Keep numbered GitHub bases at their established location so a case change
     # cannot take another item's worktree path.
-    if target.host == "github.com" and (not target.shorthand or _ITEM_PATH_RE.fullmatch(name)):
+    if target.checkout_host == "github.com" and (
+        not target.shorthand or _ITEM_PATH_RE.fullmatch(name)
+    ):
         name = name.lower()
     return Path(workdir).expanduser() / name
 
@@ -53,20 +55,17 @@ def ensure_project_checkout(
         nonlocal guidance
         if unattended.is_set():
             raise RuntimeError("The Workdash server is stopping.")
-        path.mkdir()
-        attempt = uuid4().hex
-        config = f"workdash.cloneAttempt={attempt}"
         try:
-            clone = github_client.clone_repository if target.shorthand else git.clone_repository
-            clone(target.clone_reference, path, unattended=unattended, config=config)
-            if not git.repository_matches(path, target):
-                raise RuntimeError(
-                    f"Cloned checkout belongs to a different repository than {project}."
-                )
-            if unattended.is_set():
-                raise RuntimeError("The Workdash server is stopping.")
+            with _owned_clone(path) as config:
+                clone = github_client.clone_repository if target.shorthand else git.clone_repository
+                clone(target.clone_reference, path, unattended=unattended, config=config)
+                if not git.repository_matches(path, target):
+                    raise RuntimeError(
+                        f"Cloned checkout belongs to a different repository than {project}."
+                    )
+                if unattended.is_set():
+                    raise RuntimeError("The Workdash server is stopping.")
         except BaseException:
-            _remove_failed_chat_checkout(path, attempt)
             if os.path.lexists(path):
                 guidance = f"Inspect {path} and move it aside before retrying."
             raise
@@ -127,15 +126,23 @@ def existing_worktree_path(
         directory = Path(f"/dev/fd/{fd}")
         if git.worktree_proves_item(candidate, item, directory=directory):
             matches.append((candidate, fd))
-    # A checkout named after the item's own number is beyond doubt this item's,
-    # so it wins over any closing issue's directory when several exist. Anything
-    # still ambiguous after every accepted number is somebody's guess, not an answer.
-    for number in (item.number, *accepted_worktree_numbers(item)):
-        preferred = [match for match in matches if match[0].name.endswith(f"_{number}")]
-        if len(preferred) == 1:
-            candidate, fd = preferred[0]
-            return (candidate, fd) if pinned is not None else candidate
-    return None
+    # A linked issue can have its own checkout, so prefer proven exact PR matches.
+    exact = [match for match in matches if match[0].name.endswith(f"_{item.number}")]
+    match = exact[0] if len(exact) == 1 else None
+    if match is None and item.item_type == WorkItemType.PR:
+        match = _existing_standalone_pr_checkout(workdir, item, git=git, pinned=pinned)
+    if match is None:
+        for number in accepted_worktree_numbers(item):
+            if number == item.number:
+                continue
+            preferred = [match for match in matches if match[0].name.endswith(f"_{number}")]
+            if len(preferred) == 1:
+                match = preferred[0]
+                break
+    if match is None:
+        return None
+    candidate, fd = match
+    return (candidate, fd) if pinned is not None else candidate
 
 
 def worktree_branch(
@@ -219,19 +226,18 @@ def ensure_worktree(
         with contextlib.suppress(subprocess.CalledProcessError, OSError):
             git.pull_ff_only(wt)
         return str(wt)
-    if item.item_type != WorkItemType.PR:
-        try:
-            _refresh_origin_head(main)
-        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
-            raise RuntimeError(
-                f"Cannot determine the remote default branch for {repo} in {main}; "
-                "check origin and retry."
-            ) from exc
+    if item.item_type == WorkItemType.PR:
+        return str(_create_pull_request_worktree(workdir, main, wt, item, (branch, repo), git=git))
+    try:
+        _refresh_origin_head(main)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"Cannot determine the remote default branch for {repo} in {main}; "
+            "check origin and retry."
+        ) from exc
     git.fetch_remote(main, "origin")
     git.fast_forward_default_branch(main)
-    if item.item_type == WorkItemType.PR:
-        _create_pull_request_worktree(main, wt, item, (branch, repo), git=git)
-    elif todo_target is not None:
+    if todo_target is not None:
         _add_worktree(main, wt, branch, "origin/HEAD", git=git)
     else:
         if not git.fetch_origin_branch(main, branch, missing_ok=True):
@@ -253,9 +259,13 @@ def ensure_worktree(
     return str(wt)
 
 
-@dataclass(frozen=True)
+@dataclass
 class PullRequestCheckout:
-    """The checkout selected for an exact PR and its observed head branch."""
+    """The checkout selected for an exact PR and its observed head branch.
+
+    ``path`` identifies the actual checkout after preparation; ``claim_paths``
+    remains the set of pre-launch candidates.
+    """
 
     path: Path
     claim_paths: tuple[Path, ...]
@@ -265,7 +275,7 @@ class PullRequestCheckout:
     _git: GitHelper
 
     def prepare(self, *, github_client: GitHubClient) -> str:
-        """Prepare only this checkout, keeping local work on divergence."""
+        """Prepare and return the actual checkout path, keeping local work on divergence."""
         git, path = self._git, self.path
         if path.exists():
             self.verify()
@@ -275,13 +285,17 @@ class PullRequestCheckout:
             main, _ = _prepare_ordinary_base(
                 self._workdir, _resolve_target(repo), path, git=git, github_client=github_client
             )
-            git.fetch_remote(main, "origin")
-            git.fast_forward_default_branch(main)
-            _create_pull_request_worktree(
-                main, path, self._pr, self._head, git=git, keep_on_divergence=True
+            self.path = _create_pull_request_worktree(
+                self._workdir,
+                main,
+                path,
+                self._pr,
+                self._head,
+                git=git,
+                keep_on_divergence=True,
             )
         self.verify()
-        return str(path)
+        return str(self.path)
 
     def verify(self) -> None:
         verify_pr_checkout(self.path, self._head, git=self._git)
@@ -306,17 +320,24 @@ def select_pull_request_checkout(
     canonical = worktree_path(workdir, repo, issue.number, todo=issue.todo_target is not None)
     selected = canonical
     branch, head_repo = head
-    if (
-        explicit
-        and git.is_worktree_root(canonical)
-        and not git.branch_tracks_repository(canonical, *head)
-    ):
+    canonical_tracks_head = canonical.exists() and git.branch_tracks_repository(canonical, *head)
+    if explicit and not canonical_tracks_head and git.is_worktree_root(canonical):
         current = git.get_current_branch(canonical)
         if current and current != branch and git.branch_tracks_repository(canonical, current, repo):
             selected = worktree_path(workdir, head_repo, pr.number)
+    standalone = None
+    if head_repo.lower() != pr.repo.lower():
+        standalone = _standalone_pr_path(workdir, pr)
+        if not canonical_tracks_head:
+            existing = _existing_standalone_pr_checkout(workdir, pr, git=git)
+            if existing is not None:
+                selected, _ = existing
+                verify_pr_checkout(selected, head, git=git)
     if not selected.exists():
         selected = existing_worktree_for_branch(workdir, head_repo, branch, git=git) or selected
-    paths = (canonical,) if selected == canonical else (canonical, selected)
+    paths = tuple(
+        dict.fromkeys(path for path in (canonical, selected, standalone) if path is not None)
+    )
     return PullRequestCheckout(selected, paths, pr, head, workdir, git)
 
 
@@ -403,6 +424,7 @@ def _update_existing_worktree(existing: Path, item: WorkItem, *, git: GitHelper)
 
 
 def _create_pull_request_worktree(
+    workdir: str,
     main: Path,
     wt: Path,
     item: WorkItem,
@@ -410,9 +432,35 @@ def _create_pull_request_worktree(
     *,
     git: GitHelper,
     keep_on_divergence: bool = False,
-) -> None:
+) -> Path:
     branch, repo = head
-    if repo.lower() != item.repo.lower():
+    fork = repo.lower() != item.repo.lower()
+    cached_default = git.resolve_origin_head(main, refresh=False) if fork else ""
+    default = cached_default.partition("/")[2]
+    if fork and (not default or (default != branch and git.get_current_branch(main) == branch)):
+        default = _advertised_origin_head_ref(main).removeprefix("refs/heads/")
+    if default != branch:
+        git.fetch_remote(main, "origin")
+        if cached_default:
+            # Pruning can invalidate origin/HEAD before the shared clone switches branches.
+            default = git.resolve_origin_head(main, refresh=False).partition("/")[2]
+            if not default:
+                default = _advertised_origin_head_ref(main).removeprefix("refs/heads/")
+    if fork and default == branch:
+        checkout = _standalone_pr_path(workdir, item)
+        origin = git.remote_url(main, "origin")
+        if origin is None:
+            raise RuntimeError(f"Cannot determine origin for {repo} in {main}.")
+        # Clone at the final path so checkout-scoped Git configuration applies.
+        with _clone_destination(checkout, _resolve_target(repo)), _owned_clone(checkout) as config:
+            git.clone_repository(origin, checkout, branch=branch, config=config)
+            git.ensure_upstream_remote(checkout, item.repo)
+            verify_pr_checkout(checkout, head, git=git)
+            git.fetch_remote(checkout, "upstream")
+        return checkout
+
+    git.fast_forward_default_branch(main)
+    if fork:
         git.ensure_upstream_remote(main, item.repo)
         git.fetch_remote(main, "upstream")
     local_branch = git.local_branch_exists(main, branch)
@@ -445,9 +493,10 @@ def _create_pull_request_worktree(
                 f"Failed to update {branch} from origin/{branch}; "
                 "reconcile the local branch with the pull request head before retrying."
             ) from exc
+    return wt
 
 
-def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
+def _advertised_origin_head_ref(main: Path) -> str:
     remote_head = subprocess.run(
         ["git", "ls-remote", "--symref", "origin", "HEAD"],
         cwd=main,
@@ -461,6 +510,11 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
     )
     if default_ref is None or not default_ref.startswith("refs/heads/"):
         raise RuntimeError("Failed to determine origin's default branch.")
+    return default_ref
+
+
+def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
+    default_ref = _advertised_origin_head_ref(main)
     branch = default_ref.removeprefix("refs/heads/")
     fetch_spec = f"+{default_ref}:refs/remotes/origin/{branch}"
     if configure_fetch:
@@ -501,6 +555,51 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
         capture_output=True,
         text=True,
     )
+
+
+def _standalone_pr_path(workdir: str, pr: WorkItem) -> Path:
+    return worktree_path(
+        str(Path(workdir).expanduser() / ".workdash-pr"), pr.repo.lower(), pr.number
+    )
+
+
+def _existing_standalone_pr_checkout(
+    workdir: str, pr: WorkItem, *, git: GitHelper, pinned: contextlib.ExitStack | None = None
+) -> tuple[Path, int | None] | None:
+    path = _standalone_pr_path(workdir, pr)
+    lock = _destination_lock(path)
+    with contextlib.ExitStack() as proof:
+        try:
+            reader = proof.enter_context(lock.open("rb"))
+        except FileNotFoundError:
+            return None  # Standalone PR clones are always reserved before creation.
+        _try_lock(reader, fcntl.LOCK_SH, f"A clone of {path} is in progress")
+        if not (path / ".git").is_dir():
+            return None
+        if _incomplete_checkout_marker(path, lock).exists():
+            raise RuntimeError(f"Found an incomplete checkout at {path}; move it aside and retry.")
+        fd = None
+        directory = path
+        if pinned is not None:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            except OSError:
+                return None
+            pinned.callback(os.close, fd)
+            directory = Path(f"/dev/fd/{fd}")
+        origin = git.remote_repo(directory, "origin")
+        upstream = git.remote_repo(directory, "upstream")
+        branch = git.get_current_branch(directory)
+        if (
+            origin
+            and upstream
+            and branch
+            and origin.lower() != pr.repo.lower()
+            and upstream.lower() == pr.repo.lower()
+            and git.branch_tracks_repository(directory, branch, origin)
+        ):
+            return path, fd
+    return None
 
 
 def _worktree_candidates(base: Path, item: WorkItem) -> list[Path]:
@@ -613,7 +712,7 @@ def _reuse_or_clone_base(
 
 def _base_checkout_paths(workdir: str, target: RepositoryTarget) -> tuple[Path, Path]:
     ordinary = main_repo_path(workdir, target)
-    cache_name = ordinary.name.lower() if target.host == "github.com" else ordinary.name
+    cache_name = ordinary.name.lower() if target.checkout_host == "github.com" else ordinary.name
     cache = (
         ordinary.parent
         / ".workdash-chat"
@@ -629,7 +728,7 @@ def _find_base_checkout(
     """Find a ready checkout without creating directories or locks."""
     ordinary, cache = paths
     legacy = []
-    if target.host == "github.com" and ordinary.parent.is_dir():
+    if target.checkout_host == "github.com" and ordinary.parent.is_dir():
         ordinary = ordinary.with_name(ordinary.name.lower())
         legacy = sorted(
             path
@@ -696,7 +795,19 @@ def _clone_destination(path: Path, target: RepositoryTarget):
             incomplete.unlink()
 
 
-def _remove_failed_chat_checkout(path: Path, attempt: str) -> None:
+@contextlib.contextmanager
+def _owned_clone(path: Path) -> Iterator[str]:
+    """Reserve the directory inside its destination lock and clean up owned failures."""
+    path.mkdir()
+    attempt = uuid4().hex
+    try:
+        yield f"workdash.cloneAttempt={attempt}"
+    except BaseException:
+        _remove_failed_clone(path, attempt)
+        raise
+
+
+def _remove_failed_clone(path: Path, attempt: str) -> None:
     try:
         path.rmdir()
         return

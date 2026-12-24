@@ -35,6 +35,7 @@ class RepositoryTarget:
     host: str
     path: str
     remote_identity: str
+    checkout_host: str
     transport: str
     shorthand: bool
     has_embedded_credentials: bool
@@ -432,7 +433,7 @@ class GitHelper:
             if target is None or origin is None or not origin._matches_named_todo(target):
                 return False
             name = self.worktree_name(item.todo_target, item.number, todo=True)
-            if target.host == "github.com":
+            if target.checkout_host == "github.com":
                 return candidate.name.lower() == name.lower()
             return candidate.name == name
         if not self.is_worktree_root(directory or candidate):
@@ -446,7 +447,7 @@ class GitHelper:
         }
         if origin_repo.lower() == item.repo.lower():
             return candidate.name.lower() in accepted_names
-        if item.item_type == WorkItemType.PR:
+        if item.item_type == WorkItemType.PR and ((directory or candidate) / ".git").is_file():
             upstream_repo = self.remote_repo(directory or candidate, "upstream")
             if upstream_repo is None or upstream_repo.lower() != item.repo.lower():
                 return False
@@ -473,10 +474,10 @@ class GitHelper:
 
     def remote_repo(self, candidate: Path, remote_name: str) -> str | None:
         remote_url = self.remote_url(candidate, remote_name)
-        identity = self.repository_identity(remote_url or "")
-        if identity is None or identity[0] != "github.com":
+        target = self.resolve_repository(remote_url or "")
+        if target is None or target.checkout_host != "github.com":
             return None
-        return identity[1]
+        return target.path
 
     def worktree_name(self, repo: str, number: int, *, todo: bool = False) -> str:
         """Return the Workdash-owned worktree directory name for a work item.
@@ -571,6 +572,7 @@ class GitHelper:
                 "github.com",
                 target,
                 f"github.com/{target.lower()}",
+                checkout_host="github.com",
                 transport="github",
                 shorthand=True,
                 has_embedded_credentials=False,
@@ -607,8 +609,17 @@ class GitHelper:
         parts = path.split("/")
         if len(parts) < 2 or any(part in {"", ".", ".."} for part in parts):
             return None
-        if host in _PUBLIC_FORGES:
-            identity = f"{host}/{path.lower() if host == 'github.com' else path}"
+        checkout_host = host
+        if (
+            host == "ssh.github.com:443"
+            and transport == "ssh"
+            and login == "git"
+            and not has_embedded_credentials
+            and _REPOSITORY_RE.fullmatch(todo_path)
+        ):
+            checkout_host = "github.com"
+        if checkout_host in _PUBLIC_FORGES:
+            identity = f"{checkout_host}/{path.lower() if checkout_host == 'github.com' else path}"
         elif transport == "scp":
             identity = f"{login}@{host}:{server_path}"
         else:
@@ -620,6 +631,7 @@ class GitHelper:
             host,
             path,
             identity,
+            checkout_host=checkout_host,
             transport=transport,
             shorthand=False,
             has_embedded_credentials=has_embedded_credentials,
@@ -643,11 +655,17 @@ class GitHelper:
         *,
         unattended: Event | None = None,
         config: str | None = None,
+        branch: str | None = None,
     ) -> None:
         """Clone a URL target with Git rather than a hosting-service CLI."""
+        command = ["git", "clone"]
+        if config is not None:
+            command.extend(["--config", config])
+        if branch is not None:
+            command.extend(["--branch", branch])
         try:
             run_repository_clone(
-                ["git", "clone", *(["--config", config] if config else []), url, str(destination)],
+                [*command, url, str(destination)],
                 repository=url,
                 unattended=unattended,
             )
@@ -736,13 +754,16 @@ class GitHelper:
             ) from exc
         return True
 
-    def resolve_origin_head(self, main_path: Path) -> str:
+    def resolve_origin_head(self, main_path: Path, *, refresh: bool = True) -> str:
+        """Resolve origin/HEAD, returning an empty string if missing and refresh is disabled."""
         command = ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]
         try:
             return subprocess.run(
                 command, cwd=main_path, check=True, capture_output=True, text=True
             ).stdout.strip()
         except subprocess.CalledProcessError:
+            if not refresh:
+                return ""
             subprocess.run(
                 ["git", "remote", "set-head", "origin", "--auto"],
                 cwd=main_path,
@@ -755,11 +776,7 @@ class GitHelper:
             ).stdout.strip()
 
     def fast_forward_default_branch(self, main_path: Path) -> None:
-        """Switch the root clone to its default branch and fast-forward it.
-
-        The root clone is exclusively managed by Workdash and must always stay
-        on the default branch; item branches live in dedicated worktrees.
-        """
+        """Switch the root clone to its default branch and fast-forward it."""
         try:
             default_branch = self.resolve_origin_head(main_path).partition("/")[2]
             subprocess.run(
@@ -989,16 +1006,17 @@ def run_repository_clone(
     if unattended.is_set():
         raise RuntimeError("The Workdash server is stopping.")
 
+    env = {
+        **os.environ,
+        "GH_PROMPT_DISABLED": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "SSH_ASKPASS_REQUIRE": "never",
+        "GCM_INTERACTIVE": "false",
+    }
+    env.pop("SSH_ASKPASS", None)
     with subprocess.Popen(
         command,
-        env={
-            **os.environ,
-            "GH_PROMPT_DISABLED": "1",
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ASKPASS": os.environ.get("GIT_ASKPASS", "false"),
-            "SSH_ASKPASS_REQUIRE": "never",
-            "GCM_INTERACTIVE": "false",
-        },
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
