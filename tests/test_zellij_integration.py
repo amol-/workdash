@@ -2882,6 +2882,47 @@ def test_restart_does_not_take_the_original_clients_project_focus(tmp_path, atte
 
 
 @pytest.mark.parametrize("attempt", range(2))
+def test_repeated_restarts_reuse_the_user_tab(tmp_path, attempt):
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
+
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            client = WorkdashControlClient(run["env"]["WORKDASH_HOST"])
+
+            def serving_pane():
+                try:
+                    info = client.request("info", {"panes": "none"}, timeout=1)
+                    return f"terminal_{info['pane_id']}"
+                except WorkdashControlError:
+                    return None
+
+            parked = []
+            for _ in range(3):
+                parked.append(tui)
+                run["reopen_dashboard"]((tui, assistant), detach_first=True)
+                tui = run["wait_for"](
+                    serving_pane,
+                    lambda pid: pid is not None and pid not in parked,
+                    "dashboard did not reopen",
+                )
+                run["wait_for"](
+                    run["panes"],
+                    lambda ps: all(
+                        ps.get(pid, {}).get("tab_name") == "user" and not ps[pid]["exited"]
+                        for pid in parked
+                    ),
+                    "previous dashboard shells did not move to user",
+                )
+                current = run["wait_for_split"](tui, assistant)
+                assert len({current[pid]["tab_id"] for pid in parked}) == 1
+            assert "work-in-progress" in run["screen"](assistant)
+
+
+@pytest.mark.parametrize("attempt", range(2))
 @pytest.mark.parametrize(
     "arrangement", ["side-by-side", "floating", "fullscreen", "inverted", "legacy-side-by-side"]
 )
@@ -2895,6 +2936,7 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
                 run["approve_plugin"]()
             run["verify_dashboard_and_agent"]((tui, assistant))
             action, panes = run["action"], run["panes"]
+            legacy_shell = None
             if arrangement == "legacy-side-by-side":
                 pane = panes()[assistant]
                 commands = " ".join(
@@ -2905,6 +2947,9 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
                     in commands
                 )
                 assert "[workdash-dashboard-assistant]" not in commands
+                legacy_shell = action(
+                    "new-pane", "--tab-id", str(pane["tab_id"]), "--no-focus"
+                ).strip()
             action("rename-pane", "-p", assistant, "conversation")
             if arrangement == "floating":
                 action("toggle-pane-embed-or-floating", "--pane-id", tui)
@@ -2913,11 +2958,22 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
             elif arrangement == "inverted":
                 action("move-pane", "down", "--pane-id", tui)
             assert not _vertical_split(panes()[tui], panes()[assistant])
-            assert set(panes()) == {tui, assistant}
-            run["start"]()
+            expected = {tui, assistant} if legacy_shell is None else {tui, assistant, legacy_shell}
+            assert set(panes()) == expected
+            if legacy_shell is None:
+                run["start"]()
+            else:
+                run["reattach"]((tui, assistant), sole_client=True)
             current = run["wait_for_split"](tui, assistant)
-            assert len(run["clients"]()) == 2
-            assert current.keys() == {tui, assistant}
+            assert len(run["clients"]()) == (2 if legacy_shell is None else 1)
+            if legacy_shell is None:
+                assert current.keys() == expected
+            else:
+                assert expected <= current.keys()
+                assert (
+                    current[legacy_shell]["tab_name"] == "user"
+                    and not current[legacy_shell]["exited"]
+                )
             assert current[assistant]["title"] == "conversation"
             assert "work-in-progress" in run["screen"](assistant)
             assert (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)) == 1
@@ -3145,7 +3201,7 @@ def test_reattach_does_not_move_another_clients_focused_shell(tmp_path, attempt)
 
 
 @pytest.mark.parametrize("attempt", range(2))
-@pytest.mark.parametrize("case", ["work-group", "missing-plugin"])
+@pytest.mark.parametrize("case", ["work-group", "dashboard-group", "missing-plugin"])
 def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, attempt, case):
     from workdash.launcher import zellij as zellij_client
 
@@ -3156,21 +3212,29 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
             run["verify_dashboard_and_agent"]((tui, assistant))
             action, panes, wait = run["action"], run["panes"], run["wait_for"]
             draft = action(
-                "new-pane", "--tab-id", str(panes()[tui]["tab_id"]), "--no-focus"
+                "new-pane",
+                "--tab-id",
+                str(panes()[tui]["tab_id"]),
+                "--no-focus",
+                *(["--floating"] if case == "dashboard-group" else []),
             ).strip()
-            if case == "work-group":
+            if case != "missing-plugin":
                 with monkeypatch.context() as patch:
                     for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
                         patch.setenv(key, run["env"][key])
-                    work = zellij_client.launch_pane(
-                        str(tmp_path),
-                        ["/bin/sh"],
-                        context="test",
-                        work_action="terminal",
-                        zellij_session=_session_name_for_address(run["env"]["WORKDASH_HOST"]),
-                        group="user",
-                    ).pane_id
-                before = panes()[work]
+                    group = "dashboard" if case == "dashboard-group" else "user"
+                    work = [
+                        zellij_client.launch_pane(
+                            str(tmp_path),
+                            ["/bin/sh"],
+                            context="test",
+                            work_action="terminal",
+                            zellij_session=_session_name_for_address(run["env"]["WORKDASH_HOST"]),
+                            group=group,
+                        ).pane_id
+                        for _ in range(2)
+                    ]
+                before = {pid: panes()[pid] for pid in work}
             else:
                 action("new-tab", "--name", "project")
                 [plugin] = _workdash_plugin_panes(
@@ -3201,15 +3265,26 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                 )
             run["detach"]()
             fd = run["start"]()
-            if case == "work-group":
+            if case != "missing-plugin":
                 wait(
                     lambda: run["cli_output"][fd],
-                    lambda out: b"contains a Workdash work group" in out,
+                    lambda out: b"Workdash work group" in out,
                     "collision not reported",
                 )
-                assert panes()[draft]["tab_name"] == "dashboard"
+                current = (
+                    wait(
+                        panes,
+                        lambda ps: ps[draft]["tab_name"] == "user",
+                        "floating draft did not move",
+                    )
+                    if case == "dashboard-group"
+                    else panes()
+                )
+                if case == "work-group":
+                    assert current[draft]["tab_name"] == "dashboard"
                 assert all(
-                    panes()[work][key] == before[key]
+                    current[pid][key] == before[pid][key]
+                    for pid in work
                     for key in ("tab_id", "pane_x", "pane_y", "pane_rows", "pane_columns")
                 )
             else:
@@ -3222,6 +3297,44 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                     == "dashboard"
                 )
                 run["wait_for_split"](tui, assistant)
+
+
+@pytest.mark.parametrize("attempt", range(2))
+def test_reattach_repairs_split_without_moving_a_deferred_floating_draft(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            tab = str(panes()[tui]["tab_id"])
+            draft = action("new-pane", "--tab-id", tab, "--floating", "--no-focus").strip()
+            action("toggle-pane-embed-or-floating", "--pane-id", assistant)
+            closed = action("new-tab", "--name", "to-close").strip()
+            action("new-tab", "--name", "user")
+            action("close-tab-by-id", closed)
+            before = panes()[draft]
+            assert before["is_floating"] and panes()[assistant]["is_floating"]
+
+            run["detach"]()
+            fd = run["start"]()
+            wait(
+                lambda: run["cli_output"][fd],
+                lambda out: b"Zellij tab ID differs from its position" in out,
+                "expected move refusal was not reported",
+            )
+            current = run["wait_for_split"](tui, assistant)
+            assert current[draft]["is_floating"]
+            assert all(
+                current[draft][key] == before[key]
+                for key in (
+                    "tab_id",
+                    "pane_x",
+                    "pane_y",
+                    "pane_rows",
+                    "pane_columns",
+                )
+            )
 
 
 @pytest.mark.parametrize("attempt", range(2))

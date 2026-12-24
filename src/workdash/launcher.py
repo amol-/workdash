@@ -61,6 +61,7 @@ _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS = 5.0
 # Initial GitHub loading precedes control API startup.
 _DASHBOARD_READY_TIMEOUT_SECONDS = 180.0
 _PANE_WRAPPER_NAME = "workdash-pane"
+_DASHBOARD_PANE_WRAPPER_NAME = "workdash-dashboard"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 # Terminal control sequences in text captured from a pane or an error message.
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
@@ -430,6 +431,14 @@ def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
     shells = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}
     shells.add(os.path.basename(os.environ.get("SHELL", "")))
     return os.path.basename(command.split(maxsplit=1)[0]) in shells
+
+
+def _is_workdash_work_launch(pane: dict[str, object]) -> bool:
+    command = str(pane.get("terminal_command", ""))
+    # Dashboard restarts use the generic wrapper, including after the TUI becomes a shell.
+    return f" {_DASHBOARD_PANE_WRAPPER_NAME} " not in command and any(
+        f" {wrapper} " in command for wrapper in (_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME)
+    )
 
 
 def running_dashboard_in_session(
@@ -2034,7 +2043,7 @@ class Zellij:
                     "-c",
                     '( . "$1" && command -p rm -f "$1" || exit 1; shift; exec "$@" ) '
                     '|| exit "$?"; exec "${SHELL:-/bin/sh}" -i',
-                    "workdash-dashboard",
+                    _DASHBOARD_PANE_WRAPPER_NAME,
                     str(auth_path),
                     *command,
                 ],
@@ -2131,10 +2140,19 @@ class Zellij:
             None,
         )
         if assistant is None:
-            legacy = [
+            same_tab = [
                 p
                 for p, _ in assistant_commands
-                if p.get("tab_id") == tui.get("tab_id")
+                if tui.get("tab_id") is not None and p.get("tab_id") == tui["tab_id"]
+            ]
+            if same_tab and tui.get("tab_name") != "dashboard":
+                raise RuntimeError(
+                    "could not identify the assistant outside the dashboard tab; its layout was left unchanged"
+                )
+            legacy = [
+                p
+                for p in same_tab
+                if p.get("tab_name") == "dashboard"
                 and (command := str(p.get("terminal_command", ""))).split(maxsplit=2)[1:2]
                 == ["-ic"]
                 and f"'{_LEGACY_DASHBOARD_ASSISTANT_PROMPT}" in command
@@ -2143,13 +2161,7 @@ class Zellij:
                 )
             ]
             if legacy:
-                if len(legacy) != 1 or (
-                    not (
-                        tui.get("tab_name") == "dashboard"
-                        and legacy[0].get("title") == "workdash agent"
-                    )
-                    and not self._has_dashboard_pair_only(panes, tui, legacy[0])
-                ):
+                if len(legacy) != 1:
                     raise RuntimeError(
                         "could not identify the legacy assistant safely; its pane was left open"
                     )
@@ -2278,30 +2290,36 @@ class Zellij:
             )
         ]
         inventory = [(pid, p) for pid, p in candidates if pid not in {tui_id, assistant_id}]
-        if inventory:
+        grouped = {pid for pid, p in inventory if _is_workdash_work_launch(p)}
+        if grouped:
+            print(
+                "Warning: Dashboard cleanup deferred: Workdash work group panes stay in the dashboard tab.",
+                file=sys.stderr,
+                flush=True,
+            )
+        grouped_tiled = any(pid in grouped and not p.get("is_floating") for pid, p in inventory)
+        movable = {
+            pid
+            for pid, p in inventory
+            if pid not in grouped and (not grouped_tiled or p.get("is_floating"))
+        }
+        if movable:
             try:
                 require_sole_client()
-                if any(
-                    p.get("tab_name") == "user"
-                    and any(
-                        f" {wrapper} " in str(p.get("terminal_command", ""))
-                        for wrapper in (_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME)
-                    )
-                    for p in panes
-                ):
+                if any(p.get("tab_name") == "user" and _is_workdash_work_launch(p) for p in panes):
                     raise RuntimeError("the `user` tab contains a Workdash work group")
                 if plugin is None and focus_client is not None:
                     self._focus_dashboard(session, tui_id, focus_client)
                     self._wait_for_dashboard_plugin(session, require_sole_client)
                 self._move_live_panes_to_group_tab(
                     session,
-                    [pid for pid, _ in inventory],
+                    [pid for pid, _ in inventory if pid in movable],
                     "user",
                     context="Failed to move extra panes",
                     include_held=True,
                     before_dispatch=require_sole_client,
                 )
-                return tab_id, []
+                return tab_id, [p for pid, p in inventory if pid not in movable]
             except RuntimeError as error:
                 print(f"Warning: Dashboard cleanup skipped: {error}", file=sys.stderr, flush=True)
         return tab_id, [p for _, p in inventory]
@@ -2347,7 +2365,11 @@ class Zellij:
                 action("toggle-fullscreen", "--pane-id", pid)
                 panes = self.load_zellij_panes(session)
         if remaining and (
-            assistant_id is not None or any(not p.get("is_floating") for p in remaining)
+            any(not p.get("is_floating") for p in remaining)
+            or (
+                assistant_id is not None
+                and (find_zellij_pane(panes, assistant_id) or {}).get("tab_id") != tab_id
+            )
         ):
             if assistant_id is None:
                 raise RuntimeError(
@@ -2375,7 +2397,7 @@ class Zellij:
                     "the dashboard assistant exited during restoration; see its pane"
                 )
 
-        if not self._has_dashboard_split(panes, tui_id, assistant_id) and not remaining:
+        if not self._has_dashboard_split(panes, tui_id, assistant_id):
             try:
                 action("apply-tiled-swap-layout", "--tab-id", str(tab_id), _DASHBOARD_SPLIT_LAYOUT)
             except RuntimeError as error:
