@@ -2059,6 +2059,15 @@ class Zellij:
         if _dashboard_session_at(address, session) is not None:
             raise RuntimeError(f"A Workdash dashboard started in {session!r}; retry.")
         tab = next((p["tab_id"] for p in panes if p.get("tab_name") == "dashboard"), None)
+        if tab is None and (plugin := _find_workdash_plugin(panes)) is not None:
+            original = plugin.get("tab_id")
+            # Zellij can rehome the plugin when its dashboard tab closes.
+            if original is not None and any(
+                p.get("tab_id") == original
+                and _has_pane_launch_role(p, _DASHBOARD_TUI_ROLE, _DASHBOARD_ASSISTANT_ROLE)
+                for p in panes
+            ):
+                tab = original
         action = [_resolve_zellij_binary(), "--session", session, "action"]
         if tab is None:
             action.extend(["new-tab", "--layout-string", _DASHBOARD_NEW_TAB_LAYOUT])
@@ -2223,6 +2232,12 @@ class Zellij:
         rename_dashboard = in_original_tab and not any(
             p.get("tab_name") == "dashboard" for p in panes
         )
+
+        def has_sole_client() -> bool:
+            return focus_client is not None and self._dashboard_clients(zellij, session).keys() == {
+                focus_client
+            }
+
         for pane in _terminal_zellij_panes(panes):
             if (
                 (
@@ -2232,12 +2247,17 @@ class Zellij:
                 and (pane.get("title") in {"workdash tui", "workdash assistant"} or pane is paired)
                 and pane.get("exited") is True
             ):
+                if not has_sole_client():
+                    print(
+                        "Warning: Dashboard cleanup deferred: reopen with only one terminal attached to close exited dashboard panes.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    break
                 self.close_zellij_pane(session, f"terminal_{pane['id']}")
 
         def require_sole_client() -> None:
-            if focus_client is None or self._dashboard_clients(zellij, session).keys() != {
-                focus_client
-            }:
+            if not has_sole_client():
                 raise RuntimeError(
                     "Dashboard cleanup deferred: reopen with only one terminal attached to move panes between tabs."
                 )
@@ -2425,7 +2445,8 @@ class Zellij:
             except RuntimeError as error:
                 if "Tiled swap layout not found or incompatible" not in str(error):
                     raise
-                # Older tabs have no dashboard swap layout. Re-embed the assistant into the TUI.
+                # Zellij 0.46.1 cannot target a layout override by tab ID. Re-embedding
+                # stays pane-targeted, but on a wide legacy tab it can split sideways.
                 action("toggle-pane-embed-or-floating", "--pane-id", assistant_id)
                 action("toggle-pane-embed-or-floating", "--pane-id", assistant_id)
             panes = self.load_zellij_panes(session)
@@ -2597,10 +2618,11 @@ class Zellij:
             context="Failed to list Zellij clients",
             timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
         )
+        # A pane's command can span multiple lines in the client table.
         return {
             row[0]: row[1]
             for line in result.stdout.splitlines()[1:]
-            if len(row := line.split()) >= 2
+            if len(row := line.split()) >= 2 and row[0].isdigit()
         }
 
     def _attach_dashboard(

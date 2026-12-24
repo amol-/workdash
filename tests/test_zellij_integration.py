@@ -2338,9 +2338,11 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, side_by_side=Fa
         return {f"terminal_{p['id']}": p for p in terminal_panes(pane_response())}
 
     def focused_clients():
-        return dict(
-            line.split()[:2] for line in action("list-clients").splitlines()[1:] if line.strip()
-        )
+        return {
+            row[0]: row[1]
+            for line in action("list-clients").splitlines()[1:]
+            if len(row := line.split()) >= 2 and row[0].isdigit()
+        }
 
     def wait_for_split(tui, assistant=None):
         def split(panes):
@@ -2872,7 +2874,7 @@ def test_restart_does_not_take_the_original_clients_project_focus(tmp_path, atte
                 )
                 current = panes()
                 assert current[tui]["tab_name"] == "dashboard"
-                assert not exited & current.keys()
+                assert all(current[pid]["exited"] for pid in exited)
             if missing_tab and assistant in current:
                 pytest.fail("closed assistant was unexpectedly reused")
             assert {pid: tuple(current[pid][key] for key in geometry) for pid in before} == before
@@ -2893,6 +2895,42 @@ def test_restart_does_not_take_the_original_clients_project_focus(tmp_path, atte
                 "project shell lost its draft",
             )
             assert run["clients"]()[original] == project
+
+
+@pytest.mark.parametrize("attempt", range(2))
+def test_restart_reuses_renamed_dashboard_with_a_shell(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            original = panes()[tui]["tab_id"]
+            draft = action("new-pane", "--tab-id", str(original), "--no-focus").strip()
+            run["type_in"](draft, "draft=preserved; echo SHELL_READY", enter=True)
+            wait(
+                lambda: run["screen"](draft),
+                lambda text: "SHELL_READY" in text.splitlines(),
+                "draft shell not ready",
+            )
+            action("rename-tab", "--tab-id", str(original), "daily triage")
+            project_tab = int(action("new-tab", "--name", "project"))
+            (project,) = [p for p, pane in panes().items() if pane["tab_id"] == project_tab]
+            geometry = ("tab_id", "pane_x", "pane_y", "pane_rows", "pane_columns")
+            before = tuple(panes()[project][key] for key in geometry)
+
+            reopened, _ = run["reopen_dashboard"]((tui, assistant), detach_first=True)
+            restored = run["wait_for_split"](reopened, assistant)
+            assert reopened != tui and restored[reopened]["tab_id"] == original
+            assert restored[tui]["tab_name"] == restored[draft]["tab_name"] == "user"
+            assert tuple(restored[project][key] for key in geometry) == before
+            assert "work-in-progress" in run["screen"](assistant)
+            run["type_in"](draft, 'printf "DRAFT:%s\\n" "$draft"', enter=True)
+            wait(
+                lambda: run["screen"](draft),
+                lambda text: "DRAFT:preserved" in text.splitlines(),
+                "shell lost its draft",
+            )
 
 
 @pytest.mark.parametrize("attempt", range(2))
@@ -3225,6 +3263,42 @@ def test_reattach_preserves_project_layout_when_dashboard_panes_are_moved_there(
             assert {pid: tuple(restored[pid][key] for key in geometry) for pid in before} == before
             if held is not None:
                 assert "PROJECT_RESULT" in run["screen"](held)
+
+
+@pytest.mark.parametrize("attempt", range(2))
+def test_second_attach_keeps_the_failed_assistant_open(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            (tmp_path / "agent").write_text(
+                f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(_SHELL_READY)}\n"
+                "read -r _\nprintf '%s\\n' 'Could not load agent settings'\nexit 23\n"
+            )
+            tui, failed = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            run["type_in"](failed, "fail", enter=True)
+            wait(panes, lambda ps: ps[failed]["exited"], "failed assistant did not stay open")
+            action("focus-pane-id", failed)
+            (original,) = wait(
+                run["clients"],
+                lambda clients: list(clients.values()) == [failed],
+                "the original terminal did not focus the failed assistant",
+            )
+
+            fd = run["start"]()
+            wait(
+                lambda: (panes(), run["cli_output"][fd]),
+                lambda state: (
+                    failed not in state[0] or b"cannot restore the dashboard assistant" in state[1]
+                ),
+                "the returning terminal did not consider the failed assistant",
+            )
+            assert panes()[failed]["exited"]
+            assert run["clients"]()[original] == failed
+            assert b"close exited dashboard panes" in run["cli_output"][fd]
+            assert "Could not load agent settings" in run["screen"](failed)
+            assert "Workdash assistant failed (exit 23)" in run["screen"](failed)
+            assert "(q)uit" in run["screen"](tui)
 
 
 @pytest.mark.parametrize("attempt", range(2))
