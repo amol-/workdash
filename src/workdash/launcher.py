@@ -96,7 +96,6 @@ _DASHBOARD_AUTH_KEYS = (
     "GITHUB_TOKEN",
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
-    "GH_CONFIG_DIR",
     "GH_HOST",
 )
 _DASHBOARD_AUTH_HANDOFF = "_WORKDASH_DASHBOARD_AUTH_HANDOFF"
@@ -2084,6 +2083,13 @@ class Zellij:
         tab = _named_dashboard_tab(panes, original_tab)
         if tab is None:
             tab = original_tab
+        if tab is not None and any(
+            p.get("tab_id") == tab and not p.get("is_floating") and _is_protected_work_pane(p)
+            for p in panes
+        ):
+            raise RuntimeError(
+                "the dashboard tab contains protected tiled work; leaving it unchanged"
+            )
         action = [_resolve_zellij_binary(), "--session", session, "action"]
         if tab is None:
             action.extend(["new-tab", "--layout-string", _DASHBOARD_NEW_TAB_LAYOUT])
@@ -2102,6 +2108,11 @@ class Zellij:
                 for key in (*_DASHBOARD_AUTH_KEYS, "PATH"):
                     if key in os.environ:
                         auth.write(f"export {key}={shlex.quote(os.environ[key])}\n")
+                # Preserve gh's profile without changing the TUI's XDG or home settings.
+                profile = os.environ.get("GH_CONFIG_DIR") or (
+                    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "gh"
+                )
+                auth.write(f"export GH_CONFIG_DIR={shlex.quote(os.path.abspath(profile))}\n")
             pane_id = _launch_zellij_command(
                 action,
                 [
@@ -2247,7 +2258,20 @@ class Zellij:
             ),
             None,
         )
-        rename_dashboard = in_original_tab and destination is None
+        rename_dashboard = destination is None and (
+            in_original_tab
+            or (
+                plugin is None
+                and assistant is not None
+                and (source_tab := tui.get("tab_id")) is not None
+                and assistant.get("tab_id") == source_tab
+                and all(
+                    p is tui or p is assistant or p.get("plugin_url") in _ZELLIJ_TAB_CHROME
+                    for p in panes
+                    if p.get("tab_id") == source_tab
+                )
+            )
+        )
 
         def has_sole_client() -> bool:
             return focus_client is not None and self._dashboard_clients(zellij, session).keys() == {

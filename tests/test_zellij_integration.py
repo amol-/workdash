@@ -2948,7 +2948,60 @@ def test_dashboard_does_not_target_a_separate_work_group(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("attempt", range(2))
-def test_dashboard_auth_overrides_do_not_change_inherited_shell_auth(tmp_path, attempt):
+@pytest.mark.parametrize("renamed", [False, True], ids=["named", "renamed"])
+def test_restart_does_not_resize_tiled_work_in_the_dashboard(
+    tmp_path, monkeypatch, attempt, renamed
+):
+    from workdash.launcher import zellij as zellij_client
+
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            with monkeypatch.context() as patch:
+                for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+                    patch.setenv(key, run["env"][key])
+                group = zellij_client.launch_pane(
+                    str(tmp_path),
+                    ["/bin/sh"],
+                    context="test",
+                    work_action="terminal",
+                    zellij_session=_session_name_for_address(run["env"]["WORKDASH_HOST"]),
+                    group="dashboard",
+                ).pane_id
+            assert panes()[group]["tab_id"] == panes()[tui]["tab_id"]
+            if renamed:
+                action("rename-tab", "--tab-id", str(panes()[tui]["tab_id"]), "daily triage")
+            run["type_in"](tui, "q")
+            wait(
+                lambda: run["screen"](tui), lambda text: "Ctrl+Q" in text, "dashboard did not quit"
+            )
+            fields = ("tab_id", "tab_name", "pane_x", "pane_y", "pane_rows", "pane_columns")
+
+            def geometry(inventory):
+                return {pid: tuple(p[key] for key in fields) for pid, p in inventory.items()}
+
+            before = geometry(panes())
+            run["detach"]()
+            fd = run["start"]()
+            warning = b"contains protected tiled work"
+            wait(
+                lambda: (panes(), run["cli_output"][fd]),
+                lambda state: warning in state[1] or geometry(state[0]) != before,
+                "dashboard restart did not report protected tiled work",
+            )
+            assert geometry(panes()) == before
+            assert b"Warning:" in run["cli_output"][fd] and warning in run["cli_output"][fd]
+            assert "work-in-progress" in run["screen"](assistant)
+
+
+@pytest.mark.parametrize("attempt", range(2))
+@pytest.mark.parametrize("profile_source", ["explicit", "xdg"])
+def test_dashboard_auth_overrides_do_not_change_inherited_shell_auth(
+    tmp_path, attempt, profile_source
+):
     from workdash.control.client import WorkdashControlClient
     from workdash.control.session import WorkdashControlError
 
@@ -2956,15 +3009,26 @@ def test_dashboard_auth_overrides_do_not_change_inherited_shell_auth(tmp_path, a
         for run in dashboard_restart(tmp_path, sockets):
             env = run["env"]
             env["GH_TOKEN"] = "session-token"
+            env.pop("GH_CONFIG_DIR", None)
+            env.pop("XDG_CONFIG_HOME", None)
+            baseline = Path(env["HOME"]) / ".config/gh"
+            xdg = tmp_path / "selected profiles"
+            profile = (
+                tmp_path / "explicit gh profile" if profile_source == "explicit" else xdg / "gh"
+            )
             auth_log = tmp_path / "auth-status"
             selected = tmp_path / "selected tools"
             selected.mkdir()
-            for directory, token in ((tmp_path, "session-token"), (selected, "command-token")):
+            for directory, token, config in (
+                (tmp_path, "session-token", baseline),
+                (selected, "command-token", profile),
+            ):
                 gh = directory / "gh"
                 gh.write_text(
                     '#!/bin/sh\ntest "$*" = "auth status" || exit 1\n'
-                    f'printf "%s:%s:%s\\n" "$ZELLIJ_PANE_ID" "$GH_TOKEN" "$0" >> {shlex.quote(str(auth_log))}\n'
-                    f'test "$GH_TOKEN" = {token}\n'
+                    "profile=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}\n"
+                    f'printf "%s:%s:%s:%s:%s\\n" "$ZELLIJ_PANE_ID" "$GH_TOKEN" "$0" "$profile" "${{XDG_CONFIG_HOME-}}" >> {shlex.quote(str(auth_log))}\n'
+                    f'test "$GH_TOKEN" = {token} && test "$profile" = {shlex.quote(str(config))}\n'
                 )
                 gh.chmod(0o755)
             script = tmp_path / "workdash"
@@ -2985,11 +3049,13 @@ def test_dashboard_auth_overrides_do_not_change_inherited_shell_auth(tmp_path, a
                 lambda text: _SHELL_READY.rstrip() in text,
                 "session shell not ready",
             )
-            run["type_in"](
-                tui,
-                f"PATH={shlex.quote(str(selected))}:$PATH GH_TOKEN=command-token workdash",
-                enter=True,
+            command = (
+                f"XDG_CONFIG_HOME={shlex.quote(str(xdg))} "
+                f"PATH={shlex.quote(str(selected))}:$PATH GH_TOKEN=command-token workdash"
             )
+            if profile_source == "explicit":
+                command = f"GH_CONFIG_DIR={shlex.quote(str(profile))} {command}"
+            run["type_in"](tui, command, enter=True)
             client = WorkdashControlClient(env["WORKDASH_HOST"])
 
             def serving_pane():
@@ -3004,7 +3070,10 @@ def test_dashboard_auth_overrides_do_not_change_inherited_shell_auth(tmp_path, a
                 "dashboard did not reopen with the command token",
             )
             reopened = f"terminal_{pane_id}"
-            assert f"{pane_id}:command-token:{selected / 'gh'}" in auth_log.read_text().splitlines()
+            assert (
+                f"{pane_id}:command-token:{selected / 'gh'}:{profile}:"
+                in auth_log.read_text().splitlines()
+            )
             run["type_in"](reopened, "q")
             wait(
                 lambda: screen(reopened),
@@ -3019,7 +3088,7 @@ def test_dashboard_auth_overrides_do_not_change_inherited_shell_auth(tmp_path, a
             )
             assert (
                 auth_log.read_text().splitlines()[-1]
-                == f"{pane_id}:session-token:{tmp_path / 'gh'}"
+                == f"{pane_id}:session-token:{tmp_path / 'gh'}:{baseline}:"
             )
 
 
@@ -3286,6 +3355,27 @@ def test_reattach_cleans_up_later_shell_after_renaming_dashboard(
                 lambda text: "DRAFT:preserved" in text.splitlines(),
                 "shell lost its draft",
             )
+
+
+@pytest.mark.parametrize("attempt", range(2))
+def test_reattach_renames_the_dashboard_pair_without_a_plugin(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes = run["action"], run["panes"]
+            original = panes()[tui]["tab_id"]
+            [plugin] = _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all")))
+            action("close-pane", "-p", f"plugin_{plugin['id']}")
+            action("rename-tab", "--tab-id", str(original), "daily triage")
+
+            run["reattach"]((tui, assistant), sole_client=True)
+            restored = run["wait_for_split"](tui, assistant)
+            assert restored[tui]["tab_id"] == original
+            assert restored.keys() == {tui, assistant}
+            assert not _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all")))
+            assert "work-in-progress" in run["screen"](assistant)
 
 
 @pytest.mark.parametrize("attempt", range(2))
