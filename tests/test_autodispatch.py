@@ -2046,6 +2046,38 @@ def test_autodispatch_waits_for_a_fork_checkout_before_review(monkeypatch, tmp_p
     clone_call.assert_called_once()
 
 
+def test_autodispatch_retries_resumed_review_when_claim_checkout_is_cloning(monkeypatch, tmp_path):
+    from bdd.steps.common import ensure_api_session
+    from workdash.repo_worktree import CheckoutCloneInProgress
+
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_pull_request("owner/repo#51", closes=("owner/repo#1",))
+    session = ensure_api_session({}, [_issue_item(1)], tmp_path)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_worktree_head", lambda _: ("issue-1", "fork/repo")
+    )
+    monkeypatch.setattr(session, "_live_panes", lambda: [])
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    claim = MagicMock(side_effect=[CheckoutCloneInProgress("fork checkout is cloning"), None])
+    review = MagicMock(return_value={"status": "nothing_to_review"})
+    monkeypatch.setattr(session, "_resumed_work_claim", claim)
+    monkeypatch.setattr(session, "_review", review)
+
+    session_id = session.start_autodispatch(scope="owner/repo#1", automerge=True)["id"]
+    entry = session._autodispatch[session_id]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        assert claim.call_count == 2
+        review.assert_called_once()
+        assert review.call_args.kwargs["target"].pr.number == 51
+    finally:
+        session.stop_autodispatch(session_id)
+        entry.thread.join(5)
+
+
 def test_stopping_during_dispatch_queues_launched_item_for_refresh(monkeypatch):
     session = WorkdashSession(
         config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),

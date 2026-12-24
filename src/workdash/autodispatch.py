@@ -636,12 +636,6 @@ class _AutodispatchSession:
             if self.stop_event.is_set():
                 return False
             self._diagnostic_stage = "review"
-            if (
-                not approved
-                and resumed
-                and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target))
-            ):
-                return True
             if approved:
                 item, head = approved.item, approved.head_sha
             else:
@@ -659,9 +653,15 @@ class _AutodispatchSession:
                 review_target = resumed.target if resumed else target
                 run_review = self.owner._review if resumed else self.owner.review
                 while not self.stop_event.is_set():
-                    with self.lock:
-                        require_fresh = self.automerge
                     try:
+                        if resumed and self._wait_for_claim(
+                            self.owner._resumed_work_claim(resumed.target)
+                        ):
+                            return True
+                        if self.stop_event.is_set():
+                            return False
+                        with self.lock:
+                            require_fresh = self.automerge
                         review = run_review(
                             target=review_target,
                             agent=selected,
