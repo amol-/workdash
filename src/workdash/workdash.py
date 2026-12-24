@@ -859,8 +859,7 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
             "Dashboard exited. Ctrl+Q quits the entire Zellij session and all its panes.",
             flush=True,
         )
-        shell = os.environ.get("SHELL") or "/bin/sh"
-        os.execvp(shell, [shell, "-i"])
+        launcher.exec_dashboard_shell()
     return result
 
 

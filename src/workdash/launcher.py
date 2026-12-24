@@ -81,6 +81,16 @@ _DASHBOARD_TAB_TEMPLATE = """\
 """
 _DASHBOARD_SPLIT_LAYOUT = "workdash-dashboard"
 _DASHBOARD_ASSISTANT_MARKER = " [workdash-dashboard-assistant]"
+_LEGACY_DASHBOARD_ASSISTANT_PROMPT = (
+    "Help manage Workdash projects as the conversational interface to Workdash."
+)
+_DASHBOARD_AUTH_KEYS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+)
+_DASHBOARD_AUTH_HANDOFF = "_WORKDASH_DASHBOARD_AUTH_HANDOFF"
 _DASHBOARD_SWAP_LAYOUT = f'''\
     swap_tiled_layout name="{_DASHBOARD_SPLIT_LAYOUT}" {{
         tab exact_panes=4 {{
@@ -419,6 +429,15 @@ def running_dashboard_in_session(
     if dashboard["session_id"] != session_id:
         raise RuntimeError(_different_session_instance(address, session))
     return dashboard
+
+
+def exec_dashboard_shell() -> None:
+    """Leave the persistent dashboard pane open without credentials scoped to its TUI."""
+    if os.environ.pop(_DASHBOARD_AUTH_HANDOFF, None):
+        for key in _DASHBOARD_AUTH_KEYS:
+            os.environ.pop(key, None)
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    os.execvp(shell, [shell, "-i"])
 
 
 def require_session_address(session: str, address: str, original: str | None) -> None:
@@ -1322,13 +1341,18 @@ class Zellij:
         *,
         config: WorkdashConfig | None = None,
         focus: bool,
-        protected_panes: frozenset[str] = frozenset(),
+        protected_panes: frozenset[str] | None = None,
     ) -> None:
         """Restore the visible dashboard without replacing either live pane."""
         pane_id = _format_zellij_pane_id(pane_id)
         try:
             if pane_id is None:
                 raise RuntimeError("the running dashboard did not report its TUI pane ID")
+            if protected_panes is None:
+                # An in-session command cannot tell which client invoked it.
+                clients = self._dashboard_clients(_resolve_zellij_binary(), session)
+                focus = focus and len(clients) == 1
+                protected_panes = frozenset() if focus else frozenset(clients.values())
             self._restore_dashboard_split(
                 session, pane_id, config, focus=focus, protected_panes=protected_panes
             )
@@ -1336,7 +1360,7 @@ class Zellij:
             print(
                 f"Warning: Failed to restore dashboard layout: {error}", file=sys.stderr, flush=True
             )
-        if focus and pane_id is not None:
+        if focus and pane_id is not None and protected_panes is not None:
             with suppress(RuntimeError):
                 self._focus_dashboard(session, pane_id)
 
@@ -1964,13 +1988,13 @@ class Zellij:
         action.append("--no-focus")
 
         # Zellij saves pane commands; only the private auth file path may appear in argv.
-        auth_keys = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
         with tempfile.TemporaryDirectory(prefix="workdash-auth-") as directory:
             auth_path = Path(directory) / "github"
             fd = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as auth:
-                auth.write(f"unset {' '.join(auth_keys)}\n")
-                for key in auth_keys:
+                auth.write(f"unset {' '.join(_DASHBOARD_AUTH_KEYS)}\n")
+                auth.write(f"export {_DASHBOARD_AUTH_HANDOFF}=1\n")
+                for key in _DASHBOARD_AUTH_KEYS:
                     if key in os.environ:
                         auth.write(f"export {key}={shlex.quote(os.environ[key])}\n")
             pane_id = _launch_zellij_command(
@@ -2033,22 +2057,30 @@ class Zellij:
         tui = find_zellij_pane(panes, tui_id)
         if tui is None or not is_live_zellij_pane(tui):
             raise RuntimeError(f"TUI pane {tui_id} is not live")
-        titles = {"workdash assistant", "workdash agent"}
-        live_terminals = [p for p in panes if p is not tui and is_live_zellij_pane(p)]
+        assistant_commands = [
+            (
+                p,
+                [
+                    str(p.get(field, "")).removesuffix("'")
+                    for field in ("pane_command", "terminal_command")
+                ],
+            )
+            for p in panes
+            if p is not tui and is_live_zellij_pane(p)
+        ]
         assistant = next(
             (
                 p
-                for p in live_terminals
-                if str(p.get("pane_command", ""))
-                .removesuffix("'")
-                .endswith(_DASHBOARD_ASSISTANT_MARKER)
-                or str(p.get("terminal_command", ""))
-                .removesuffix("'")
-                .endswith(_DASHBOARD_ASSISTANT_MARKER)
+                for p, commands in assistant_commands
+                if any(cmd.endswith(_DASHBOARD_ASSISTANT_MARKER) for cmd in commands)
             ),
             None,
         ) or next(
-            (p for p in live_terminals if p.get("title") in titles and not is_zellij_shell_pane(p)),
+            (
+                p
+                for p, commands in assistant_commands
+                if any(_LEGACY_DASHBOARD_ASSISTANT_PROMPT in cmd for cmd in commands)
+            ),
             None,
         )
         assistant_id = _format_zellij_pane_id(assistant["id"]) if assistant else None
@@ -2059,7 +2091,19 @@ class Zellij:
             ):
                 self.close_zellij_pane(session, f"terminal_{pane['id']}")
 
+        def can_move(pane_id: str) -> bool:
+            if pane_id not in protected_panes:
+                return True
+            print(
+                f"Warning: Dashboard cleanup deferred for {pane_id}: focused in another terminal.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+
         if tui.get("tab_name") != "dashboard":
+            if not can_move(tui_id):
+                return
             self.move_live_panes_to_group_tab(
                 session, [tui_id], "dashboard", context="Failed to move the dashboard TUI"
             )
@@ -2092,13 +2136,7 @@ class Zellij:
         ]
         extras = [(pid, p) for pid, p in extras if pid not in {tui_id, assistant_id}]
         try:
-            movable = [pid for pid, _ in extras if pid not in protected_panes]
-            if len(movable) != len(extras):
-                print(
-                    "Warning: Dashboard cleanup deferred for panes focused in another terminal.",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            movable = [pid for pid, _ in extras if can_move(pid)]
             if movable:
                 self.move_live_panes_to_group_tab(
                     session,
@@ -2113,6 +2151,8 @@ class Zellij:
 
         # Keep the source tab occupied during cleanup: closing it can shift the user tab's position.
         if not extras and assistant_id and assistant and assistant.get("tab_name") != "dashboard":
+            if not can_move(assistant_id):
+                return
             self.move_live_panes_to_group_tab(
                 session,
                 [assistant_id],
@@ -2265,6 +2305,19 @@ class Zellij:
                 time.sleep(max(0, min(deadline - time.monotonic(), _ZELLIJ_PANE_POLL_SECONDS)))
         raise RuntimeError(f"Zellij session {session_name!r} did not become ready.") from last_error
 
+    @staticmethod
+    def _dashboard_clients(zellij: str, session: str) -> dict[str, str]:
+        result = _run_launch_command(
+            [zellij, "--session", session, "action", "list-clients"],
+            context="Failed to list Zellij clients",
+            timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+        )
+        return {
+            row[0]: row[1]
+            for line in result.stdout.splitlines()[1:]
+            if len(row := line.split()) >= 2
+        }
+
     def _attach_dashboard(
         self,
         zellij: str,
@@ -2281,20 +2334,8 @@ class Zellij:
             return  # Older dashboards can still be attached without layout repair.
         prefix = [zellij, "--session", session, "action"]
 
-        def clients() -> dict[str, str]:
-            result = _run_launch_command(
-                [*prefix, "list-clients"],
-                context="Failed to list Zellij clients",
-                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-            )
-            return {
-                row[0]: row[1]
-                for line in result.stdout.splitlines()[1:]
-                if len(row := line.split()) >= 2
-            }
-
         try:
-            existing = clients()
+            existing = self._dashboard_clients(zellij, session)
         except RuntimeError as error:
             print(f"Warning: {error}", file=sys.stderr, flush=True)
             return
@@ -2311,12 +2352,12 @@ class Zellij:
             try:
                 deadline = time.monotonic() + _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS
                 while time.monotonic() < deadline:
-                    attached = clients()
+                    attached = self._dashboard_clients(zellij, session)
                     if attached.keys() - existing.keys():
                         # Session-scoped CLI focus addresses the last client that typed.
                         if restart is not None:
                             pane_id = restart()
-                            attached = clients()
+                            attached = self._dashboard_clients(zellij, session)
                         focus = not existing and len(attached) == 1
                         protected = frozenset(
                             attached[key] for key in attached.keys() & existing.keys()
@@ -2335,7 +2376,7 @@ class Zellij:
                                     if p["tab_id"] == tui["tab_id"]
                                 }
                                 for _ in tab_panes:
-                                    current = clients()
+                                    current = self._dashboard_clients(zellij, session)
                                     if len(current) != 1:
                                         break
                                     focused = next(iter(current.values()))

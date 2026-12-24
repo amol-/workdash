@@ -15,6 +15,7 @@ import pytest
 from pytest_bdd import given, parsers, then, when
 
 from test_zellij_integration import (
+    _SHELL_READY,
     _cleanup_sessions,
     _dashboard_startup_environment,
     _free_dashboard_address,
@@ -203,16 +204,17 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
         pane = next(p for p in panes if not p["is_plugin"])
         pane_id = f"terminal_{pane['id']}"
 
-        def type_command(command):
-            action("write-chars", "--pane-id", pane_id, command)
-            action("send-keys", "--pane-id", pane_id, "Enter")
+        def type_command(command, *, pane=pane_id, enter=True):
+            action("write-chars", "--pane-id", pane, command)
+            if enter:
+                action("send-keys", "--pane-id", pane, "Enter")
 
-        def wait_for_text(text, *, tab=None):
+        def wait_for_text(text, *, tab=None, pane=pane_id):
             deadline = time.monotonic() + 15
             screen = ""
             while time.monotonic() < deadline:
                 targets = (
-                    [pane_id]
+                    [pane]
                     if tab is None
                     else [
                         f"terminal_{p['id']}"
@@ -262,6 +264,26 @@ def _sign_in_to_github(startup_pane):
 def _dashboard_opens_showing_the_issue(title, startup_pane):
     _, wait_for_text = startup_pane
     wait_for_text(title, tab="dashboard")
+
+
+@when(
+    "the user quits the dashboard and checks GitHub authentication in its replacement shell",
+    target_fixture="dashboard_shell",
+)
+def _quit_and_check_auth(startup_pane):
+    type_command, wait_for_text = startup_pane
+    info = WorkdashControlClient().request("info", {"panes": "none"})
+    tui = f"terminal_{info['pane_id']}"
+    type_command("q", pane=tui, enter=False)
+    wait_for_text(_SHELL_READY.rstrip(), pane=tui)
+    type_command('gh auth status; printf "AUTH:%s\\n" "$?"', pane=tui)
+    return tui
+
+
+@then("the replacement shell no longer uses the one-command token")
+def _replacement_shell_has_no_token(startup_pane, dashboard_shell):
+    _, wait_for_text = startup_pane
+    wait_for_text("AUTH:1", pane=dashboard_shell)
 
 
 @given(
@@ -449,6 +471,14 @@ def _dashboard_and_agent_are_usable(dashboard_lifecycle, original_panes):
 )
 def _quit_and_reopen_dashboard(dashboard_lifecycle, original_panes):
     return dashboard_lifecycle["reopen_dashboard"](original_panes)
+
+
+@when(
+    "the user quits the dashboard, selects the agent pane, and runs `workdash --debug` from another terminal",
+    target_fixture="reopened_panes",
+)
+def _quit_and_reopen_with_agent_focused(dashboard_lifecycle, original_panes):
+    return dashboard_lifecycle["reopen_dashboard"](original_panes, focus_agent=True)
 
 
 @then("the reopened dashboard is usable and the existing conversational agent pane remains open")

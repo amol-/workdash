@@ -2815,6 +2815,19 @@ def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):
     client.wait.assert_called_once()
 
 
+def test_dashboard_shell_keeps_normally_inherited_github_token(monkeypatch):
+    monkeypatch.delenv("_WORKDASH_DASHBOARD_AUTH_HANDOFF", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "session-test-token")
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    exec_shell = MagicMock()
+    monkeypatch.setattr(launcher_module.os, "execvp", exec_shell)
+
+    launcher_module.exec_dashboard_shell()
+
+    exec_shell.assert_called_once_with("/bin/sh", ["/bin/sh", "-i"])
+    assert os.environ["GH_TOKEN"] == "session-test-token"
+
+
 def test_new_issue_prompt_names_github_default_branch():
     github = MagicMock()
     github.fetch_launch_context.return_value = {}

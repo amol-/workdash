@@ -19,3 +19,5 @@ Feature: Sign in to GitHub before opening the dashboard
     And the user has a tracked issue titled "Fix the issue"
     When the user supplies the token only for the `workdash` command
     Then the dashboard opens in the `dashboard` tab and shows "Fix the issue"
+    When the user quits the dashboard and checks GitHub authentication in its replacement shell
+    Then the replacement shell no longer uses the one-command token
