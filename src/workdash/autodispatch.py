@@ -30,8 +30,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _AUTODISPATCH_POLL_SECONDS = 30.0
-# A queued session gives up after this many polls on the normal interval.
-_QUEUED_POLL_LIMIT = 40
+_QUEUE_TIMEOUT_SECONDS = 24 * 3600
+_QUEUED_POLL_SCHEDULE = ((3600, 5 * 60), (4 * 3600, 10 * 60), (_QUEUE_TIMEOUT_SECONDS, 3600))
 
 
 @dataclass(frozen=True)
@@ -95,7 +95,6 @@ class _AutodispatchSession:
         self.error: str | None = None
         self.outcome: str | None = None
         self.queued_behind: str | None = None
-        self.queued_polls = 0
         self.ci_confirmation = CIConfirmation()
         self.ci_no_checks_head = None
         self.initial_check = threading.Event()
@@ -257,8 +256,16 @@ class _AutodispatchSession:
             deferred_issue = None
             previous = None
             consecutive = 0
+            queued_since = None
 
-            def check_limit(item_id: str) -> None:
+            def check_queue_deadline() -> float:
+                elapsed = time.monotonic() - queued_since if queued_since is not None else 0
+                if elapsed >= _QUEUE_TIMEOUT_SECONDS:
+                    raise _QueueExpired
+                return elapsed
+
+            def check_launch(item_id: str) -> None:
+                check_queue_deadline()
                 if item_id == previous and consecutive >= 9:
                     raise RuntimeError(f"Issue {item_id} selected 10 consecutive times.")
 
@@ -305,7 +312,7 @@ class _AutodispatchSession:
                     if entry.blocked or (entry is tree[0] and entry.has_open_descendants):
                         deferred = True
                         continue
-                    resumed = self._resume_issue(entry, selected, check_limit, pending_pr=pr)
+                    resumed = self._resume_issue(entry, selected, check_launch, pending_pr=pr)
                     if resumed is not None:
                         return pr, resumed
                 if deferred or self._awaiting_observed_ci:
@@ -313,6 +320,7 @@ class _AutodispatchSession:
                 return None, None
 
             while not self.stop_event.is_set():
+                check_queue_deadline()
                 self._awaiting_observed_ci = False
                 with self.lock:
                     self.iteration += 1
@@ -327,7 +335,7 @@ class _AutodispatchSession:
                 self._diagnostic_stage = "dispatch"
                 if pending_pr is None:
                     resumed = (
-                        self._resume_issue(issue, selected, check_limit)
+                        self._resume_issue(issue, selected, check_launch)
                         if issue is not None and not issue.has_open_descendants
                         else None
                     )
@@ -352,7 +360,7 @@ class _AutodispatchSession:
                         resumed = self._resume_issue(
                             candidate_issue,
                             selected,
-                            check_limit,
+                            check_launch,
                             pending_pr=candidate.pull_request.item,
                         )
                         if resumed and resumed.result["status"] != "no_ready_task":
@@ -360,11 +368,12 @@ class _AutodispatchSession:
                         resumed = None
                         return None
 
+                    check_queue_deadline()
                     result = self.owner._dispatch_once(
                         scope=self.scope,
                         group=self.group,
                         agent=selected,
-                        before_launch=check_limit,
+                        before_launch=check_launch,
                         on_ready=self.initial_check.set,
                         decompose=True,
                         take_over=True,
@@ -384,6 +393,7 @@ class _AutodispatchSession:
                         and not completed_pr
                         and not self.stop_event.is_set()
                     ):
+                        check_queue_deadline()
                         pending_pr, resumed = resume_parent(pending_pr)
                         if pending_pr is None:
                             # Readiness may have excluded the now-dispatchable parent.
@@ -393,8 +403,9 @@ class _AutodispatchSession:
                     if scope_issue is not None:
                         pending_pr = resumed.pr.item
                     result = resumed.result
-                # A session still queued behind in-flight work adopts no CI wait:
-                # the queue accounting below spends its poll budget on this result.
+                if result["status"] != "launched":
+                    check_queue_deadline()
+                # A session still queued behind in-flight work adopts no CI wait.
                 if (
                     result["status"] == "no_ready_task"
                     and self._awaiting_observed_ci
@@ -418,6 +429,7 @@ class _AutodispatchSession:
                         outcome = f"blocked by {blockers[0]}"
                 if result["status"] == "no_ready_task" and not self.stop_event.is_set():
                     queued_behind = self._in_flight_blocker(scope_issue)
+                    check_queue_deadline()
                     if queued_behind is None and self.status == self.Status.QUEUED:
                         # The in-flight blocker cleared: rejoin the ordinary path so
                         # the CI wait or finish decision applies as for a fresh start.
@@ -427,7 +439,7 @@ class _AutodispatchSession:
                             logger.info("Session %s leaving queue", self.id)
                             self.status = self.Status.RUNNING
                             self.queued_behind = None
-                            self.queued_polls = 0
+                            queued_since = None
                         if self._awaiting_observed_ci:
                             # The next poll takes the ordinary CI wait as a running session.
                             continue
@@ -438,30 +450,18 @@ class _AutodispatchSession:
                             # A queued session holds no in-flight work of its own.
                             self.current_item = None
                             self.awaiting_item = None
-                            self.queued_polls += 1
                             self.queued_behind = queued_behind
-                            if self.queued_polls > _QUEUED_POLL_LIMIT:
-                                logger.info(
-                                    "Session %s gave up waiting behind %s",
-                                    self.id,
-                                    queued_behind,
-                                )
-                                self.outcome = f"gave up waiting behind {queued_behind}"
-                                self.status = self.Status.FINISHED
-                                self.ended = time.monotonic()
-                                self.initial_check.set()
-                                return
+                            if queued_since is None:
+                                queued_since = time.monotonic()
                             self.status = self.Status.QUEUED
                             self.stage = "queued"
                             self.initial_check.set()
-                        logger.info(
-                            "Session %s queued behind %s (poll %d/%d)",
-                            self.id,
-                            queued_behind,
-                            self.queued_polls,
-                            _QUEUED_POLL_LIMIT,
+                        logger.info("Session %s queued behind %s", self.id, queued_behind)
+                        elapsed = check_queue_deadline()
+                        interval = next(
+                            interval for until, interval in _QUEUED_POLL_SCHEDULE if elapsed < until
                         )
-                        if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
+                        if self.stop_event.wait(min(interval, _QUEUE_TIMEOUT_SECONDS - elapsed)):
                             return
                         continue
                 with self.lock:
@@ -483,13 +483,13 @@ class _AutodispatchSession:
                         logger.info("Session %s leaving queue", self.id)
                         self.status = self.Status.RUNNING
                         self.queued_behind = None
-                        self.queued_polls = 0
+                        queued_since = None
                     # In-flight visibility hands off from awaiting_item to current_item.
                     self.awaiting_item = None
                     self.current_item = str(result["item_id"])
                     skipped = result["status"] in {"already_running", "nothing_to_do"}
                     if skipped:
-                        check_limit(self.current_item)
+                        check_launch(self.current_item)
                     if result["status"] in {"launched", "already_running"}:
                         self.stage = "developing"
                     if result["status"] == "launched":
@@ -550,6 +550,15 @@ class _AutodispatchSession:
                         completed_pr = True
                 deferred_issue = self._deferred_issue if scope_issue is None else None
 
+        except _QueueExpired:
+            with self.lock:
+                if not self.stop_event.is_set():
+                    self.outcome = (
+                        f"{self.scope} gave up waiting behind {self.queued_behind} after 24 hours"
+                    )
+                    self.status = self.Status.FINISHED
+                    self.ended = time.monotonic()
+                    logger.info("Session %s: %s", self.id, self.outcome)
         except Exception as error:
             logger.error(
                 "Session %s failed during %s: %s",
@@ -1002,6 +1011,10 @@ class _AutodispatchSession:
                 result["pr_id"] = format_work_item_id(resume.item)
             return _ResumedPullRequest(result, target, resume, reconciliation)
         return None
+
+
+class _QueueExpired(Exception):
+    """Stop a queued session from continuing through a pre-launch callback."""
 
 
 @dataclass(frozen=True)

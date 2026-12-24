@@ -2596,8 +2596,6 @@ def _queue_behind_subissue(autodispatch_state, monkeypatch, *, scope, item):
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
     )
-    # A generous budget keeps the queue alive until the scenario ends it.
-    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
     blocker = _AutodispatchSession(session, item, None, "pi")
     blocker.status = blocker.Status.RUNNING
     blocker.current_item = item
@@ -2612,17 +2610,10 @@ def _queue_behind_subissue(autodispatch_state, monkeypatch, *, scope, item):
 )
 def session_working_on_subissue(autodispatch_state, monkeypatch, item, scope):
     session = _queue_behind_subissue(autodispatch_state, monkeypatch, scope=scope, item=item)
-    _install_cli(monkeypatch, session)
-
-
-@given(
-    parsers.parse(
-        "another autodispatch session is stuck working on `{item}`, a sub-issue of `{scope}`"
-    )
-)
-def stuck_session_working_on_subissue(autodispatch_state, monkeypatch, item, scope):
-    session = _queue_behind_subissue(autodispatch_state, monkeypatch, scope=scope, item=item)
-    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 100)
+    clock = SimpleNamespace(now=0)
+    autodispatch_state["queue_clock"] = clock
+    monkeypatch.setattr("workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_SCHEDULE", ((24 * 3600, 0.01),))
     _install_cli(monkeypatch, session)
 
 
@@ -2640,8 +2631,6 @@ def info_shows_queued_behind(autodispatch_state, capsys, item):
             and f"behind {item}" in output
         )
 
-    # Retry the whole observation so a single slow `info` run cannot land after
-    # a short queue window has already ended.
     wait_for(observed)
 
 
@@ -2687,20 +2676,23 @@ def info_shows_session_developing(autodispatch_state, capsys, item):
     assert f"scope={scope} stage=developing" in output
 
 
-@then(parsers.parse("`workdash info` reports the session gave up waiting behind `{item}`"))
-def info_reports_gave_up_waiting(autodispatch_state, capsys, item):
+@when("the session has waited 24 hours without the other session finishing")
+def queue_waits_for_a_day(autodispatch_state):
+    autodispatch_state["queue_clock"].now += 24 * 3600
+
+
+@then(parsers.parse("`workdash info` reports that `{scope}` gave up waiting behind `{item}`"))
+def info_reports_gave_up_waiting(autodispatch_state, capsys, scope, item):
     session = autodispatch_state["session"]
     wait_for(
         lambda: any(
             entry["status"] == "finished" and entry.get("outcome")
             for entry in session.autodispatch_sessions()
         ),
-        # The widened poll budget makes the give-up take over a second.
-        timeout=10,
     )
     capsys.readouterr()
     assert main(["info"]) == 0
-    assert f"gave up waiting behind {item}" in capsys.readouterr().out
+    assert f"{scope} gave up waiting behind {item}" in capsys.readouterr().out
 
 
 @given("a queued autodispatch session visible in dashboard progress")
@@ -2770,8 +2762,6 @@ def session_working_on_descendant_blocker(autodispatch_state, monkeypatch, item,
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
     )
-    # A generous budget keeps the queue alive until the scenario ends it.
-    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
     blocker = _AutodispatchSession(session, item, None, "pi")
     blocker.status = blocker.Status.RUNNING
     blocker.current_item = item
