@@ -1,9 +1,11 @@
 import re
+import shlex
 import shutil
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import kdl
 import pytest
 
 from workdash.config import (
@@ -15,6 +17,22 @@ from workdash.config import (
     save_config,
 )
 from workdash.launcher import _zellij_startup_layout
+
+
+def _assistant_launch(layout):
+    root = next(node for node in kdl.parse(layout).nodes if node.name == "layout")
+    tab = next(
+        node for node in root.nodes if node.name == "tab" and node.props.get("name") == "dashboard"
+    )
+    pane = next(
+        pane
+        for split in tab.nodes
+        if split.name == "pane"
+        for pane in split.nodes
+        if pane.props.get("name") == "workdash assistant"
+    )
+    args = next(node.args for node in pane.nodes if node.name == "args")
+    return [pane.props["command"], *args], pane.props["cwd"]
 
 
 def test_conversational_agent_round_trips_and_must_have_a_launch_command(tmp_path):
@@ -48,12 +66,13 @@ def test_new_session_layout_launches_agent_with_prompt_in_workdir(tmp_path, monk
         workdir=str(tmp_path),
     )
     assert 'name="workdash tui"' in layout
-    assert 'name="workdash assistant"' in layout
-    assert str(tmp_path) in layout
-    assert "agent --flag" in layout
-    assert 'command="/bin/bash"' in layout
-    assert 'args "-ic"' in layout
-    assert str(tmp_path / ".agents/skills/workdash-control/SKILL.md") in layout
+    argv, cwd = _assistant_launch(layout)
+    shell_flag, command = argv[argv.index("/bin/bash") + 1 :]
+    assert shell_flag == "-ic"
+    executable, flag, prompt = shlex.split(command)
+    assert (executable, flag) == ("agent", "--flag")
+    assert Path(cwd) == tmp_path
+    assert str(tmp_path / ".agents/skills/workdash-control/SKILL.md") in prompt
 
 
 def test_zellij_layout_keeps_plugin_locations_separate_for_distinct_installs(tmp_path, monkeypatch):
@@ -78,29 +97,32 @@ def test_zellij_layout_keeps_plugin_locations_separate_for_distinct_installs(tmp
     assert all(location.resolve() == source for source, location in locations.items())
 
 
-def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
+def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path, monkeypatch):
     import json
-    import shlex
     import subprocess
+    import sys
 
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    workdir = tmp_path / "it's $(false)"
+    workdir.mkdir()
     output = tmp_path / "output.json"
     agent = tmp_path / "agent"
     agent.write_text(
-        "#!/usr/bin/env python3\n"
+        f"#!{sys.executable}\n"
         "import json, os, sys\n"
-        f"open({str(output)!r}, 'w').write(json.dumps([os.environ['API_KEY'], sys.argv[1:]]))\n"
+        f"open({str(output)!r}, 'w').write(json.dumps([os.environ['API_KEY'], sys.argv[1:], os.getcwd()]))\n"
     )
     agent.chmod(0o755)
     layout = _zellij_startup_layout(
         ["workdash"],
         session_name="workdash-1",
         agent_command=shlex.split(f'API_KEY="hello world" {shlex.quote(str(agent))}'),
-        workdir=str(tmp_path / "it's $(false)"),
+        workdir=str(workdir),
     )
-    line = next(line for line in layout.splitlines() if 'args "-ic"' in line)
-    command = json.loads(line.split('args "-ic" ', 1)[1])
-    subprocess.run(["/bin/sh", "-c", command], check=True)
-    key, args = json.loads(output.read_text())
+    argv, cwd = _assistant_launch(layout)
+    subprocess.run(argv, cwd=cwd, check=True)
+    key, args, agent_cwd = json.loads(output.read_text())
+    assert Path(agent_cwd) == workdir
     assert key == "hello world"
     assert len(args) == 1
     assert "conversational interface to Workdash" in args[0]
@@ -332,13 +354,8 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
         if args[1:] == ["--version"]:
             return subprocess.CompletedProcess(args, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         if args[1] == "--layout-string":
-            lines = args[2].splitlines()
-            pane = next(line for line in lines if 'pane name="workdash assistant"' in line)
-            cwd = json.loads(pane.split("cwd=", 1)[1].split(" command=", 1)[0])
-            command = json.loads(
-                next(line for line in lines if 'args "-ic"' in line).split('args "-ic" ', 1)[1]
-            )
-            run(["/bin/sh", "-c", command], cwd=cwd, check=True)
+            argv, cwd = _assistant_launch(args[2])
+            run(argv, cwd=cwd, check=True)
             return subprocess.CompletedProcess(args, 0, "", "")
         if "list-panes" in args:
             return subprocess.CompletedProcess(args, 0, "[]", "")
