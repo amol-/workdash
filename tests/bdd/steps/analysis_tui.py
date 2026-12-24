@@ -219,8 +219,9 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", dashboard_address)
     monkeypatch.setenv("WORKDASH_SESSION_ADDRESS", dashboard_address)
+    monkeypatch.setattr(workdash.os, "execvp", lambda *_: None)
     with patch.object(WorkdashApp, "run", lambda app, **_: asyncio.run(open_saved_analysis(app))):
-        assert workdash.main([]) == 0
+        assert workdash.main(["--persistent-pane"]) == 0
 
     def open_request(request, *, timeout):
         if request.host != dashboard_address:

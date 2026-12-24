@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import kdl
 import markdown
@@ -32,6 +32,9 @@ from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_
 from .prompt_templates import render_prompt
 from .work_instruction import work_prompt_fields
 from .work_state import PullRequestWorkState
+
+if TYPE_CHECKING:
+    from .control.client import _DashboardIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,37 @@ _GROUP_TAB_LOCK = threading.Lock()
 _WORKDASH_PLUGIN_TIMEOUT_SECONDS = 20.0
 _MOVE_PANES_TIMEOUT_SECONDS = 20.0
 _MOVE_PANES_POLL_SECONDS = 0.2
+
+_DASHBOARD_TAB_TEMPLATE = """\
+    default_tab_template {
+        pane size=1 borderless=true {
+            plugin location="zellij:tab-bar"
+        }
+        children
+        pane size=2 borderless=true {
+            plugin location="zellij:status-bar"
+        }
+    }
+"""
+_DASHBOARD_SPLIT_LAYOUT = "workdash-dashboard"
+_DASHBOARD_ASSISTANT_MARKER = " [workdash-dashboard-assistant]"
+_DASHBOARD_SWAP_LAYOUT = f'''\
+    swap_tiled_layout name="{_DASHBOARD_SPLIT_LAYOUT}" {{
+        tab exact_panes=4 {{
+            pane split_direction="horizontal" {{
+                pane size="75%"
+                pane size="25%"
+            }}
+        }}
+    }}
+'''
+_DASHBOARD_NEW_TAB_LAYOUT = (
+    "layout {\n"
+    + _DASHBOARD_TAB_TEMPLATE
+    + '    tab name="dashboard" { pane name="workdash tui"; }\n'
+    + _DASHBOARD_SWAP_LAYOUT
+    + "}\n"
+)
 
 
 class ZellijBinaryUnavailableError(RuntimeError):
@@ -370,20 +404,19 @@ def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
     return os.path.basename(command.split(maxsplit=1)[0]) in shells
 
 
-def dashboard_is_running(
+def running_dashboard_in_session(
     session: str, *, control_address: tuple[str, int], session_id: str
-) -> bool:
-    """Check whether a dashboard serves the selected address, rejecting ownership conflicts."""
+) -> _DashboardIdentity | None:
+    """Identify the serving dashboard, rejecting ownership conflicts."""
 
     host, port = control_address
     address = f"{host}:{port}"
     dashboard = _dashboard_session_at(address, session)
     if dashboard is None:
-        return False
-    reported_id, _ = dashboard
-    if reported_id != session_id:
+        return None
+    if dashboard["session_id"] != session_id:
         raise RuntimeError(_different_session_instance(address, session))
-    return True
+    return dashboard
 
 
 def require_session_address(session: str, address: str, original: str | None) -> None:
@@ -395,7 +428,7 @@ def require_session_address(session: str, address: str, original: str | None) ->
         )
 
 
-def _dashboard_session_at(address: str, session: str) -> tuple[str, str | None] | None:
+def _dashboard_session_at(address: str, session: str) -> _DashboardIdentity | None:
     """Return the instance ID and primary address of a dashboard in the local namespace."""
 
     from .control.client import probe_dashboard_session
@@ -426,7 +459,7 @@ def _dashboard_session_at(address: str, session: str) -> tuple[str, str | None] 
     # Restored legacy sessions can share a name-based ID across socket directories.
     if namespace != DashboardRecords().socket_namespace:
         raise RuntimeError(_different_session_instance(address, session))
-    return session_id, reported["primary_address"]
+    return reported
 
 
 def _different_session_instance(address: str, session: str) -> str:
@@ -548,12 +581,7 @@ def _zellij_startup_layout(
 
     command = _quote_kdl_string(workdash_command[0])
     args = " ".join(_quote_kdl_string(argument) for argument in workdash_command[1:])
-    # Strip the template's trailing newline: KDL strings cannot hold raw newlines.
-    prompt = render_prompt(
-        "conversational_agent.txt",
-        skill_path=Path(workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md",
-    ).strip()
-    agent = build_agent_command_line(agent_command, prompt)
+    agent, workdir = _dashboard_assistant_command(agent_command, workdir)
     plugin = _quote_kdl_string(_workdash_plugin_path("Failed to start Workdash").as_uri())
     return (
         f"session_name {_quote_kdl_string(session_name)}\n"
@@ -563,15 +591,7 @@ def _zellij_startup_layout(
         "show_startup_tips false\n"
         "attach_to_session false\n"
         "layout {\n"
-        "    default_tab_template {\n"
-        "        pane size=1 borderless=true {\n"
-        '            plugin location="zellij:tab-bar"\n'
-        "        }\n"
-        "        children\n"
-        "        pane size=2 borderless=true {\n"
-        '            plugin location="zellij:status-bar"\n'
-        "        }\n"
-        "    }\n"
+        f"{_DASHBOARD_TAB_TEMPLATE}"
         '    tab name="dashboard" {\n'
         "        floating_panes {\n"
         f"            pane {{ plugin location={plugin}; }}\n"
@@ -580,13 +600,25 @@ def _zellij_startup_layout(
         f'            pane name="workdash tui" command={command} size="75%" close_on_exit=true {{\n'
         f"                args {args}\n"
         "            }\n"
-        f'            pane name="workdash agent" size="25%" cwd={_quote_kdl_string(str(Path(workdir).expanduser()))} command={_quote_kdl_string(os.environ.get("SHELL", "/bin/sh"))} {{\n'
-        f'                args "-ic" {_quote_kdl_string(agent)}\n'
+        f'            pane name="workdash assistant" size="25%" cwd={_quote_kdl_string(workdir)} command={_quote_kdl_string(agent[0])} {{\n'
+        f"                args {' '.join(map(_quote_kdl_string, agent[1:]))}\n"
         "            }\n"
         "        }\n"
         "    }\n"
+        f"{_DASHBOARD_SWAP_LAYOUT}"
         "}\n"
     )
+
+
+def _dashboard_assistant_command(tokens: Sequence[str], workdir: str) -> tuple[list[str], str]:
+    directory = Path(workdir).expanduser()
+    prompt = render_prompt(
+        "conversational_agent.txt",
+        skill_path=directory / ".agents/skills/workdash-control/SKILL.md",
+    ).strip()
+    # The marker follows the prompt in the running agent's arguments, even after a pane rename.
+    command = build_agent_command_line(tokens, prompt + _DASHBOARD_ASSISTANT_MARKER)
+    return [os.environ.get("SHELL", "/bin/sh"), "-ic", command], str(directory)
 
 
 def _launch_zellij_pane(
@@ -597,6 +629,9 @@ def _launch_zellij_pane(
     cwd: str | None = None,
     name: str | None = None,
     tab_id: object = None,
+    new_tab_layout: str | None = None,
+    direction: str | None = None,
+    no_focus: bool = False,
     floating: bool = False,
     blocking: bool = False,
     pane_callback: Callable[[str | None], None] | None = None,
@@ -626,18 +661,26 @@ def _launch_zellij_pane(
                     '[ -f "$cmd" ] && [ -x "$cmd" ] && break; done; '
                 )
             preflight += '[ -f "$cmd" ] && [ -x "$cmd" ] || claim=missing; '
+        if new_tab_layout is not None:
+            action = ["new-tab", "--layout-string", new_tab_layout]
+        else:
+            action = [
+                "new-pane",
+                *(
+                    ["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"]
+                    if floating
+                    else []
+                ),
+                *(["--tab-id", str(tab_id)] if tab_id is not None else []),
+                *(["--direction", direction] if direction else []),
+                *(["--name", name] if name is not None else []),
+            ]
         argv = [
             zellij,
             *session_args,
             "action",
-            "new-pane",
-            *(
-                ["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"]
-                if floating
-                else []
-            ),
-            *(["--tab-id", str(tab_id)] if tab_id is not None else []),
-            *(["--name", name] if name is not None else []),
+            *action,
+            *(["--no-focus"] if no_focus else []),
             *(["--cwd", cwd] if cwd is not None else []),
             "--close-on-exit",
             *(["--block-until-exit"] if blocking else []),
@@ -654,7 +697,8 @@ def _launch_zellij_pane(
         last_timeout = None
         prefix = f"{context}: " if context else ""
         try:
-            for attempt in range(_ZELLIJ_PANE_LAUNCH_ATTEMPTS):
+            # Retrying new-tab could leave a second tab behind.
+            for attempt in range(1 if new_tab_layout else _ZELLIJ_PANE_LAUNCH_ATTEMPTS):
                 marker = claim_dir / f"pane-{attempt}"
                 launch_argv = [*argv, str(marker), checked_executable or "", *command]
                 error = None
@@ -1170,27 +1214,29 @@ class Zellij:
                 for line in result.stdout.splitlines()
             }
 
-        def local_dashboard_is_running(exited: bool | None) -> bool:
+        def running_dashboard(exited: bool | None) -> _DashboardIdentity | None:
             dashboard = _dashboard_session_at(address, session_name)
             if dashboard is None:
-                return False
-            session_id, primary = dashboard
+                return None
             if exited is not False:
                 raise RuntimeError(_different_session_instance(address, session_name))
             if attach_only:
                 _require_zellij_version(zellij)
+            session_id = dashboard["session_id"]
+            assert session_id is not None
             Zellij._verify_session_instance(zellij, session_name, address, session_id)
+            primary = dashboard["primary_address"]
             if primary is None:
                 raise RuntimeError(
                     f"Cannot verify the primary Workdash address for {session_name!r} at {address}."
                 )
             require_session_address(session_name, address, primary)
-            return True
+            return dashboard
 
         exited = list_sessions().get(session_name)
         command = [zellij, "attach", session_name]
-        if local_dashboard_is_running(exited):
-            Zellij._attach_and_focus_dashboard(zellij, session_name, command)
+        if dashboard := running_dashboard(exited):
+            Zellij()._attach_dashboard(zellij, session_name, command, dashboard.get("pane_id"))
         elif attach_only:
             return
         else:
@@ -1202,8 +1248,8 @@ class Zellij:
             if config is None:
                 return
             current = list_sessions().get(session_name)
-            if local_dashboard_is_running(current):
-                Zellij._attach_and_focus_dashboard(zellij, session_name, command)
+            if dashboard := running_dashboard(current):
+                Zellij()._attach_dashboard(zellij, session_name, command, dashboard.get("pane_id"))
             elif current != exited:
                 raise RuntimeError(
                     f"Zellij session {session_name!r} changed during startup; retry."
@@ -1224,8 +1270,14 @@ class Zellij:
                         f"Cannot verify the Workdash address of Zellij session {session_name!r}. "
                         f"{guidance}Run 'workdash' from a pane in that session that inherited WORKDASH_HOST."
                     )
-                Zellij._restart_dashboard_pane(
-                    zellij, session_name, address, workdash_command, exited=exited
+                if exited:
+                    Zellij._start_detached_dashboard(zellij, session_name, address)
+                instance = Zellij()
+                pane_id = instance._start_dashboard_tui(
+                    session_name, address, ["env", f"WORKDASH_HOST={address}", *workdash_command]
+                )
+                instance._attach_dashboard(
+                    zellij, session_name, command, pane_id, config=config, restarting=True
                 )
             else:
                 records.discard_if_unchanged(session_name, previous)
@@ -1240,22 +1292,42 @@ class Zellij:
             raise RuntimeError(f"failed to start zellij: {error}") from error
         raise AssertionError("os.execvp returned unexpectedly")
 
-    def name_dashboard_pane(self, session: str, pane_id: str) -> None:
-        """Name the dashboard's own pane so the session shows what it runs."""
-
-        _run_launch_command(
+    def start_dashboard_in_session(
+        self, session: str, address: str, argv: Sequence[str], config: WorkdashConfig
+    ) -> None:
+        """Start the dashboard in its own tab without replacing the invoking shell."""
+        pane_id = self._start_dashboard_tui(
+            session,
+            address,
             [
-                _resolve_zellij_binary(),
-                "--session",
-                session,
-                "action",
-                "rename-pane",
-                "-p",
-                f"terminal_{pane_id}",
-                "workdash tui",
+                "env",
+                f"WORKDASH_HOST={address}",
+                *_build_direct_workdash_command(["--persistent-pane", *argv]),
             ],
-            context="Failed to name dashboard pane",
         )
+        self.restore_dashboard_layout(session, pane_id, config=config, focus=True)
+
+    def restore_dashboard_layout(
+        self,
+        session: str,
+        pane_id: str | None,
+        *,
+        config: WorkdashConfig | None = None,
+        focus: bool,
+    ) -> None:
+        """Restore the visible dashboard without replacing either live pane."""
+        pane_id = _format_zellij_pane_id(pane_id)
+        try:
+            if pane_id is None:
+                raise RuntimeError("the running dashboard did not report its TUI pane ID")
+            self._restore_dashboard_split(session, pane_id, config, focus=focus)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(
+                f"Warning: Failed to restore dashboard layout: {error}", file=sys.stderr, flush=True
+            )
+        if focus and pane_id is not None:
+            with suppress(RuntimeError):
+                self._focus_dashboard(session, pane_id)
 
     @staticmethod
     def list_workdash_sessions() -> list[str]:
@@ -1761,9 +1833,19 @@ class Zellij:
             json.dumps(payload) + "\n",
         ]
         deadline = time.monotonic() + _WORKDASH_PLUGIN_TIMEOUT_SECONDS
+        permission_timeout = (
+            f"{context}: timed out waiting for the Zellij workdash plugin. "
+            "Select the dashboard tab, press Space there, approve the prompt, "
+            "and retry the move."
+        )
         try:
             while (remaining := deadline - time.monotonic()) > 0:
-                panes = _read_zellij_panes(session, timeout=remaining)
+                try:
+                    panes = _read_zellij_panes(session, timeout=remaining)
+                except RuntimeError as error:
+                    if not isinstance(error.__cause__, subprocess.TimeoutExpired):
+                        raise
+                    raise RuntimeError(permission_timeout) from error
                 if find_zellij_pane(panes, plugin_id) is None:
                     raise RuntimeError(
                         f"{context}: the Zellij workdash plugin closed before permission was "
@@ -1787,11 +1869,7 @@ class Zellij:
                 # Zellij completes the pipe without running the move while permission is pending.
                 time.sleep(min(_ZELLIJ_PANE_POLL_SECONDS, max(0, deadline - time.monotonic())))
             else:
-                raise RuntimeError(
-                    f"{context}: timed out waiting for the Zellij workdash plugin. "
-                    "Select the dashboard tab, press Space there, approve the prompt, "
-                    "and retry the move."
-                )
+                raise RuntimeError(permission_timeout)
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(
                 f"{context}: timed out waiting for the Zellij workdash plugin. "
@@ -1867,63 +1945,208 @@ class Zellij:
         except OSError as error:
             raise RuntimeError(f"Failed to start Workdash for {session_name!r}: {error}") from error
 
-    @staticmethod
-    def _restart_dashboard_pane(
-        zellij: str, session_name: str, address: str, workdash_command: list[str], *, exited: bool
+    def _start_dashboard_tui(self, session: str, address: str, command: list[str]) -> str:
+        panes = self.load_zellij_panes(session)
+        if _dashboard_session_at(address, session) is not None:
+            raise RuntimeError(f"A Workdash dashboard started in {session!r}; retry.")
+        tab = next((p["tab_id"] for p in panes if p.get("tab_name") == "dashboard"), None)
+        pane_id = _launch_zellij_pane(
+            command,
+            context="Failed to start dashboard in Zellij",
+            zellij_session=session,
+            tab_id=tab,
+            new_tab_layout=_DASHBOARD_NEW_TAB_LAYOUT if tab is None else None,
+            name="workdash tui",
+            no_focus=True,
+        )
+        if pane_id is None:
+            raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
+        return pane_id
+
+    def _restore_dashboard_split(
+        self, session: str, tui_id: str, config: WorkdashConfig | None, *, focus: bool
     ) -> None:
-        if exited:
-            Zellij._start_detached_dashboard(zellij, session_name, address)
-        panes = Zellij.load_zellij_panes(session_name)
-        stale_ids = [
+        prefix = [_resolve_zellij_binary(), "--session", session, "action"]
+
+        def action(*args: str) -> None:
+            _run_launch_command(
+                [*prefix, *args],
+                context=f"Zellij {args[0]}",
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+
+        panes = self.load_zellij_panes(session)
+        tui = find_zellij_pane(panes, tui_id)
+        if tui is None or not is_live_zellij_pane(tui):
+            raise RuntimeError(f"TUI pane {tui_id} is not live")
+        titles = {"workdash assistant", "workdash agent"}
+        live_terminals = [p for p in panes if p is not tui and is_live_zellij_pane(p)]
+        assistant = next(
+            (
+                p
+                for p in live_terminals
+                if str(p.get("pane_command", ""))
+                .removesuffix("'")
+                .endswith(_DASHBOARD_ASSISTANT_MARKER)
+                or str(p.get("terminal_command", ""))
+                .removesuffix("'")
+                .endswith(_DASHBOARD_ASSISTANT_MARKER)
+            ),
+            None,
+        ) or next((p for p in live_terminals if p.get("title") in titles), None)
+        assistant_id = _format_zellij_pane_id(assistant["id"]) if assistant else None
+        for pane in _terminal_zellij_panes(panes):
+            if (
+                pane.get("title") in {"workdash tui", "workdash assistant"}
+                and pane.get("exited") is True
+            ):
+                self.close_zellij_pane(session, f"terminal_{pane['id']}")
+
+        misplaced = [
             pane_id
-            for pane in _terminal_zellij_panes(panes)
-            if pane.get("tab_name") == "dashboard"
-            and pane.get("title") == "workdash tui"
-            and (pane_id := _format_zellij_pane_id(pane.get("id"))) is not None
+            for pane_id, pane in ((tui_id, tui), (assistant_id, assistant))
+            if pane_id is not None and pane is not None and pane.get("tab_name") != "dashboard"
         ]
-        prefix = [zellij, "--session", session_name, "action"]
+        if misplaced:
+            self.move_live_panes_to_group_tab(
+                session, misplaced, "dashboard", context="Failed to move dashboard panes"
+            )
+        panes = self.load_zellij_panes(session)
+        tui = find_zellij_pane(panes, tui_id)
+        if tui is None or tui.get("tab_id") is None:
+            raise RuntimeError(f"cannot find the tab for TUI pane {tui_id}")
+        tab_id = tui["tab_id"]
+        plugin = _find_workdash_plugin(panes, _workdash_plugin_path("Dashboard cleanup"))
+        extras = [
+            (f"plugin_{p['id']}" if p["is_plugin"] else f"terminal_{p['id']}", p)
+            for p in panes
+            if p.get("tab_id") == tab_id
+            and p is not plugin
+            and (
+                is_live_zellij_pane(p)
+                or (
+                    p["is_plugin"]
+                    and p.get("is_selectable") is not False
+                    and p.get("plugin_url")
+                    not in {
+                        "zellij:bars",
+                        "zellij:tab-bar",
+                        "zellij:status-bar",
+                        "zellij:compact-bar",
+                    }
+                )
+            )
+        ]
+        extras = [(pid, p) for pid, p in extras if pid not in {tui_id, assistant_id}]
         try:
-            # Never close a newly named pane based on an earlier absence of the API.
-            if _dashboard_session_at(address, session_name) is not None:
-                raise RuntimeError(f"A Workdash dashboard started in {session_name!r}; retry.")
-            for pane_id in stale_ids:
-                Zellij.close_zellij_pane(session_name, pane_id)
-            # Closing a tab's last pane destroys the tab, so after a close the
-            # dashboard tab must be re-resolved from fresh panes, re-creating it
-            # if the close removed it.
-            if stale_ids:
-                panes = Zellij.load_zellij_panes(session_name)
-            tab = next(
-                (pane.get("tab_id") for pane in panes if pane.get("tab_name") == "dashboard"),
-                None,
+            if extras:
+                self.move_live_panes_to_group_tab(
+                    session,
+                    [pid for pid, _ in extras],
+                    "user",
+                    context="Failed to move extra panes",
+                )
+                extras = []
+        except RuntimeError as error:
+            print(f"Warning: Dashboard cleanup skipped: {error}", file=sys.stderr, flush=True)
+
+        panes = self.load_zellij_panes(session)
+        for pid in (tui_id, assistant_id):
+            pane = find_zellij_pane(panes, pid)
+            if pane and pane.get("is_fullscreen"):
+                action("toggle-fullscreen", "--pane-id", pid)
+                panes = self.load_zellij_panes(session)
+        if extras and (
+            assistant_id is not None or any(not p.get("is_floating") for _, p in extras)
+        ):
+            # Never rearrange other tiled panes if they could not be moved.
+            return
+        for pid in (tui_id, assistant_id):
+            pane = find_zellij_pane(panes, pid)
+            if pane and pane.get("is_floating"):
+                action("toggle-pane-embed-or-floating", "--pane-id", pid)
+                panes = self.load_zellij_panes(session)
+        if assistant_id is None:
+            try:
+                if config is None:
+                    from .config import load_config
+
+                    config = load_config().require_valid()
+                command, workdir = _dashboard_assistant_command(
+                    config.code_agent_launch_command_tokens(config.conversational_agent),
+                    config.workdir,
+                )
+                if focus and extras:
+                    self._focus_dashboard(session, tui_id)
+                assistant_id = _launch_zellij_pane(
+                    command,
+                    context="Failed to restore dashboard assistant",
+                    zellij_session=session,
+                    cwd=workdir,
+                    tab_id=tab_id,
+                    direction="down",
+                    name="workdash assistant",
+                    no_focus=True,
+                )
+                if assistant_id is None:
+                    raise RuntimeError("the pane never ran")
+            except (OSError, RuntimeError, ValueError) as error:
+                raise RuntimeError(f"cannot restore the dashboard assistant: {error}") from error
+            panes = self.load_zellij_panes(session)
+
+        if not self._has_dashboard_split(panes, tui_id, assistant_id) and not extras:
+            try:
+                action("apply-tiled-swap-layout", "--tab-id", str(tab_id), _DASHBOARD_SPLIT_LAYOUT)
+            except RuntimeError as error:
+                if "Tiled swap layout not found or incompatible" not in str(error):
+                    raise
+                # Older tabs have no dashboard swap layout. Re-embed the assistant into the TUI.
+                action("toggle-pane-embed-or-floating", "--pane-id", assistant_id)
+                action("toggle-pane-embed-or-floating", "--pane-id", assistant_id)
+            panes = self.load_zellij_panes(session)
+            top = find_zellij_pane(panes, tui_id)
+            bottom = find_zellij_pane(panes, assistant_id)
+            if top and bottom and top["pane_y"] > bottom["pane_y"]:
+                action("move-pane", "up", "--pane-id", tui_id)
+                panes = self.load_zellij_panes(session)
+        if not self._has_dashboard_split(panes, tui_id, assistant_id):
+            raise RuntimeError("Zellij could not put the TUI above the assistant")
+
+    @staticmethod
+    def _has_dashboard_split(
+        panes: list[dict[str, object]], tui_id: str, assistant_id: str
+    ) -> bool:
+        tui = find_zellij_pane(panes, tui_id)
+        assistant = find_zellij_pane(panes, assistant_id)
+        return bool(
+            tui
+            and assistant
+            and tui["tab_id"] == assistant["tab_id"]
+            and all(
+                is_live_zellij_pane(p) and not p["is_floating"] and not p["is_fullscreen"]
+                for p in (tui, assistant)
             )
-            if tab is None:
-                tab = subprocess.run(
-                    [*prefix, "new-tab", "--name", "dashboard"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
-            pane_id = _launch_zellij_pane(
-                [
-                    "env",
-                    f"WORKDASH_HOST={address}",
-                    *workdash_command,
-                ],
-                context="Failed to start dashboard in Zellij",
-                zellij_session=session_name,
-                tab_id=tab,
-                name="workdash tui",
-            )
-            if pane_id is None:
-                raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
-        except OSError as error:
-            raise RuntimeError(f"Failed to start dashboard in Zellij: {error}") from error
-        except subprocess.CalledProcessError as error:
-            details = (error.stderr or "").strip() or (error.stdout or "").strip()
-            raise RuntimeError(
-                f"Failed to start dashboard in Zellij: {details or error.returncode}"
-            ) from error
+            and tui["pane_x"] == assistant["pane_x"]
+            and tui["pane_columns"] == assistant["pane_columns"]
+            and tui["pane_y"] + tui["pane_rows"] <= assistant["pane_y"]
+        )
+
+    def _focus_dashboard(self, session: str, pane_id: str) -> None:
+        panes = self.load_zellij_panes(session)
+        pane = find_zellij_pane(panes, pane_id)
+        if pane is None or pane.get("tab_id") is None:
+            return
+        prefix = [_resolve_zellij_binary(), "--session", session, "action"]
+        _run_launch_command(
+            [*prefix, "go-to-tab-by-id", str(pane["tab_id"])],
+            context="Failed to select dashboard tab",
+            timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+        )
+        try:
+            self.focus_zellij_pane(session, pane_id)
+        except RuntimeError as error:
+            if not str(error).endswith("is already focused"):
+                raise
 
     @staticmethod
     def _start_detached_dashboard(
@@ -1966,138 +2189,93 @@ class Zellij:
                 time.sleep(max(0, min(deadline - time.monotonic(), _ZELLIJ_PANE_POLL_SECONDS)))
         raise RuntimeError(f"Zellij session {session_name!r} did not become ready.") from last_error
 
-    @staticmethod
-    def _attach_and_focus_dashboard(zellij: str, session_name: str, command: list[str]) -> None:
-        print("Workdash is already running; new options are ignored. Attaching...", flush=True)
-        time.sleep(1)
-        record = DashboardRecords().load(session_name)
-        if record and record.pane_id:
+    def _attach_dashboard(
+        self,
+        zellij: str,
+        session: str,
+        command: list[str],
+        pane_id: str | None,
+        *,
+        config: WorkdashConfig | None = None,
+        restarting: bool = False,
+    ) -> None:
+        if not restarting:
+            print("Workdash is already running; new options are ignored. Attaching...", flush=True)
+        if pane_id is None:
+            return  # Older dashboards can still be attached without layout repair.
+        prefix = [zellij, "--session", session, "action"]
+
+        def clients() -> dict[str, str]:
+            result = _run_launch_command(
+                [*prefix, "list-clients"],
+                context="Failed to list Zellij clients",
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+            return {
+                row[0]: row[1]
+                for line in result.stdout.splitlines()[1:]
+                if len(row := line.split()) >= 2
+            }
+
+        try:
+            existing = clients()
+        except RuntimeError as error:
+            print(f"Warning: {error}", file=sys.stderr, flush=True)
+            return
+        try:
+            client = subprocess.Popen(command)
+        except OSError as error:
+            raise RuntimeError(
+                f"Failed to attach to Zellij session {session!r}: {error}"
+            ) from error
+        previous = {
+            sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGQUIT)
+        }
+        try:
             try:
-                before = subprocess.run(
-                    [zellij, "--session", session_name, "action", "list-clients"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-                )
-                existing_clients = {
-                    line.split()[0] for line in before.stdout.splitlines()[1:] if line.split()
-                }
-            except (OSError, subprocess.SubprocessError):
-                return
-            try:
-                client = subprocess.Popen(command)
-            except OSError:
-                pass
-            else:
-                previous = {
-                    sig: signal.signal(sig, signal.SIG_IGN)
-                    for sig in (signal.SIGINT, signal.SIGQUIT)
-                }
-                try:
-                    with suppress(OSError, RuntimeError, subprocess.SubprocessError):
-                        panes = _read_zellij_panes(session_name)
-                        pane = next(
-                            (
-                                pane
-                                for pane in panes
-                                if str(pane.get("id")) == record.pane_id
-                                and is_live_zellij_pane(pane)
-                                and pane.get("tab_id") is not None
-                            ),
-                            None,
-                        )
-                        if pane:
-                            for _ in range(20):
-                                clients = subprocess.run(
-                                    [zellij, "--session", session_name, "action", "list-clients"],
-                                    check=True,
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-                                )
-                                if any(
-                                    line.split() and line.split()[0] not in existing_clients
-                                    for line in clients.stdout.splitlines()[1:]
-                                ):
-                                    break
-                                time.sleep(0.1)
-                            else:
-                                raise RuntimeError("Timed out waiting for Zellij client")
-                            subprocess.run(
-                                [
-                                    zellij,
-                                    "--session",
-                                    session_name,
-                                    "action",
-                                    "go-to-tab-by-id",
-                                    str(pane["tab_id"]),
-                                ],
-                                check=True,
-                                capture_output=True,
-                                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-                            )
-                            subprocess.run(
-                                [
-                                    zellij,
-                                    "--session",
-                                    session_name,
-                                    "action",
-                                    "focus-pane-id",
-                                    f"terminal_{record.pane_id}",
-                                ],
-                                check=True,
-                                capture_output=True,
-                                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-                            )
-                            # Zellij may ignore pane-ID focus until a reattached client sends input.
-                            if not existing_clients:
+                deadline = time.monotonic() + _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS
+                while time.monotonic() < deadline:
+                    attached = clients()
+                    if attached.keys() - existing.keys():
+                        # Session-scoped CLI focus addresses the last client that typed.
+                        focus = not existing and len(attached) == 1
+                        self.restore_dashboard_layout(session, pane_id, config=config, focus=focus)
+                        if focus and (tui_id := _format_zellij_pane_id(pane_id)) is not None:
+                            # Pane-ID focus can be ignored before the newly attached client types.
+                            panes = self.load_zellij_panes(session)
+                            tui = find_zellij_pane(panes, tui_id)
+                            if tui:
                                 tab_panes = {
-                                    f"{'plugin' if p.get('is_plugin') else 'terminal'}_{p['id']}"
+                                    f"{'plugin' if p['is_plugin'] else 'terminal'}_{p['id']}"
                                     for p in panes
-                                    if p.get("tab_id") == pane["tab_id"] and p.get("id") is not None
+                                    if p["tab_id"] == tui["tab_id"]
                                 }
-                                for _ in range(len(tab_panes)):
-                                    clients = subprocess.run(
-                                        [
-                                            zellij,
-                                            "--session",
-                                            session_name,
-                                            "action",
-                                            "list-clients",
-                                        ],
-                                        check=True,
-                                        capture_output=True,
-                                        text=True,
+                                for _ in tab_panes:
+                                    current = clients()
+                                    if len(current) != 1:
+                                        break
+                                    focused = next(iter(current.values()))
+                                    if focused == tui_id or focused not in tab_panes:
+                                        break
+                                    _run_launch_command(
+                                        [*prefix, "focus-next-pane"],
+                                        context="Failed to focus dashboard",
                                         timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
                                     )
-                                    lines = [
-                                        line.split() for line in clients.stdout.splitlines()[1:]
-                                    ]
-                                    if len(lines) != 1 or len(lines[0]) < 2:
-                                        break
-                                    focused = lines[0][1]
-                                    if (
-                                        focused == f"terminal_{record.pane_id}"
-                                        or focused not in tab_panes
-                                    ):
-                                        break
-                                    subprocess.run(
-                                        [
-                                            zellij,
-                                            "--session",
-                                            session_name,
-                                            "action",
-                                            "focus-next-pane",
-                                        ],
-                                        check=True,
-                                        capture_output=True,
-                                        timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-                                    )
-                    raise SystemExit(client.wait())
-                finally:
-                    for sig, handler in previous.items():
-                        signal.signal(sig, handler)
+                        break
+                    if client.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError(
+                        f"Timed out waiting for a returning Zellij client in {session!r}."
+                    )
+            except (OSError, RuntimeError) as error:
+                print(f"Warning: {error}", file=sys.stderr, flush=True)
+            raise SystemExit(client.wait())
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
     def _group_tab_id(
         self, zellij: str, session: str, group: str | None, *, context: str

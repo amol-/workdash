@@ -65,7 +65,8 @@ def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "WorkdashApp", MagicMock())
     monkeypatch.setattr(control_app, "WorkdashControlServer", MagicMock())
 
-    assert app.main([]) == 0
+    monkeypatch.setattr(app.os, "execvp", lambda *_: None)
+    assert app.main(["--persistent-pane"]) == 0
     client.check_authentication.assert_called_once()
     assert seen == [client]
 

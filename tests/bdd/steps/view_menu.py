@@ -215,7 +215,7 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
 
     (dashboard,) = wait_for_terminals("one startup terminal", lambda panes: len(panes) == 1)
     dashboard_id = f"terminal_{dashboard['id']}"
-    action("write-chars", "--pane-id", dashboard_id, "workdash")
+    action("write-chars", "--pane-id", dashboard_id, "workdash --persistent-pane")
     action("send-keys", "--pane-id", dashboard_id, "Enter")
     _approve_workdash_plugin(run_action)
     screen = screen_containing(

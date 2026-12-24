@@ -116,6 +116,11 @@ def _issue(repo: str = "owner/repo", number: int = 1) -> WorkItem:
     )
 
 
+def _run_tui_pane(monkeypatch):
+    monkeypatch.setattr(workdash_module.os, "execvp", lambda *_: None)
+    return workdash_module.main(["--persistent-pane"])
+
+
 def test_main_loads_initial_table_without_a_zellij_binary(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -150,7 +155,7 @@ def test_main_loads_initial_table_without_a_zellij_binary(
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
     assert titles == [item.title]
 
 
@@ -185,7 +190,7 @@ def test_main_todo_wiring_passes_multiline_body_to_session(monkeypatch):
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
     todo.assert_called_once_with(text="Remember", target="owner/repo", body=body)
 
 
@@ -225,7 +230,7 @@ def test_main_bare_interactive_uses_own_zellij_session_from_environment(
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
 
     assert captured["session"].zellij_session == "workdash-19876"
 
@@ -333,7 +338,7 @@ def test_main_server_refresh_before_tui_run_updates_session_and_repaints_when_ru
         assert stopped.value.code == 0
         shell.assert_called_once_with("/bin/sh", ["/bin/sh", "-i"])
     else:
-        assert workdash_module.main(argv) == 0
+        assert _run_tui_pane(monkeypatch) == 0
     assert captured["app_session"].listeners == listeners
     assert captured["app_session"].items_changed_callback is not None
     assert captured["early_api_ids"] == ["owner/repo#ISSUE-2"]
@@ -405,7 +410,7 @@ def test_main_server_refresh_callback_reraises_unrelated_runtime_errors(
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     with pytest.raises(RuntimeError, match="refresh exploded"):
-        workdash_module.main([])
+        _run_tui_pane(monkeypatch)
 
     assert captured["server_started"] is True
     assert captured["server_stopped"] is True
@@ -474,7 +479,7 @@ def test_main_passes_configured_agent_choices_and_separate_viewers_to_tui(
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
 
     assert captured_kwargs["analyze_choices"] == config.tui_analyze_choices()
     assert captured_kwargs["code_choices"] == config.tui_code_choices()
@@ -682,7 +687,7 @@ def test_main_view_menu_reaches_the_launcher(
 
     monkeypatch.setattr(subprocess, "run", run_subprocess)
     monkeypatch.setattr(workdash_module.WorkdashApp, "run", run_dashboard)
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
 
     (launch,) = launches
     browser_argv = ["term-copy", "--label", "two words", url]
@@ -763,7 +768,7 @@ def test_main_tui_analyze_callback_uses_worktree_and_backend(
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
 
     result = captured_callback["analyze"](item, tool="codex")
 
@@ -866,7 +871,7 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
 
     results: list[dict[str, object]] = []
     thread = threading.Thread(
@@ -1373,7 +1378,7 @@ def test_main_does_not_configure_again_when_the_config_file_exists(
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
-    exit_code = workdash_module.main([])
+    exit_code = _run_tui_pane(monkeypatch)
 
     assert exit_code == 1
     captured = capsys.readouterr()
@@ -2970,12 +2975,12 @@ def test_main_tui_leaves_pane_unchanged_if_a_dashboard_starts_during_preflight(
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", authenticate)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     monkeypatch.setattr(workdash_module.WorkdashBackend, "load_items", lambda self, **kw: ([], {}))
-    rename = MagicMock()
-    monkeypatch.setattr(workdash_module.launcher.zellij, "name_dashboard_pane", rename)
+    start = MagicMock()
+    monkeypatch.setattr(workdash_module.launcher.zellij, "start_dashboard_in_session", start)
 
     status = workdash_module.main([])
 
-    rename.assert_not_called()
+    start.assert_not_called()
     execvp.assert_not_called()
     app_module.WorkdashControlServer.return_value.start.assert_not_called()
     captured = capsys.readouterr()
@@ -3132,7 +3137,7 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
 
     monkeypatch.setattr(control_module.WorkdashSession, "code", spy_code)
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
 
     result = captured_callback["launch"](item, tool, False)
 
@@ -3200,7 +3205,7 @@ def test_main_launch_callback_raises_on_unknown_tool(
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
 
     with pytest.raises(
         control_module.WorkdashControlError, match="Agent 'bogus' is not configured"
@@ -3425,7 +3430,7 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
                 with monkeypatch.context() as other:
                     other.setenv("ZELLIJ_SESSION_NAME", names[1])
                     other.setenv("WORKDASH_HOST", addresses[1])
-                    assert workdash_module.main([]) == 0
+                    assert _run_tui_pane(monkeypatch) == 0
                 return
 
             for index, (address, name, dashboard) in enumerate(zip(addresses, names, dashboards)):
@@ -3470,7 +3475,7 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
     monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     monkeypatch.setattr(workdash_module, "WorkdashApp", Dashboard)
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
     assert len(dashboards) == 2
 
 
@@ -3492,7 +3497,7 @@ def test_startup_reports_an_occupied_server_address_before_running_tui(monkeypat
     monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     monkeypatch.setattr(app_module, "make_server", bind_occupied)
 
-    assert workdash_module.main([]) != 0
+    assert _run_tui_pane(monkeypatch) != 0
     error = capsys.readouterr().err
     assert "Cannot bind Workdash server at 127.0.0.1:18765" in error
     assert os.strerror(errno.EADDRINUSE) in error
@@ -3655,7 +3660,7 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
     monkeypatch.setattr(workdash_module.WorkdashApp, "run", run_dashboard)
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("real subprocess"))
 
-    assert workdash_module.main([]) == 0
+    assert _run_tui_pane(monkeypatch) == 0
     worktree = tmp_path / "owner_repo_1"
     cwd, command = launch_pane.call_args.args
     assert cwd == str(worktree)
@@ -3682,7 +3687,6 @@ def test_tui_records_the_serving_dashboard_for_its_session(monkeypatch, failing)
     ):
         pass
     monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
-    monkeypatch.setattr(workdash_module.launcher.zellij, "name_dashboard_pane", MagicMock())
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     backend = MagicMock()
@@ -3701,13 +3705,14 @@ def test_tui_records_the_serving_dashboard_for_its_session(monkeypatch, failing)
         def run(self, *, mouse) -> None:
             info = client_module.WorkdashControlClient().request("info", {"panes": "none"})
             assert info["session"] == session
+            assert info["pane_id"] == "3"
             recorded.append((DashboardRecords().load(session), info["addresses"][0]))
             if failing:
                 raise RuntimeError("dashboard crashed")
 
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
     with pytest.raises(RuntimeError, match="dashboard crashed") if failing else nullcontext():
-        assert workdash_module.main([]) == 0
+        assert _run_tui_pane(monkeypatch) == 0
 
     [(record, primary_address)] = recorded
     assert record == DashboardRecord(
@@ -3768,7 +3773,7 @@ def test_tui_refuses_a_record_changed_during_startup(monkeypatch, capsys, during
     app = MagicMock()
     monkeypatch.setattr(workdash_module, "WorkdashApp", app)
 
-    assert workdash_module.main([]) == 1
+    assert _run_tui_pane(monkeypatch) == 1
     assert "changed under you; retry" in capsys.readouterr().err
     assert records.load(session) == updated
     app.return_value.run.assert_not_called()
@@ -3805,7 +3810,7 @@ def test_a_failed_record_write_stops_the_dashboard_server(monkeypatch, tmp_path)
     monkeypatch.setattr(workdash_module, "WorkdashApp", app)
 
     with pytest.raises(OSError):
-        workdash_module.main([])
+        _run_tui_pane(monkeypatch)
 
     app.return_value.run.assert_not_called()
     with socket.socket() as replacement:
@@ -3869,8 +3874,8 @@ def test_main_inside_zellij_observes_the_current_dashboard_address(
     monkeypatch.setattr(client_module, "probe_dashboard_session", probe)
     monkeypatch.setattr(
         workdash_module.launcher.zellij,
-        "name_dashboard_pane",
-        lambda session, pane: pytest.fail("a running dashboard keeps its pane name"),
+        "start_dashboard_in_session",
+        lambda *_: pytest.fail("a second dashboard must not start"),
     )
     monkeypatch.setattr(
         workdash_module, "WorkdashApp", lambda **kwargs: pytest.fail("the dashboard must not start")

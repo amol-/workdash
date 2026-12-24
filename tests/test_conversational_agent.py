@@ -48,7 +48,7 @@ def test_new_session_layout_launches_agent_with_prompt_in_workdir(tmp_path, monk
         workdir=str(tmp_path),
     )
     assert 'name="workdash tui"' in layout
-    assert 'name="workdash agent"' in layout
+    assert 'name="workdash assistant"' in layout
     assert str(tmp_path) in layout
     assert "agent --flag" in layout
     assert 'command="/bin/bash"' in layout
@@ -331,7 +331,7 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
             return subprocess.CompletedProcess(args, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         if args[1] == "--layout-string":
             lines = args[2].splitlines()
-            pane = next(line for line in lines if 'pane name="workdash agent"' in line)
+            pane = next(line for line in lines if 'pane name="workdash assistant"' in line)
             cwd = json.loads(pane.split("cwd=", 1)[1].split(" command=", 1)[0])
             command = json.loads(
                 next(line for line in lines if 'args "-ic"' in line).split('args "-ic" ', 1)[1]

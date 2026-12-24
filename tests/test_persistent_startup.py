@@ -136,14 +136,6 @@ def test_old_zellij_client_cannot_verify_a_dashboard_instance(monkeypatch):
         )
 
 
-def test_inside_start_names_only_the_dashboard_own_pane(monkeypatch):
-    calls = []
-    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr(launcher.subprocess, "run", lambda command, **kwargs: calls.append(command))
-    launcher.zellij.name_dashboard_pane("project", "3")
-    assert [command[-3:] for command in calls] == [["-p", "terminal_3", "workdash tui"]]
-
-
 def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
     calls = []
     with DashboardRecords().dashboard_registration(
@@ -153,8 +145,8 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(launcher, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
     monkeypatch.setattr(
-        launcher.Zellij,
-        "load_zellij_panes",
+        launcher,
+        "_read_zellij_panes",
         lambda session: [{"id": 4, "is_plugin": True, "tab_name": "dashboard", "tab_id": 3}],
     )
 
@@ -202,7 +194,7 @@ def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):
 
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(launcher.subprocess, "run", run)
-    monkeypatch.setattr(launcher.Zellij, "load_zellij_panes", list_panes)
+    monkeypatch.setattr(launcher, "_read_zellij_panes", list_panes)
     monkeypatch.setattr(
         control_client,
         "probe_dashboard_session",

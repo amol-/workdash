@@ -10,7 +10,7 @@ import urllib.request
 from http import HTTPStatus
 from importlib.metadata import version
 from ipaddress import ip_address
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from .session import WorkdashControlError, server_address
 
@@ -83,6 +83,7 @@ class _DashboardIdentity(TypedDict):
     session_id: str | None
     socket_namespace: str | None
     primary_address: str | None
+    pane_id: NotRequired[str]
 
 
 def probe_dashboard_session(address: str) -> _DashboardIdentity | None:
@@ -102,12 +103,16 @@ def probe_dashboard_session(address: str) -> _DashboardIdentity | None:
             session_id = info.get("session_id")
             namespace = info.get("socket_namespace")
             primary = info.get("primary_address")
-            return {
+            identity: _DashboardIdentity = {
                 "session": session,
                 "session_id": session_id if isinstance(session_id, str) and session_id else None,
                 "socket_namespace": namespace if isinstance(namespace, str) and namespace else None,
                 "primary_address": primary if isinstance(primary, str) and primary else None,
             }
+            pane_id = info.get("pane_id")
+            if isinstance(pane_id, str) and pane_id.isascii() and pane_id.isdecimal():
+                identity["pane_id"] = pane_id
+            return identity
         except WorkdashControlError as error:
             if error.code == "server_unreachable":
                 return None
