@@ -2,9 +2,9 @@
 Feature: Start and reopen a persistent dashboard
 
   Return to your dashboard and conversational assistant without losing
-  ongoing work, even after quitting from a renamed dashboard tab. Keep
-  assistant failure output available while another terminal is attached.
-  Restarting does not resize work-group panes to make room for the dashboard.
+  ongoing work, even after quitting from a renamed dashboard tab. Preserve
+  work-group layouts and keep assistant failure output available while
+  another terminal is attached.
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
   Scenario: Use the CLI in a new pane after reopening an exited session

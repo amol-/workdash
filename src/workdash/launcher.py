@@ -476,6 +476,68 @@ def _is_protected_work_pane(pane: dict[str, object]) -> bool:
     }
 
 
+def _has_protected_tiled_work(panes: list[dict[str, object]], tab: object) -> bool:
+    return any(
+        p.get("tab_id") == tab and not p.get("is_floating") and _is_protected_work_pane(p)
+        for p in panes
+    )
+
+
+def _is_legacy_dashboard_assistant(pane: dict[str, object]) -> bool:
+    command = str(pane.get("terminal_command", ""))
+    return (
+        command.split(maxsplit=2)[1:2] == ["-ic"]
+        and f"'{_LEGACY_DASHBOARD_ASSISTANT_PROMPT}" in command
+        and command.rstrip("'").endswith(
+            "saying you are available and what you do; stay quiet otherwise."
+        )
+    )
+
+
+def _original_dashboard_tab(
+    panes: list[dict[str, object]], *, tui: dict[str, object] | None = None
+) -> object:
+    plugin_tab = (_find_workdash_plugin(panes) or {}).get("tab_id")
+    source = tui.get("tab_id") if tui is not None else None
+    if source is not None and source == plugin_tab:
+        return source
+
+    # The direct layout used by both current and older sessions has no wrapper.
+    prior_launch = " ".join(_build_direct_workdash_command(["--persistent-pane"])) + " "
+    candidates = []
+    for assistant in _terminal_zellij_panes(panes):
+        tab = assistant.get("tab_id")
+        if tab is None or (tui is not None and tab != source) or not is_live_zellij_pane(assistant):
+            continue
+        if assistant is tui or not (
+            _pane_launch_role(assistant.get("terminal_command")) == _DASHBOARD_ASSISTANT_ROLE
+            or _is_legacy_dashboard_assistant(assistant)
+        ):
+            continue
+        # A rehomed plugin alone proves nothing. Otherwise require a pair, optionally
+        # with the previous TUI's shell, so unrelated projects are not renamed.
+        if tab == plugin_tab:
+            candidates.append(tab)
+            continue
+        siblings = [
+            p
+            for p in panes
+            if p is not assistant
+            and p is not tui
+            and p.get("tab_id") == tab
+            and p.get("plugin_url") not in _ZELLIJ_TAB_CHROME
+        ]
+        if not siblings and tui is not None and plugin_tab is None:
+            candidates.append(tab)
+        elif len(siblings) == 1:
+            previous = siblings[0].get("terminal_command")
+            if _pane_launch_role(previous) == _DASHBOARD_TUI_ROLE or f"{previous} ".startswith(
+                prior_launch
+            ):
+                candidates.append(tab)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _named_dashboard_tab(panes: list[dict[str, object]], source_tab: object) -> object:
     tab = next((p["tab_id"] for p in panes if p.get("tab_name") == "dashboard"), None)
     if (
@@ -2088,24 +2150,11 @@ class Zellij:
         panes = self.load_zellij_panes(session)
         if _dashboard_session_at(address, session) is not None:
             raise RuntimeError(f"A Workdash dashboard started in {session!r}; retry.")
-        original_tab = None
-        if (plugin := _find_workdash_plugin(panes)) is not None:
-            candidate = plugin.get("tab_id")
-            # Zellij can rehome the plugin when its dashboard tab closes.
-            if candidate is not None and any(
-                p.get("tab_id") == candidate
-                and _pane_launch_role(p.get("terminal_command"))
-                in {_DASHBOARD_TUI_ROLE, _DASHBOARD_ASSISTANT_ROLE}
-                for p in panes
-            ):
-                original_tab = candidate
+        original_tab = _original_dashboard_tab(panes)
         tab = _named_dashboard_tab(panes, original_tab)
         if tab is None:
             tab = original_tab
-        if tab is not None and any(
-            p.get("tab_id") == tab and not p.get("is_floating") and _is_protected_work_pane(p)
-            for p in panes
-        ):
+        if tab is not None and _has_protected_tiled_work(panes, tab):
             raise RuntimeError(
                 "the dashboard tab contains protected tiled work; leaving it unchanged"
             )
@@ -2219,23 +2268,19 @@ class Zellij:
         if tui is None or not is_live_zellij_pane(tui):
             raise RuntimeError(f"TUI pane {tui_id} is not live")
         destination = _named_dashboard_tab(panes, tui.get("tab_id"))
-        plugin = _find_workdash_plugin(panes)
-        # The plugin identifies the dashboard tab even if its terminals have changed.
-        in_original_tab = (
-            plugin is not None
-            and tui.get("tab_id") is not None
-            and plugin.get("tab_id") == tui["tab_id"]
-        )
-        assistant = next(
-            (
-                p
-                for p in panes
-                if p is not tui
-                and is_live_zellij_pane(p)
-                and _pane_launch_role(p.get("terminal_command")) == _DASHBOARD_ASSISTANT_ROLE
-            ),
-            None,
-        )
+        in_original_tab = _original_dashboard_tab(panes, tui=tui) is not None
+        assistants = [
+            p
+            for p in panes
+            if p is not tui
+            and is_live_zellij_pane(p)
+            and _pane_launch_role(p.get("terminal_command")) == _DASHBOARD_ASSISTANT_ROLE
+        ]
+        if len(assistants) > 1:
+            raise RuntimeError(
+                "could not identify the dashboard assistant safely; its panes were left open"
+            )
+        assistant = next(iter(assistants), None)
         if assistant is None:
             same_tab = [
                 p
@@ -2249,15 +2294,7 @@ class Zellij:
                 raise RuntimeError(
                     "could not identify the assistant outside the dashboard tab; its layout was left unchanged"
                 )
-            legacy = [
-                p
-                for p in same_tab
-                if (command := str(p.get("terminal_command", ""))).split(maxsplit=2)[1:2] == ["-ic"]
-                and f"'{_LEGACY_DASHBOARD_ASSISTANT_PROMPT}" in command
-                and command.rstrip("'").endswith(
-                    "saying you are available and what you do; stay quiet otherwise."
-                )
-            ]
+            legacy = [p for p in same_tab if _is_legacy_dashboard_assistant(p)]
             if legacy:
                 if len(legacy) != 1:
                     raise RuntimeError(
@@ -2276,20 +2313,7 @@ class Zellij:
             ),
             None,
         )
-        rename_dashboard = destination is None and (
-            in_original_tab
-            or (
-                plugin is None
-                and assistant is not None
-                and (source_tab := tui.get("tab_id")) is not None
-                and assistant.get("tab_id") == source_tab
-                and all(
-                    p is tui or p is assistant or p.get("plugin_url") in _ZELLIJ_TAB_CHROME
-                    for p in panes
-                    if p.get("tab_id") == source_tab
-                )
-            )
-        )
+        rename_dashboard = destination is None and in_original_tab
 
         def has_sole_client() -> bool:
             return focus_client is not None and self._dashboard_clients(zellij, session).keys() == {
@@ -2312,6 +2336,15 @@ class Zellij:
                         flush=True,
                     )
                     break
+                if not pane.get("is_floating") and _has_protected_tiled_work(
+                    panes, pane.get("tab_id")
+                ):
+                    print(
+                        "Warning: Dashboard cleanup deferred: closing an exited tiled pane would resize protected work.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
                 self.close_zellij_pane(session, f"terminal_{pane['id']}")
 
         def require_sole_client() -> None:
@@ -2343,6 +2376,11 @@ class Zellij:
         # Keep the source tab occupied during cleanup: closing it can shift the user tab's position.
         if not remaining and assistant_id and assistant and assistant.get("tab_id") != tab_id:
             require_sole_client()
+            if not assistant.get("is_floating") and _has_protected_tiled_work(
+                panes, assistant.get("tab_id")
+            ):
+                raise RuntimeError("moving the dashboard assistant would resize protected work")
+            self._wait_for_dashboard_plugin(session, tui_id, focus_client, require_sole_client)
             self._move_live_panes_to_group_tab(
                 session,
                 [assistant_id],
@@ -2409,9 +2447,7 @@ class Zellij:
                 require_sole_client()
                 if any(p.get("tab_name") == "user" and _is_protected_work_pane(p) for p in panes):
                     raise RuntimeError("the `user` tab may contain a Workdash work group")
-                if plugin is None and focus_client is not None:
-                    self._focus_dashboard(session, tui_id, focus_client)
-                    self._wait_for_dashboard_plugin(session, require_sole_client)
+                self._wait_for_dashboard_plugin(session, tui_id, focus_client, require_sole_client)
                 self._move_live_panes_to_group_tab(
                     session,
                     [pid for pid, _ in inventory if pid in movable],
@@ -2426,8 +2462,16 @@ class Zellij:
         return tab_id, [p for _, p in inventory]
 
     def _wait_for_dashboard_plugin(
-        self, session: str, require_sole_client: Callable[[], None]
+        self,
+        session: str,
+        tui_id: str,
+        focus_client: str | None,
+        require_sole_client: Callable[[], None],
     ) -> None:
+        if _find_workdash_plugin(self.load_zellij_panes(session)) is not None:
+            return
+        if focus_client is not None:
+            self._focus_dashboard(session, tui_id, focus_client)
         deadline = time.monotonic() + _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             require_sole_client()

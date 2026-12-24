@@ -3093,6 +3093,71 @@ def test_dashboard_auth_overrides_do_not_change_inherited_shell_auth(
 
 
 @pytest.mark.parametrize("attempt", range(2))
+@pytest.mark.parametrize("layout", ["legacy", "missing-plugin", "assistant-move"])
+def test_restart_restores_the_original_assistant_after_rename(tmp_path, attempt, layout):
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
+
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            if layout == "legacy":
+                tui, assistant = run["launch_legacy_dashboard"](with_assistant=True)
+            else:
+                tui, assistant = run["launch_dashboard"]()
+                run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes = run["action"], run["panes"]
+            original = panes()[tui]["tab_id"]
+            action("rename-pane", "-p", assistant, "conversation")
+            action("rename-tab", "--tab-id", str(original), "daily triage")
+            if layout != "legacy":
+                [plugin] = _workdash_plugin_panes(
+                    json.loads(action("list-panes", "--json", "--all"))
+                )
+                action("close-pane", "-p", f"plugin_{plugin['id']}")
+                assert not _workdash_plugin_panes(
+                    json.loads(action("list-panes", "--json", "--all"))
+                )
+            # An existing dashboard destination requires moving the assistant rather than renaming.
+            destination = (
+                int(
+                    action(
+                        "new-tab",
+                        "--no-focus",
+                        "--layout-string",
+                        'layout { tab name="dashboard" { pane name="workdash tui" command="/bin/false"; }; }',
+                    )
+                )
+                if layout == "assistant-move"
+                else original
+            )
+
+            run["type_in"](tui, "q")
+            run["wait_for"](
+                lambda: run["screen"](tui), lambda text: "Ctrl+Q" in text, "dashboard did not quit"
+            )
+            run["detach"]()
+            run["start"]()
+            client = WorkdashControlClient(run["env"]["WORKDASH_HOST"])
+
+            def serving_pane():
+                try:
+                    info = client.request("info", {"panes": "none"}, timeout=1)
+                    return f"terminal_{info['pane_id']}"
+                except WorkdashControlError:
+                    return None
+
+            reopened = run["wait_for"](
+                serving_pane, lambda pid: pid and pid != tui, "TUI did not reopen"
+            )
+            restored = run["wait_for_split"](reopened, assistant)
+            assert restored[reopened]["tab_id"] == destination
+            assert restored[assistant]["title"] == "conversation"
+            assert "work-in-progress" in run["screen"](assistant)
+            assert (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("attempt", range(2))
 def test_restart_reuses_renamed_dashboard_with_a_shell(tmp_path, attempt):
     with _private_socket_dir() as sockets:
         for run in dashboard_restart(tmp_path, sockets):
@@ -3712,6 +3777,75 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(
                     "is_floating",
                 )
             )
+
+
+@pytest.mark.parametrize("attempt", range(2))
+def test_stale_cleanup_keeps_protected_work_geometry(tmp_path, monkeypatch, attempt):
+    from workdash.launcher import zellij as zellij_client
+
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            tab = str(panes()[tui]["tab_id"])
+            with monkeypatch.context() as patch:
+                for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+                    patch.setenv(key, run["env"][key])
+                group = zellij_client.launch_pane(
+                    str(tmp_path),
+                    ["/bin/sh"],
+                    context="test",
+                    work_action="terminal",
+                    zellij_session=_session_name_for_address(run["env"]["WORKDASH_HOST"]),
+                    group="dashboard",
+                ).pane_id
+            action("focus-pane-id", group)
+            wait(
+                run["clients"],
+                lambda clients: list(clients.values()) == [group],
+                "group not focused",
+            )
+            tiled = action(
+                "new-pane",
+                "--tab-id",
+                tab,
+                "--direction",
+                "down",
+                "--name",
+                "workdash assistant",
+                "--",
+                "/bin/false",
+            ).strip()
+            floating = action(
+                "new-pane",
+                "--tab-id",
+                tab,
+                "--floating",
+                "--name",
+                "workdash tui",
+                "--",
+                "/bin/false",
+            ).strip()
+            current = wait(
+                panes,
+                lambda ps: all(ps.get(pid, {}).get("exited") is True for pid in (tiled, floating)),
+                "stale commands did not finish",
+            )
+            fields = ("tab_id", "pane_x", "pane_y", "pane_rows", "pane_columns", "is_floating")
+            before = tuple(current[group][field] for field in fields)
+            assert not current[tiled]["is_floating"] and current[floating]["is_floating"]
+
+            run["reattach"]((tui, assistant), sole_client=True)
+            wait(
+                run["clients"],
+                lambda clients: list(clients.values()) == [tui],
+                "dashboard not focused after cleanup",
+            )
+            current = panes()
+            assert tuple(current[group][field] for field in fields) == before
+            assert current[tiled]["exited"] and floating not in current
 
 
 @pytest.mark.parametrize("attempt", range(2))
