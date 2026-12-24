@@ -7,8 +7,10 @@ import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any
 
@@ -503,6 +505,146 @@ def _run_chat(scenario_state, monkeypatch, capsys, cli_control_app, project):
         capsys,
         real_worktree=True,
         cli_control_app=cli_control_app,
+    )
+
+
+def _seed_project(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    seed = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+    (seed / "README.md").write_text("project files\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=seed, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+        cwd=seed,
+        check=True,
+    )
+    return seed
+
+
+@given("the dashboard has a Git askpass script for `https://git.example/owner/private.git`")
+def _configure_private_git(monkeypatch, tmp_path):
+    seed = _seed_project(tmp_path, monkeypatch)
+    subprocess.run(["git", "update-server-info"], cwd=seed, check=True)
+
+    class PrivateRepository(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.headers.get("Authorization") == "Basic dXNlcjp0b2tlbg==":  # user:token
+                super().do_GET()
+            else:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="private repository"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    askpass = tmp_path / "askpass"
+    askpass.write_text(
+        '#!/bin/sh\n[ "$GIT_TERMINAL_PROMPT" = 0 ] || exit 1\n'
+        'case "$1" in Username*) echo user;; Password*) echo token;; esac\n'
+    )
+    askpass.chmod(0o755)
+    monkeypatch.setenv("GIT_ASKPASS", str(askpass))
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "http")
+    handler = partial(PrivateRepository, directory=seed)
+    with HTTPServer(("127.0.0.1", 0), handler) as server:
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv(
+            "GIT_CONFIG_KEY_0", f"url.http://127.0.0.1:{server.server_port}/.git.insteadOf"
+        )
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://git.example/owner/private.git")
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+@then("the chat opens with the private project's files without asking the user to sign in")
+def _chat_reads_private_project(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    [(cwd, _, _, _)] = scenario_state["agent_launches"]
+    assert f"Cwd: {cwd}" in scenario_state["stdout"].splitlines()
+    assert (Path(cwd) / "README.md").read_text(encoding="utf-8") == "project files\n"
+
+
+@given("`ssh://git@ssh.github.com:443/OWNER/REPO.git` is available")
+def _github_ssh_over_https_port_is_available(monkeypatch, tmp_path):
+    seed = _seed_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{seed.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "ssh://git@ssh.github.com:443/OWNER/REPO.git")
+
+
+@then(
+    "the chat briefing explains how to hand off a change to a coding agent that opens a pull request"
+)
+def _chat_offers_github_handoff(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
+    url = "ssh://git@ssh.github.com:443/OWNER/REPO.git"
+    assert (
+        subprocess.check_output(
+            ["git", "config", "--local", "--get", "remote.origin.url"], cwd=cwd, text=True
+        ).rstrip("\n")
+        == url
+    )
+    assert f"Repository URL: {url}" in prompt.splitlines()
+    assert "workdash code <TODO_ID> --autostart --json" in prompt
+    assert "opens a pull request" in prompt
+
+
+@given(
+    "the first checkout for `Acme/Project#ISSUE-42` needs Git settings scoped to `Acme_Project/`"
+)
+def _coding_git_access_is_scoped(scenario_state, monkeypatch, tmp_path):
+    seed = _seed_project(tmp_path, monkeypatch)
+    scenario_state["github"].add_issue("Acme/Project#42")
+    scenario_state["real_worktree"] = True
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
+    subprocess.run(["git", "branch", "issue-42"], cwd=seed, check=True)
+    checkout = Path(scenario_state["api_session"].config.workdir).resolve() / "Acme_Project"
+    config = tmp_path / "gitconfig"
+    config.write_text(f'[includeIf "gitdir:{checkout}/"]\n\tpath = checkout.gitconfig\n')
+    (tmp_path / "checkout.gitconfig").write_text(
+        f'[url "{seed.as_uri()}"]\n\tinsteadOf = https://github.com/Acme/Project\n'
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+
+    def clone(args, *, repository, unattended):
+        assert args[:-1] == ["gh", "repo", "clone", "Acme/Project"]
+        subprocess.run(["git", "clone", f"https://github.com/{repository}", args[-1]], check=True)
+
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+
+
+@then("the coding agent opens in an issue worktree backed by the `Acme_Project` checkout")
+def _code_uses_the_mixed_case_checkout(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    [(cwd, _, _, _)] = scenario_state["agent_launches"]
+    workdir = Path(scenario_state["api_session"].config.workdir)
+    worktree = Path(cwd)
+    assert f"Cwd: {worktree}" in scenario_state["stdout"].splitlines()
+    assert (
+        git_module.GitHelper().find_worktree_for_branch(workdir / "Acme_Project", "issue-42")
+        == worktree
     )
 
 

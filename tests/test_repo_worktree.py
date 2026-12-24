@@ -105,9 +105,17 @@ def _git_show_toplevel(cmd: list[str], cwd: Path | str) -> subprocess.CompletedP
 # --- Pure path tests (no mocking) ---
 
 
-def test_main_repo_path_uses_owner_underscore_repo() -> None:
-    result = main_repo_path("~/wrk", "owner/repo")
-    assert result == Path("~/wrk").expanduser() / "owner_repo"
+@pytest.mark.parametrize(
+    "repo, name",
+    [
+        ("owner/repo", "owner_repo"),
+        ("Acme/2025", "Acme_2025"),
+        ("Acme/Project_042", "Acme_Project_042"),
+        ("https://github.com/Acme/Project.git", "acme_project"),
+    ],
+)
+def test_main_repo_path_uses_owner_underscore_repo(repo: str, name: str) -> None:
+    assert main_repo_path("~/wrk", repo) == Path("~/wrk").expanduser() / name
 
 
 @pytest.mark.parametrize("repo", ["badformat", "http://forge.example/owner/repo"])
@@ -1682,6 +1690,38 @@ def test_first_chat_clone_honors_git_config_scoped_to_the_shared_checkout(
     assert git.remote_url(checkout, "origin") == origin
 
 
+def test_numbered_coding_base_leaves_another_issues_worktree_path_free(
+    tmp_path, monkeypatch, clone_seed
+):
+    if clone_seed.with_name("SEED").exists():
+        pytest.skip("Requires case-sensitive checkout paths")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/Acme/Project_42.git")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{clone_seed}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "https://github.com/Acme/Project.git")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    subprocess.run(["git", "branch", "issue-42"], cwd=clone_seed, check=True)
+    git = GitHelper()
+    github = MagicMock(spec=GitHubClient)
+    github.clone_repository.side_effect = lambda repo, dest: git.clone_repository(
+        f"https://github.com/{repo}.git", dest
+    )
+    workdir = tmp_path / "work"
+
+    first = Path(
+        ensure_worktree(
+            str(workdir), make_issue(1, "Acme/Project_42"), git=git, github_client=github
+        )
+    )
+    second = Path(
+        ensure_worktree(str(workdir), make_issue(42, "Acme/Project"), git=git, github_client=github)
+    )
+
+    assert second == workdir / "Acme_Project_42"
+    assert git.branch_tracks_repository(first, "issue-1", "Acme/Project_42")
+    assert git.branch_tracks_repository(second, "issue-42", "Acme/Project")
+
+
 def test_targeted_todos_with_different_ssh_logins_use_separate_bases(
     tmp_path, monkeypatch, clone_seed
 ):
@@ -2268,6 +2308,7 @@ def test_github_case_variants_share_chat_and_coding_checkout(
         assert checkouts[0] == legacy
     else:
         assert checkouts[0].is_relative_to(Path(workdir) / ".workdash-chat")
+        assert checkouts[0].name == "owner_repo"
 
     worktree = Path(ensure_worktree(workdir, make_issue(1), git=git, github_client=github))
     assert git.branch_tracks_repository(worktree, "issue-1", "owner/repo")

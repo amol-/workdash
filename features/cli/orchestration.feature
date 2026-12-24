@@ -58,6 +58,20 @@ Feature: CLI orchestration commands
     When the user runs `workdash chat OWNER/Repo`
     Then the command reuses the same checkout
 
+  @id:F-CLI-ORCHESTRATION-S061
+  Scenario: Open a project chat with the dashboard's private Git credentials
+    Given a server-backed Workdash session is ready to answer
+    And the dashboard has a Git askpass script for `https://git.example/owner/private.git`
+    When the user runs `workdash chat https://git.example/owner/private.git`
+    Then the chat opens with the private project's files without asking the user to sign in
+
+  @id:F-CLI-ORCHESTRATION-S062
+  Scenario: Plan a GitHub change in a project chat over SSH port 443
+    Given a server-backed Workdash session is ready to answer
+    And `ssh://git@ssh.github.com:443/OWNER/REPO.git` is available
+    When the user runs `workdash chat ssh://git@ssh.github.com:443/OWNER/REPO.git`
+    Then the chat briefing explains how to hand off a change to a coding agent that opens a pull request
+
   @id:F-CLI-ORCHESTRATION-S056
   Scenario: Keep coding out of a fork's project chat checkout
     Given a server-backed Workdash session is ready to answer
@@ -212,6 +226,13 @@ Feature: CLI orchestration commands
     When the user runs `workdash code owner/repo#ISSUE-1 --agent pi`
     Then the command shows that pane `terminal_7` is already running for `owner/repo#ISSUE-1`
     And no coding agent is launched
+
+  @id:F-CLI-ORCHESTRATION-S063
+  Scenario: Start coding with Git settings scoped to the project's usual checkout
+    Given a server-backed Workdash session is ready to answer
+    And the first checkout for `Acme/Project#ISSUE-42` needs Git settings scoped to `Acme_Project/`
+    When the user runs `workdash code Acme/Project#ISSUE-42 --agent pi`
+    Then the coding agent opens in an issue worktree backed by the `Acme_Project` checkout
 
   @id:F-CLI-ORCHESTRATION-S040
   Scenario: Code launches a plan-first coding session by default

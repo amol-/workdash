@@ -19,6 +19,7 @@ from .github_client import GitHubClient
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers, worktree_item_number
 
 _ISSUE_BRANCH_RE = re.compile(r"^issue-(\d+)$")
+_ITEM_PATH_RE = re.compile(r".+_.+_[1-9][0-9]*")
 
 
 class CheckoutCloneInProgress(RuntimeError):
@@ -29,7 +30,11 @@ def main_repo_path(workdir: str, repo: str | RepositoryTarget) -> Path:
     """Return the ordinary clone location."""
     target = _resolve_target(repo) if isinstance(repo, str) else repo
     name = "_".join(target.path.rsplit("/", 2)[-2:])
-    return Path(workdir).expanduser() / (name.lower() if target.host == "github.com" else name)
+    # Keep numbered GitHub bases at their established location so a case change
+    # cannot take another item's worktree path.
+    if target.host == "github.com" and (not target.shorthand or _ITEM_PATH_RE.fullmatch(name)):
+        name = name.lower()
+    return Path(workdir).expanduser() / name
 
 
 def ensure_project_checkout(
@@ -608,11 +613,12 @@ def _reuse_or_clone_base(
 
 def _base_checkout_paths(workdir: str, target: RepositoryTarget) -> tuple[Path, Path]:
     ordinary = main_repo_path(workdir, target)
+    cache_name = ordinary.name.lower() if target.host == "github.com" else ordinary.name
     cache = (
         ordinary.parent
         / ".workdash-chat"
         / sha256(target.remote_identity.encode()).hexdigest()
-        / ordinary.name
+        / cache_name
     )
     return ordinary, cache
 
@@ -624,6 +630,7 @@ def _find_base_checkout(
     ordinary, cache = paths
     legacy = []
     if target.host == "github.com" and ordinary.parent.is_dir():
+        ordinary = ordinary.with_name(ordinary.name.lower())
         legacy = sorted(
             path
             for path in ordinary.parent.iterdir()

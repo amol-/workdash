@@ -4074,6 +4074,7 @@ def _stub_chat_pane(monkeypatch, session):
     "project,backend,clone_argv",
     [
         ("Owner/Repo", "github.com", ["gh", "repo", "clone"]),
+        ("https://ssh.github.com:443/owner/repo.git", "ssh.github.com:443", ["git", "clone"]),
         ("https://gitlab.com/group/owner/repo.git", "gitlab.com", ["git", "clone"]),
         ("git@codeberg.org:team/docs.git", "codeberg.org", ["git", "clone"]),
         ("ssh://git@codeberg.org/owner/repo.git", "codeberg.org", ["git", "clone"]),
@@ -4511,7 +4512,7 @@ def test_chat_unconfirmed_launch_points_to_the_full_pane_list(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("project", ["owner/repo", "https://example.invalid/owner/repo.git"])
-def test_chat_clone_does_not_invoke_askpass_for_an_http_auth_challenge(
+def test_chat_clone_stays_unattended_without_git_askpass(
     monkeypatch, tmp_path, chat_session, project
 ):
     requested = Event()
@@ -4537,7 +4538,7 @@ def test_chat_clone_does_not_invoke_askpass_for_an_http_auth_challenge(
     invoked = tmp_path / "askpass-invoked"
     askpass.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(invoked))}\nexit 1\n")
     askpass.chmod(0o755)
-    monkeypatch.setenv("GIT_ASKPASS", str(askpass))
+    monkeypatch.delenv("GIT_ASKPASS", raising=False)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
@@ -4546,13 +4547,15 @@ def test_chat_clone_does_not_invoke_askpass_for_an_http_auth_challenge(
     monkeypatch.setattr(executor, "launch", launch)
 
     with HTTPServer(("127.0.0.1", 0), PrivateRepository) as server:
-        monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
         monkeypatch.setenv(
             "GIT_CONFIG_KEY_0", f"url.http://127.0.0.1:{server.server_port}/.insteadOf"
         )
         monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://example.invalid/")
         monkeypatch.setenv("GIT_CONFIG_KEY_1", "credential.helper")
         monkeypatch.setenv("GIT_CONFIG_VALUE_1", f"!touch {shlex.quote(str(helper_used))}; :")
+        monkeypatch.setenv("GIT_CONFIG_KEY_2", "core.askPass")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_2", str(askpass))
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:

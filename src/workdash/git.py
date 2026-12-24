@@ -995,7 +995,7 @@ def run_repository_clone(
             **os.environ,
             "GH_PROMPT_DISABLED": "1",
             "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ASKPASS": "false",
+            "GIT_ASKPASS": os.environ.get("GIT_ASKPASS", "false"),
             "SSH_ASKPASS_REQUIRE": "never",
             "GCM_INTERACTIVE": "false",
         },
