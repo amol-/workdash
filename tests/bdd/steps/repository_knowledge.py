@@ -14,21 +14,42 @@ from workdash.control.httpserver.app import make_control_app
 from workdash.launcher import build_launch_agent_prompt
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
+from .common import make_work_item
 
-@given("Workdash has an analysis for a repository", target_fixture="knowledge")
-def knowledge(tmp_path, monkeypatch):
-    cli = os.environ.get("JOPLIN_CLI")
-    if not cli:
-        pytest.skip("set JOPLIN_CLI to run real Joplin acceptance")
+
+@pytest.fixture
+def knowledge_root(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    root = tmp_path / ".config/workdash"
-    analyses = root / "cache" / "analyses"
+    return tmp_path / ".config/workdash"
+
+
+@given("Workdash has an analysis for a repository", target_fixture="knowledge_items")
+def cached_analysis(knowledge_root):
+    analyses = knowledge_root / "cache" / "analyses"
     analyses.mkdir(parents=True)
     (analyses / "owner_repo_ISSUE1.json").write_text(
         json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
     )
     (analyses / "owner_repo_ISSUE-1.md").write_text("Analysis for the coding agent")
-    session = SimpleNamespace(webdav_cache_root=root / "cache")
+    return []
+
+
+@given(
+    "the dashboard shows a repository with no existing notes or analyses",
+    target_fixture="knowledge_items",
+)
+def empty_repository():
+    return [make_work_item(repo="owner/repo")]
+
+
+@pytest.fixture
+def knowledge(tmp_path, knowledge_root, knowledge_items):
+    cli = os.environ.get("JOPLIN_CLI")
+    if not cli:
+        pytest.skip("set JOPLIN_CLI to run real Joplin acceptance")
+    session = SimpleNamespace(
+        webdav_cache_root=knowledge_root / "cache", work_items=knowledge_items
+    )
     app = make_control_app(session, server_version="test")
     server = make_server("127.0.0.1", 0, app)
     thread = threading.Thread(target=server.serve_forever)
@@ -47,7 +68,7 @@ def knowledge(tmp_path, monkeypatch):
         joplin("config", "revisionService.enabled", "false")
         joplin("config", "sync.target", "5")
         joplin("config", "sync.5.path", f"http://127.0.0.1:{server.server_port}/webdav/")
-        yield {"root": root, "joplin": joplin}
+        yield {"root": knowledge_root, "joplin": joplin}
     finally:
         server.shutdown()
         thread.join()
@@ -64,6 +85,14 @@ def read_analysis(knowledge):
     joplin = knowledge["joplin"]
     joplin("use", "analyses")
     assert "Analysis for the coding agent" in joplin("cat", "ISSUE-1")
+
+
+@then("the repository has an empty notes notebook in Joplin")
+def empty_notes(knowledge):
+    joplin = knowledge["joplin"]
+    assert "owner__repo" in joplin("ls", "/")
+    joplin("use", "notes")
+    assert not joplin("ls").strip()
 
 
 @when("I add a note to the repository notes notebook and sync")

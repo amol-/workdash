@@ -20,7 +20,7 @@ def test_joplin_can_read_analyses_without_access_to_control_state(tmp_path):
         json.dumps({"work_item": {"repo": "owner/repo", "number": 43, "item_type": "issue"}})
     )
     (analyses / "owner_repo_ISSUE43.md").write_text("legacy ignored")
-    session = SimpleNamespace(webdav_cache_root=tmp_path)
+    session = SimpleNamespace(webdav_cache_root=tmp_path, work_items=[])
     app = make_control_app(session, server_version="test")
 
     def request(path, method="GET", **headers):
@@ -48,7 +48,7 @@ def test_joplin_can_read_analyses_without_access_to_control_state(tmp_path):
 
 
 def test_webdav_applies_browser_guards_before_dispatch(tmp_path):
-    session = SimpleNamespace(webdav_cache_root=tmp_path)
+    session = SimpleNamespace(webdav_cache_root=tmp_path, work_items=[])
     app = make_control_app(session, accepted_ips=("192.0.2.0/24",), server_version="test")
 
     def request(method, path="/webdav/", *, peer="127.0.0.1", **headers):
@@ -86,7 +86,7 @@ def test_joplin_can_sync_repository_notes(tmp_path):
     notes.mkdir(parents=True)
     existing = notes / "ideas.md"
     existing.write_text("# Ideas\n\nOriginal body\n")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
 
     def request(path, method="GET", body=None, **headers):
@@ -132,7 +132,7 @@ def test_joplin_rejects_writes_outside_known_notes(tmp_path):
     )
     analysis = analyses / "owner_repo_ISSUE-1.md"
     analysis.write_text("Protected analysis")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
 
     def request(path, method="GET", body=None, **headers):
@@ -184,7 +184,7 @@ def test_joplin_rejects_symlink_note_destination(tmp_path, category, target_kind
     ).hexdigest()
     destination = root / f"{note_id}--{origin}.md"
     destination.symlink_to(target)
-    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]))
     folder_id = hashlib.md5(f"{category}:owner/first".encode(), usedforsecurity=False).hexdigest()
     body = f"Title\n\nReplacement\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1".encode()
     response = Request.blank(
@@ -199,37 +199,115 @@ def test_joplin_rejects_symlink_note_destination(tmp_path, category, target_kind
         assert target.read_text() == "Protected content"
 
 
-def test_joplin_can_create_an_empty_note(tmp_path):
-    notes = tmp_path / "notes" / "owner" / "repo"
-    notes.mkdir(parents=True)
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
-    app = make_control_app(session, server_version="test")
-    listing = Request.blank(
-        "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
-    ).get_response(app)
-    folder = next(
-        node.text
-        for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")
-        if node.text.endswith(".md")
-        and Request.blank(node.text, environ={"REMOTE_ADDR": "127.0.0.1"})
-        .get_response(app)
-        .text.startswith("notes\n")
+def test_joplin_can_create_and_edit_first_note(tmp_path):
+    notes = tmp_path / "notes/owner/repo"
+    session = SimpleNamespace(
+        webdav_cache_root=tmp_path / "cache", work_items=[SimpleNamespace(repo="owner/repo")]
     )
-    folder_id = folder.rsplit("/", 1)[1][:-3]
-    note_id = "e" * 32
-    body = f"Empty\n\nid: {note_id}\nparent_id: {folder_id}\ntype_: 1".encode()
-    response = Request.blank(
-        f"/webdav/{note_id}.md", method="PUT", body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
-    ).get_response(app)
-    assert response.status_int == 201
-    assert next(notes.glob(f"{note_id}--*.md")).read_text() == '<!-- workdash-title: "Empty" -->\n'
+    app = make_control_app(session, server_version="test")
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    listing = request("/webdav/", "PROPFIND")
+    assert listing.status_int == 207
+    folders = {
+        request(href.text).text.splitlines()[0]: href.text.rsplit("/", 1)[1][:-3]
+        for href in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if href.text.endswith(".md")
+    }
+    assert f"parent_id: {folders['owner__repo']}" in request(f"/webdav/{folders['notes']}.md").text
+    assert not notes.exists()
+    note_path = f"/webdav/{'e' * 32}.md"
+    fields = f"id: {'e' * 32}\nparent_id: {folders['notes']}\ntype_: 1"
+    assert request(note_path, "PUT", f"Empty\n\n{fields}".encode()).status_int == 201
+    (note,) = notes.glob("*.md")
+    assert note.read_text() == '<!-- workdash-title: "Empty" -->\n'
+    assert (
+        request(note_path, "PUT", f"First note\n\nUpdated body\n\n{fields}".encode()).status_int
+        == 204
+    )
+    assert note.read_text() == '<!-- workdash-title: "First note" -->\nUpdated body'
+    response = request(note_path)
+    assert response.status_int == 200
+    assert response.text.startswith("First note\n\nUpdated body\n\n")
+    assert f"parent_id: {folders['notes']}" in response.text
+
+
+def test_joplin_notebooks_follow_dashboard_refresh_without_changing_ids(tmp_path):
+    (tmp_path / "notes/owner/local").mkdir(parents=True)
+    memory = tmp_path / "memory/owner/second"
+    memory.mkdir(parents=True)
+    first = SimpleNamespace(repo="owner/first")
+    second = SimpleNamespace(repo="owner/second")
+    session = SimpleNamespace(
+        webdav_cache_root=tmp_path / "cache",
+        config=SimpleNamespace(repositories=["owner/*", "owner/unloaded"]),
+        work_items=[first, first],
+    )
+    app = make_control_app(session)
+
+    def request(path, method="GET"):
+        return Request.blank(
+            path, method=method, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    def folders():
+        listing = request("/webdav/", "PROPFIND")
+        assert listing.status_int == 207
+        found = {}
+        for node in ElementTree.fromstring(listing.body).iter("{DAV:}href"):
+            if node.text.endswith(".md"):
+                item = request(node.text).text
+                assert "type_: 2" in item
+                parent_id = next(
+                    line[11:] for line in item.splitlines() if line.startswith("parent_id: ")
+                )
+                key = (item.splitlines()[0], parent_id)
+                assert key not in found and node.text not in found.values()
+                found[key] = node.text
+        return found
+
+    before = folders()
+    root_id = before[("Workdash", "")].rsplit("/", 1)[1][:-3]
+    assert {title for title, parent in before if parent == root_id} == {
+        "owner__first",
+        "owner__local",
+    }
+    first_id = before[("owner__first", root_id)].rsplit("/", 1)[1][:-3]
+    local_id = before[("owner__local", root_id)].rsplit("/", 1)[1][:-3]
+    assert {title for title, parent in before if parent == first_id} == {"notes"}
+    assert {title for title, parent in before if parent == local_id} == {"analyses", "notes"}
+    assert folders() == before
+    app = make_control_app(session)
+    assert folders() == before
+
+    session.work_items = [first, second]
+    refreshed = folders()
+    assert {title for title, parent in refreshed if parent == root_id} == {
+        "owner__first",
+        "owner__local",
+        "owner__second",
+    }
+    second_id = refreshed[("owner__second", root_id)].rsplit("/", 1)[1][:-3]
+    assert {title for title, parent in refreshed if parent == second_id} == {"notes"}
+    assert before.items() <= refreshed.items()
+    (memory / "guide.md").write_text("Local memory")
+    assert request("/webdav/owner__second/memory/guide.md").status_int == 404
+    assert folders() == refreshed
+
+    session.work_items = [first]
+    assert request(refreshed[("notes", second_id)]).status_int == 404
+    assert folders() == before
 
 
 @pytest.mark.parametrize("setting", ["encryption_applied: 1", "markup_language: 2", "is_todo: 1"])
 def test_joplin_rejects_unsupported_notes(tmp_path, setting):
     notes = tmp_path / "notes" / "owner" / "repo"
     notes.mkdir(parents=True)
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
     listing = Request.blank(
         "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
@@ -260,7 +338,7 @@ def test_joplin_trash_deletes_source(tmp_path):
     note_id = hashlib.md5(
         f"notes:owner/repo:{note.name}".encode(), usedforsecurity=False
     ).hexdigest()
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
     listing = Request.blank(
         "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
@@ -293,7 +371,7 @@ def test_repository_subnotebooks_and_trash(tmp_path):
     memory.mkdir(parents=True)
     (memory / "guide.md").write_text("# Guide\n\nMemory")
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=root),
+        SimpleNamespace(webdav_cache_root=root, work_items=[]),
         server_version="test",
     )
 
@@ -351,7 +429,7 @@ def test_joplin_preserves_body_headings_and_text(tmp_path):
     note = notes / f"{note_id}.md"
     note.write_text("# Old title\n\nOriginal")
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
     path = f"/webdav/{hashlib.md5(f'notes:owner/repo:{note.name}'.encode(), usedforsecurity=False).hexdigest()}.md"
@@ -377,7 +455,7 @@ def test_individual_sync_requests_do_not_read_unrelated_notes(tmp_path, monkeypa
     for i in range(20):
         (notes / f"{i:032x}.md").write_text(f"# Note {i}\n\nContent")
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
     read_text = Path.read_text
@@ -416,7 +494,7 @@ def test_virtual_repository_paths_are_readable_and_writable(tmp_path):
     memory = tmp_path / "memory/owner/repo"
     memory.mkdir(parents=True)
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=root),
+        SimpleNamespace(webdav_cache_root=root, work_items=[]),
         server_version="test",
     )
 
@@ -447,7 +525,7 @@ def test_webdav_listing_hrefs_can_be_followed_with_reserved_characters(tmp_path)
     directory.mkdir(parents=True)
     (directory / "a#b?.md").write_text("Reserved characters")
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
 
@@ -474,7 +552,7 @@ def test_webdav_nested_directories_and_history_setting(tmp_path):
     memory = tmp_path / "memory/owner/repo"
     memory.mkdir(parents=True)
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
 
@@ -529,7 +607,7 @@ def test_virtual_paths_do_not_follow_symlinks_outside_repository(tmp_path, categ
         (root / "link").symlink_to(outside.parent, target_is_directory=True)
         suffix = "link/state.md"
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
     path = f"/webdav/owner__repo/{category}/{suffix}"
@@ -550,7 +628,7 @@ def test_individual_note_requests_reflect_external_changes(tmp_path):
     notes.mkdir(parents=True)
     existing = notes / ("a" * 32 + ".md")
     existing.write_text("original body")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
 
     def request(path, method="GET"):
@@ -578,7 +656,7 @@ def test_invalid_analysis_metadata_does_not_break_listing(tmp_path):
     (analyses / "invalid.json").write_text(
         json.dumps({"work_item": {"repo": None, "number": 1, "item_type": "issue"}})
     )
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
     response = Request.blank(
         "/webdav/", method="PROPFIND", environ={"REMOTE_ADDR": "127.0.0.1"}
@@ -591,7 +669,7 @@ def test_literal_files_are_not_projected_as_notes(tmp_path, category):
     for name in ("notes", "memory"):
         (tmp_path / name / "owner/repo").mkdir(parents=True)
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
 
@@ -637,7 +715,7 @@ def test_unreadable_content_does_not_block_listing(tmp_path, monkeypatch, kind):
         unreadable_key, readable_key = "analysis:owner/repo:ISSUE:1", "analysis:owner/repo:ISSUE:2"
     target.write_text("content")
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
     original = Path.read_text
@@ -666,7 +744,7 @@ def test_two_repositories_have_isolated_notebooks_and_edits(tmp_path):
             path.parent.mkdir(parents=True)
             path.write_text(f"# {repo} {category}\n\nOriginal {repo} {category}")
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
 
@@ -729,7 +807,7 @@ def test_webdav_does_not_expose_or_modify_workdash_state(tmp_path):
         path.write_text(content)
     (tmp_path / "cache/analyses/owner_repo_ISSUE-1.md").write_text("Public analysis")
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
 
@@ -769,7 +847,7 @@ def test_listings_only_read_requested_items_and_isolate_invalid_markdown(tmp_pat
     bad = notes / "bad.md"
     good.write_text("# Good\nContent")
     bad.write_bytes(b"\xff")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
     reads = []
     read_bytes, read_text = Path.read_bytes, Path.read_text
@@ -820,7 +898,7 @@ def test_joplin_listing_is_incremental(tmp_path):
     notes.mkdir(parents=True)
     note = notes / "note.md"
     note.write_text("# Note\nFirst")
-    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]))
 
     def request(path, method="GET"):
         return Request.blank(
@@ -860,7 +938,7 @@ def test_joplin_listing_survives_restart_and_detects_backdated_changes(tmp_path)
     notes.mkdir(parents=True)
     note = notes / "note.md"
     note.write_text("First")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
 
     def listing(app):
         response = Request.blank(
@@ -905,7 +983,7 @@ def test_joplin_listing_advances_past_future_mtime(tmp_path):
     note.write_text("First")
     future = time.time() + 86400
     os.utime(note, (future, future))
-    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]))
     href = (
         f"/webdav/{hashlib.md5(b'notes:owner/repo:note.md', usedforsecurity=False).hexdigest()}.md"
     )
@@ -946,7 +1024,7 @@ def test_joplin_downloads_listed_notes_and_analyses_without_rediscovery(tmp_path
             )
         )
         (analyses / f"owner_repo_ISSUE-{number}.md").write_text(f"Analysis {number}")
-    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]))
     assert (
         Request.blank("/webdav/", environ={"REMOTE_ADDR": "127.0.0.1"}, method="PROPFIND")
         .get_response(app)
@@ -982,7 +1060,7 @@ def test_listed_download_does_not_check_unrelated_directories(tmp_path, monkeypa
         directory = notes / f"other{number}"
         directory.mkdir()
         unrelated.append(directory)
-    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]))
     assert (
         Request.blank("/webdav/", environ={"REMOTE_ADDR": "127.0.0.1"}, method="PROPFIND")
         .get_response(app)
@@ -1016,7 +1094,7 @@ def test_cached_analysis_disappears_when_metadata_is_removed(tmp_path):
         json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
     )
     (analyses / "owner_repo_ISSUE-1.md").write_text("analysis")
-    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]))
     href = f"/webdav/{hashlib.md5(b'analysis:owner/repo:ISSUE:1', usedforsecurity=False).hexdigest()}.md"
     Request.blank("/webdav/", environ={"REMOTE_ADDR": "127.0.0.1"}, method="PROPFIND").get_response(
         app
@@ -1042,7 +1120,7 @@ def test_future_mtime_does_not_hide_edit_after_restart(tmp_path):
     note.write_text("First")
     future = time.time() + 86400
     os.utime(note, (future, future))
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     href = (
         f"/webdav/{hashlib.md5(b'notes:owner/repo:note.md', usedforsecurity=False).hexdigest()}.md"
     )

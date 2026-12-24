@@ -33,7 +33,7 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
     local_memory = memory / "memory.md"
     local_note.write_text("# Local note\n\nLocal note content")
     local_memory.write_text("# Local memory\n\nLocal memory content")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
     downloaded = []
     underlying_app = app
@@ -146,6 +146,18 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
         joplin("use", "notes")
         assert "Second same-second version" in joplin("cat", "Same-second note")
         assert "Second same-second version" in other("cat", "Same-second note")
+
+        session.work_items = [SimpleNamespace(repo="owner/new-repo")]
+        joplin("sync")
+        assert "owner__new-repo" in joplin("ls", "-l", "/")
+        downloaded.clear()
+        joplin("sync")
+        assert downloaded == []
+        with sqlite3.connect(tmp_path / "profile/database.sqlite") as db:
+            assert db.execute(
+                "SELECT COUNT(*) FROM folders child JOIN folders repo ON child.parent_id = repo.id "
+                "WHERE child.title = 'notes' AND repo.title = 'owner__new-repo'"
+            ).fetchone() == (1,)
     finally:
         server.shutdown()
         thread.join()

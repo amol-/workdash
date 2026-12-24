@@ -124,6 +124,8 @@ for _step_module in (
             "worktree_remote",
             "include_backend",
             "pin_backend",
+            "knowledge",
+            "knowledge_root",
         }:
             globals()[_name] = getattr(_step_module, _name)
 

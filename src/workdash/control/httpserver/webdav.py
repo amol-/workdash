@@ -15,12 +15,19 @@ from xml.etree import ElementTree as ET
 from ...analysis_cache import sanitize_cache_filename_component
 
 
-def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):
+def serve_webdav(
+    environ, start_response, cache_root: Path, dashboard_repos: set[str], sync_state: dict
+):
     method = environ["REQUEST_METHOD"]
     path = environ.get("PATH_INFO", "").removeprefix("/webdav").strip("/")
     try:
         entries, writable, note_paths = _sync_projection(
-            cache_root, sync_state, method, path, environ.get("HTTP_DEPTH", "infinity")
+            cache_root,
+            dashboard_repos,
+            sync_state,
+            method,
+            path,
+            environ.get("HTTP_DEPTH", "infinity"),
         )
     except (OSError, UnicodeError):
         content = b"Unable to read repository knowledge; retry sync."
@@ -118,7 +125,16 @@ def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):
     return [b"" if method == "HEAD" else content]
 
 
-def _sync_projection(cache_root, sync_state, method, path, depth):
+def _sync_projection(cache_root, dashboard_repos, sync_state, method, path, depth):
+    dashboard_repo_times = sync_state.get("dashboard_repo_times", {})
+    if dashboard_repos != dashboard_repo_times.keys():
+        sync_state.pop("items", None)
+        # Joplin skips newly listed notebooks older than its last sync.
+        first_seen = time.time()
+        dashboard_repo_times = {
+            repo: dashboard_repo_times.get(repo, first_seen) for repo in sorted(dashboard_repos)
+        }
+        sync_state["dashboard_repo_times"] = dashboard_repo_times
     cached = sync_state.get("items", {}).get(path)
     if method in ("GET", "HEAD") and cached:
         data, modified, source, metadata, signature = cached
@@ -137,6 +153,7 @@ def _sync_projection(cache_root, sync_state, method, path, depth):
         root_listing = method == "PROPFIND" and not path and depth != "0"
         entries, writable, note_paths, sources = _project_knowledge(
             cache_root,
+            dashboard_repo_times,
             path if method in ("GET", "HEAD", "PROPFIND") else None,
             method == "PROPFIND" and depth != "0",
         )
@@ -295,7 +312,12 @@ def _write_joplin_item(environ, method, path, cache_root, entries, writable, not
     return status
 
 
-def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
+def _project_knowledge(
+    cache_root: Path,
+    dashboard_repo_times: dict[str, float],
+    requested: str | None,
+    listing: bool,
+):
     entries = {
         "": (None, 0),
         ".sync": (None, 0),
@@ -332,23 +354,14 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
 
     root_id = hashlib.md5(b"workdash", usedforsecurity=False).hexdigest()
     entries[f"{root_id}.md"] = (_serialize_item("Workdash", root_id, "", 0), 0)
-    notebooks = {}
+    repositories = {}
     note_paths = {}
     sources = {}
-    for repo, owner, name, kind, number, analysis, metadata, modified in _discover_analyses(
-        cache_root
-    ):
-        notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
-        notebooks[notebook_id] = repo
+    for repo, kind, number, analysis, metadata, modified in _discover_analyses(cache_root):
+        repositories[repo] = max(modified, repositories.get(repo, 0))
         note_id = hashlib.md5(
             f"analysis:{repo}:{kind}:{number}".encode(), usedforsecurity=False
         ).hexdigest()
-        folder_name = f"{notebook_id}.md"
-        folder_mtime = max(modified, entries.get(folder_name, (None, 0))[1])
-        entries[folder_name] = (
-            _serialize_item(f"{owner}__{name}", notebook_id, root_id, folder_mtime),
-            folder_mtime,
-        )
         parent_id = hashlib.md5(f"analyses:{repo}".encode(), usedforsecurity=False).hexdigest()
         item_name = f"{note_id}.md"
         sources[item_name] = (analysis, metadata)
@@ -367,10 +380,7 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
             entries[item_name] = (data, modified)
         except (OSError, UnicodeError):
             pass
-        virtual_repo = f"{owner}__{name}"
-        entries[virtual_repo] = (None, modified)
-        entries[f"{virtual_repo}/analyses"] = (None, modified)
-        virtual_analysis = f"{virtual_repo}/analyses/{kind}-{number}.md"
+        virtual_analysis = f"{repo.replace('/', '__')}/analyses/{kind}-{number}.md"
         with suppress(OSError):
             entries[virtual_analysis] = (
                 analysis.read_bytes() if needed(virtual_analysis) else b"",
@@ -379,33 +389,50 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
 
     for owner_dir, repo_dir in _discover_note_repositories(cache_root):
         repo = f"{owner_dir.name}/{repo_dir.name}"
-        notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
-        notebooks[notebook_id] = repo
-        folder_name = f"{notebook_id}.md"
-        modified = max(repo_dir.stat().st_mtime, entries.get(folder_name, (None, 0))[1])
-        entries[folder_name] = (
-            _serialize_item(f"{owner_dir.name}__{repo_dir.name}", notebook_id, root_id, modified),
-            modified,
-        )
+        repositories[repo] = max(repo_dir.stat().st_mtime, repositories.get(repo, 0))
 
-    writable = _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sources)
+    writable = _project_notebooks(
+        cache_root,
+        root_id,
+        repositories,
+        dashboard_repo_times,
+        entries,
+        note_paths,
+        needed,
+        sources,
+    )
 
     return entries, writable, note_paths, sources
 
 
-def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sources):
+def _project_notebooks(
+    cache_root,
+    root_id,
+    disk_repositories,
+    dashboard_repo_times,
+    entries,
+    note_paths,
+    needed,
+    sources,
+):
     writable = {}
-    for notebook_id, repo in notebooks.items():
+    for repo, repo_modified in (dashboard_repo_times | disk_repositories).items():
+        notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
         virtual_repo = repo.replace("/", "__")
-        entries[virtual_repo] = (None, entries[f"{notebook_id}.md"][1])
-        for category in ("analyses", "notes", "memory"):
+        entries[f"{notebook_id}.md"] = (
+            _serialize_item(virtual_repo, notebook_id, root_id, repo_modified),
+            repo_modified,
+        )
+        entries[virtual_repo] = (None, repo_modified)
+        categories = ("analyses", "notes", "memory") if repo in disk_repositories else ("notes",)
+        for category in categories:
             repo_dir = cache_root.parent / category / repo
             if category == "memory" and (
                 repo_dir.parent.is_symlink() or repo_dir.is_symlink() or not repo_dir.is_dir()
             ):
                 continue
             child_id = hashlib.md5(f"{category}:{repo}".encode(), usedforsecurity=False).hexdigest()
-            modified = entries[f"{notebook_id}.md"][1]
+            modified = repo_modified
             if repo_dir.is_dir() and not repo_dir.is_symlink():
                 modified = max(modified, repo_dir.stat().st_mtime)
             entries[f"{child_id}.md"] = (
@@ -506,7 +533,7 @@ def _discover_analyses(cache_root: Path):
             modified = analysis.stat().st_mtime
         except (ValueError, KeyError, TypeError, UnicodeError):
             continue
-        yield repo, owner, name, kind, number, analysis, metadata, modified
+        yield repo, kind, number, analysis, metadata, modified
 
 
 def _discover_note_repositories(cache_root: Path):

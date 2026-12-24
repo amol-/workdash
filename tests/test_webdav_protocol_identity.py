@@ -19,7 +19,7 @@ from workdash.control.httpserver.app import make_control_app
     ],
 )
 def test_unsupported_sync_settings_are_rejected_without_persistence(tmp_path, field, value):
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
 
     def request(method, body=None):
@@ -44,7 +44,7 @@ def test_path_derived_note_id_survives_content_edit_and_restart(tmp_path):
     second = notes / "second.md"
     first.write_text("# Same\n\nOriginal")
     second.write_text("# Same\n\nOriginal")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
 
     def projected_notes(app):
         def request(path, method="GET"):
@@ -79,7 +79,7 @@ def test_client_note_identity_stays_with_original_when_copied(tmp_path):
 
     original_dir = tmp_path / "notes/owner/zrepo"
     original_dir.mkdir(parents=True)
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[])
     app = make_control_app(session, server_version="test")
 
     def request(path, method="GET", body=None):
@@ -127,7 +127,7 @@ def test_legacy_note_copies_keep_path_identities(tmp_path):
     original = tmp_path / "notes/owner/zrepo" / ("b" * 32 + ".md")
     original.parent.mkdir(parents=True)
     original.write_text("original")
-    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]))
     original_id = hashlib.md5(
         f"notes:owner/zrepo:{original.name}".encode(), usedforsecurity=False
     ).hexdigest()
@@ -179,7 +179,7 @@ def test_client_note_copy_to_another_category_can_be_edited_independently(tmp_pa
     notes.mkdir(parents=True)
     memory.mkdir(parents=True)
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path / "cache", work_items=[]),
         server_version="test",
     )
 
