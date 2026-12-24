@@ -3288,9 +3288,8 @@ def test_reattach_does_not_move_another_clients_focused_shell(tmp_path, attempt)
         ("work-group", None),
         ("dashboard-group", "current"),
         ("dashboard-group", "legacy"),
-        ("missing-plugin", None),
     ],
-    ids=["work-group", "dashboard-group-current", "dashboard-group-legacy", "missing-plugin"],
+    ids=["work-group", "dashboard-group-current", "dashboard-group-legacy"],
 )
 def test_sole_reattach_cleans_dashboard_only_when_safe(
     tmp_path, monkeypatch, attempt, case, item_view
@@ -3304,165 +3303,170 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(
             run["approve_plugin"]()
             run["verify_dashboard_and_agent"]((tui, assistant))
             action, panes, wait = run["action"], run["panes"], run["wait_for"]
-            if case != "dashboard-group":
+            if case == "work-group":
                 draft = action(
                     "new-pane", "--tab-id", str(panes()[tui]["tab_id"]), "--no-focus"
                 ).strip()
-            if case != "missing-plugin":
-                with monkeypatch.context() as patch:
-                    for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
-                        patch.setenv(key, run["env"][key])
-                    session = _session_name_for_address(run["env"]["WORKDASH_HOST"])
-                    group = "dashboard" if case == "dashboard-group" else "user"
-                    work = [
-                        zellij_client.launch_pane(
-                            str(tmp_path),
-                            ["/bin/sh"],
-                            context="test",
-                            work_action="terminal",
+            with monkeypatch.context() as patch:
+                for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+                    patch.setenv(key, run["env"][key])
+                session = _session_name_for_address(run["env"]["WORKDASH_HOST"])
+                group = "dashboard" if case == "dashboard-group" else "user"
+                work = [
+                    zellij_client.launch_pane(
+                        str(tmp_path),
+                        ["/bin/sh"],
+                        context="test",
+                        work_action="terminal",
+                        zellij_session=session,
+                        group=group,
+                    ).pane_id
+                    for _ in range(2)
+                ]
+                if case == "dashboard-group":
+                    draft = zellij_client.open_viewer(
+                        session,
+                        [
+                            "/bin/sh",
+                            "-c",
+                            "echo VIEWER_READY; read -r line",
+                            "workdash-view",
+                            "workdash-group-pane",
+                            "workdash-view",
+                            "argument",
+                        ],
+                        executable="/bin/sh",
+                    )
+                    wait(
+                        lambda: run["screen"](draft),
+                        lambda text: "VIEWER_READY" in text.splitlines(),
+                        "standalone viewer did not start",
+                    )
+                    assert panes()[draft]["tab_name"] == "dashboard"
+                    document = tmp_path / "item.md"
+                    document.write_text("# Protected item document\n")
+                    executable = str(tmp_path / "workdash")
+                    if item_view == "current":
+                        before_view = panes()
+                        launcher.open_markdown(
+                            str(document),
+                            shlex.join([executable, "view"]),
+                            format="markdown",
+                            needs_pane=True,
                             zellij_session=session,
-                            group=group,
-                        ).pane_id
-                        for _ in range(2)
-                    ]
-                    if case == "dashboard-group":
-                        draft = zellij_client.open_viewer(
-                            session,
+                        )
+                        (item,) = panes().keys() - before_view.keys()
+                        assert panes()[item]["terminal_command"].startswith(
+                            "/bin/sh -c # workdash-view\n"
+                        )
+                    else:
+                        # Released item viewers ran inside the generic pane wrapper.
+                        item = launcher._launch_zellij_pane(
                             [
                                 "/bin/sh",
                                 "-c",
-                                "echo VIEWER_READY; read -r line",
+                                '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }',
                                 "workdash-view",
-                                "workdash-group-pane",
-                                "workdash-view",
-                                "argument",
+                                executable,
+                                "view",
+                                document.as_uri(),
                             ],
-                            executable="/bin/sh",
+                            zellij_session=session,
+                            floating=True,
+                            checked_executable=executable,
                         )
-                        wait(
-                            lambda: run["screen"](draft),
-                            lambda text: "VIEWER_READY" in text.splitlines(),
-                            "standalone viewer did not start",
-                        )
-                        assert panes()[draft]["tab_name"] == "dashboard"
-                        document = tmp_path / "item.md"
-                        document.write_text("# Protected item document\n")
-                        executable = str(tmp_path / "workdash")
-                        if item_view == "current":
-                            before_view = panes()
-                            launcher.open_markdown(
-                                str(document),
-                                shlex.join([executable, "view"]),
-                                format="markdown",
-                                needs_pane=True,
-                                zellij_session=session,
-                            )
-                            (item,) = panes().keys() - before_view.keys()
-                            assert panes()[item]["terminal_command"].startswith(
-                                "/bin/sh -c # workdash-view\n"
-                            )
-                        else:
-                            # Released item viewers ran inside the generic pane wrapper.
-                            item = launcher._launch_zellij_pane(
-                                [
-                                    "/bin/sh",
-                                    "-c",
-                                    '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }',
-                                    "workdash-view",
-                                    executable,
-                                    "view",
-                                    document.as_uri(),
-                                ],
-                                zellij_session=session,
-                                floating=True,
-                                checked_executable=executable,
-                            )
-                        wait(
-                            lambda: run["screen"](item),
-                            lambda text: "Protected item document" in text,
-                            "item viewer did not render",
-                        )
-                protected = [*work, item] if case == "dashboard-group" else work
-                before = {pid: panes()[pid] for pid in protected}
-                if case == "dashboard-group":
-                    assert before[item]["is_floating"]
-                project = int(action("new-tab", "--name", "project"))
-                (project_pane,) = [pid for pid, p in panes().items() if p["tab_id"] == project]
-                wait(
-                    run["clients"],
-                    lambda clients: list(clients.values()) == [project_pane],
-                    "project pane did not receive focus before detach",
-                )
-            else:
-                action("new-tab", "--name", "project")
-                [plugin] = _workdash_plugin_panes(
-                    json.loads(action("list-panes", "--json", "--all"))
-                )
-                action("close-pane", "-p", f"plugin_{plugin['id']}")
-                dashboard_tab = str(panes()[tui]["tab_id"])
-                run["type_in"](tui, "q")
-                wait(lambda: run["screen"](tui), lambda text: "Ctrl+Q" in text, "TUI did not quit")
-                tui = action(
-                    "new-pane",
-                    "--tab-id",
-                    dashboard_tab,
-                    "--no-focus",
-                    "--name",
-                    "workdash tui",
-                    "--",
-                    str(tmp_path / "workdash"),
-                    "--persistent-pane",
-                ).strip()
-                wait(
-                    lambda: run["screen"](tui),
-                    lambda text: "Loaded 0 item(s)." in text,
-                    "replacement TUI not ready",
-                )
-                assert not _workdash_plugin_panes(
-                    json.loads(action("list-panes", "--json", "--all"))
-                )
+                    wait(
+                        lambda: run["screen"](item),
+                        lambda text: "Protected item document" in text,
+                        "item viewer did not render",
+                    )
+            protected = [*work, item] if case == "dashboard-group" else work
+            before = {pid: panes()[pid] for pid in protected}
+            if case == "dashboard-group":
+                assert before[item]["is_floating"]
+            project = int(action("new-tab", "--name", "project"))
+            (project_pane,) = [pid for pid, p in panes().items() if p["tab_id"] == project]
+            wait(
+                run["clients"],
+                lambda clients: list(clients.values()) == [project_pane],
+                "project pane did not receive focus before detach",
+            )
             run["detach"]()
             fd = run["start"]()
-            if case != "missing-plugin":
+            wait(
+                lambda: run["cli_output"][fd],
+                lambda out: b"Workdash work group" in out,
+                "collision not reported",
+            )
+            wait(
+                run["clients"],
+                lambda clients: list(clients.values()) == [tui],
+                "returning client did not focus the dashboard after repair",
+            )
+            current = panes()
+            assert current[draft]["tab_name"] == (
+                "user" if case == "dashboard-group" else "dashboard"
+            )
+            if case == "dashboard-group":
+                assert current[item]["tab_name"] == "dashboard"
+                assert "Protected item document" in run["screen"](item)
+            assert all(
+                current[pid][key] == before[pid][key]
+                for pid in protected
+                for key in (
+                    "tab_id",
+                    "pane_x",
+                    "pane_y",
+                    "pane_rows",
+                    "pane_columns",
+                    "is_floating",
+                )
+            )
+
+
+@pytest.mark.parametrize("attempt", range(2))
+def test_sole_reattach_resumes_cleanup_after_plugin_recovery(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            dashboard_tab = str(panes()[tui]["tab_id"])
+            draft = action("new-pane", "--tab-id", dashboard_tab, "--no-focus").strip()
+            action("new-tab", "--name", "project")
+            [plugin] = _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all")))
+            action("close-pane", "-p", f"plugin_{plugin['id']}")
+            run["type_in"](tui, "q")
+            wait(lambda: run["screen"](tui), lambda text: "Ctrl+Q" in text, "TUI did not quit")
+            tui = action(
+                "new-pane",
+                "--tab-id",
+                dashboard_tab,
+                "--no-focus",
+                "--name",
+                "workdash tui",
+                "--",
+                str(tmp_path / "workdash"),
+                "--persistent-pane",
+            ).strip()
+            wait(
+                lambda: run["screen"](tui),
+                lambda text: "Loaded 0 item(s)." in text,
+                "replacement TUI not ready",
+            )
+            assert not _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all")))
+            run["detach"]()
+            run["start"]()
+            assert (
                 wait(
-                    lambda: run["cli_output"][fd],
-                    lambda out: b"Workdash work group" in out,
-                    "collision not reported",
-                )
-                wait(
-                    run["clients"],
-                    lambda clients: list(clients.values()) == [tui],
-                    "returning client did not focus the dashboard after repair",
-                )
-                current = panes()
-                assert current[draft]["tab_name"] == (
-                    "user" if case == "dashboard-group" else "dashboard"
-                )
-                if case == "dashboard-group":
-                    assert current[item]["tab_name"] == "dashboard"
-                    assert "Protected item document" in run["screen"](item)
-                assert all(
-                    current[pid][key] == before[pid][key]
-                    for pid in protected
-                    for key in (
-                        "tab_id",
-                        "pane_x",
-                        "pane_y",
-                        "pane_rows",
-                        "pane_columns",
-                        "is_floating",
-                    )
-                )
-            else:
-                assert (
-                    wait(
-                        panes,
-                        lambda ps: ps[draft]["tab_name"] == "user",
-                        "cleanup did not resume after plugin recovery",
-                    )[tui]["tab_name"]
-                    == "dashboard"
-                )
-                run["wait_for_split"](tui, assistant)
+                    panes,
+                    lambda ps: ps[draft]["tab_name"] == "user",
+                    "cleanup did not resume after plugin recovery",
+                )[tui]["tab_name"]
+                == "dashboard"
+            )
+            run["wait_for_split"](tui, assistant)
 
 
 @pytest.mark.parametrize("attempt", range(2))
