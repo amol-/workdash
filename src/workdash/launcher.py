@@ -2002,14 +2002,9 @@ class Zellij:
             ):
                 self.close_zellij_pane(session, f"terminal_{pane['id']}")
 
-        misplaced = [
-            pane_id
-            for pane_id, pane in ((tui_id, tui), (assistant_id, assistant))
-            if pane_id is not None and pane is not None and pane.get("tab_name") != "dashboard"
-        ]
-        if misplaced:
+        if tui.get("tab_name") != "dashboard":
             self.move_live_panes_to_group_tab(
-                session, misplaced, "dashboard", context="Failed to move dashboard panes"
+                session, [tui_id], "dashboard", context="Failed to move the dashboard TUI"
             )
         panes = self.load_zellij_panes(session)
         tui = find_zellij_pane(panes, tui_id)
@@ -2050,10 +2045,18 @@ class Zellij:
         except RuntimeError as error:
             print(f"Warning: Dashboard cleanup skipped: {error}", file=sys.stderr, flush=True)
 
+        # Keep the source tab occupied during cleanup: closing it can shift the user tab's position.
+        if not extras and assistant_id and assistant and assistant.get("tab_name") != "dashboard":
+            self.move_live_panes_to_group_tab(
+                session,
+                [assistant_id],
+                "dashboard",
+                context="Failed to move the dashboard assistant",
+            )
         panes = self.load_zellij_panes(session)
         for pid in (tui_id, assistant_id):
             pane = find_zellij_pane(panes, pid)
-            if pane and pane.get("is_fullscreen"):
+            if pane and pane.get("tab_id") == tab_id and pane.get("is_fullscreen"):
                 action("toggle-fullscreen", "--pane-id", pid)
                 panes = self.load_zellij_panes(session)
         if extras and (

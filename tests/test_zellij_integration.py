@@ -2799,6 +2799,38 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
             assert (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)) == 1
 
 
+@pytest.mark.parametrize("attempt", range(2))
+def test_reattach_returns_live_panes_to_dashboard_tab(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            action("rename-pane", "-p", tui, "my dashboard")
+            action("rename-tab-by-id", str(panes()[tui]["tab_id"]), "old dashboard")
+            destination = int(action("new-tab", "--name", "dashboard").strip())
+            (shell,) = [pid for pid, pane in panes().items() if pane["tab_id"] == destination]
+            run["type_in"](shell, "draft=preserved; echo SHELL_READY", enter=True)
+            wait(
+                lambda: run["screen"](shell),
+                lambda text: "SHELL_READY" in text.splitlines(),
+                "destination shell did not accept input",
+            )
+
+            run["reattach"]((tui, assistant))
+            restored = run["wait_for_split"](tui, assistant)
+            assert restored[tui]["tab_id"] == destination
+            assert restored[tui]["title"] == "my dashboard"
+            assert restored[shell]["tab_name"] == "user"
+            run["type_in"](shell, 'printf "DRAFT:%s\\n" "$draft"', enter=True)
+            wait(
+                lambda: run["screen"](shell),
+                lambda text: "DRAFT:preserved" in text.splitlines(),
+                "destination shell lost its draft",
+            )
+
+
 @pytest.mark.parametrize("failure", ["missing-config", "diverged-user-tab"])
 def test_attach_keeps_the_verified_dashboard_available_if_repair_fails(tmp_path, failure):
     with _private_socket_dir() as sockets:
