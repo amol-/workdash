@@ -14,7 +14,9 @@ _PANE_WRAPPER_NAMES = {
     "workdash-pane",
     "workdash-group-pane",
     "workdash-assistant",
+    "workdash-dashboard",
     "workdash-view",
+    "workdash-viewer",
 }
 
 

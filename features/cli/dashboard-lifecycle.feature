@@ -1,8 +1,8 @@
 @feature:F-CLI-DASHBOARD-LIFECYCLE
 Feature: Start and reopen a persistent dashboard
 
-  Start or return to a Workdash dashboard and its conversational assistant
-  without losing ongoing work in the session.
+  Return to your dashboard and conversational assistant without disturbing
+  ongoing work, even if you renamed the dashboard tab.
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
   Scenario: Use the CLI in a new pane after reopening an exited session

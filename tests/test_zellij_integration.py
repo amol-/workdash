@@ -3104,6 +3104,41 @@ def test_reattach_cleans_up_later_shell_after_renaming_dashboard(
             )
 
 
+@pytest.mark.parametrize("attempt", range(2))
+@pytest.mark.parametrize("assistant_closed", [False, True], ids=["live", "closed"])
+def test_reattach_restores_renamed_original_with_a_shell(tmp_path, attempt, assistant_closed):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            original = panes()[tui]["tab_id"]
+            shell = action("new-pane", "--tab-id", str(original), "--no-focus").strip()
+            run["type_in"](shell, "draft=preserved; echo SHELL_READY", enter=True)
+            wait(
+                lambda: run["screen"](shell),
+                lambda text: "SHELL_READY" in text.splitlines(),
+                "shell not ready",
+            )
+            action("rename-tab", "--tab-id", str(original), "daily triage")
+            if assistant_closed:
+                action("close-pane", "--pane-id", assistant)
+
+            run["reattach"]((tui, assistant), sole_client=True)
+            restored = run["wait_for_split"](tui, None if assistant_closed else assistant)
+            assert restored[tui]["tab_id"] == original
+            assert restored[shell]["tab_name"] == "user" and not restored[shell]["exited"]
+            if not assistant_closed:
+                assert "work-in-progress" in run["screen"](assistant)
+            run["type_in"](shell, 'printf "DRAFT:%s\\n" "$draft"', enter=True)
+            wait(
+                lambda: run["screen"](shell),
+                lambda text: "DRAFT:preserved" in text.splitlines(),
+                "shell lost its draft",
+            )
+
+
 @pytest.mark.parametrize("move_assistant", [False, True], ids=["tui-only", "both-roles"])
 def test_reattach_preserves_project_layout_when_dashboard_panes_are_moved_there(
     tmp_path, monkeypatch, move_assistant
@@ -3397,6 +3432,69 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                     == "dashboard"
                 )
                 run["wait_for_split"](tui, assistant)
+
+
+@pytest.mark.parametrize("attempt", range(2))
+@pytest.mark.parametrize("group", ["dashboard", "user"])
+def test_reattach_preserves_legacy_work_group(tmp_path, attempt, group):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            dashboard = str(panes()[tui]["tab_id"])
+            tab = dashboard if group == "dashboard" else action("new-tab", "--name", group).strip()
+            marker = tmp_path / "workdash-pane-legacy" / "launch" / "pane-0"
+            marker.parent.mkdir(parents=True)
+            # Older grouped launches used the generic pane wrapper.
+            work = action(
+                "new-pane",
+                "--tab-id",
+                tab,
+                "--no-focus",
+                "--",
+                "/bin/sh",
+                "-c",
+                'claim="$ZELLIJ_PANE_ID"; cmd=$2; [ -f "$cmd" ] && [ -x "$cmd" ] || claim=missing; '
+                '[ -n "$ZELLIJ_PANE_ID" ] && command -p ln -s "$claim" "$1" 2>/dev/null '
+                '&& [ "$claim" != missing ] || exit 1; shift 2; exec "$@"',
+                "workdash-pane",
+                str(marker),
+                "/bin/sh",
+                "/bin/sh",
+                "-i",
+            ).strip()
+            wait(marker.is_symlink, bool, "legacy work pane did not start")
+            shell = action(
+                "new-pane",
+                "--tab-id",
+                dashboard,
+                "--no-focus",
+                *(["--floating"] if group == "dashboard" else []),
+            ).strip()
+            before = panes()[work]
+            project_tab = int(action("new-tab", "--name", "project"))
+            (project,) = [pid for pid, p in panes().items() if p["tab_id"] == project_tab]
+            wait(
+                run["clients"],
+                lambda clients: list(clients.values()) == [project],
+                "project not focused",
+            )
+
+            run["reattach"]((tui, assistant), sole_client=True)
+            wait(
+                run["clients"],
+                lambda clients: list(clients.values()) == [tui],
+                "dashboard repair did not finish",
+            )
+            current = panes()
+            assert current[shell]["tab_name"] == ("user" if group == "dashboard" else "dashboard")
+            assert all(
+                current[work][key] == before[key]
+                for key in ("tab_id", "tab_name", "pane_x", "pane_y", "pane_rows", "pane_columns")
+            )
+            assert not current[work]["exited"]
 
 
 @pytest.mark.parametrize("attempt", range(2))

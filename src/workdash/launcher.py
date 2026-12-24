@@ -63,7 +63,8 @@ _DASHBOARD_READY_TIMEOUT_SECONDS = 180.0
 _PANE_WRAPPER_NAME = "workdash-pane"
 _WORK_GROUP_PANE_WRAPPER_NAME = "workdash-group-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
-_LEGACY_ITEM_VIEW_SCRIPT = '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }'
+_STANDALONE_VIEWER_ROLE = "workdash-viewer"
+_DASHBOARD_TUI_ROLE = "workdash-dashboard"
 # Terminal control sequences in text captured from a pane or an error message.
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
@@ -422,7 +423,13 @@ def is_zellij_shell_pane(pane: dict[str, object]) -> bool:
         return False
     if command.startswith("/bin/sh -c ") and any(
         f" {wrapper} " in command
-        for wrapper in (_PANE_WRAPPER_NAME, _WORK_GROUP_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME)
+        for wrapper in (
+            _PANE_WRAPPER_NAME,
+            _WORK_GROUP_PANE_WRAPPER_NAME,
+            _ITEM_VIEW_WRAPPER_NAME,
+            _STANDALONE_VIEWER_ROLE,
+            _DASHBOARD_TUI_ROLE,
+        )
     ):
         return False
     shells = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}
@@ -441,21 +448,15 @@ def _has_pane_launch_role(pane: dict[str, object], *roles: str) -> bool:
     )
 
 
-def _is_managed_work_pane(pane: dict[str, object]) -> bool:
+def _is_protected_work_pane(pane: dict[str, object]) -> bool:
     if _has_pane_launch_role(pane, _WORK_GROUP_PANE_WRAPPER_NAME, _ITEM_VIEW_WRAPPER_NAME):
         return True
     command = str(pane.get("terminal_command", ""))
     if not command.startswith('/bin/sh -c claim="$ZELLIJ_PANE_ID"; '):
         return False
-    # Released item viewers nested their wrapper inside the generic launcher.
-    _, _, arguments = command.partition('shift 2; exec "$@" workdash-pane ')
-    return bool(
-        re.match(
-            r"\S*/workdash-pane-[^/\s]+/launch/pane-\d+ (?P<exe>(?:\S*/)?workdash) /bin/sh -c "
-            rf"{re.escape(_LEGACY_ITEM_VIEW_SCRIPT)} workdash-view (?P=exe) view ",
-            arguments,
-        )
-    )
+    # Legacy launches did not distinguish work groups from other pane commands.
+    _, _, arguments = command.partition('shift 2; exec "$@" ')
+    return arguments.startswith(f"{_PANE_WRAPPER_NAME} ")
 
 
 def running_dashboard_in_session(
@@ -1238,14 +1239,20 @@ class Zellij:
         self, session: str, command: list[str], *, executable: str, built_in: bool = False
     ) -> str:
         if built_in:
-            command = ["/bin/sh", "-c", _LEGACY_ITEM_VIEW_SCRIPT, _ITEM_VIEW_WRAPPER_NAME, *command]
+            command = [
+                "/bin/sh",
+                "-c",
+                '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }',
+                _ITEM_VIEW_WRAPPER_NAME,
+                *command,
+            ]
         pane_id = _launch_zellij_pane(
             command,
             zellij_session=session,
             name=Path(command[0]).name,
             floating=True,
             checked_executable=executable,
-            wrapper_name=_ITEM_VIEW_WRAPPER_NAME if built_in else _PANE_WRAPPER_NAME,
+            wrapper_name=_ITEM_VIEW_WRAPPER_NAME if built_in else _STANDALONE_VIEWER_ROLE,
         )
         if pane_id is None:
             raise RuntimeError("Zellij did not return the viewer pane ID.")
@@ -2068,11 +2075,12 @@ class Zellij:
                     "-c",
                     '( . "$1" && command -p rm -f "$1" || exit 1; shift; exec "$@" ) '
                     '|| exit "$?"; exec "${SHELL:-/bin/sh}" -i',
-                    "workdash-dashboard",
+                    _DASHBOARD_TUI_ROLE,
                     str(auth_path),
                     *command,
                 ],
                 context="Failed to start dashboard in Zellij",
+                wrapper_name=_DASHBOARD_TUI_ROLE,
                 # Retrying new-tab could leave a second tab behind.
                 attempts=1 if tab is None else _ZELLIJ_PANE_LAUNCH_ATTEMPTS,
             )
@@ -2145,6 +2153,13 @@ class Zellij:
         tui = find_zellij_pane(panes, tui_id)
         if tui is None or not is_live_zellij_pane(tui):
             raise RuntimeError(f"TUI pane {tui_id} is not live")
+        plugin = _find_workdash_plugin(panes, _workdash_plugin_path("Dashboard cleanup"))
+        # The plugin identifies the dashboard tab even if its terminals have changed.
+        in_original_tab = (
+            plugin is not None
+            and tui.get("tab_id") is not None
+            and plugin.get("tab_id") == tui["tab_id"]
+        )
         assistant = next(
             (
                 p
@@ -2164,16 +2179,14 @@ class Zellij:
                 and tui.get("tab_id") is not None
                 and p.get("tab_id") == tui["tab_id"]
             ]
-            if same_tab and tui.get("tab_name") != "dashboard":
+            if same_tab and tui.get("tab_name") != "dashboard" and not in_original_tab:
                 raise RuntimeError(
                     "could not identify the assistant outside the dashboard tab; its layout was left unchanged"
                 )
             legacy = [
                 p
                 for p in same_tab
-                if p.get("tab_name") == "dashboard"
-                and (command := str(p.get("terminal_command", ""))).split(maxsplit=2)[1:2]
-                == ["-ic"]
+                if (command := str(p.get("terminal_command", ""))).split(maxsplit=2)[1:2] == ["-ic"]
                 and f"'{_LEGACY_DASHBOARD_ASSISTANT_PROMPT}" in command
                 and command.rstrip("'").endswith(
                     "saying you are available and what you do; stay quiet otherwise."
@@ -2186,7 +2199,7 @@ class Zellij:
                     )
                 [assistant] = legacy
         assistant_id = _format_zellij_pane_id(assistant["id"]) if assistant else None
-        # A marked exited assistant can identify the otherwise empty dashboard pair.
+        # The launch role can identify an exited assistant even after a pane rename.
         paired = assistant or next(
             (
                 p
@@ -2197,9 +2210,9 @@ class Zellij:
             ),
             None,
         )
-        rename_dashboard = not any(
+        rename_dashboard = in_original_tab and not any(
             p.get("tab_name") == "dashboard" for p in panes
-        ) and self._has_dashboard_pair_only(panes, tui, paired)
+        )
         for pane in _terminal_zellij_panes(panes):
             if (
                 (
@@ -2260,23 +2273,6 @@ class Zellij:
             focus_client=focus_client,
         )
 
-    @staticmethod
-    def _has_dashboard_pair_only(
-        panes: list[dict[str, object]],
-        tui: dict[str, object],
-        assistant: dict[str, object] | None,
-    ) -> bool:
-        tab_id = tui.get("tab_id")
-        if tab_id is None or assistant is None or assistant.get("tab_id") != tab_id:
-            return False
-        plugin = _find_workdash_plugin(panes, _workdash_plugin_path("Dashboard cleanup"))
-        # The two roles may have been moved into a project together.
-        return all(
-            p is tui or p is assistant or p is plugin or p.get("plugin_url") in _ZELLIJ_TAB_CHROME
-            for p in panes
-            if p.get("tab_id") == tab_id
-        )
-
     def _clean_dashboard_tab(
         self,
         session: str,
@@ -2307,7 +2303,7 @@ class Zellij:
             )
         ]
         inventory = [(pid, p) for pid, p in candidates if pid not in {tui_id, assistant_id}]
-        grouped = {pid for pid, p in inventory if _is_managed_work_pane(p)}
+        grouped = {pid for pid, p in inventory if _is_protected_work_pane(p)}
         if grouped:
             print(
                 "Warning: Dashboard cleanup deferred: Workdash work group panes stay in the dashboard tab.",
@@ -2323,8 +2319,8 @@ class Zellij:
         if movable:
             try:
                 require_sole_client()
-                if any(p.get("tab_name") == "user" and _is_managed_work_pane(p) for p in panes):
-                    raise RuntimeError("the `user` tab contains a Workdash work group")
+                if any(p.get("tab_name") == "user" and _is_protected_work_pane(p) for p in panes):
+                    raise RuntimeError("the `user` tab may contain a Workdash work group")
                 if plugin is None and focus_client is not None:
                     self._focus_dashboard(session, tui_id, focus_client)
                     self._wait_for_dashboard_plugin(session, require_sole_client)

@@ -5,7 +5,6 @@ import os
 import re
 import subprocess
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,6 +14,7 @@ from workdash import dashboard_record, launcher
 from workdash.config import ZELLIJ_VERSION, WorkdashConfig
 from workdash.control import client as control_client
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
+from zellij_pane_launch import mark_pane_started
 
 CONTROL_ADDRESS = ("127.0.0.1", 9432)
 ADDRESS = "127.0.0.1:9432"
@@ -191,7 +191,7 @@ def test_dashboard_start_reports_pending_without_replacing_the_pane(monkeypatch)
 
     def launch(argv, **kwargs):
         launches.append(argv)
-        Path(argv[argv.index("workdash-pane") + 1]).symlink_to("4")
+        mark_pane_started(argv, "4")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(launcher, "_run_launch_command", launch)
