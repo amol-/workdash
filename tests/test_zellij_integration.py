@@ -3080,6 +3080,8 @@ def test_dashboard_auth_overrides_do_not_change_inherited_shell_auth(
                 lambda text: _SHELL_READY.rstrip() in text,
                 "replacement shell not ready",
             )
+            # Clear any pending terminal input left by the TUI before probing the shell.
+            run["action"]("send-keys", "--pane-id", reopened, "Ctrl u")
             run["type_in"](reopened, 'gh auth status; printf "AUTH:%s\\n" "$?"', enter=True)
             wait(
                 lambda: screen(reopened),
@@ -3596,8 +3598,8 @@ def test_reattach_does_not_move_a_tiled_tui_out_of_protected_work(tmp_path, monk
 
 
 @pytest.mark.parametrize("attempt", range(2))
-@pytest.mark.parametrize("ambiguous", [False, True], ids=["unique", "ambiguous"])
-def test_reattach_recognizes_a_relocated_legacy_assistant(tmp_path, attempt, ambiguous):
+@pytest.mark.parametrize("case", ["unique", "ambiguous", "renamed"])
+def test_reattach_recognizes_a_relocated_legacy_assistant(tmp_path, attempt, case):
     with _private_socket_dir() as sockets:
         for run in dashboard_restart(tmp_path, sockets):
             tui, assistant = run["launch_legacy_dashboard"](with_assistant=True)
@@ -3616,22 +3618,28 @@ def test_reattach_recognizes_a_relocated_legacy_assistant(tmp_path, attempt, amb
                 "assistant did not move",
             )
             original = displaced[assistant]["tab_id"]
-            other = action(
-                "new-pane",
-                "--tab-id",
-                str(original),
-                "--no-focus",
-                "--name",
-                "workdash agent" if ambiguous else "separate conversation",
-                "--",
-                *displaced[assistant]["terminal_command"].split(maxsplit=2),
-            ).strip()
-            wait(
-                lambda: run["screen"](other),
-                lambda text: _SHELL_READY.rstrip() in text,
-                "second legacy command did not start",
-            )
-            assert panes()[other]["terminal_command"] == displaced[assistant]["terminal_command"]
+            other = None
+            if case == "renamed":
+                action("rename-pane", "-p", assistant, "planning")
+            else:
+                other = action(
+                    "new-pane",
+                    "--tab-id",
+                    str(original),
+                    "--no-focus",
+                    "--name",
+                    "workdash agent" if case == "ambiguous" else "separate conversation",
+                    "--",
+                    *displaced[assistant]["terminal_command"].split(maxsplit=2),
+                ).strip()
+                wait(
+                    lambda: run["screen"](other),
+                    lambda text: _SHELL_READY.rstrip() in text,
+                    "second legacy command did not start",
+                )
+                assert (
+                    panes()[other]["terminal_command"] == displaced[assistant]["terminal_command"]
+                )
 
             run["detach"]()
             fd = run["start"]()
@@ -3645,14 +3653,21 @@ def test_reattach_recognizes_a_relocated_legacy_assistant(tmp_path, attempt, amb
                 "reattach did not consider the legacy assistant",
             )
             assert not any(p["title"] == "workdash assistant" for p in current.values())
-            if ambiguous:
-                assert current[assistant]["tab_id"] == original
-                assert "(q)uit" in run["screen"](tui)
-            else:
+            if case == "unique":
                 current = run["wait_for_split"](tui, assistant)
                 assert current[other]["title"] == "separate conversation"
-            assert current[other]["tab_id"] == original
-            assert not current[other]["exited"]
+            else:
+                assert b"could not identify the legacy assistant safely" in run["cli_output"][fd]
+                assert current[assistant]["tab_id"] == original
+                assert "(q)uit" in run["screen"](tui)
+            if other is not None:
+                assert current[other]["tab_id"] == original
+                assert not current[other]["exited"]
+            else:
+                assert current[assistant]["title"] == "planning"
+                assert (tmp_path / "agent-launches").read_text().splitlines().count(
+                    str(tmp_path)
+                ) == 1
             assert "work-in-progress" in run["screen"](assistant)
 
 

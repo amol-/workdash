@@ -2291,19 +2291,18 @@ class Zellij:
                 raise RuntimeError(
                     "could not identify the assistant outside the dashboard tab; its layout was left unchanged"
                 )
-            # Away from the dashboard, require its original title as well as launch evidence.
             legacy = [
-                p
-                for p in live
-                if p.get("tab_id") is not None
-                and (p["tab_id"] == source or p.get("title") == "workdash agent")
-                and _is_legacy_dashboard_assistant(p)
+                p for p in live if p.get("tab_id") is not None and _is_legacy_dashboard_assistant(p)
             ]
-            if len(legacy) > 1:
+            # Away from the dashboard, only the original title corroborates a move.
+            identified = [
+                p for p in legacy if p["tab_id"] == source or p.get("title") == "workdash agent"
+            ]
+            if legacy and len(identified) != 1:
                 raise RuntimeError(
-                    "could not identify the legacy assistant safely; its panes were left open"
+                    "could not identify the legacy assistant safely; existing panes were left open"
                 )
-            assistant = next(iter(legacy), None)
+            assistant = next(iter(identified), None)
         assistant_id = _format_zellij_pane_id(assistant["id"]) if assistant else None
         # The launch role can identify an exited assistant even after a pane rename.
         paired = assistant or next(
@@ -2480,7 +2479,9 @@ class Zellij:
                 return
             time.sleep(_ZELLIJ_PANE_POLL_SECONDS)
         raise RuntimeError(
-            "the Workdash plugin did not start; select the dashboard tab, press Space there, and reopen Workdash"
+            "the Workdash plugin did not start; press q to quit the dashboard and leave Zellij attached. "
+            "Reopen Workdash at the same address from another terminal outside Zellij, then select "
+            "the dashboard tab, press Space, and approve the prompt."
         )
 
     def _restore_dashboard_geometry(
