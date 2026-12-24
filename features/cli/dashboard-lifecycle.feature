@@ -57,7 +57,7 @@ Feature: Start and reopen a persistent dashboard
   Scenario: Get upgrade instructions when the installed Zellij is too old
     Given the user has Zellij 0.45.1
     When the user runs `workdash` from outside Zellij
-    Then Workdash refuses to launch and tells the user to update Zellij
+    Then Workdash refuses to launch and tells the user to run `workdash --dependencies`
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S034
   Scenario: Keep the dashboard and agent running when the first terminal closes

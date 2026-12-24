@@ -567,8 +567,10 @@ def _zellij_release_url() -> str:
     )
 
 
-def _write_executable(destination: Path, binary: bytes, *, atomic: bool) -> str:
-    if atomic:
+def _write_executable(destination: Path, binary: bytes, *, automatic: bool) -> str:
+    """Stage and rename the binary into place; automatic setup refuses symlinked directories."""
+
+    if automatic:
         for directory in (destination.parent, destination.parent.parent):
             if directory.is_symlink():
                 raise RuntimeError(
@@ -577,11 +579,6 @@ def _write_executable(destination: Path, binary: bytes, *, atomic: bool) -> str:
                 )
     destination.parent.mkdir(parents=True, exist_ok=True)
     execute_bits = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-    if not atomic:
-        destination.write_bytes(binary)
-        destination.chmod(destination.stat().st_mode | execute_bits)
-        return str(destination)
-
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         staged = Path(directory) / destination.name
         staged.write_bytes(binary)
@@ -600,7 +597,7 @@ def install_zellij_binary(
     destination: Path = ZELLIJ_INSTALL_PATH,
     *,
     github_client: GitHubClient | None = None,
-    atomic: bool = False,
+    automatic: bool = False,
 ) -> str:
     """Download and install the pinned Zellij release binary.
 
@@ -634,7 +631,7 @@ def install_zellij_binary(
     except tarfile.TarError as error:
         raise RuntimeError(f"Failed to extract Zellij archive: {error}") from error
 
-    return _write_executable(destination, binary, atomic=atomic)
+    return _write_executable(destination, binary, automatic=automatic)
 
 
 def _gh_release_asset_patterns() -> tuple[str, str]:
@@ -662,7 +659,7 @@ def install_gh_binary(
     destination: Path = GH_INSTALL_PATH,
     *,
     github_client: GitHubClient | None = None,
-    atomic: bool = False,
+    automatic: bool = False,
 ) -> str:
     """Download and install the latest GitHub CLI release binary.
 
@@ -711,13 +708,15 @@ def install_gh_binary(
     except (tarfile.TarError, zipfile.BadZipFile) as error:
         raise RuntimeError(f"Failed to extract GitHub CLI archive: {error}") from error
 
-    return _write_executable(destination, binary, atomic=atomic)
+    return _write_executable(destination, binary, automatic=automatic)
 
 
 def install_dependencies(path: Path = CONFIG_PATH) -> None:
-    """Install missing Zellij and GitHub CLI without reading Workdash settings."""
+    """Install the pinned Zellij if missing or outdated, and GitHub CLI if missing, without reading Workdash settings."""
 
-    _install_dependencies(path.parent / "bin", which_fn=shutil.which, atomic=True, keep_local=True)
+    _install_dependencies(
+        path.parent / "bin", which_fn=shutil.which, automatic=True, keep_local=True
+    )
 
 
 def configure(
@@ -745,7 +744,7 @@ def configure(
     _install_dependencies(
         path.parent / "bin",
         which_fn=which_fn,
-        atomic=create_only,
+        automatic=create_only,
         github_client=github_client,
         install_zellij_fn=install_zellij_fn,
         install_gh_fn=install_gh_fn,
@@ -969,11 +968,30 @@ def configure(
     return new_config
 
 
+def _zellij_binary_version(zellij_path: Path) -> tuple[int, int, int] | None:
+    """Return the version of the Zellij binary at *zellij_path*, or None if unusable."""
+
+    try:
+        result = subprocess.run(
+            [str(zellij_path), "--version"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.fullmatch(r"zellij (\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+    if match is None:
+        return None
+    return tuple(map(int, match.groups()))
+
+
 def _install_dependencies(
     bin_dir: Path,
     *,
     which_fn: Callable[[str], str | None],
-    atomic: bool,
+    automatic: bool,
     github_client: GitHubClient | None = None,
     install_zellij_fn: Callable[[], str] | None = None,
     install_gh_fn: Callable[[], str] | None = None,
@@ -981,23 +999,21 @@ def _install_dependencies(
 ) -> None:
     install_zellij = install_zellij_fn or (
         lambda: install_zellij_binary(
-            bin_dir / "zellij", github_client=github_client, atomic=atomic
+            bin_dir / "zellij", github_client=github_client, automatic=automatic
         )
     )
     install_gh = install_gh_fn or (
-        lambda: install_gh_binary(bin_dir / "gh", github_client=github_client, atomic=atomic)
+        lambda: install_gh_binary(bin_dir / "gh", github_client=github_client, automatic=automatic)
     )
 
-    detected_zellij = which_fn("zellij")
-    if detected_zellij:
-        print(f"Detected 'zellij' on PATH: {detected_zellij}")
-    elif keep_local and shutil.which(str(bin_dir / "zellij")):
-        print(f"Detected local Zellij: {bin_dir / 'zellij'}")
+    managed_zellij = bin_dir / "zellij"
+    pinned_version = tuple(map(int, ZELLIJ_VERSION.split(".")))
+    managed_version = _zellij_binary_version(managed_zellij) if managed_zellij.exists() else None
+    if managed_version is not None and managed_version >= pinned_version:
+        detected_version = ".".join(map(str, managed_version))
+        print(f"Detected local Zellij {detected_version}: {managed_zellij}")
     else:
-        print(
-            f"Zellij is not on PATH. Installing a local Zellij binary from {_zellij_release_url()}."
-        )
-        print("To use a global Zellij instead, install it separately and make sure it is on PATH.")
+        print(f"Installing Zellij {ZELLIJ_VERSION} from {_zellij_release_url()}.")
         installed_zellij = install_zellij()
         print(f"Installed Zellij to: {installed_zellij}")
 

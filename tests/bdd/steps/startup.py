@@ -38,6 +38,8 @@ from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig, save_co
 from workdash.control.client import WorkdashControlClient
 from workdash.control.session import WorkdashControlError
 
+from .common import make_valid_config
+
 
 @given(parsers.parse('the user is in a Zellij session named "{name}" with {address}'))
 def _in_personal_session(monkeypatch, name, address):
@@ -115,12 +117,14 @@ def _launcher_guidance(startup_result):
     assert "run 'workdash' outside Zellij" in error
 
 
-@then("Workdash refuses and tells the user to update Zellij and start a new session")
+@then(
+    "Workdash refuses and tells the user to run `workdash --dependencies` and start a new session from outside Zellij"
+)
 def _older_zellij_guidance(startup_result):
     status, error = startup_result
     assert status == 1
     assert f"requires Zellij {ZELLIJ_VERSION} or later" in error
-    assert "Update Zellij" in error
+    assert "workdash --dependencies" in error
 
 
 @given("the GitHub CLI is installed but not authenticated")
@@ -377,6 +381,8 @@ def _installed_zellij(monkeypatch, tmp_path, version):
     config = tmp_path / "config.json"
     config.touch()
     monkeypatch.setattr(cli, "CONFIG_PATH", config)
+    # A Zellij failure makes startup check the config, so keep it valid and local.
+    monkeypatch.setattr(cli, "load_config", lambda: make_valid_config())
     monkeypatch.setenv("WORKDASH_HOST", _free_dashboard_address())
     monkeypatch.setattr(
         cli.GitHubClient, "check_authentication", lambda self: pytest.fail("preflight")
@@ -392,12 +398,12 @@ def _run_dashboard_launcher(capsys):
     return cli.main([]), capsys.readouterr().err
 
 
-@then("Workdash refuses to launch and tells the user to update Zellij")
+@then("Workdash refuses to launch and tells the user to run `workdash --dependencies`")
 def _reports_zellij_upgrade(startup_result):
     status, error = startup_result
     assert status == 1
     assert f"requires Zellij {ZELLIJ_VERSION} or later" in error
-    assert "Update" in error
+    assert "workdash --dependencies" in error
 
 
 @when("the first terminal closes unexpectedly")

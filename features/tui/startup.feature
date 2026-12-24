@@ -58,4 +58,4 @@ Feature: Open the dashboard in Zellij
   Scenario: Refuse to open the dashboard in a session created by an older Zellij
     Given the user is in a Workdash agent shell with address "127.0.0.1:9000" from an older Zellij
     When the user tries to open the dashboard there with `workdash`
-    Then Workdash refuses and tells the user to update Zellij and start a new session
+    Then Workdash refuses and tells the user to run `workdash --dependencies` and start a new session from outside Zellij

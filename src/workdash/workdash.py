@@ -755,8 +755,16 @@ def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> 
         launcher.zellij.exec_zellij_wrapped_workdash(
             pane_args, preflight, control_address=control_address
         )
-    except launcher.ZellijBinaryUnavailableError as error:
-        print(f"Error: {config_access_error or error}", file=sys.stderr, flush=True)
+    except (launcher.ZellijBinaryUnavailableError, launcher.ZellijVersionError) as error:
+        # Zellij cannot launch the dashboard. A broken config needs --configure,
+        # which also installs the pinned Zellij; --dependencies cannot fix it, so
+        # surface the config error first and suggest --dependencies only when the
+        # config validates. A running dashboard still attaches without any config
+        # check: this handler runs only after the launch already failed.
+        if config_access_error is not None:
+            print(f"Error: {config_access_error}", file=sys.stderr, flush=True)
+        elif WorkdashCommands().preload_config() is not None:
+            print(f"Error: {error}", file=sys.stderr, flush=True)
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr, flush=True)
     return 1
@@ -794,8 +802,8 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         if not session_id:
             raise RuntimeError(
                 f"Workdash requires Zellij {ZELLIJ_VERSION} or later; session {session!r} was "
-                "created by an older Zellij. Update Zellij and run 'workdash' outside Zellij "
-                "to start a new session."
+                "created by an older Zellij. Run 'workdash --dependencies' to update the "
+                "managed Zellij, then run 'workdash' outside Zellij to start a new session."
             )
         if dashboard := launcher.running_dashboard_in_session(
             session, control_address=control_address, session_id=session_id
@@ -1026,7 +1034,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
     parser.add_argument(
         "--dependencies",
         action="store_true",
-        help="Install missing Zellij and GitHub CLI without running setup.",
+        help="Install the pinned Zellij if missing or outdated, and GitHub CLI if missing, without running setup.",
     )
     parser.add_argument("--persistent-pane", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(

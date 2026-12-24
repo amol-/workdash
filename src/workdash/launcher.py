@@ -120,6 +120,10 @@ class ZellijBinaryUnavailableError(RuntimeError):
     """No executable Zellij client was found on PATH or in Workdash's bin directory."""
 
 
+class ZellijVersionError(RuntimeError):
+    """The available Zellij client is older than Workdash requires or cannot be checked."""
+
+
 @dataclass(frozen=True)
 class ZellijPaneLaunch:
     session: str | None
@@ -369,10 +373,14 @@ def inject_workdash_local_bin_into_path() -> None:
 
 def _resolve_zellij_binary() -> str:
     inject_workdash_local_bin_into_path()
+    # The managed binary wins by explicit path, so PATH order cannot shadow it.
+    managed = _WORKDASH_LOCAL_BIN / "zellij"
+    if managed.exists():
+        return str(managed)
     zellij = shutil.which("zellij")
     if zellij is None:
         raise ZellijBinaryUnavailableError(
-            "zellij is not installed or not configured. Run 'workdash --configure' to set it up."
+            "zellij is not installed. Run 'workdash --dependencies' to install the pinned Zellij."
         )
     return zellij
 
@@ -381,7 +389,7 @@ def _require_zellij_version(zellij: str) -> None:
     minimum = ".".join(map(str, _MIN_ZELLIJ_VERSION))
     upgrade = (
         f"Workdash requires Zellij {minimum} or later. "
-        "Update Zellij or put a supported version on PATH before retrying Workdash."
+        "Run 'workdash --dependencies' to install the pinned Zellij, then retry Workdash."
     )
     try:
         version = subprocess.run(
@@ -392,10 +400,12 @@ def _require_zellij_version(zellij: str) -> None:
             timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f"Cannot check the version of {zellij}: {error}\n{upgrade}") from error
+        raise ZellijVersionError(
+            f"Cannot check the version of {zellij}: {error}\n{upgrade}"
+        ) from error
     release = re.fullmatch(r"zellij (\d+)\.(\d+)\.(\d+)", version)
     if release is None or tuple(map(int, release.groups())) < _MIN_ZELLIJ_VERSION:
-        raise RuntimeError(f"Found {version!r} at {zellij}. {upgrade}")
+        raise ZellijVersionError(f"Found {version!r} at {zellij}. {upgrade}")
 
 
 def is_live_zellij_pane(pane: dict[str, object]) -> bool:

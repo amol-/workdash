@@ -162,7 +162,8 @@ from pathlib import Path
 from workdash.config import configure
 answers = iter(["", "", "", "", "octocat", {str(workdir)!r}, ""])
 configure(Path("config.json"), input_fn=lambda prompt: "" if prompt.startswith(("Analysis viewer [", "Conversational agent [")) else next(answers),
-          which_fn=lambda name: "/bin/true" if name in ("zellij", "gh", "pi", "xdg-open") else None)
+          which_fn=lambda name: "/bin/true" if name in ("zellij", "gh", "pi", "xdg-open") else None,
+          install_zellij_fn=lambda: "bin/zellij")
 """
     subprocess.run(
         [sys.executable, "-c", script],
@@ -318,6 +319,7 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
         path,
         input_fn=lambda prompt: "2" if prompt.startswith("Conversational agent") else "",
         which_fn=lambda name: "/bin/true",
+        install_zellij_fn=lambda: str(path.parent / "bin" / "zellij"),
     )
     assert load_config(path).require_valid().conversational_agent == "second"
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
