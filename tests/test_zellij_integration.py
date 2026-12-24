@@ -545,7 +545,7 @@ def _wait_for_initial_pty_output(fd, marker, *, timeout):
         except OSError:
             break
         if marker in output:
-            return
+            return bytes(output)
     pytest.fail(f"Zellij did not render {marker!r}; PTY: {output[-4000:]!r}")
 
 
