@@ -2898,6 +2898,72 @@ def test_restart_does_not_take_the_original_clients_project_focus(tmp_path, atte
 
 
 @pytest.mark.parametrize("attempt", range(2))
+def test_dashboard_token_override_does_not_replace_inherited_shell_token(tmp_path, attempt):
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
+
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            env = run["env"]
+            env["GH_TOKEN"] = "session-token"
+            auth_log = tmp_path / "auth-status"
+            gh = tmp_path / "gh"
+            gh.write_text(
+                '#!/bin/sh\ntest "$*" = "auth status" || exit 1\n'
+                f'printf "%s:%s\\n" "$ZELLIJ_PANE_ID" "$GH_TOKEN" >> {shlex.quote(str(auth_log))}\n'
+                'case "$GH_TOKEN" in session-token|command-token) exit 0;; *) exit 1;; esac\n'
+            )
+            gh.chmod(0o755)
+            script = tmp_path / "workdash"
+            script.write_text(
+                script.read_text().replace(
+                    "cli.GitHubClient.check_authentication = lambda self: None\n", ""
+                )
+            )
+            tui, _ = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            wait, screen = run["wait_for"], run["screen"]
+            wait(
+                lambda: screen(tui), lambda text: "Loaded 0 item(s)." in text, "dashboard not ready"
+            )
+            run["type_in"](tui, "q")
+            wait(
+                lambda: screen(tui),
+                lambda text: _SHELL_READY.rstrip() in text,
+                "session shell not ready",
+            )
+            run["type_in"](tui, "GH_TOKEN=command-token workdash", enter=True)
+            client = WorkdashControlClient(env["WORKDASH_HOST"])
+
+            def serving_pane():
+                try:
+                    return client.request("info", {"panes": "none"}, timeout=1)["pane_id"]
+                except WorkdashControlError:
+                    return None
+
+            pane_id = wait(
+                serving_pane,
+                lambda pid: pid is not None and f"terminal_{pid}" != tui,
+                "dashboard did not reopen with the command token",
+            )
+            reopened = f"terminal_{pane_id}"
+            assert f"{pane_id}:command-token" in auth_log.read_text().splitlines()
+            run["type_in"](reopened, "q")
+            wait(
+                lambda: screen(reopened),
+                lambda text: _SHELL_READY.rstrip() in text,
+                "replacement shell not ready",
+            )
+            run["type_in"](reopened, 'gh auth status; printf "AUTH:%s\\n" "$?"', enter=True)
+            wait(
+                lambda: screen(reopened),
+                lambda text: "AUTH:0" in text.splitlines(),
+                "shell authentication failed",
+            )
+            assert auth_log.read_text().splitlines()[-1] == f"{pane_id}:session-token"
+
+
+@pytest.mark.parametrize("attempt", range(2))
 def test_restart_reuses_renamed_dashboard_with_a_shell(tmp_path, attempt):
     with _private_socket_dir() as sockets:
         for run in dashboard_restart(tmp_path, sockets):
