@@ -1864,9 +1864,16 @@ def request_changes_again(scenario_state):
 
 
 def _latest_review_briefing(scenario_state) -> str:
+    session = scenario_state["dashboard_session"]
     baseline = scenario_state.get("review_round_baseline", 0)
-    wait_for(lambda: len(scenario_state.get("agent_launches", [])) > baseline)
-    return scenario_state["agent_launches"][-1][1]
+    wait_for(
+        lambda: (
+            len(scenario_state.get("agent_launches", [])) > baseline
+            and session.autodispatch_sessions()[0]["stage"] == "developing"
+        )
+    )
+    [(_, prompt, _, _)] = scenario_state["agent_launches"][baseline:]
+    return prompt
 
 
 @then("the latest briefing names no review round")
@@ -1880,14 +1887,21 @@ def latest_briefing_names_no_round(scenario_state):
 def latest_briefing_names_round(scenario_state, number):
     prompt = _latest_review_briefing(scenario_state)
     assert f"This is review round {number} for this work item." in prompt
-    assert "seriously consider a simpler approach" not in prompt
+    assert "Consider whether a simpler approach would satisfy the reviewers" in prompt
+    assert "Stop and rethink" not in prompt
 
 
-@then(parsers.parse("the latest briefing urges a simpler direction in review round {number}"))
-def latest_briefing_urges_simpler_direction(scenario_state, number):
+@then(
+    parsers.parse(
+        "the review round {number} briefing directs the agent to stop and rethink the design "
+        "before making further changes, simplify the implementation, and reduce the risk of bugs"
+    )
+)
+def latest_briefing_directs_agent_to_rethink_design(scenario_state, number):
     prompt = _latest_review_briefing(scenario_state)
     assert f"This is review round {number} for this work item." in prompt
-    assert "seriously consider a simpler approach" in prompt
+    assert "Stop and rethink the design before making further changes." in prompt
+    assert "Simplify the implementation to reduce the risk of bugs" in prompt
 
 
 @then("the session waits without merging the pull request")
@@ -1895,7 +1909,9 @@ def wait_for_requested_reviewer(scenario_state):
     session = scenario_state["dashboard_session"]
     wait_for(lambda: session.autodispatch_sessions()[0]["stage"] == "waiting")
     assert scenario_state["github"].pull_requests["owner/repo#9"]["state"] == "OPEN"
-    assert len(scenario_state["agent_launches"]) == 1
+    assert (
+        len(scenario_state["agent_launches"]) == scenario_state.get("review_round_baseline", 0) + 1
+    )
 
 
 @when("the requested reviewer approves the pull request")

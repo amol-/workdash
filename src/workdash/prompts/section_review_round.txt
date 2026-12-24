@@ -1,5 +1,5 @@
 %if review_round >= 5
-This is review round ${review_round} for this work item. Review findings have now recurred across several rounds, which often means the implementation approach itself is creating corner cases faster than they can be fixed. Before patching further symptoms, step back and seriously consider a simpler approach or direction.
+This is review round ${review_round} for this work item. Review findings have now recurred across several rounds, which often means the implementation approach itself is creating corner cases faster than they can be fixed. Stop and rethink the design before making further changes. Simplify the implementation to reduce the risk of bugs rather than patching more symptoms.
 %else
 This is review round ${review_round} for this work item. Recurring review findings can signal that the current approach is more complicated than the work requires. Consider whether a simpler approach would satisfy the reviewers with less code.
 %end

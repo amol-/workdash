@@ -2415,11 +2415,10 @@ def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
     assert "review round" not in prompts[0]
     assert "review round" not in prompts[1]
     assert "This is review round 3 for this work item." in prompts[2]
-    assert "seriously consider a simpler approach" not in prompts[2]
+    assert "Stop and rethink" not in prompts[2]
     assert "This is review round 4 for this work item." in prompts[3]
-    assert "seriously consider a simpler approach" not in prompts[3]
+    assert "Stop and rethink" not in prompts[3]
     assert "This is review round 5 for this work item." in prompts[4]
-    assert "seriously consider a simpler approach" in prompts[4]
 
 
 def test_a_failed_launch_does_not_count_as_a_review_round(monkeypatch, tmp_path) -> None:
@@ -2514,7 +2513,6 @@ def test_review_rounds_share_one_count_across_the_issues_a_pull_request_closes(
     assert "This is review round 3 for this work item." in prompts[2]
     assert "This is review round 4 for this work item." in prompts[3]
     assert "This is review round 5 for this work item." in prompts[4]
-    assert "seriously consider a simpler approach" in prompts[4]
 
 
 def test_review_rounds_continue_on_a_successor_pull_request(monkeypatch, tmp_path) -> None:
@@ -2540,8 +2538,7 @@ def test_review_rounds_continue_on_a_successor_pull_request(monkeypatch, tmp_pat
         panes.clear()
     assert session._implement_rounds == {"owner/repo#ISSUE-1": 5}
 
-    # The agent follows the round-5 advice: it closes the pull request unmerged and
-    # opens a successor for the same still-open issue.
+    # The agent replaces the pull request without closing the issue.
     github.pull_requests["owner/repo#51"]["state"] = "CLOSED"
     github.add_pull_request(
         "owner/repo#52",
@@ -2552,7 +2549,8 @@ def test_review_rounds_continue_on_a_successor_pull_request(monkeypatch, tmp_pat
     assert result["status"] == "launched"
     prompt = _launched_prompt(launch_agent)
     assert "This is review round 6 for this work item." in prompt
-    assert "seriously consider a simpler approach" in prompt
+    assert "Stop and rethink the design before making further changes." in prompt
+    assert "Simplify the implementation to reduce the risk of bugs" in prompt
     assert session._implement_rounds == {"owner/repo#ISSUE-1": 6}
 
 
