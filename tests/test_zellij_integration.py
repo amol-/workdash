@@ -3849,20 +3849,27 @@ def test_stale_cleanup_keeps_protected_work_geometry(tmp_path, monkeypatch, atte
 
 
 @pytest.mark.parametrize("attempt", range(2))
-def test_sole_reattach_resumes_cleanup_after_plugin_recovery(tmp_path, attempt):
+@pytest.mark.parametrize("permission", ["cached", "prompt"])
+def test_sole_reattach_resumes_cleanup_after_plugin_recovery(tmp_path, attempt, permission):
     with _private_socket_dir() as sockets:
         for run in dashboard_restart(tmp_path, sockets):
             tui, assistant = run["launch_dashboard"]()
-            run["approve_plugin"]()
-            run["verify_dashboard_and_agent"]((tui, assistant))
             action, panes, wait = run["action"], run["panes"], run["wait_for"]
+
+            def plugins():
+                return _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all")))
+
+            run["answer_plugin_prompt"]("y" if permission == "cached" else "n")
+            if permission == "prompt":
+                wait(plugins, lambda found: not found, "initial plugin did not close after denial")
+            run["verify_dashboard_and_agent"]((tui, assistant))
             dashboard_tab = str(panes()[tui]["tab_id"])
             draft = action("new-pane", "--tab-id", dashboard_tab, "--no-focus").strip()
             action("new-tab", "--name", "project")
-            [plugin] = _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all")))
-            action("close-pane", "-p", f"plugin_{plugin['id']}")
             run["type_in"](tui, "q")
             wait(lambda: run["screen"](tui), lambda text: "Ctrl+Q" in text, "TUI did not quit")
+            for plugin in plugins():
+                action("close-pane", "-p", f"plugin_{plugin['id']}")
             tui = action(
                 "new-pane",
                 "--tab-id",
@@ -3879,9 +3886,23 @@ def test_sole_reattach_resumes_cleanup_after_plugin_recovery(tmp_path, attempt):
                 lambda text: "Loaded 0 item(s)." in text,
                 "replacement TUI not ready",
             )
-            assert not _workdash_plugin_panes(json.loads(action("list-panes", "--json", "--all")))
+            assert not plugins()
             run["detach"]()
-            run["start"]()
+            fd = run["start"]()
+            if permission == "prompt":
+                current = wait(
+                    panes,
+                    lambda ps: (
+                        any(p["tab_name"] == "user" for p in ps.values())
+                        or b"Dashboard cleanup skipped" in run["cli_output"][fd]
+                    ),
+                    "cleanup did not reach the move while permission was pending",
+                )
+                assert any(p["tab_name"] == "user" for p in current.values())
+                assert current[draft]["tab_name"] == "dashboard"
+                [plugin] = plugins()
+                action("focus-pane-id", f"plugin_{plugin['id']}", check=False)
+                run["answer_plugin_prompt"]("y")
             assert (
                 wait(
                     panes,

@@ -2380,7 +2380,7 @@ class Zellij:
                 panes, assistant.get("tab_id")
             ):
                 raise RuntimeError("moving the dashboard assistant would resize protected work")
-            self._wait_for_dashboard_plugin(session, tui_id, focus_client, require_sole_client)
+            self._wait_for_plugin_pane(session, tui_id, focus_client, require_sole_client)
             self._move_live_panes_to_group_tab(
                 session,
                 [assistant_id],
@@ -2447,7 +2447,7 @@ class Zellij:
                 require_sole_client()
                 if any(p.get("tab_name") == "user" and _is_protected_work_pane(p) for p in panes):
                     raise RuntimeError("the `user` tab may contain a Workdash work group")
-                self._wait_for_dashboard_plugin(session, tui_id, focus_client, require_sole_client)
+                self._wait_for_plugin_pane(session, tui_id, focus_client, require_sole_client)
                 self._move_live_panes_to_group_tab(
                     session,
                     [pid for pid, _ in inventory if pid in movable],
@@ -2461,7 +2461,7 @@ class Zellij:
                 print(f"Warning: Dashboard cleanup skipped: {error}", file=sys.stderr, flush=True)
         return tab_id, [p for _, p in inventory]
 
-    def _wait_for_dashboard_plugin(
+    def _wait_for_plugin_pane(
         self,
         session: str,
         tui_id: str,
@@ -2475,12 +2475,11 @@ class Zellij:
         deadline = time.monotonic() + _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             require_sole_client()
-            plugin = _find_workdash_plugin(self.load_zellij_panes(session))
-            if plugin is not None and plugin.get("is_suppressed"):
+            if _find_workdash_plugin(self.load_zellij_panes(session)) is not None:
                 return
             time.sleep(_ZELLIJ_PANE_POLL_SECONDS)
         raise RuntimeError(
-            "the Workdash plugin is not ready; approve its permissions and reopen Workdash"
+            "the Workdash plugin did not start; select the dashboard tab, press Space there, and reopen Workdash"
         )
 
     def _restore_dashboard_geometry(
