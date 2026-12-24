@@ -98,6 +98,8 @@ def review_state(monkeypatch, tmp_path):
         state["review_head"] = subprocess.check_output(
             ["git", "-C", str(cwd), "rev-parse", "HEAD"], text=True
         ).strip()
+        state["review_future"] = session._active_reviews[(pr.repo.lower(), pr.number)][1]
+        state["review_thread"] = threading.current_thread()
         state["pane_ready"].set()
         return ""
 
@@ -120,6 +122,9 @@ def start_review(review_state, monkeypatch, capsys):
     assert cli.main(["review", "owner/repo#PR-2"]) == 0
     review_state["output"] = capsys.readouterr().out
     assert review_state["pane_ready"].wait(5), "review pane did not open"
+    review_state["review_future"].result(timeout=5)
+    review_state["review_thread"].join(timeout=5)
+    assert not review_state["review_thread"].is_alive(), "review thread did not finish"
 
 
 @then("the command reports that the review started and where to find its document")
