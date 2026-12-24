@@ -14,6 +14,12 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from . import launcher
+from ._queue_budget import (
+    _QueueExpired,
+    remaining_queue_time,
+    reset_queue_deadline,
+    set_queue_deadline,
+)
 from .github_client import MergeConflictError, MergeHeadChangedError
 from .log_diagnostics import safe_error
 from .work_state import CIConfirmation, effective_ci_status, select_actionable_pull_request
@@ -165,14 +171,7 @@ class _AutodispatchSession:
 
         if scope_issue is None:
             return None
-        active_items = {
-            str(item)
-            for entry in self.owner.autodispatch_sessions()
-            if entry.get("status") in {"running", "blocked", "queued"}
-            and str(entry["id"]) != self.id
-            for item in (entry.get("current_item"), entry.get("awaiting_item"))
-            if item
-        }
+        active_items = self.owner._active_autodispatch_items(excluding=self.id)
         if not active_items:
             return None
         github = self.owner.backend.github_client
@@ -235,6 +234,7 @@ class _AutodispatchSession:
         from .control.session import format_work_item_id
 
         self._diagnostic_stage = "configuration"
+        budget_token = set_queue_deadline(None)
         try:
             logger.info("Session %s started", self.id)
             agents = self.owner.config.configured_code_agents()
@@ -256,16 +256,9 @@ class _AutodispatchSession:
             deferred_issue = None
             previous = None
             consecutive = 0
-            queued_since = None
-
-            def check_queue_deadline() -> float:
-                elapsed = time.monotonic() - queued_since if queued_since is not None else 0
-                if elapsed >= _QUEUE_TIMEOUT_SECONDS:
-                    raise _QueueExpired
-                return elapsed
 
             def check_launch(item_id: str) -> None:
-                check_queue_deadline()
+                remaining_queue_time()
                 if item_id == previous and consecutive >= 9:
                     raise RuntimeError(f"Issue {item_id} selected 10 consecutive times.")
 
@@ -320,7 +313,7 @@ class _AutodispatchSession:
                 return None, None
 
             while not self.stop_event.is_set():
-                check_queue_deadline()
+                remaining_queue_time()
                 self._awaiting_observed_ci = False
                 with self.lock:
                     self.iteration += 1
@@ -368,7 +361,7 @@ class _AutodispatchSession:
                         resumed = None
                         return None
 
-                    check_queue_deadline()
+                    remaining_queue_time()
                     result = self.owner._dispatch_once(
                         scope=self.scope,
                         group=self.group,
@@ -393,7 +386,7 @@ class _AutodispatchSession:
                         and not completed_pr
                         and not self.stop_event.is_set()
                     ):
-                        check_queue_deadline()
+                        remaining_queue_time()
                         pending_pr, resumed = resume_parent(pending_pr)
                         if pending_pr is None:
                             # Readiness may have excluded the now-dispatchable parent.
@@ -404,7 +397,7 @@ class _AutodispatchSession:
                         pending_pr = resumed.pr.item
                     result = resumed.result
                 if result["status"] != "launched":
-                    check_queue_deadline()
+                    remaining_queue_time()
                 # A session still queued behind in-flight work adopts no CI wait.
                 if (
                     result["status"] == "no_ready_task"
@@ -429,7 +422,7 @@ class _AutodispatchSession:
                         outcome = f"blocked by {blockers[0]}"
                 if result["status"] == "no_ready_task" and not self.stop_event.is_set():
                     queued_behind = self._in_flight_blocker(scope_issue)
-                    check_queue_deadline()
+                    remaining_queue_time()
                     if queued_behind is None and self.status == self.Status.QUEUED:
                         # The in-flight blocker cleared: rejoin the ordinary path so
                         # the CI wait or finish decision applies as for a fresh start.
@@ -439,7 +432,7 @@ class _AutodispatchSession:
                             logger.info("Session %s leaving queue", self.id)
                             self.status = self.Status.RUNNING
                             self.queued_behind = None
-                            queued_since = None
+                            set_queue_deadline(None)
                         if self._awaiting_observed_ci:
                             # The next poll takes the ordinary CI wait as a running session.
                             continue
@@ -451,17 +444,19 @@ class _AutodispatchSession:
                             self.current_item = None
                             self.awaiting_item = None
                             self.queued_behind = queued_behind
-                            if queued_since is None:
-                                queued_since = time.monotonic()
+                            if self.status != self.Status.QUEUED:
+                                set_queue_deadline(time.monotonic() + _QUEUE_TIMEOUT_SECONDS)
                             self.status = self.Status.QUEUED
                             self.stage = "queued"
                             self.initial_check.set()
                         logger.info("Session %s queued behind %s", self.id, queued_behind)
-                        elapsed = check_queue_deadline()
+                        remaining = remaining_queue_time()
+                        assert remaining is not None
+                        elapsed = _QUEUE_TIMEOUT_SECONDS - remaining
                         interval = next(
                             interval for until, interval in _QUEUED_POLL_SCHEDULE if elapsed < until
                         )
-                        if self.stop_event.wait(min(interval, _QUEUE_TIMEOUT_SECONDS - elapsed)):
+                        if self.stop_event.wait(min(interval, remaining)):
                             return
                         continue
                 with self.lock:
@@ -483,7 +478,7 @@ class _AutodispatchSession:
                         logger.info("Session %s leaving queue", self.id)
                         self.status = self.Status.RUNNING
                         self.queued_behind = None
-                        queued_since = None
+                        set_queue_deadline(None)
                     # In-flight visibility hands off from awaiting_item to current_item.
                     self.awaiting_item = None
                     self.current_item = str(result["item_id"])
@@ -573,6 +568,7 @@ class _AutodispatchSession:
                     self.ended = time.monotonic()
                     self.owner.completed_autodispatch_item(self.current_item)
         finally:
+            reset_queue_deadline(budget_token)
             self.initial_check.set()
             completion = None
             with self.lock:
@@ -1011,10 +1007,6 @@ class _AutodispatchSession:
                 result["pr_id"] = format_work_item_id(resume.item)
             return _ResumedPullRequest(result, target, resume, reconciliation)
         return None
-
-
-class _QueueExpired(Exception):
-    """Stop a queued session from continuing through a pre-launch callback."""
 
 
 @dataclass(frozen=True)

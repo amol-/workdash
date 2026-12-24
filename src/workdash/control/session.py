@@ -23,6 +23,7 @@ from typing import cast
 from uuid import uuid4
 
 from .. import agent_execution, launcher
+from .._queue_budget import _QueueExpired, queue_lock, remaining_queue_time, suspend_queue_budget
 from ..analysis_cache import AnalysisCache
 from ..autoclose import AutocloseSupervisor
 from ..autodispatch import AutodispatchCompletion, _AutodispatchSession, _ResumedPullRequestTarget
@@ -1051,7 +1052,7 @@ class WorkdashSession:
         git = self.git
 
         def existing_claim(item: WorkItem, item_id: str) -> dict[str, object] | None:
-            with self._lock:
+            with queue_lock(self._lock):
                 repo_path = existing_worktree_path(self.config.workdir, item, git=git)
                 if repo_path is None:
                     return None
@@ -1059,9 +1060,8 @@ class WorkdashSession:
                     item_id, repo_path, self._live_panes(), autoclose=autoclose
                 )
 
-        # A taking-over dispatch skips this fast exit: it settles claims under the
-        # launch lock below, so closing an orphaned pane and launching its
-        # replacement stay one atomic step no earlier failure can split.
+        # A taking-over dispatch skips this fast exit so takeover stays serialized
+        # with other worktree claims under the launch lock below.
         if (
             autostart
             and resumed is None
@@ -1162,7 +1162,7 @@ class WorkdashSession:
         # A resumed target arrives only from autodispatch's resumed launch, which always
         # takes over orphaned panes; an explicit target takes them over when asked.
         take_over_orphans = take_over or resumed is not None
-        with self._lock:
+        with queue_lock(self._lock):
             panes = self._live_panes()
             # Paths whose claims this launch settles; orphaned panes on them are
             # closed immediately before the launch, not during the checks below.
@@ -1256,9 +1256,9 @@ class WorkdashSession:
                 item_id=item_id,
                 review_round=review_round,
             )
-            # Settle orphaned claims immediately before the launch: every fallible step
-            # above ran while the existing pane was still alive, and an active pane that
-            # appeared meanwhile keeps its claim instead of a double launch.
+            remaining_queue_time()
+            # Settle orphaned claims only after preparing the launch; an active pane
+            # that appeared meanwhile keeps its claim.
             if take_over_orphans and (
                 claimed := self._close_orphaned_claims(item_id, checked_paths, autoclose=autoclose)
             ):
@@ -1389,7 +1389,7 @@ class WorkdashSession:
             "item_id": item_id,
             "session": self.zellij_session,
         }
-        with self._lock:
+        with queue_lock(self._lock):
             selection = self._select_resumed_checkout(target)
             checkout = selection.path
             if (
@@ -1424,6 +1424,10 @@ class WorkdashSession:
                     with suppress(subprocess.CalledProcessError, OSError):
                         self.git.pull_ff_only(checkout)
                 before_launch()
+                prompt = render_prompt(
+                    "reconcile_unpublished_work.txt", url=pr.item.url, head_sha=pr.head_sha
+                )
+                remaining_queue_time()
                 # Settle orphaned claims immediately before the launch, as `_code` does.
                 if claim := self._close_orphaned_claims(
                     item_id, selection.claim_paths, autoclose=True
@@ -1433,9 +1437,7 @@ class WorkdashSession:
                     pr.item,
                     item_id,
                     str(checkout),
-                    render_prompt(
-                        "reconcile_unpublished_work.txt", url=pr.item.url, head_sha=pr.head_sha
-                    ),
+                    prompt,
                     agent=selected_agent,
                     group=group,
                     autoclose=True,
@@ -1561,36 +1563,42 @@ class WorkdashSession:
         """Confirm and optionally supervise a new pane while holding the launch lock."""
         launch_key = _normalized_path(repo_path)
         command_tokens = self.config.code_agent_launch_command_tokens(agent)
-        self._unconfirmed_launches[launch_key] = time.monotonic() + _UNCONFIRMED_LAUNCH_TTL_SECONDS
         launched_at = datetime.now(UTC).replace(microsecond=0)
-        launch = agent_execution.executor.launch(
-            repo_path,
-            prompt,
-            agent_command_tokens=command_tokens,
-            zellij_session=self.zellij_session,
-            group=group or _default_group(item),
-        )
-        for check in range(_LAUNCH_VISIBILITY_CHECKS):
-            if check:
-                time.sleep(_LAUNCH_VISIBILITY_INTERVAL_SECONDS)
-            listed = self._live_panes()
-            pane = launcher.find_zellij_pane(listed, launch.pane_id)
-            if pane is not None and pane.get("title") == launch.pane_title:
-                if launcher.is_live_zellij_pane(pane):
-                    break
-                del self._unconfirmed_launches[launch_key]
-                raise WorkdashControlError(
-                    "agent_exited",
-                    f"The coding agent for {item_id} exited right after launch in pane "
-                    f"{launch.pane_id}; check the agent command.",
-                )
-        else:
-            raise WorkdashControlError(
-                "launch_unconfirmed",
-                f"Launched a coding agent for {item_id}, but its pane did not appear in "
-                "Zellij; check `workdash info` before retrying.",
-                status=HTTPStatus.CONFLICT,
+        self._unconfirmed_launches[launch_key] = time.monotonic() + _UNCONFIRMED_LAUNCH_TTL_SECONDS
+        try:
+            launch = agent_execution.executor.launch(
+                repo_path,
+                prompt,
+                agent_command_tokens=command_tokens,
+                zellij_session=self.zellij_session,
+                group=group or _default_group(item),
             )
+        except _QueueExpired:
+            del self._unconfirmed_launches[launch_key]
+            raise
+        # An issued launch still needs confirmation even if the queue budget expires.
+        with suspend_queue_budget():
+            for check in range(_LAUNCH_VISIBILITY_CHECKS):
+                if check:
+                    time.sleep(_LAUNCH_VISIBILITY_INTERVAL_SECONDS)
+                listed = self._live_panes()
+                pane = launcher.find_zellij_pane(listed, launch.pane_id)
+                if pane is not None and pane.get("title") == launch.pane_title:
+                    if launcher.is_live_zellij_pane(pane):
+                        break
+                    del self._unconfirmed_launches[launch_key]
+                    raise WorkdashControlError(
+                        "agent_exited",
+                        f"The coding agent for {item_id} exited right after launch in pane "
+                        f"{launch.pane_id}; check the agent command.",
+                    )
+            else:
+                raise WorkdashControlError(
+                    "launch_unconfirmed",
+                    f"Launched a coding agent for {item_id}, but its pane did not appear in "
+                    "Zellij; check `workdash info` before retrying.",
+                    status=HTTPStatus.CONFLICT,
+                )
         del self._unconfirmed_launches[launch_key]
         pane_id = launcher._format_zellij_pane_id(pane["id"])
         launched = {
@@ -1842,7 +1850,7 @@ class WorkdashSession:
                 f"GitHub lookup for {scope!r} failed: {error}",
                 status=HTTPStatus.BAD_GATEWAY,
             ) from error
-        with self._lock:
+        with queue_lock(self._lock):
             panes = self._live_panes() if panes is None else panes
             now = time.monotonic()
             if fail_unconfirmed:
@@ -2172,6 +2180,20 @@ class WorkdashSession:
             self._completed_autodispatch_items = set()
             return items
 
+    def _active_autodispatch_items(self, *, excluding: str) -> set[str]:
+        items = set()
+        with queue_lock(self._autodispatch_lock):
+            for entry in self._autodispatch.values():
+                if entry.id == excluding:
+                    continue
+                with queue_lock(entry.lock):
+                    # A blocked pane still belongs to a running worker.
+                    if entry.status in {entry.Status.RUNNING, entry.Status.QUEUED}:
+                        items.update(
+                            item for item in (entry.current_item, entry.awaiting_item) if item
+                        )
+        return items
+
     def autodispatch_sessions(self) -> list[dict[str, object]]:
         with self._autodispatch_lock:
             return [entry.snapshot() for entry in self._autodispatch.values()]
@@ -2441,7 +2463,7 @@ class WorkdashSession:
         """
 
         repo, number, item_type, targeted_todo = self._item_target(target)
-        with self._lock:
+        with queue_lock(self._lock):
             item = next(
                 (item for item in self.work_items if (item.repo, item.number) == (repo, number)),
                 None,

@@ -3012,6 +3012,30 @@ def test_merged_closing_pull_requests_obey_deadline(monkeypatch):
     assert delays == []
 
 
+def test_queue_budget_caps_default_branch_read_but_not_checkout_or_write_commands(
+    monkeypatch, tmp_path
+):
+    from workdash._queue_budget import reset_queue_deadline, set_queue_deadline
+
+    monkeypatch.setattr("workdash._queue_budget.time.monotonic", lambda: 10.0)
+    run = MagicMock(
+        return_value=subprocess.CompletedProcess([], 0, stdout='{"default_branch":"main"}')
+    )
+    monkeypatch.setattr(subprocess, "run", run)
+    client = GitHubClient()
+
+    token = set_queue_deadline(15.0)
+    try:
+        assert client.default_branch("owner/repo") == "main"
+        client.create_issue_branch("owner/repo", 1, "work")
+        client.clone_repository("owner/repo", tmp_path)
+        client.close_todo(todo_repository="owner/todos", number=1)
+    finally:
+        reset_queue_deadline(token)
+
+    assert [call.kwargs.get("timeout") for call in run.call_args_list] == [5.0, None, None, None]
+
+
 def test_server_errors_retry_with_backoff(monkeypatch):
     from workdash.github_client import _run_gh_command_with_retry
 

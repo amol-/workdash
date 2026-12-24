@@ -24,6 +24,7 @@ import kdl
 import markdown
 import nh3
 
+from ._queue_budget import queue_lock, queue_retry_delay, remaining_queue_time, run_queue_read
 from .agent_context import render_github_context
 from .config import CONFIG_PATH, LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
 from .dashboard_record import DashboardRecords
@@ -672,6 +673,8 @@ def _launch_zellij_pane(
                 with ExitStack() as clients:
                     client = None
                     try:
+                        # Gate submission, not the marker wait for an issued request.
+                        remaining_queue_time()
                         if blocking:
                             client = clients.enter_context(
                                 subprocess.Popen(
@@ -1050,13 +1053,7 @@ def _read_zellij_panes(
         "--tab",
     ]
     try:
-        completed = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        completed = run_queue_read(command, timeout=timeout)
     except subprocess.CalledProcessError as error:
         details = (error.stderr or "").strip() or (error.stdout or "").strip()
         raise RuntimeError(
@@ -1306,7 +1303,7 @@ class Zellij:
             except RuntimeError:
                 if attempt == _ZELLIJ_PANE_READ_ATTEMPTS:
                     raise
-                time.sleep(_ZELLIJ_PANE_READ_RETRY_SECONDS)
+                time.sleep(queue_retry_delay(_ZELLIJ_PANE_READ_RETRY_SECONDS))
         raise AssertionError("unreachable: retry loop exited without return or raise")
 
     def list_workdash_panes(self, session: str) -> list[dict[str, object]]:
@@ -1533,6 +1530,7 @@ class Zellij:
         :raises RuntimeError: If the close command fails
         """
         zellij = _resolve_zellij_binary()
+        remaining_queue_time()
         try:
             subprocess.run(
                 [
@@ -1549,10 +1547,12 @@ class Zellij:
                 text=True,
             )
         except subprocess.CalledProcessError as error:
+            remaining_queue_time(cause=error)
             details = (error.stderr or "").strip() or (error.stdout or "").strip()
             raise RuntimeError(
                 f"Failed to close Zellij pane {pane_id} in {session}: {details or error.returncode}"
             ) from error
+        remaining_queue_time()
 
     @contextmanager
     def prepare_dashboard_session(self, session: str) -> Iterator[None]:
@@ -2118,7 +2118,7 @@ class Zellij:
             return None
         if not session:
             raise RuntimeError(f"{context}: grouping requires a selected Zellij session.")
-        with _GROUP_TAB_LOCK:
+        with queue_lock(_GROUP_TAB_LOCK):
             tab_id = next(
                 (
                     pane.get("tab_id")
@@ -2129,6 +2129,7 @@ class Zellij:
             )
             if tab_id is not None:
                 return str(tab_id)
+            remaining_queue_time()
             try:
                 result = subprocess.run(
                     [
@@ -2145,9 +2146,11 @@ class Zellij:
                     text=True,
                 )
             except subprocess.CalledProcessError as error:
+                remaining_queue_time(cause=error)
                 raise RuntimeError(
                     f"{context}: {error.stderr.strip() or error.stdout.strip()}"
                 ) from error
+            remaining_queue_time()
             tab_id = result.stdout.strip()
             if not tab_id.isdigit():
                 raise RuntimeError(f"{context}: Zellij did not report the new tab ID.")

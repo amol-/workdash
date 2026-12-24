@@ -2612,7 +2612,9 @@ def session_working_on_subissue(autodispatch_state, monkeypatch, item, scope):
     session = _queue_behind_subissue(autodispatch_state, monkeypatch, scope=scope, item=item)
     clock = SimpleNamespace(now=0)
     autodispatch_state["queue_clock"] = clock
-    monkeypatch.setattr("workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock.now))
+    fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+    monkeypatch.setattr("workdash.autodispatch.time", fake_time)
+    monkeypatch.setattr("workdash._queue_budget.time", fake_time)
     monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_SCHEDULE", ((24 * 3600, 0.01),))
     _install_cli(monkeypatch, session)
 

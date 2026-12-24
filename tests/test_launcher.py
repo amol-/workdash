@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import workdash.launcher as launcher_module
+from workdash._queue_budget import _QueueExpired, reset_queue_deadline, set_queue_deadline
 from workdash.agent_execution import executor
 from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig
 from workdash.launcher import (
@@ -2557,6 +2558,51 @@ def test_launch_pane_and_wait_returns_the_pane_id_when_the_client_exits_early(
     assert "(exit code 1)" in caplog.text
     # The client's stderr is external command output and stays out of the log.
     assert "client lost" not in caplog.text
+
+
+@pytest.mark.parametrize("action", ["close-pane", "new-tab"])
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.CalledProcessError(1, "zellij", stderr="command failed"), AssertionError("bug")],
+    ids=["nonzero-exit", "unexpected"],
+)
+def test_queued_zellij_mutation_preserves_late_failure(monkeypatch, action, failure):
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr("workdash._queue_budget.time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+
+    def run(command, **kwargs):
+        if command[4] == "list-panes":
+            return subprocess.CompletedProcess(command, 0, stdout="[]")
+        assert command[4] == action
+        assert kwargs.get("timeout") is None
+        clock.now = 1
+        raise failure
+
+    monkeypatch.setattr(subprocess, "run", run)
+    zellij = launcher_module.Zellij()
+    expected = AssertionError if isinstance(failure, AssertionError) else _QueueExpired
+    token = set_queue_deadline(1)
+    try:
+        with pytest.raises(expected) as error:
+            if action == "close-pane":
+                zellij.close_zellij_pane("test-session", "terminal_7")
+            else:
+                zellij.launch_pane(
+                    "/tmp/worktree",
+                    ["agent"],
+                    context="Failed to launch agent",
+                    work_action="code",
+                    zellij_session="test-session",
+                    group="project",
+                )
+    finally:
+        reset_queue_deadline(token)
+
+    if expected is AssertionError:
+        assert error.value is failure
+    else:
+        assert error.value.__cause__ is failure
 
 
 def test_launch_pane_and_wait_opens_the_requested_group_tab(

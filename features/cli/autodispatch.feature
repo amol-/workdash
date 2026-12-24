@@ -260,6 +260,9 @@ Feature: Run and monitor autodispatch from the command line
 
   @id:F-AUTODISPATCH-S061
   Scenario: Find out why a queued session gave up after 24 hours
+    If time runs out before Workdash dispatches, no new agent starts and `workdash info`
+    names the scope and blocker even if the blocker has cleared.
+
     Given another autodispatch session is working on `owner/repo#ISSUE-2`, a sub-issue of `owner/repo#ISSUE-1`
     When the user runs `workdash autodispatch owner/repo#ISSUE-1`
     Then `workdash info` shows the session queued behind `owner/repo#ISSUE-2`
