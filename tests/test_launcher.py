@@ -386,6 +386,40 @@ def test_workdash_local_bin_is_appended_to_path_without_displacing_global_bins()
     assert launcher_module._path_with_workdash_local_bin(updated_path) == updated_path
 
 
+def test_resolve_zellij_binary_prefers_the_managed_binary_over_path(tmp_path, monkeypatch) -> None:
+    managed_bin = tmp_path / "bin"
+    managed_bin.mkdir()
+    managed = managed_bin / "zellij"
+    managed.write_text("#!/bin/sh\n")
+    managed.chmod(0o755)
+    monkeypatch.setattr(launcher_module, "_WORKDASH_LOCAL_BIN", managed_bin)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(launcher_module.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    assert launcher_module._resolve_zellij_binary() == str(managed)
+
+
+def test_resolve_zellij_binary_falls_back_to_path_when_managed_is_missing(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(launcher_module, "_WORKDASH_LOCAL_BIN", tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(launcher_module.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    assert launcher_module._resolve_zellij_binary() == "/usr/bin/zellij"
+
+
+def test_resolve_zellij_binary_reports_missing_zellij(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher_module, "_WORKDASH_LOCAL_BIN", tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(launcher_module.shutil, "which", lambda name: None)
+
+    with pytest.raises(
+        RuntimeError, match="zellij is not installed. Run 'workdash --dependencies'"
+    ):
+        launcher_module._resolve_zellij_binary()
+
+
 def test_list_workdash_sessions_ignores_exited_resurrectable_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1148,7 +1182,9 @@ def test_launch_terminal_context_raises_clear_error_when_zellij_missing(
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setattr(shutil, "which", lambda name: None)
 
-    with pytest.raises(RuntimeError, match="zellij is not installed or not configured"):
+    with pytest.raises(
+        RuntimeError, match="zellij is not installed. Run 'workdash --dependencies'"
+    ):
         launch_terminal_context("/tmp/repo")
 
 
@@ -1520,7 +1556,9 @@ def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
 ) -> None:
     monkeypatch.setattr(shutil, "which", lambda cmd: None)
 
-    with pytest.raises(RuntimeError, match="zellij is not installed or not configured"):
+    with pytest.raises(
+        RuntimeError, match="zellij is not installed. Run 'workdash --dependencies'"
+    ):
         launcher_module.zellij.exec_zellij_wrapped_workdash([], control_address=("127.0.0.1", 8765))
 
 

@@ -39,6 +39,15 @@ def _isolated_pin_store(monkeypatch, tmp_path):
     monkeypatch.setattr(workdash.backend, "CONFIG_PATH", tmp_path / "config.json")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_workdash_local_bin(monkeypatch, tmp_path):
+    """Keep Zellij resolution away from any managed binary installed on the host."""
+
+    from workdash import launcher
+
+    monkeypatch.setattr(launcher, "_WORKDASH_LOCAL_BIN", tmp_path / "bin")
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionstart(session):
     """Only the controller holds the pipe open, even when timeout kills its process group."""

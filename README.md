@@ -24,14 +24,16 @@ uv tool install workdash
 
 ### First run
 
-On the first run, `workdash` starts an interactive setup wizard. If `gh` or
-`zellij` are not on your `PATH`, it downloads local copies automatically (run
-`gh auth login` to authenticate). A typical first run looks like this
+On the first run, `workdash` starts an interactive setup wizard. If `gh` is not
+on your `PATH`, it downloads a local copy automatically (run `gh auth login` to
+authenticate). Workdash always installs its own pinned Zellij at
+`~/.config/workdash/bin/zellij` and prefers it over any `PATH` executable.
+A typical first run looks like this
 (user input shown after the prompts):
 
 ```text
 $ workdash
-Zellij is not on PATH. Installing a local Zellij binary from https://.../zellij-x86_64-unknown-linux-musl.tar.gz.
+Installing Zellij 0.46.1 from https://.../zellij-x86_64-unknown-linux-musl.tar.gz.
 Installed Zellij to: /home/octocat/.config/workdash/bin/zellij
 
 GitHub CLI is not on PATH. Installing a local GitHub CLI binary from https://.../latest.
@@ -71,7 +73,8 @@ the conversational agent, the working directory for per-item worktrees, the repo
 with `workdash --configure`.
 
 To prepare tools without running the wizard or signing in, run `workdash --dependencies`.
-It leaves existing executables alone and installs missing `gh` and the pinned Zellij release under `~/.config/workdash/bin`.
+It installs the pinned Zellij under `~/.config/workdash/bin` when missing or outdated and a missing
+`gh`, never touching a global Zellij; Workdash resolves the managed Zellij before any `PATH` executable.
 
 ## Using workdash
 

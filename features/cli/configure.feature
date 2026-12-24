@@ -189,6 +189,20 @@ Feature: Configure Workdash from the command line
     Then Workdash reports usable local installations of Zellij and GitHub CLI
     And Workdash exits without prompting or saving a configuration
 
+  @id:F-SETUP-CONFIGURE-S041
+  Scenario: Update an outdated managed Zellij during setup
+    Given the user already has a complete configuration with agents
+    And the managed Zellij binary is outdated
+    When the user runs `workdash --dependencies`
+    Then Workdash reports a usable local installation of Zellij
+
+  @id:F-SETUP-CONFIGURE-S042
+  Scenario: Install the managed Zellij even when one is on PATH
+    Given the user already has a complete configuration with agents
+    And Zellij is on PATH but the managed binary is missing
+    When the user runs `workdash --dependencies`
+    Then Workdash reports a usable local installation of Zellij
+
   @id:F-SETUP-CONFIGURE-S039
   Scenario: Choose the conversational agent
     Given the user has configured multiple agents with launch commands
