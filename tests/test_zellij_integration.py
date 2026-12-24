@@ -3320,6 +3320,13 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                 before = {pid: panes()[pid] for pid in protected}
                 if case == "dashboard-group":
                     assert before[item]["is_floating"]
+                project = int(action("new-tab", "--name", "project"))
+                (project_pane,) = [pid for pid, p in panes().items() if p["tab_id"] == project]
+                wait(
+                    run["clients"],
+                    lambda clients: list(clients.values()) == [project_pane],
+                    "project pane did not receive focus before detach",
+                )
             else:
                 action("new-tab", "--name", "project")
                 [plugin] = _workdash_plugin_panes(
@@ -3356,18 +3363,16 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                     lambda out: b"Workdash work group" in out,
                     "collision not reported",
                 )
-                current = (
-                    wait(
-                        panes,
-                        lambda ps: ps[draft]["tab_name"] == "user",
-                        "standalone viewer did not move",
-                    )
-                    if case == "dashboard-group"
-                    else panes()
+                wait(
+                    run["clients"],
+                    lambda clients: list(clients.values()) == [tui],
+                    "returning client did not focus the dashboard after repair",
                 )
-                if case == "work-group":
-                    assert current[draft]["tab_name"] == "dashboard"
-                else:
+                current = panes()
+                assert current[draft]["tab_name"] == (
+                    "user" if case == "dashboard-group" else "dashboard"
+                )
+                if case == "dashboard-group":
                     assert current[item]["tab_name"] == "dashboard"
                     assert "Protected item document" in run["screen"](item)
                 assert all(

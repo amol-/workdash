@@ -181,15 +181,19 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
     )
     gh.chmod(0o755)
     script = tmp_path / "workdash"
+    issue_token = "workdash-test-token" if scenario_state.get("inherited_token") else None
     script.write_text(
         f"#!{sys.executable}\n"
+        "import os\n"
         "from datetime import UTC, datetime\n"
         "import workdash.workdash as cli\n"
         "from workdash.models import WorkItem, WorkItemKind, WorkItemType\n"
         "item = WorkItem(kind=WorkItemKind.TRACKED_ISSUE, item_type=WorkItemType.ISSUE, "
         f"repo='owner/repo', number=1, title={title!r}, created_at=datetime.now(UTC), "
         "updated_at=datetime.now(UTC), url='https://example.com/1')\n"
-        "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([item], {})\n"
+        f"issue_token = {issue_token!r}\n"
+        "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: "
+        "([item] if issue_token is None or os.getenv('GH_TOKEN') == issue_token else [], {})\n"
         "raise SystemExit(cli.main())\n"
     )
     script.chmod(0o755)
