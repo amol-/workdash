@@ -1,22 +1,27 @@
 """Git worktree management for work items."""
 
 import contextlib
+import fcntl
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from threading import Condition, Event, Lock
+from threading import Event
+from uuid import uuid4
 
 from .git import GitHelper, RepositoryTarget
 from .github_client import GitHubClient
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers, worktree_item_number
 
 _ISSUE_BRANCH_RE = re.compile(r"^issue-(\d+)$")
-_checkout_publication = Condition(Lock())
-_ordinary_base_clones: dict[Path, int] = {}
+
+
+class CheckoutCloneInProgress(RuntimeError):
+    """The shared checkout is not ready to use yet."""
 
 
 def main_repo_path(
@@ -31,7 +36,11 @@ def main_repo_path(
         name = name.lower()
         if base.is_dir():
             for candidate in sorted(base.iterdir()):
-                if candidate.name.lower() == name and git.repository_matches(candidate, target):
+                if (
+                    candidate.name != name
+                    and candidate.name.lower() == name
+                    and git.repository_matches(candidate, target)
+                ):
                     return candidate
         return base / name
     legacy = base / name
@@ -50,42 +59,45 @@ def ensure_project_checkout(
 ) -> Path:
     """Return a verified shared checkout without updating it or prompting on the dashboard."""
     project = target.reference
+    guidance = "Check repository access and configure Git credentials on the dashboard."
     try:
         main = main_repo_path(workdir, target, git=git)
-        with _chat_checkout_publication(main, unattended):
-            exists = main.exists()
-        if exists:
-            if not git.repository_matches(main, target):
-                raise RuntimeError(
-                    f"Local directory {main} belongs to a different repository than {project}."
-                )
-            return main
-        main.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as error:
-        raise RuntimeError(f"Cannot prepare the shared checkout for {project}: {error}") from error
-
-    try:
-        with tempfile.TemporaryDirectory(dir=main.parent, prefix=".workdash-clone-") as directory:
-            checkout = Path(directory) / main.name
-            if target.shorthand:
-                github_client.clone_repository(
-                    target.clone_reference, checkout, unattended=unattended
-                )
-            else:
-                git.clone_repository(target.clone_reference, checkout, unattended=unattended)
-            if not git.repository_matches(checkout, target):
-                raise RuntimeError(
-                    f"Cloned checkout belongs to a different repository than {project}."
-                )
-            with _chat_checkout_publication(main, unattended):
-                if not main.exists():
-                    checkout.rename(main)
+        with _reserve_checkout(
+            main, unattended=unattended, mark_incomplete_for_chat=True
+        ) as needs_clone:
+            if not needs_clone:
+                if not git.repository_matches(main, target):
+                    raise RuntimeError(
+                        f"Local directory {main} belongs to a different repository than {project}."
+                    )
+                return main
+            main.mkdir()
+            attempt = uuid4().hex
+            config = f"workdash.cloneAttempt={attempt}"
+            try:
+                if target.shorthand:
+                    github_client.clone_repository(
+                        target.clone_reference, main, unattended=unattended, config=config
+                    )
+                else:
+                    git.clone_repository(
+                        target.clone_reference, main, unattended=unattended, config=config
+                    )
+                if not git.repository_matches(main, target):
+                    raise RuntimeError(
+                        f"Cloned checkout belongs to a different repository than {project}."
+                    )
+                if unattended.is_set():
+                    raise RuntimeError("The Workdash server is stopping.")
+            except BaseException:
+                _remove_failed_chat_checkout(main, attempt)
+                if os.path.lexists(main):
+                    guidance = f"Inspect {main} and move it aside before retrying."
+                raise
     except (OSError, RuntimeError) as error:
         raise RuntimeError(
-            f"{error}\nCheck repository access and configure Git credentials on the dashboard."
+            f"Cannot prepare the shared checkout for {project}: {error}\n{guidance}"
         ) from error
-    if not git.repository_matches(main, target):
-        raise RuntimeError(f"Prepared checkout {main} no longer matches {project}.")
     return main
 
 
@@ -215,7 +227,7 @@ def ensure_worktree(
         and todo_target is None
         and git.local_branch_exists(main, branch)
     ):
-        git.create_worktree(main, wt, branch, "origin/HEAD")
+        _add_worktree(main, wt, branch, "origin/HEAD", git=git)
         with contextlib.suppress(subprocess.CalledProcessError, OSError):
             git.pull_ff_only(wt)
         return str(wt)
@@ -232,11 +244,11 @@ def ensure_worktree(
     if item.item_type == WorkItemType.PR:
         _create_pull_request_worktree(main, wt, item, (branch, repo), git=git)
     elif todo_target is not None:
-        git.create_worktree(main, wt, branch, "origin/HEAD")
+        _add_worktree(main, wt, branch, "origin/HEAD", git=git)
     else:
         if not git.fetch_origin_branch(main, branch, missing_ok=True):
             if item.repo.lower() == todo_repository.lower():
-                git.create_worktree(main, wt, branch, "origin/HEAD")
+                _add_worktree(main, wt, branch, "origin/HEAD", git=git)
                 return str(wt)
             try:
                 github.create_issue_branch(repo, item.number, branch)
@@ -245,11 +257,11 @@ def ensure_worktree(
                 with contextlib.suppress(OSError, RuntimeError):
                     found = git.fetch_origin_branch(main, branch, missing_ok=True)
                 if not found:
-                    git.create_worktree(main, wt, branch, "origin/HEAD")
+                    _add_worktree(main, wt, branch, "origin/HEAD", git=git)
                     return str(wt)
             else:
                 git.fetch_origin_branch(main, branch)
-        git.create_worktree(main, wt, branch, f"origin/{branch}")
+        _add_worktree(main, wt, branch, f"origin/{branch}", git=git)
     return str(wt)
 
 
@@ -416,7 +428,7 @@ def _create_pull_request_worktree(
         git.ensure_upstream_remote(main, item.repo)
         git.fetch_remote(main, "upstream")
     local_branch = git.local_branch_exists(main, branch)
-    git.create_worktree(main, wt, branch, f"origin/{branch}")
+    _add_worktree(main, wt, branch, f"origin/{branch}", git=git)
     if local_branch:
         git.set_branch_upstream(main, branch)
         try:
@@ -552,12 +564,7 @@ def _prepare_ordinary_base(
 ) -> tuple[Path, Path | None]:
     """Reserve and verify the base, then clone at the final path only if worktree checks allow it."""
     main = main_repo_path(workdir, target, git=git)
-    key = main.resolve()
-    with _checkout_publication:
-        needs_clone = not main.exists()
-        if needs_clone:
-            _ordinary_base_clones[key] = _ordinary_base_clones.get(key, 0) + 1
-    try:
+    with _reserve_checkout(main) as needs_clone:
         _require_repository_paths(target, main, worktree, git=git)
         existing = git.find_worktree_for_branch(main, branch) if branch is not None else None
         if existing is not None:
@@ -566,31 +573,116 @@ def _prepare_ordinary_base(
         if worktree.exists():
             raise RuntimeError(f"Worktree path {worktree} is already occupied.")
         if needs_clone:
-            main.parent.mkdir(parents=True, exist_ok=True)
             if target.shorthand:
                 git.clone_github_repository(target.reference, main, github_client=github_client)
             else:
                 git.clone_repository(target.clone_reference, main)
         return main, None
-    finally:
-        if needs_clone:
-            with _checkout_publication:
-                _ordinary_base_clones[key] -= 1
-                if _ordinary_base_clones[key] == 0:
-                    del _ordinary_base_clones[key]
-                    _checkout_publication.notify_all()
+
+
+def _remove_failed_chat_checkout(path: Path, attempt: str) -> None:
+    try:
+        path.rmdir()
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    # An external Git command can claim an empty directory without taking our lock.
+    with contextlib.suppress(OSError):
+        owner = subprocess.run(
+            [
+                "git",
+                "config",
+                "--file",
+                str(path / ".git" / "config"),
+                "--get",
+                "workdash.cloneAttempt",
+            ],
+            capture_output=True,
+        )
+        if owner.returncode == 0 and owner.stdout.strip() == attempt.encode():
+            shutil.rmtree(path)
+
+
+def _add_worktree(main: Path, path: Path, branch: str, start_point: str, *, git: GitHelper) -> None:
+    with _reserve_checkout(path) as needs_checkout:
+        if not needs_checkout:
+            raise RuntimeError(f"Worktree path {path} is already occupied.")
+        git.create_worktree(main, path, branch, start_point)
 
 
 @contextlib.contextmanager
-def _chat_checkout_publication(main: Path, cancellation: Event):
-    """Wait only on the chat worker while an ordinary clone owns the final path."""
-    key = main.resolve()
-    with _checkout_publication:
-        while key in _ordinary_base_clones and not cancellation.is_set():
-            _checkout_publication.wait(timeout=0.1)
-        if cancellation.is_set():
+def _reserve_checkout(
+    path: Path, *, unattended: Event | None = None, mark_incomplete_for_chat: bool = False
+):
+    """Yield whether the destination is reserved for creation rather than ready to reuse."""
+    destination = path.resolve()
+    if unattended is not None and unattended.is_set():
+        raise RuntimeError("The Workdash server is stopping.")
+    locks = destination.parent / ".workdash-checkout-locks"
+    # Different spellings can refer to the same checkout on a case-insensitive filesystem.
+    lock_path = locks / sha256(os.fsencode(str(destination).casefold())).hexdigest()
+    # Let the filesystem distinguish spellings here even when locking is conservative.
+    incomplete = locks / "incomplete" / destination.name
+
+    def acquire(lock, mode: int) -> None:
+        while True:
+            try:
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if unattended is None:
+                    raise CheckoutCloneInProgress(
+                        f"A clone of {path} is in progress; retry once it finishes."
+                    ) from error
+                if unattended.wait(0.1):
+                    raise RuntimeError("The Workdash server is stopping.") from error
+        if unattended is not None and unattended.is_set():
             raise RuntimeError("The Workdash server is stopping.")
-        yield
+
+    def ready() -> bool:
+        if not path.exists():
+            return False
+        if incomplete.exists():
+            raise RuntimeError(f"Found an incomplete checkout at {path}; move it aside and retry.")
+        return True
+
+    # Writers create the persistent lock before the checkout, so legacy reuse needs no writes.
+    if path.exists():
+        try:
+            lock = lock_path.open("rb")
+        except FileNotFoundError:
+            yield False
+            return
+        with lock:
+            acquire(lock, fcntl.LOCK_SH)
+            exists = ready()
+        if exists:
+            yield False
+            return
+
+    locks.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("ab") as lock:
+        acquire(lock, fcntl.LOCK_EX)
+        if not ready():
+            if not mark_incomplete_for_chat:
+                incomplete.unlink(missing_ok=True)
+                yield True
+                return
+            incomplete.parent.mkdir(exist_ok=True)
+            with incomplete.open("ab") as marker:
+                os.fsync(marker.fileno())
+            try:
+                yield True
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    if not path.exists():
+                        incomplete.unlink()
+                raise
+            incomplete.unlink()
+            return
+    yield False
 
 
 def _require_repository_paths(target: RepositoryTarget, *paths: Path, git: GitHelper) -> None:

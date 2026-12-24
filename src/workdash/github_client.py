@@ -1977,10 +1977,18 @@ class GitHubClient:
         target: Path,
         *,
         unattended: Event | None = None,
+        config: str | None = None,
     ) -> None:
         try:
             git.run_repository_clone(
-                ["gh", "repo", "clone", repo, str(target)],
+                [
+                    "gh",
+                    "repo",
+                    "clone",
+                    repo,
+                    str(target),
+                    *(["--", "--config", config] if config else []),
+                ],
                 repository=repo,
                 unattended=unattended,
             )

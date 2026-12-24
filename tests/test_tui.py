@@ -1103,6 +1103,9 @@ def test_workdash_app_refresh_from_session_reloads_visible_rows() -> None:
         def busy_message(self):
             return None
 
+        def cancel_chat_jobs(self):
+            pass
+
     session = Session()
     app = WorkdashApp(
         work_items=[initial_item],
@@ -5438,6 +5441,10 @@ def test_dashboard_dialog_names_the_operation_that_took_over() -> None:
                         if message == "Starting autodispatch...":
                             break
                     assert message == "Starting autodispatch..."
+                    await pilot.press("q")
+                    assert app.is_running
+                    assert isinstance(app.screen, BusyScreen)
+                    assert not session._chat_stop.is_set()
             await _wait_for_no_dialog(app, pilot)
             _assert_no_modal_screens(app)
 

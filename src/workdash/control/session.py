@@ -53,6 +53,7 @@ from ..models import (
 from ..prompt_templates import render_prompt
 from ..repo_resolver import dashboard_items, validate_repository_selectors
 from ..repo_worktree import (
+    CheckoutCloneInProgress,
     PullRequestCheckout,
     analysis_worktree,
     ensure_project_checkout,
@@ -1823,10 +1824,14 @@ class WorkdashSession:
             del self._chat_jobs[job_id]
         return future.result()
 
+    def cancel_chat_jobs(self) -> None:
+        """Signal chat cancellation without waiting for the worker."""
+        self._chat_stop.set()
+
     def stop_chat_jobs(self) -> None:
         """Cancel active clones, drain chat work, and discard outstanding handles."""
         with self._chat_jobs_lock:
-            self._chat_stop.set()
+            self.cancel_chat_jobs()
         self._chat_executor.shutdown(cancel_futures=True)
         with self._chat_jobs_lock:
             self._chat_jobs.clear()
@@ -1878,7 +1883,10 @@ class WorkdashSession:
             github_client=self.backend.github_client,
             unattended=self._chat_stop,
         )
-        with self._lock:
+        self._require_chat_running()
+        while not self._lock.acquire(timeout=0.1):
+            self._require_chat_running()
+        try:
             self._require_chat_running()
             launch = agent_execution.executor.launch(
                 str(checkout),
@@ -1891,6 +1899,8 @@ class WorkdashSession:
             self._confirm_agent_pane(
                 launch, f"chat agent for {project}", info_command="workdash info --all"
             )
+        finally:
+            self._lock.release()
         return {
             "project": project,
             "backend": target.host,
@@ -2394,6 +2404,7 @@ class WorkdashSession:
             and not (readiness.scope_issue and readiness.scope_issue.blocked)
         ):
             on_ready()
+        checkout_conflict = None
         for candidate in candidates:
             candidate_id = format_work_item_id(candidate.item)
             had_pull_request = candidate.pull_request is not None
@@ -2405,7 +2416,11 @@ class WorkdashSession:
             if candidate is None or (had_pull_request and candidate.pull_request is None):
                 continue
             if resume_pull_request and candidate.pull_request and not candidate.pull_request.ready:
-                result = resume_pull_request(candidate)
+                try:
+                    result = resume_pull_request(candidate)
+                except CheckoutCloneInProgress as error:
+                    checkout_conflict = error
+                    continue
                 if result is not None:
                     return result
                 continue
@@ -2434,6 +2449,9 @@ class WorkdashSession:
                         {"before_launch": notify_before_launch} if before_launch or on_ready else {}
                     ),
                 )
+            except CheckoutCloneInProgress as error:
+                checkout_conflict = error
+                continue
             except WorkdashControlError as error:
                 # The candidate's pull request can still stop needing work after the ready check.
                 if error.code != "nothing_to_do":
@@ -2442,6 +2460,8 @@ class WorkdashSession:
             if launch["status"] == "already_running":
                 continue
             return {**_ready_work_payload(candidate), **launch, "group": selected_group}
+        if checkout_conflict is not None:
+            raise checkout_conflict
         result = {"status": "no_ready_task", "scope": scope}
         if (
             readiness.scope_issue

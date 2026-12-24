@@ -3940,8 +3940,8 @@ def test_stopping_the_dashboard_reaps_a_chat_clone_and_its_child(
     marker = tmp_path / "clone-pids"
     gh = tmp_path / "gh"
     gh.write_text(
-        "#!/bin/sh\nsleep 20 >/dev/null 2>&1 &\n"
-        f'printf "%s %s\\n" "$$" "$!" > {shlex.quote(str(marker))}\nwait\n'
+        '#!/bin/sh\nset -e\nmkdir -p "$4"\nsleep 20 >/dev/null 2>&1 &\n'
+        f'printf "%s\\n" "$$" "$!" "$4" > {shlex.quote(str(marker))}\nwait\n'
     )
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
@@ -3958,17 +3958,19 @@ def test_stopping_the_dashboard_reaps_a_chat_clone_and_its_child(
         handle = client.request("chat", {"project": "owner/repo"}, timeout=5)
         assert handle["job_id"]
         deadline = time.monotonic() + 5
-        while len(pids := marker.read_text().split() if marker.exists() else []) != 2:
+        while len(clone := marker.read_text().splitlines() if marker.exists() else []) != 3:
             assert time.monotonic() < deadline, "chat clone did not start its child"
             time.sleep(0.01)
-        owned = [psutil.Process(int(pid)) for pid in pids]
+        owned = [psutil.Process(int(pid)) for pid in clone[:2]]
         leader, child = owned
+        destination = Path(clone[2])
+        assert destination.is_dir()
 
         stopped_at = time.monotonic()
         server.stop()
         stopped = True
         assert time.monotonic() - stopped_at < 5
-        assert not any(path.is_dir() for path in tmp_path.iterdir())
+        assert not destination.exists()
         assert not leader.is_running()
         _, live = psutil.wait_procs([child], timeout=1)
         with suppress(psutil.NoSuchProcess):
@@ -3981,6 +3983,70 @@ def test_stopping_the_dashboard_reaps_a_chat_clone_and_its_child(
         if not stopped:
             server.stop()
         psutil.wait_procs(owned, timeout=1)
+        session.autoclose._worker.join(timeout=5)
+        assert not session.autoclose._worker.is_alive()
+
+
+@pytest.mark.parametrize("release_during_listener_stop", [False, True])
+def test_stopping_the_dashboard_cancels_chat_waiting_for_the_session_lock(
+    monkeypatch, tmp_path, chat_session, release_during_listener_stop
+):
+    session = chat_session
+    session.primary_address = ("127.0.0.1", 0)
+    _init_chat_checkout(tmp_path / "owner_repo", "owner/repo")
+    lock = session._lock
+    contended = Event()
+
+    def acquire(*args, **kwargs):
+        if lock.acquire(blocking=False):
+            return True
+        contended.set()
+        return lock.acquire(*args, **kwargs)
+
+    observed_lock = MagicMock(wraps=lock)
+    observed_lock.acquire.side_effect = acquire
+    observed_lock.__enter__.side_effect = acquire
+    observed_lock.__exit__.side_effect = lambda *_: lock.release()
+    monkeypatch.setattr(session, "_lock", observed_lock)
+    monkeypatch.setattr(app_module, "SERVER_LOG_PATH", tmp_path / "dashboard.log")
+    launch = _stub_chat_pane(monkeypatch, session)
+
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    listener_stopping, release_listener = Event(), Event()
+    if release_during_listener_stop:
+        httpd = server._httpds[0]
+        shutdown = httpd.shutdown
+
+        def pause_shutdown():
+            listener_stopping.set()
+            assert release_listener.wait(5)
+            shutdown()
+
+        monkeypatch.setattr(httpd, "shutdown", pause_shutdown)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with lock:
+                    response = _post_chat(session, {"project": "owner/repo"}, wait=False)
+                    assert response.status_int == 200, response.json
+                    assert contended.wait(5), "chat did not contend for the session lock"
+                    stopped = pool.submit(server.stop)
+                    if not release_during_listener_stop:
+                        stopped.result(timeout=2)
+                        launch.assert_not_called()
+                        return
+                    assert listener_stopping.wait(2)
+                result = _post_chat(session, response.json["result"])
+                assert result.status_int == 503, result.json
+                assert result.json["error"]["code"] == "server_stopping"
+                launch.assert_not_called()
+            finally:
+                release_listener.set()
+            stopped.result(timeout=2)
+    finally:
+        if server._httpds:
+            server.stop()
         session.autoclose._worker.join(timeout=5)
         assert not session.autoclose._worker.is_alive()
 
@@ -4028,11 +4094,11 @@ def test_chat_api_clones_the_project_and_briefs_the_agent(
     def clone(args, *, repository, unattended):
         assert unattended is not None
         commands.append(args)
-        assert args[:-1] == [*clone_argv, repository]
-        destination = args[-1]
+        assert args[: len(clone_argv)] == clone_argv
+        ref, destination = args[3:5] if backend == "github.com" else args[-2:]
+        assert ref == repository
         subprocess.run(["git", "init", "-q", destination], check=True)
         if backend == "github.com":
-            ref = args[-2]
             qualified = ref if ref.count("/") == 2 else f"{os.environ['GH_HOST']}/{ref}"
             origin = f"https://{qualified.lower()}.git"
         else:
@@ -4097,7 +4163,7 @@ def test_overlapping_cold_chats_share_a_verified_checkout(monkeypatch, chat_sess
     def clone(args, **kwargs):
         entered.set()
         assert finish.wait(5)
-        destination = args[-1]
+        destination = args[4]
         subprocess.run(["git", "init", "-q", destination], check=True)
         subprocess.run(["git", "-C", destination, "remote", "add", "origin", origin], check=True)
 
@@ -4183,7 +4249,7 @@ def test_chat_reuses_checkouts_by_full_repository_identity(
 
     def clone(args, *, repository, unattended):
         clones.append(repository)
-        destination = args[-1]
+        destination = args[4] if args[0] == "gh" else args[-1]
         subprocess.run(["git", "init", "-q", destination], check=True)
         subprocess.run(
             ["git", "-C", destination, "remote", "add", "origin", repository], check=True
@@ -4266,6 +4332,7 @@ def test_chat_api_does_not_launch_on_origin_collision(monkeypatch, tmp_path, cha
         ["git", "-C", str(checkout), "remote", "add", "origin", "https://other.invalid/owner/repo"],
         check=True,
     )
+    (checkout / "local.md").write_text("local work")
     launch = MagicMock()
     monkeypatch.setattr(launcher_module.zellij, "launch_pane", launch)
 
@@ -4273,24 +4340,8 @@ def test_chat_api_does_not_launch_on_origin_collision(monkeypatch, tmp_path, cha
 
     assert response.status_int == 500
     assert "belongs to a different repository" in response.json["error"]["message"]
-    launch.assert_not_called()
-
-
-def test_chat_api_does_not_launch_if_a_wrong_checkout_wins_publication(monkeypatch, chat_session):
-    final_path = Path(chat_session.config.workdir) / "owner_repo"
-
-    def clone(args, **kwargs):
-        _init_chat_checkout(Path(args[-1]), "owner/repo")
-        _init_chat_checkout(final_path, "other/repo")
-
-    monkeypatch.setattr(git_module, "run_repository_clone", clone)
-    launch = _stub_chat_pane(monkeypatch, chat_session)
-
-    response = _post_chat(chat_session, {"project": "owner/repo"})
-
-    assert response.status_int == 500, response.json
-    assert "no longer matches owner/repo" in response.json["error"]["message"]
-    assert chat_session.git.remote_url(final_path, "origin") == "https://github.com/other/repo"
+    assert (checkout / "local.md").read_text() == "local work"
+    assert chat_session.git.remote_url(checkout, "origin") == "https://other.invalid/owner/repo"
     launch.assert_not_called()
 
 
@@ -4330,12 +4381,16 @@ def test_chat_origin_verification_does_not_block_info(monkeypatch, tmp_path, cha
         assert not chat_session.autoclose._worker.is_alive()
 
 
-def test_chat_api_does_not_publish_or_launch_a_fresh_clone_with_the_wrong_origin(
-    monkeypatch, tmp_path, chat_session
+def test_chat_api_cleans_up_without_launching_a_fresh_clone_with_the_wrong_origin(
+    monkeypatch, chat_session
 ):
+    destinations = []
+
     def clone(args, **kwargs):
-        destination = args[-1]
+        destination = Path(args[4])
         subprocess.run(["git", "init", "-q", destination], check=True)
+        key, value = args[-1].split("=", 1)
+        subprocess.run(["git", "-C", destination, "config", "--local", key, value], check=True)
         subprocess.run(
             [
                 "git",
@@ -4348,6 +4403,7 @@ def test_chat_api_does_not_publish_or_launch_a_fresh_clone_with_the_wrong_origin
             ],
             check=True,
         )
+        destinations.append(destination)
 
     launch = MagicMock(side_effect=RuntimeError("unexpected pane launch"))
     monkeypatch.setattr(git_module, "run_repository_clone", clone)
@@ -4357,7 +4413,8 @@ def test_chat_api_does_not_publish_or_launch_a_fresh_clone_with_the_wrong_origin
 
     assert response.status_int == 500, response.json
     assert "different repository" in response.json["error"]["message"]
-    assert not list(tmp_path.iterdir())
+    (destination,) = destinations
+    assert not destination.exists()
     launch.assert_not_called()
 
 
@@ -4368,10 +4425,11 @@ def test_chat_clone_times_out_and_cleans_up_before_retry(monkeypatch, tmp_path, 
     gh = tmp_path / "gh"
     gh.write_text(
         '#!/bin/sh\nset -e\ngit init -q "$4"\n'
+        'git -C "$4" config --local workdash.cloneAttempt "${7#*=}"\n'
         'git -C "$4" remote add origin https://github.com/owner/repo\n'
         f"if [ -f {shlex.quote(str(marker))} ]; then\n"
         '  printf "project files" > "$4/README.md"\n  exit 0\nfi\n'
-        f'sleep 10 &\nprintf "%s %s\\n" "$$" "$!" > {shlex.quote(str(marker))}\n'
+        f'sleep 10 &\nprintf "%s\\n" "$$" "$!" "$4" > {shlex.quote(str(marker))}\n'
         f"wait && touch {shlex.quote(str(completed))}\n"
     )
     gh.chmod(0o755)
@@ -4394,9 +4452,9 @@ def test_chat_clone_times_out_and_cleans_up_before_retry(monkeypatch, tmp_path, 
     try:
         response = _post_chat(session, {"project": "owner/repo"})
     finally:
-        pids = marker.read_text().split() if marker.exists() else []
+        clone = marker.read_text().splitlines() if marker.exists() else []
         processes = []
-        for pid in pids:
+        for pid in clone[:2]:
             with suppress(psutil.NoSuchProcess):
                 process = psutil.Process(int(pid))
                 if process.create_time() <= marker.stat().st_mtime:
@@ -4409,15 +4467,16 @@ def test_chat_clone_times_out_and_cleans_up_before_retry(monkeypatch, tmp_path, 
                     surviving.append(process.pid)
                     process.kill()
 
-    assert len(pids) == 2, "the clone fixture did not start both processes"
+    assert len(clone) == 3 and clone[2], (
+        "the clone fixture did not report both processes and its destination"
+    )
     assert not surviving, f"clone processes survived the timeout: {surviving}"
     assert not completed.exists(), "the clone fixture exited naturally instead of being terminated"
     launch.assert_not_called()
     assert response.status_int == 500, response.json
     assert "Timed out cloning github.com/owner/repo" in response.json["error"]["message"]
     assert "configure Git credentials on the dashboard" in response.json["error"]["message"]
-    assert not checkout.exists()
-    assert set(tmp_path.iterdir()) == {gh, marker}
+    assert not Path(clone[2]).exists()
 
     retry = _post_chat(session, {"project": "owner/repo"})
 
@@ -4480,7 +4539,7 @@ def test_chat_clone_does_not_invoke_askpass_for_an_http_auth_challenge(
         gh = tmp_path / "gh"
         gh.write_text(
             '#!/bin/sh\n[ "$GH_PROMPT_DISABLED" = 1 ] || exit 1\n'
-            'exec git clone "https://example.invalid/$3.git" "$4"\n'
+            'exec git clone "$6" "$7" "https://example.invalid/$3.git" "$4"\n'
         )
         gh.chmod(0o755)
         monkeypatch.setenv("PATH", str(tmp_path), prepend=":")

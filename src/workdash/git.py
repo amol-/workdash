@@ -616,11 +616,12 @@ class GitHelper:
         destination: Path,
         *,
         unattended: Event | None = None,
+        config: str | None = None,
     ) -> None:
         """Clone a URL target with Git rather than a hosting-service CLI."""
         try:
             run_repository_clone(
-                ["git", "clone", url, str(destination)],
+                ["git", "clone", *(["--config", config] if config else []), url, str(destination)],
                 repository=url,
                 unattended=unattended,
             )

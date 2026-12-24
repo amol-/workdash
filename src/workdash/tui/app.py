@@ -1609,6 +1609,8 @@ class WorkdashApp(App[None]):
         self.update_status(f"Captured todo {result['item_id']}.")
 
     def action_quit_app(self) -> None:
+        if self._session is not None:
+            self._session.cancel_chat_jobs()
         self.exit()
 
 

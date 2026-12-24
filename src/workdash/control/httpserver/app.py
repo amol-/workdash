@@ -157,6 +157,7 @@ class WorkdashControlServer:
         self._session.autoclose.start()
 
     def stop(self) -> None:
+        self._session.cancel_chat_jobs()
         self._session.autoclose.stop()
         for httpd in self._httpds[: len(self._threads)]:
             httpd.shutdown()

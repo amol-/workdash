@@ -471,7 +471,7 @@ def _github_enterprise_default(scenario_state, monkeypatch):
     clones = scenario_state["chat_clones"] = []
 
     def clone(args, **kwargs):
-        ref, destination = args[-2:]
+        ref, destination = args[3:5]
         if ref.count("/") == 1:
             ref = f"{os.environ['GH_HOST']}/{ref}"
         clones.append(ref)
@@ -518,9 +518,10 @@ def _inspect_during_chat(scenario_state, monkeypatch, capsys, tmp_path):
     def clone(args, **kwargs):
         clone_started.set()
         assert release_clone.wait(5), "info did not respond while the download was in progress"
-        subprocess.run(["git", "init", "-q", args[-1]], check=True)
+        destination = args[4]
+        subprocess.run(["git", "init", "-q", destination], check=True)
         subprocess.run(
-            ["git", "-C", args[-1], "remote", "add", "origin", "https://github.com/owner/repo"],
+            ["git", "-C", destination, "remote", "add", "origin", "https://github.com/owner/repo"],
             check=True,
         )
 
@@ -583,7 +584,8 @@ def _mirror_is_available(scenario_state, monkeypatch, tmp_path):
 
     def clone(args, *, repository, unattended):
         origin = "https://github.com/owner/repo" if repository == "owner/repo" else repository
-        subprocess.run(["git", "clone", "-q", origin, args[-1]], check=True)
+        destination = args[4] if args[0] == "gh" else args[-1]
+        subprocess.run(["git", "clone", "-q", origin, destination], check=True)
 
     monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
     for index, origin in enumerate(("https://github.com/owner/repo", mirror)):
