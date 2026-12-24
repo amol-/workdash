@@ -2701,41 +2701,82 @@ def test_workdash_pane_listing_and_lookup_ignore_plugins(monkeypatch):
     assert launcher_module.find_zellij_pane(raw_panes[:1], 3) is None
 
 
-@pytest.mark.parametrize("existing_client", [False, True])
-def test_attach_waits_for_the_returning_client_before_restoring_layout(
-    monkeypatch, existing_client
-):
-    monkeypatch.setattr(launcher_module.time, "sleep", lambda _: None)
+def test_attach_waits_for_the_returning_client_before_restoring_layout(monkeypatch, capsys):
+    from workdash.dashboard_record import DashboardRecords
+
+    session = "workdash-48765"
+    monkeypatch.setattr(shutil, "which", lambda _: "/zellij")
+    monkeypatch.setattr(
+        "workdash.control.client.probe_dashboard_session",
+        MagicMock(
+            return_value={
+                "session": session,
+                "session_id": "live-session",
+                "socket_namespace": DashboardRecords().socket_namespace,
+                "primary_address": "127.0.0.1:48765",
+                "pane_id": "3",
+            }
+        ),
+    )
     client = MagicMock()
     client.poll.return_value = None
     client.wait.return_value = 0
-    monkeypatch.setattr(launcher_module.subprocess, "Popen", lambda _: client)
-    monkeypatch.setattr(launcher_module, "_read_zellij_panes", lambda _: [])
-    lookups = 0
-    repaired = []
+    attach = MagicMock(return_value=client)
+    monkeypatch.setattr(subprocess, "Popen", attach)
+    panes = [
+        {"id": 3, "is_fullscreen": True},
+        {"id": 4, "pane_command": "sh"},
+        {"id": 5, "pane_command": "agent [workdash-dashboard-assistant]"},
+        {
+            "id": 6,
+            "is_plugin": True,
+            "plugin_url": f"file:{Path(launcher_module.__file__).with_name('plugins') / 'workdash.wasm'}",
+        },
+    ]
+    for pane in panes:
+        pane.update(tab_id=0, tab_name="dashboard")
+        pane.setdefault("is_plugin", False)
+    original = "1 terminal_4 sh\n"
+    returning = "2 terminal_5 agent\n"
+    pending = iter((original, original, original))
+    clients = original
 
     def run(command, **kwargs):
-        nonlocal lookups
-        assert "list-clients" in command
-        lookups += 1
-        output = "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n"
-        if existing_client:
-            output += "1 terminal_4 sh\n"
-        if lookups >= 9:
-            output += "2 terminal_3 sh\n"
+        nonlocal clients
+        output = ""
+        binary, *args = command
+        assert binary == "/zellij"
+        if args == ["--version"]:
+            output = f"zellij {ZELLIJ_VERSION}\n"
+        elif args == ["list-sessions", "--no-formatting"]:
+            output = f"{session}\n"
+        elif args == ["action", "list-tabs"]:
+            assert kwargs["env"]["ZELLIJ_SESSION_ID"] == "live-session"
+        else:
+            assert args[:3] == ["--session", session, "action"]
+            action = args[3:]
+            if action == ["list-clients"]:
+                clients = next(pending, original + returning) if attach.called else original
+                output = "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n" + clients
+            elif action[0] == "list-panes":
+                output = json.dumps(panes)
+            elif action == ["toggle-fullscreen", "--pane-id", "terminal_3"]:
+                assert returning in clients, "repaired the dashboard before the client joined"
+                panes[0]["is_fullscreen"] = False
+            else:
+                pytest.fail(f"Unexpected Zellij action during attach: {action}")
         return subprocess.CompletedProcess(command, 0, output, "")
 
-    monkeypatch.setattr(launcher_module.subprocess, "run", run)
-    zellij = launcher_module.Zellij()
-    monkeypatch.setattr(
-        zellij,
-        "_restore_dashboard_split",
-        lambda session, pane_id, config, *, focus: repaired.append((lookups, pane_id, focus)),
-    )
+    monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(SystemExit) as exited:
-        zellij._attach_dashboard("zellij", "project", ["zellij", "attach", "project"], "3")
+        launcher_module.zellij.exec_zellij_wrapped_workdash(
+            [], control_address=("127.0.0.1", 48765), attach_only=True
+        )
     assert exited.value.code == 0
-    assert repaired == [(9, "terminal_3", not existing_client)]
+    attach.assert_called_once_with(["/zellij", "attach", session])
+    assert clients == original + returning
+    assert not panes[0]["is_fullscreen"]
+    assert "Dashboard cleanup deferred" in capsys.readouterr().err
     client.terminate.assert_not_called()
 
 
