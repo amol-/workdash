@@ -2669,9 +2669,16 @@ def test_selected_address_is_inherited_before_the_dashboard_starts(tmp_path):
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
 @pytest.mark.parametrize("attempt", range(2))
 def test_reattach_restores_assistant_below_renamed_dashboard(tmp_path, attempt):
+    from workdash.prompt_templates import render_prompt
+
+    prompt = render_prompt(
+        "conversational_agent.txt",
+        skill_path=tmp_path / ".agents/skills/workdash-control/SKILL.md",
+    ).strip()
     with _private_socket_dir() as sockets:
         for lifecycle in dashboard_restart(tmp_path, sockets):
             tui, assistant = lifecycle["launch_dashboard"]()
+            assert " workdash-assistant " in lifecycle["panes"]()[assistant]["terminal_command"]
             lifecycle["approve_plugin"]()
             action = lifecycle["action"]
             lifecycle["wait_for"](
@@ -2700,17 +2707,19 @@ def test_reattach_restores_assistant_below_renamed_dashboard(tmp_path, attempt):
             assert panes[tui]["pane_y"] < panes[restored]["pane_y"]
             assert panes[tui]["pane_columns"] == panes[restored]["pane_columns"]
             assert all(not p["exited"] and not p["is_floating"] for p in panes.values())
-            lifecycle["wait_for"](
-                lambda: (tmp_path / "agent-launches").read_text().count(str(tmp_path) + "\n"),
-                lambda n: n == 2,
+            launches = lifecycle["wait_for"](
+                lambda: (tmp_path / "agent-launches").read_text().splitlines(),
+                lambda lines: len(lines) == 4,
                 "configured assistant did not run again",
             )
+            assert launches == [str(tmp_path), prompt] * 2
             assert (tmp_path / "agent-host").read_text() == lifecycle["env"]["WORKDASH_HOST"]
             action("rename-pane", "-p", restored, "new conversation")
             action("toggle-fullscreen", "--pane-id", tui)
             lifecycle["start"]()
             repaired = lifecycle["wait_for_split"](tui, restored)
             assert repaired[restored]["title"] == "new conversation"
+            assert " workdash-assistant " in repaired[restored]["terminal_command"]
 
 
 @pytest.mark.parametrize("attempt", range(2))

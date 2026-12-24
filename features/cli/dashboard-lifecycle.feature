@@ -9,7 +9,8 @@ Feature: Start and reopen a persistent dashboard
   repair, Workdash leaves tab selection to the user. If startup takes too
   long to confirm, Workdash leaves the pane open so it can finish. If the
   assistant has already exited when its pane opens, Workdash warns and
-  leaves the pane open so the user can inspect its output.
+  leaves the pane open so the user can inspect its output. A restored
+  assistant receives the same instructions as on first launch.
 
   Cleanup leaves existing Workdash groups intact, including groups named
   `user` or `dashboard`. A standalone viewer can move out of `dashboard`

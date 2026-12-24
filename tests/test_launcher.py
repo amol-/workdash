@@ -2777,7 +2777,13 @@ def test_attach_waits_for_the_returning_client_before_restoring_layout(
     panes = [
         {"id": 3, "is_fullscreen": True},
         {"id": 4, "pane_command": "sh"},
-        {"id": 5, "pane_command": "agent [workdash-dashboard-assistant]"},
+        {
+            "id": 5,
+            "pane_command": "agent prompt",
+            "terminal_command": " ".join(
+                launcher_module._dashboard_assistant_command(["agent"], "/work")[0]
+            ),
+        },
         {
             "id": 6,
             "is_plugin": True,

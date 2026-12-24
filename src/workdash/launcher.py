@@ -84,7 +84,12 @@ _DASHBOARD_TAB_TEMPLATE = """\
 """
 _ZELLIJ_TAB_CHROME = {"zellij:bars", "zellij:tab-bar", "zellij:status-bar", "zellij:compact-bar"}
 _DASHBOARD_SPLIT_LAYOUT = "workdash-dashboard"
-_DASHBOARD_ASSISTANT_MARKER = " [workdash-dashboard-assistant]"
+_DASHBOARD_ASSISTANT_WRAPPER = (
+    "/bin/sh",
+    "-c",
+    '"$@" || { status=$?; printf \'\nWorkdash assistant failed (exit %s).\n\' "$status" >&2; exit "$status"; }',
+    "workdash-assistant",
+)
 _LEGACY_DASHBOARD_ASSISTANT_PROMPT = (
     "Help manage Workdash projects as the conversational interface to Workdash. "
     "Use the workdash CLI and workdash-control skill."
@@ -662,17 +667,17 @@ def _dashboard_assistant_command(tokens: Sequence[str], workdir: str) -> tuple[l
         "conversational_agent.txt",
         skill_path=directory / ".agents/skills/workdash-control/SKILL.md",
     ).strip()
-    # The marker follows the prompt in the running agent's arguments, even after a pane rename.
-    command = build_agent_command_line(tokens, prompt + _DASHBOARD_ASSISTANT_MARKER)
     return [
-        "/bin/sh",
-        "-c",
-        '"$@" || { status=$?; printf \'\nWorkdash assistant failed (exit %s).\n\' "$status" >&2; exit "$status"; }',
-        "workdash-assistant",
+        *_DASHBOARD_ASSISTANT_WRAPPER,
         os.environ.get("SHELL", "/bin/sh"),
         "-ic",
-        command,
+        build_agent_command_line(tokens, prompt),
     ], str(directory)
+
+
+def _has_dashboard_assistant_wrapper(pane: dict[str, object]) -> bool:
+    # Zellij retains the launch command after exec and pane renames.
+    return f" {' '.join(_DASHBOARD_ASSISTANT_WRAPPER)} " in f" {pane.get('terminal_command', '')}"
 
 
 def _launch_zellij_pane(
@@ -2125,30 +2130,22 @@ class Zellij:
         tui = find_zellij_pane(panes, tui_id)
         if tui is None or not is_live_zellij_pane(tui):
             raise RuntimeError(f"TUI pane {tui_id} is not live")
-        assistant_commands = [
-            (
-                p,
-                [
-                    str(p.get(field, "")).removesuffix("'")
-                    for field in ("pane_command", "terminal_command")
-                ],
-            )
-            for p in panes
-            if p is not tui and is_live_zellij_pane(p)
-        ]
         assistant = next(
             (
                 p
-                for p, commands in assistant_commands
-                if any(cmd.endswith(_DASHBOARD_ASSISTANT_MARKER) for cmd in commands)
+                for p in panes
+                if p is not tui and is_live_zellij_pane(p) and _has_dashboard_assistant_wrapper(p)
             ),
             None,
         )
         if assistant is None:
             same_tab = [
                 p
-                for p, _ in assistant_commands
-                if tui.get("tab_id") is not None and p.get("tab_id") == tui["tab_id"]
+                for p in panes
+                if p is not tui
+                and is_live_zellij_pane(p)
+                and tui.get("tab_id") is not None
+                and p.get("tab_id") == tui["tab_id"]
             ]
             if same_tab and tui.get("tab_name") != "dashboard":
                 raise RuntimeError(
@@ -2179,9 +2176,7 @@ class Zellij:
                 for p in _terminal_zellij_panes(panes)
                 if p.get("tab_id") == tui.get("tab_id")
                 and p.get("exited") is True
-                and str(p.get("terminal_command", ""))
-                .rstrip("'")
-                .endswith(_DASHBOARD_ASSISTANT_MARKER)
+                and _has_dashboard_assistant_wrapper(p)
             ),
             None,
         )
