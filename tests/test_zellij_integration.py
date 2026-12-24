@@ -4013,7 +4013,7 @@ def test_restart_uses_current_host_in_existing_zellij_session(
         "import workdash.workdash as cli\n"
         "from workdash.config import WorkdashConfig\n"
         f"launcher._build_direct_workdash_command = lambda args: [{sys.executable!r}, {str(dashboard)!r}]\n"
-        "launcher.Zellij._attach_dashboard = lambda *args, restart, **kwargs: restart()\n"
+        "launcher.Zellij._attach_dashboard = lambda *args, restart, **kwargs: restart(lambda: False)\n"
         "launcher.os.execvp = lambda *args: sys.exit(0)\n"
         "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.WorkdashCommands.preload_config = lambda self: WorkdashConfig()\n"
