@@ -2703,7 +2703,14 @@ def test_workdash_pane_listing_and_lookup_ignore_plugins(monkeypatch):
 
 @pytest.mark.parametrize(
     "other_client",
-    ["already-present", "during-repair", "replaces-returning", "after-focus", "assistant-exited"],
+    [
+        "already-present",
+        "during-repair",
+        "replaces-returning",
+        "after-tab-selection",
+        "after-focus",
+        "assistant-exited",
+    ],
 )
 def test_attach_waits_for_the_returning_client_before_restoring_layout(
     monkeypatch, capsys, other_client, startup_config
@@ -2806,6 +2813,8 @@ def test_attach_waits_for_the_returning_client_before_restoring_layout(
                 )
             elif action == ["go-to-tab-by-id", "0"]:
                 assert not other_joined, "changed the other client's active tab"
+                if other_client == "after-tab-selection":
+                    other_joined = True
             elif action == ["focus-pane-id", "terminal_3"]:
                 assert not other_joined, "changed the other client's focused pane"
                 focused = True
