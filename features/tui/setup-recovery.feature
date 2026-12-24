@@ -35,6 +35,7 @@ Feature: Get to the dashboard after repairing setup
     When the user runs `workdash --dependencies`
     Then the wizard reports a usable local installation of Zellij
     When the user runs `workdash` to open the dashboard again
+    And the user approves the Workdash permission prompt in Zellij
     Then the dashboard shows the tracked issue "Fix the issue"
 
   @id:F-SETUP-RECOVERY-S003
