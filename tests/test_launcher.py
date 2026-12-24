@@ -2701,7 +2701,13 @@ def test_workdash_pane_listing_and_lookup_ignore_plugins(monkeypatch):
     assert launcher_module.find_zellij_pane(raw_panes[:1], 3) is None
 
 
-def test_attach_waits_for_the_returning_client_before_restoring_layout(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "other_client",
+    ["already-present", "during-repair", "replaces-returning", "after-focus", "assistant-exited"],
+)
+def test_attach_waits_for_the_returning_client_before_restoring_layout(
+    monkeypatch, capsys, other_client, startup_config
+):
     from workdash.dashboard_record import DashboardRecords
 
     session = "workdash-48765"
@@ -2736,13 +2742,27 @@ def test_attach_waits_for_the_returning_client_before_restoring_layout(monkeypat
     for pane in panes:
         pane.update(tab_id=0, tab_name="dashboard")
         pane.setdefault("is_plugin", False)
+    assistant_exited = other_client == "assistant-exited"
+    already_present = other_client == "already-present" or assistant_exited
+    if assistant_exited:
+        monkeypatch.setattr("workdash.config.load_config", lambda: startup_config)
+        panes[1].update(tab_id=1, tab_name="project")
+        panes.pop(2)
+    if not already_present:
+        panes[1].update(tab_id=1, tab_name="project")
+        panes[0].update(pane_x=0, pane_y=0, pane_columns=80, pane_rows=15, is_floating=False)
+        panes[2].update(
+            pane_x=0, pane_y=15, pane_columns=80, is_fullscreen=False, is_floating=False
+        )
     original = "1 terminal_4 sh\n"
-    returning = "2 terminal_5 agent\n"
-    pending = iter((original, original, original))
-    clients = original
+    returning = "2 terminal_3 workdash\n" if assistant_exited else "2 terminal_5 agent\n"
+    clients = original if already_present else ""
+    pending = iter((clients,) * 3)
+    other_joined = already_present
+    focused = False
 
     def run(command, **kwargs):
-        nonlocal clients
+        nonlocal clients, other_joined, focused
         output = ""
         binary, *args = command
         assert binary == "/zellij"
@@ -2756,13 +2776,40 @@ def test_attach_waits_for_the_returning_client_before_restoring_layout(monkeypat
             assert args[:3] == ["--session", session, "action"]
             action = args[3:]
             if action == ["list-clients"]:
-                clients = next(pending, original + returning) if attach.called else original
+                if attach.called:
+                    visible = original if other_joined else ""
+                    if not other_joined or other_client != "replaces-returning":
+                        visible += returning
+                    clients = next(pending, visible)
                 output = "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n" + clients
             elif action[0] == "list-panes":
                 output = json.dumps(panes)
             elif action == ["toggle-fullscreen", "--pane-id", "terminal_3"]:
                 assert returning in clients, "repaired the dashboard before the client joined"
                 panes[0]["is_fullscreen"] = False
+                if other_client in {"during-repair", "replaces-returning"}:
+                    other_joined = True
+            elif assistant_exited and action[0] == "new-pane":
+                assert "--close-on-exit" not in action
+                mark_pane_started(command, "7")
+                panes.append(
+                    dict(
+                        id=7,
+                        tab_id=0,
+                        tab_name="dashboard",
+                        is_plugin=False,
+                        title="workdash assistant",
+                        exited=True,
+                        is_held=True,
+                        exit_status=0,
+                    )
+                )
+            elif action == ["go-to-tab-by-id", "0"]:
+                assert not other_joined, "changed the other client's active tab"
+            elif action == ["focus-pane-id", "terminal_3"]:
+                assert not other_joined, "changed the other client's focused pane"
+                focused = True
+                other_joined = True
             else:
                 pytest.fail(f"Unexpected Zellij action during attach: {action}")
         return subprocess.CompletedProcess(command, 0, output, "")
@@ -2774,9 +2821,15 @@ def test_attach_waits_for_the_returning_client_before_restoring_layout(monkeypat
         )
     assert exited.value.code == 0
     attach.assert_called_once_with(["/zellij", "attach", session])
-    assert clients == original + returning
+    assert clients == (original if other_client == "replaces-returning" else original + returning)
     assert not panes[0]["is_fullscreen"]
-    assert "Dashboard cleanup deferred" in capsys.readouterr().err
+    assert focused == (other_client == "after-focus")
+    warnings = capsys.readouterr().err
+    if assistant_exited:
+        assert "the dashboard assistant exited during restoration" in warnings
+        assert panes[-1]["id"] == 7 and panes[-1]["is_held"]
+    elif already_present:
+        assert "Dashboard cleanup deferred" in warnings
     client.terminate.assert_not_called()
 
 
@@ -2813,45 +2866,6 @@ def test_plugin_recovery_retries_a_transient_initial_pane_listing(monkeypatch):
     monkeypatch.setattr(launcher_module.subprocess, "run", run)
     with launcher_module.zellij.prepare_dashboard_session("workdash-9999"):
         assert plugin_launched.wait(3), "Workdash did not restore the plugin after Zellij recovered"
-
-
-def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
-    monkeypatch.setattr(
-        launcher_module,
-        "_read_zellij_panes",
-        lambda _: [
-            {"id": 3, "tab_id": 0, "is_plugin": False},
-            {"id": 4, "tab_id": 0, "is_plugin": False},
-        ],
-    )
-    client = MagicMock()
-    client.wait.return_value = 0
-    monkeypatch.setattr(launcher_module.subprocess, "Popen", lambda _: client)
-    commands = []
-    lookups = 0
-
-    def run(command, **kwargs):
-        nonlocal lookups
-        commands.append(command[4:])
-        output = "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n"
-        if "list-clients" in command:
-            lookups += 1
-            if lookups >= 2:
-                output += "1 terminal_4 sh\n"
-            if lookups >= 3:
-                assert ["focus-pane-id", "terminal_3"] in commands
-                output += "2 terminal_4 sh\n"
-        return subprocess.CompletedProcess(command, 0, output, "")
-
-    monkeypatch.setattr(launcher_module.subprocess, "run", run)
-    zellij = launcher_module.Zellij()
-    monkeypatch.setattr(zellij, "_restore_dashboard_split", MagicMock())
-    with pytest.raises(SystemExit):
-        zellij._attach_dashboard("zellij", "project", ["zellij", "attach", "project"], "3")
-    assert lookups == 3
-    assert ["focus-next-pane"] not in commands
-    client.wait.assert_called_once()
 
 
 def test_dashboard_shell_keeps_normally_inherited_github_token(monkeypatch):

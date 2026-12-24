@@ -83,7 +83,8 @@ _ZELLIJ_TAB_CHROME = {"zellij:bars", "zellij:tab-bar", "zellij:status-bar", "zel
 _DASHBOARD_SPLIT_LAYOUT = "workdash-dashboard"
 _DASHBOARD_ASSISTANT_MARKER = " [workdash-dashboard-assistant]"
 _LEGACY_DASHBOARD_ASSISTANT_PROMPT = (
-    "Help manage Workdash projects as the conversational interface to Workdash."
+    "Help manage Workdash projects as the conversational interface to Workdash. "
+    "Use the workdash CLI and workdash-control skill."
 )
 _DASHBOARD_AUTH_KEYS = (
     "GH_TOKEN",
@@ -2032,24 +2033,26 @@ class Zellij:
         pane_id: str | None,
         *,
         config: WorkdashConfig | None = None,
-        focus: bool | None = None,
+        focus_candidates: set[str] | None = None,
     ) -> None:
         pane_id = _format_zellij_pane_id(pane_id)
+        focus_client = None
         try:
             if pane_id is None:
                 raise RuntimeError("the running dashboard did not report its TUI pane ID")
-            if focus is None:
+            if focus_candidates is None:
                 # An in-session command cannot tell which client invoked it.
-                clients = self._dashboard_clients(_resolve_zellij_binary(), session)
-                focus = len(clients) == 1
-            self._restore_dashboard_split(session, pane_id, config, focus=focus)
+                focus_candidates = set(self._dashboard_clients(_resolve_zellij_binary(), session))
+            if len(focus_candidates) == 1:
+                focus_client = next(iter(focus_candidates))
+            self._restore_dashboard_split(session, pane_id, config, focus_client=focus_client)
         except (OSError, RuntimeError, ValueError) as error:
             print(
                 f"Warning: Failed to restore dashboard layout: {error}", file=sys.stderr, flush=True
             )
-        if focus and pane_id is not None:
+        if focus_client is not None and pane_id is not None:
             with suppress(RuntimeError):
-                self._focus_dashboard(session, pane_id)
+                self._focus_dashboard(session, pane_id, focus_client)
 
     def _restore_dashboard_split(
         self,
@@ -2057,7 +2060,7 @@ class Zellij:
         tui_id: str,
         config: WorkdashConfig | None,
         *,
-        focus: bool,
+        focus_client: str | None,
     ) -> None:
         prefix = [_resolve_zellij_binary(), "--session", session, "action"]
 
@@ -2086,8 +2089,12 @@ class Zellij:
         ) or next(
             (
                 p
-                for p, commands in assistant_commands
-                if any(_LEGACY_DASHBOARD_ASSISTANT_PROMPT in cmd for cmd in commands)
+                for p, _ in assistant_commands
+                if p.get("tab_name") == "dashboard"
+                and p.get("title") == "workdash agent"
+                and (command := str(p.get("terminal_command", ""))).split(maxsplit=2)[1:2]
+                == ["-ic"]
+                and f"'{_LEGACY_DASHBOARD_ASSISTANT_PROMPT}" in command
             ),
             None,
         )
@@ -2101,7 +2108,7 @@ class Zellij:
                 self.close_zellij_pane(session, f"terminal_{pane['id']}")
 
         def can_relocate() -> bool:
-            if focus:
+            if focus_client is not None:
                 return True
             # Another client could focus the pane while the move waits on the plugin.
             print(
@@ -2137,7 +2144,14 @@ class Zellij:
                 context="Failed to move the dashboard assistant",
             )
         self._restore_dashboard_geometry(
-            session, prefix, tab_id, tui_id, assistant_id, remaining, config, focus=focus
+            session,
+            prefix,
+            tab_id,
+            tui_id,
+            assistant_id,
+            remaining,
+            config,
+            focus_client=focus_client,
         )
 
     @staticmethod
@@ -2215,7 +2229,7 @@ class Zellij:
         remaining: list[dict[str, object]],
         config: WorkdashConfig | None,
         *,
-        focus: bool,
+        focus_client: str | None,
     ) -> None:
         def action(*args: str) -> None:
             _run_launch_command(
@@ -2246,11 +2260,18 @@ class Zellij:
                 panes = self.load_zellij_panes(session)
         if assistant_id is None:
             assistant_id = self._launch_dashboard_assistant(
-                session, prefix, tab_id, config, focus_pane=tui_id if focus and remaining else None
+                session,
+                prefix,
+                tab_id,
+                tui_id,
+                config,
+                focus_client=focus_client if remaining else None,
             )
             panes = self.load_zellij_panes(session)
             if (pane := find_zellij_pane(panes, assistant_id)) and pane.get("is_held"):
-                return  # The assistant pane already shows its exit output.
+                raise RuntimeError(
+                    "the dashboard assistant exited during restoration; see its pane"
+                )
 
         if not self._has_dashboard_split(panes, tui_id, assistant_id) and not remaining:
             try:
@@ -2275,9 +2296,10 @@ class Zellij:
         session: str,
         prefix: list[str],
         tab_id: object,
+        tui_id: str,
         config: WorkdashConfig | None,
         *,
-        focus_pane: str | None,
+        focus_client: str | None,
     ) -> str:
         try:
             if config is None:
@@ -2288,8 +2310,8 @@ class Zellij:
                 config.code_agent_launch_command_tokens(config.conversational_agent),
                 config.workdir,
             )
-            if focus_pane is not None:
-                self._focus_dashboard(session, focus_pane)
+            if focus_client is not None:
+                self._focus_dashboard(session, tui_id, focus_client)
             assistant_id = _launch_zellij_command(
                 [
                     *prefix,
@@ -2332,17 +2354,22 @@ class Zellij:
             and tui["pane_y"] + tui["pane_rows"] <= assistant["pane_y"]
         )
 
-    def _focus_dashboard(self, session: str, pane_id: str) -> None:
+    def _focus_dashboard(self, session: str, pane_id: str, client_id: str) -> None:
         panes = self.load_zellij_panes(session)
         pane = find_zellij_pane(panes, pane_id)
         if pane is None or pane.get("tab_id") is None:
             return
-        prefix = [_resolve_zellij_binary(), "--session", session, "action"]
+        zellij = _resolve_zellij_binary()
+        if self._dashboard_clients(zellij, session).keys() != {client_id}:
+            return
+        prefix = [zellij, "--session", session, "action"]
         _run_launch_command(
             [*prefix, "go-to-tab-by-id", str(pane["tab_id"])],
             context="Failed to select dashboard tab",
             timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
         )
+        if self._dashboard_clients(zellij, session).keys() != {client_id}:
+            return
         try:
             self.focus_zellij_pane(session, pane_id)
         except RuntimeError as error:
@@ -2440,12 +2467,18 @@ class Zellij:
                     attached = self._dashboard_clients(zellij, session)
                     if attached.keys() - existing.keys():
                         # Session-scoped CLI focus addresses the last client that typed.
+                        focus_candidates = set(attached) if not existing else set()
                         if restart is not None:
                             pane_id = restart()
-                            attached = self._dashboard_clients(zellij, session)
-                        focus = not existing and len(attached) == 1
-                        self._repair_dashboard_layout(session, pane_id, config=config, focus=focus)
-                        if focus and (tui_id := _format_zellij_pane_id(pane_id)) is not None:
+                            if self._dashboard_clients(zellij, session).keys() != focus_candidates:
+                                focus_candidates.clear()
+                        self._repair_dashboard_layout(
+                            session, pane_id, config=config, focus_candidates=focus_candidates
+                        )
+                        if (
+                            len(focus_candidates) == 1
+                            and (tui_id := _format_zellij_pane_id(pane_id)) is not None
+                        ):
                             # Pane-ID focus can be ignored before the newly attached client types.
                             panes = self.load_zellij_panes(session)
                             tui = find_zellij_pane(panes, tui_id)
@@ -2457,7 +2490,7 @@ class Zellij:
                                 }
                                 for _ in tab_panes:
                                     current = self._dashboard_clients(zellij, session)
-                                    if len(current) != 1:
+                                    if current.keys() != focus_candidates:
                                         break
                                     focused = next(iter(current.values()))
                                     if focused == tui_id or focused not in tab_panes:

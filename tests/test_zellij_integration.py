@@ -2138,12 +2138,19 @@ def dashboard_restart(
             if side_by_side
             else ""
         )
+        legacy_launch = ""
         if legacy_agent:
+            legacy_launch = (
+                "assistant = launcher._dashboard_assistant_command\n"
+                "launcher._dashboard_assistant_command = lambda *a, **k: "
+                "(assistant(*a, **k)[0][4:], a[1])\n"
+            )
             changes += ".replace(' [workdash-dashboard-assistant]', '').replace('name=\"workdash assistant\"', 'name=\"workdash agent\"')"
         script.write_text(
             script.read_text().replace(
                 "raise SystemExit(cli.main())",
                 "from workdash import launcher\n"
+                f"{legacy_launch}"
                 "startup = launcher._zellij_startup_layout\n"
                 f"launcher._zellij_startup_layout = lambda *a, **k: startup(*a, **k){changes}\n"
                 "raise SystemExit(cli.main())",
@@ -2831,7 +2838,8 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
                     in commands
                 )
                 assert "[workdash-dashboard-assistant]" not in commands
-            action("rename-pane", "-p", assistant, "conversation")
+            else:
+                action("rename-pane", "-p", assistant, "conversation")
             if arrangement == "floating":
                 action("toggle-pane-embed-or-floating", "--pane-id", tui)
             elif arrangement == "fullscreen":
@@ -2843,7 +2851,9 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
             run["reattach"]((tui, assistant))
             current = run["wait_for_split"](tui, assistant)
             assert current.keys() == {tui, assistant}
-            assert current[assistant]["title"] == "conversation"
+            assert current[assistant]["title"] == (
+                "workdash agent" if arrangement == "legacy-side-by-side" else "conversation"
+            )
             assert "work-in-progress" in run["screen"](assistant)
             assert (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)) == 1
 
@@ -3062,6 +3072,19 @@ def test_reattach_moves_held_output_and_restores_assistant_despite_shell_title(t
             action, wait, panes = run["action"], run["wait_for"], run["panes"]
             tab = str(panes()[tui]["tab_id"])
             action("close-pane", "-p", assistant)
+            project = action("new-tab", "--name", "project", "--no-focus").strip()
+            lookalike = action(
+                "new-pane",
+                "--tab-id",
+                project,
+                "--no-focus",
+                "--name",
+                "workdash agent",
+                "--",
+                "/bin/sh",
+                "-ic",
+                "sleep 300 # 'Help manage Workdash projects as the conversational interface to Workdash. Use the workdash CLI and workdash-control skill.'",
+            ).strip()
             title_matches = [
                 action(
                     "new-pane",
@@ -3098,7 +3121,8 @@ def test_reattach_moves_held_output_and_restores_assistant_despite_shell_title(t
             )
             assert current[held]["exited"]
             assert "PRESERVED_RESULT" in run["screen"](held)
-            run["wait_for_split"](tui)
+            restored = run["wait_for_split"](tui)
+            assert restored[lookalike]["tab_name"] == "project"
             wait(
                 lambda: (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)),
                 lambda count: count == 2,

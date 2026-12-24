@@ -5,8 +5,11 @@ Feature: Start and reopen a persistent dashboard
   `dashboard` tab there. With several terminals attached, Workdash does not
   automatically change focus or move panes between tabs. Reopen with just
   one terminal attached to finish any deferred layout repair. Repair leaves
-  project tabs and their work intact. If startup takes too long to confirm,
-  Workdash leaves the pane open so it can finish.
+  project tabs and their work intact. If another terminal joins during
+  repair, Workdash leaves tab selection to the user. If startup takes too
+  long to confirm, Workdash leaves the pane open so it can finish. If the
+  assistant has already exited when its pane opens, Workdash warns and
+  leaves the pane open so the user can inspect its output.
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
   Scenario: Use the CLI in a new pane after reopening an exited session
