@@ -80,6 +80,7 @@ class _AutodispatchSession:
         self.id = uuid.uuid4().hex
         self.started_at = datetime.now(UTC).isoformat()
         self.started = time.monotonic()
+        self.iteration_started = self.started
         self.ended: float | None = None
         self.status = self.Status.RUNNING
         self.current_item: str | None = None
@@ -113,7 +114,12 @@ class _AutodispatchSession:
                 "agent": self.agent,
                 "automerge": self.automerge,
                 "started_at": self.started_at,
-                "elapsed_seconds": int((self.ended or time.monotonic()) - self.started),
+                # Ended sessions report total duration rather than the last iteration.
+                "elapsed_seconds": (
+                    int(self.ended - self.started)
+                    if self.ended is not None
+                    else int(time.monotonic() - self.iteration_started)
+                ),
                 "current_item": self.current_item,
                 "awaiting_item": self.awaiting_item,
                 "pane_id": self.pane[1] if self.pane else None,
@@ -310,6 +316,7 @@ class _AutodispatchSession:
                 self._awaiting_observed_ci = False
                 with self.lock:
                     self.iteration += 1
+                    self.iteration_started = time.monotonic()
                     self.stage = "checking"
                     self.owner.completed_autodispatch_item(self.current_item)
                     # Keep current_item advertised across the checking phase: the
@@ -360,6 +367,7 @@ class _AutodispatchSession:
                         before_launch=check_limit,
                         on_ready=self.initial_check.set,
                         decompose=True,
+                        take_over=True,
                         automerge=self._automerge_enabled(),
                         exclude_item_id=(
                             format_work_item_id(scope_issue)
@@ -506,8 +514,40 @@ class _AutodispatchSession:
                 ):
                     continue
                 self._deferred_issue = None
+                self._merged_pr = None
+                self._unclosed_merge_issues = None
                 if not self._review_and_merge(result, resumed, selected) and resumed is not None:
-                    completed_pr = True
+                    if self._unclosed_merge_issues is not None:
+                        # The merge landed, but the issues it closes were still open when
+                        # the closure wait timed out. Dispatching them again now would open
+                        # duplicate pull requests, so finish and let a later run continue.
+                        with self.lock:
+                            if self.stop_event.is_set():
+                                return
+                            logger.info("Session %s finished", self.id)
+                            refs = ", ".join(
+                                f"{repo}#{number}" for repo, number in self._unclosed_merge_issues
+                            )
+                            self.outcome = (
+                                f"merged {format_work_item_id(self._merged_pr)} but timed out"
+                                f" waiting for {refs or 'its linked issues'} to close;"
+                                " re-run autodispatch to continue"
+                            )
+                            self.status = self.Status.FINISHED
+                            self.owner.completed_autodispatch_item(self.current_item)
+                            self.current_item = None
+                            self.awaiting_item = None
+                            self.queued_behind = None
+                            self.ended = time.monotonic()
+                            self.initial_check.set()
+                        return
+                    if self._merged_pr is not None:
+                        # The pinned pull request merged and closed its issue; drop
+                        # the pin so the next pass dispatches the work it unblocked.
+                        pending_pr = None
+                        completed_pr = False
+                    else:
+                        completed_pr = True
                 deferred_issue = self._deferred_issue if scope_issue is None else None
 
         except Exception as error:
@@ -661,6 +701,9 @@ class _AutodispatchSession:
                     outcome = self._attempt_merge(
                         item, head, resumed, require_approval=bool(approved)
                     )
+                    if outcome in {"merged", "merged_unclosed"}:
+                        self._merged_pr = item
+                        return False
                     if outcome == "done":
                         return False
                     if outcome == "redispatch":
@@ -697,7 +740,7 @@ class _AutodispatchSession:
         resumed: _ResumedPullRequest | None,
         *,
         require_approval: bool,
-    ) -> Literal["done", "redispatch", "head_changed", "waiting"]:
+    ) -> Literal["done", "merged", "merged_unclosed", "redispatch", "head_changed", "waiting"]:
         """Authorize and merge once, or tell the session why it should continue."""
         if resumed and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target)):
             return "redispatch"
@@ -777,10 +820,11 @@ class _AutodispatchSession:
                             f"Timed out waiting for issues {linked} to close "
                             f"after merging {item.repo}#{item.number}"
                         )
-                        break
+                        self._unclosed_merge_issues = tuple(linked or ())
+                        return "merged_unclosed"
                     if self.stop_event.wait(min(1, remaining)):
                         break
-                return "done"
+                return "merged"
             if self._wait_for_claim(claim):
                 return "redispatch"
 
@@ -949,7 +993,6 @@ class _AutodispatchSession:
                 agent=selected,
                 group=group,
                 before_launch=check_launch,
-                take_over=pending_pr is None,
                 allow_behind=approved,
                 leave_if_clean=awaiting_ci or (approved and not self.automerge),
             )

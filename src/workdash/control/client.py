@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import http.client
 import json
-import re
 import time
 import urllib.error
 import urllib.request
 from http import HTTPStatus
 from importlib.metadata import version
 from ipaddress import ip_address
+from typing import TypedDict
 
 from .session import WorkdashControlError, server_address
 
@@ -39,22 +39,8 @@ class WorkdashControlClient:
 
     def dashboard_session(self, *, timeout: float | None = None) -> str:
         """Ask the dashboard at this address which Zellij session it serves."""
-        session, _ = self.dashboard_identity(timeout=timeout)
+        session, _ = self._dashboard_info(timeout=timeout)
         return session
-
-    def dashboard_identity(self, *, timeout: float | None = None) -> tuple[str, str | None]:
-        """Return the dashboard's session and its terminal pane ID, if reported and valid."""
-        result = self.request("info", {"panes": "none"}, timeout=timeout)
-        session = result.get("session")
-        if not isinstance(session, str) or not session:
-            raise WorkdashControlError(
-                "invalid_response",
-                f"Workdash server at {self._address} did not report a Zellij session.",
-            )
-        pane_id = result.get("dashboard_pane_id")
-        if not isinstance(pane_id, str) or not re.fullmatch(r"terminal_[0-9]+", pane_id):
-            pane_id = None
-        return session, pane_id
 
     def start_autodispatch(
         self,
@@ -81,9 +67,26 @@ class WorkdashControlClient:
                     return None
         return result
 
+    def _dashboard_info(self, *, timeout: float | None) -> tuple[str, dict[str, object]]:
+        info = self.request("info", {"panes": "none"}, timeout=timeout)
+        session = info.get("session")
+        if not isinstance(session, str) or not session:
+            raise WorkdashControlError(
+                "invalid_response",
+                f"Workdash server at {self._address} did not report a Zellij session.",
+            )
+        return session, info
 
-def probe_dashboard_session(address: str) -> tuple[str, str | None] | None:
-    """Ask the server at ``address`` for its Zellij session and dashboard pane.
+
+class _DashboardIdentity(TypedDict):
+    session: str
+    session_id: str | None
+    socket_namespace: str | None
+    primary_address: str | None
+
+
+def probe_dashboard_session(address: str) -> _DashboardIdentity | None:
+    """Ask the server for its Zellij session identity and primary address.
 
     ``None`` means nothing listens at that address. An answer that is not a Workdash
     dashboard, or no answer at all, raises ``WorkdashControlError`` so callers never
@@ -95,7 +98,16 @@ def probe_dashboard_session(address: str) -> tuple[str, str | None] | None:
     client = WorkdashControlClient(address)
     for attempt in range(1, _DASHBOARD_PROBE_ATTEMPTS + 1):
         try:
-            return client.dashboard_identity(timeout=_DASHBOARD_PROBE_TIMEOUT_SECONDS)
+            session, info = client._dashboard_info(timeout=_DASHBOARD_PROBE_TIMEOUT_SECONDS)
+            session_id = info.get("session_id")
+            namespace = info.get("socket_namespace")
+            primary = info.get("primary_address")
+            return {
+                "session": session,
+                "session_id": session_id if isinstance(session_id, str) and session_id else None,
+                "socket_namespace": namespace if isinstance(namespace, str) and namespace else None,
+                "primary_address": primary if isinstance(primary, str) and primary else None,
+            }
         except WorkdashControlError as error:
             if error.code == "server_unreachable":
                 return None

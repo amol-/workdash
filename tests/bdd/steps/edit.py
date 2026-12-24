@@ -72,6 +72,7 @@ def _open_from_edit_menu(choice, scenario_state, tmp_path, monkeypatch):
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
 
     async def interactions(app, pilot):

@@ -276,3 +276,55 @@ Feature: Run and monitor autodispatch from the command line
     Given an autodispatch session developing `owner/repo#ISSUE-1`
     When the agent pane exits and the next readiness check is slow
     Then `workdash info` shows the session still on `owner/repo#ISSUE-1` while checking
+
+  @id:F-AUTODISPATCH-S066
+  Scenario: Escalate the simplification suggestion over repeated review rounds
+    Given issue `owner/repo#ISSUE-1` has a pull request with changes requested
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then a coding agent is asked to address the review feedback
+    And the latest briefing names no review round
+    When the agent requests re-review and exits
+    And the Workdash review passes
+    And a reviewer requests changes again
+    Then the latest briefing names no review round
+    When the agent requests re-review and exits
+    And a reviewer requests changes again
+    Then the latest briefing says this is review round 3
+    When the agent requests re-review and exits
+    And a reviewer requests changes again
+    Then the latest briefing says this is review round 4
+    When the agent requests re-review and exits
+    And a reviewer requests changes again
+    Then the latest briefing urges a simpler direction in review round 5
+
+  @id:F-AUTODISPATCH-S067
+  Scenario: Repo-scoped autodispatch takes over from a coding agent already on the target worktree
+    Given a coding agent is already working on ready issue `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo`
+    Then the existing coding pane closes and a new supervised pane develops the issue
+
+  @id:F-AUTODISPATCH-S068
+  Scenario: Repo-scoped autodispatch leaves a manually launched coding agent running
+    Given the user manually launched a coding agent on ready issue `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo`
+    Then the manual coding pane keeps running and the session finishes without a replacement
+
+  @id:F-AUTODISPATCH-S069
+  Scenario: Work an issue's open blockers before the issue itself
+    Given an autodispatch server with issue `owner/repo#1` blocked by `owner/repo#2`, itself blocked by `owner/repo#3`
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then `workdash info` shows the session working on `owner/repo#ISSUE-3`
+    When the agent pane working on `owner/repo#ISSUE-3` exits and GitHub closes issue `owner/repo#3`
+    Then `workdash info` shows the session working on `owner/repo#ISSUE-2`
+    When the agent pane working on `owner/repo#ISSUE-2` exits and GitHub closes issue `owner/repo#2`
+    Then `workdash info` shows the session working on `owner/repo#ISSUE-1`
+    When the agent pane working on `owner/repo#ISSUE-1` exits and GitHub closes issue `owner/repo#1`
+    Then `workdash info` shows the session finished with no work left
+
+  @id:F-AUTODISPATCH-S070
+  Scenario: Continue with the issue after merging a blocker's existing pull request
+    Given an autodispatch server with issue `owner/repo#1` blocked by `owner/repo#2`
+    And issue `owner/repo#2` has an approved pull request `owner/repo#9` with passing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then GitHub shows that pull request as merged
+    And `workdash info` shows the session working on `owner/repo#ISSUE-1`

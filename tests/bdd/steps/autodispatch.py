@@ -25,9 +25,10 @@ import workdash.control.session as control_module
 import workdash.launcher as launcher_module
 from conftest import stub_session_dispatch
 from gh_work_state_fake import AFTER_PUSH, check_run, install_fake_github, review
+from workdash.autoclose import AutocloseSupervisor
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.httpserver.app import make_control_app
-from workdash.control.session import WorkdashSession
+from workdash.control.session import WorkdashSession, format_short_item_label
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.tui.autodispatch import AutodispatchPanel
@@ -45,12 +46,15 @@ def autodispatch_state(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.config.configured_code_agents.return_value = ["pi"]
     session.config.configured_analyze_agents.return_value = ["pi"]
     monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
     calls = []
     panes = []
+    polled = threading.Event()
+    state = {"session": session, "calls": calls, "panes": panes, "polled": polled}
 
     def dispatch(*, scope, group, **_):
         calls.append((scope, group))
@@ -60,14 +64,12 @@ def autodispatch_state(monkeypatch):
         panes.append({"id": len(calls), "title": pane})
         return {
             "status": "launched",
-            "item_id": f"owner/repo#ISSUE-{len(calls)}",
+            "item_id": state.get("next_item", f"owner/repo#ISSUE-{len(calls)}"),
             "pane_id": pane,
             "cwd": "/worktree",
             "tab_name": group,
             "session": "workdash",
         }
-
-    polled = threading.Event()
 
     def load_panes(_):
         snapshot = list(panes)
@@ -79,7 +81,7 @@ def autodispatch_state(monkeypatch):
     stub_session_dispatch(monkeypatch, session)
     monkeypatch.setattr("workdash.autodispatch.launcher.zellij.load_zellij_panes", load_panes)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
-    yield {"session": session, "calls": calls, "panes": panes, "polled": polled}
+    yield state
     session.stop_autodispatch_sessions()
 
 
@@ -157,7 +159,7 @@ def briefed_to_keep_reused_work_in_scope(scenario_state):
     prompt = " ".join(scenario_state["agent_launches"][0][1].split())
     assert "attach it to owner/repo#ISSUE-1 as a native GitHub sub-issue" in prompt
     assert "hand it off explicitly" in prompt
-    assert "A blocker link alone does not bring an issue into scope." in prompt
+    assert "follows the open blockers of that tree" in prompt
 
 
 @then(parsers.parse("`workdash info` shows the {ordinal} issue developing in group `project`"))
@@ -203,6 +205,90 @@ def session_finishes(scenario_state, capsys):
     wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
     assert main(["info"]) == 0
     assert "finished group=project scope=owner/repo" in capsys.readouterr().out
+
+
+@given(
+    parsers.parse(
+        "an autodispatch server with issue `{issue}` blocked by `{blocker}`, "
+        "itself blocked by `{root}`"
+    )
+)
+def server_blocker_chain(dashboard_dispatch, scenario_state, monkeypatch, issue, blocker, root):
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.pull_requests.clear()
+    github.add_issue(root)
+    github.add_issue(blocker, blocked_by=(root,))
+    github.add_issue(issue, blocked_by=(blocker,))
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_launch_context", lambda _: {"state": "OPEN"}
+    )
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    _install_cli(monkeypatch, session)
+
+
+@given(parsers.parse("an autodispatch server with issue `{issue}` blocked by `{blocker}`"))
+def server_blocked_issue(dashboard_dispatch, scenario_state, monkeypatch, issue, blocker):
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.pull_requests.clear()
+    github.add_issue(blocker)
+    github.add_issue(issue, blocked_by=(blocker,))
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_launch_context", lambda _: {"state": "OPEN"}
+    )
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    _install_cli(monkeypatch, session)
+
+
+@given(parsers.parse("issue `{issue}` has an approved pull request `{pr}` with passing checks"))
+def approved_pull_request_for_issue(scenario_state, monkeypatch, issue, pr):
+    github = scenario_state["github"]
+    session = scenario_state["dashboard_session"]
+    repo, _, number = pr.rpartition("#")
+    pull_request = github.add_pull_request(pr, closes=(issue,), review_decision="APPROVED")
+
+    def merge(merge_repo, merge_number, head):
+        assert (merge_repo, merge_number) == (repo, int(number))
+        pull_request["state"] = "MERGED"
+        for issue_ref in pull_request["closes"]:
+            github.issues[issue_ref]["state"] = "CLOSED"
+
+    monkeypatch.setattr(session.backend.github_client, "merge_pull_request", merge)
+
+
+@then(parsers.parse("`workdash info` shows the session working on `{item_id}`"))
+def working_on_chained_item(scenario_state, capsys, item_id):
+    session = scenario_state["dashboard_session"]
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["stage"] == "developing"
+            and entry["current_item"] == item_id
+        )
+    )
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    line = next(line for line in capsys.readouterr().out.splitlines() if "Autodispatch" in line)
+    assert "stage=developing" in line
+    assert format_short_item_label(item_id) in line
+
+
+@when(parsers.parse("the agent pane working on `{item_id}` exits and GitHub closes issue `{ref}`"))
+def finish_chained_item(scenario_state, item_id, ref):
+    scenario_state["github"].issues[ref]["state"] = "CLOSED"
+    scenario_state["panes"].clear()
+
+
+@then("`workdash info` shows the session finished with no work left")
+def chain_session_finished(scenario_state, capsys):
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    line = next(line for line in capsys.readouterr().out.splitlines() if "Autodispatch" in line)
+    assert " finished " in line
 
 
 @given("an autodispatch server with two independent running sessions")
@@ -307,12 +393,51 @@ def coding_agent_running(dashboard_dispatch, scenario_state, monkeypatch):
             {"id": 9, "title": "code_other"},
         ]
     )
+    closed = []
+    scenario_state["closed_panes"] = closed
 
     def close(_session, pane_id):
+        closed.append(pane_id)
+        panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
+
+    monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
+    supervised = []
+    scenario_state["supervised"] = supervised
+
+    def supervise(**kw):
+        # Record the call and still register the pane, so the scenario runs with
+        # real supervision state instead of a stubbed registry.
+        supervised.append(kw)
+        AutocloseSupervisor.supervise(session.autoclose, **kw)
+
+    monkeypatch.setattr(session.autoclose, "supervise", supervise)
+    _install_cli(monkeypatch, session)
+
+
+@given("the user manually launched a coding agent on ready issue `owner/repo#ISSUE-1`")
+def manual_coding_agent_running(dashboard_dispatch, scenario_state, monkeypatch):
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.add_issue("owner/repo#1")
+    github.pull_requests.clear()
+    worktree = session.config.workdir / "owner_repo_9"
+    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **kw: str(worktree))
+    panes = scenario_state["panes"]
+    panes.append({"id": 9, "title": "code_other"})
+    closed = []
+    scenario_state["closed_panes"] = closed
+
+    def close(_session, pane_id):
+        closed.append(pane_id)
         panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
 
     monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
     _install_cli(monkeypatch, session)
+    launched = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False
+    )
+    assert launched["status"] == "launched"
+    scenario_state["manual_pane_id"] = launched["pane_id"]
 
 
 @when("the user runs `workdash autodispatch owner/repo#ISSUE-1`")
@@ -330,6 +455,36 @@ def issue_taken_over(scenario_state, capsys):
     assert "scope=owner/repo#1 stage=developing" in output
     assert "terminal_7" not in output
     assert {pane["id"] for pane in scenario_state["panes"]} == {9, 23}
+
+
+@then("the existing coding pane closes and a new supervised pane develops the issue")
+def pane_replaced_at_dispatch(scenario_state, capsys):
+    session = scenario_state["dashboard_session"]
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["stage"] == "developing"
+            and entry["current_item"] == "owner/repo#ISSUE-1"
+        )
+    )
+    assert scenario_state["closed_panes"] == ["terminal_7"]
+    assert {pane["id"] for pane in scenario_state["panes"]} == {9, 23}
+    assert [call["pane_id"] for call in scenario_state["supervised"]] == ["terminal_23"]
+    capsys.readouterr()
+    assert main(["info"]) == 0
+    output = capsys.readouterr().out
+    assert "scope=owner/repo item=owner/repo#1 stage=developing" in output
+    assert "terminal_7" not in output
+
+
+@then("the manual coding pane keeps running and the session finishes without a replacement")
+def manual_pane_kept(scenario_state):
+    session = scenario_state["dashboard_session"]
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "finished")
+    assert scenario_state["closed_panes"] == []
+    assert scenario_state["manual_pane_id"] in {
+        f"terminal_{pane['id']}" for pane in scenario_state["panes"]
+    }
+    assert len(scenario_state["agent_launches"]) == 1
 
 
 def _install_cli(monkeypatch, session):
@@ -419,6 +574,7 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session.backend.github_client, "fetch_worktree_head", lambda item: ("branch", item.repo)
@@ -483,11 +639,12 @@ def dashboard_pr_not_ready(dashboard_dispatch, scenario_state):
     scenario_state["expect_no_ready"] = True
 
 
-@given("an issue blocked by an open dependency selected in the dashboard")
+@given("an issue blocked by an open dependency awaiting review selected in the dashboard")
 def dashboard_blocked_issue(dashboard_dispatch, scenario_state):
     dashboard_issue(dashboard_dispatch, scenario_state)
     github = scenario_state["github"]
     github.add_issue("other/repo#4")
+    github.add_pull_request("other/repo#5", closes=("other/repo#4",))
     github.issues["other/repo#3"]["blocked_by"] = ("other/repo#4",)
     scenario_state["expect_no_ready"] = True
 
@@ -1107,6 +1264,148 @@ def failed_session_disappears(autodispatch_state):
     assert autodispatch_state["session"].autodispatch_sessions()[0]["status"] == "failed"
 
 
+# ----- F-AUTODISPATCH-S071..S073 (TUI): retrying a failed session -----
+
+
+def _fail_at_review_after_launch(autodispatch_state, monkeypatch, **start_kwargs):
+    """Fail a session at review after it launched an item, so current_item is set."""
+    session = autodispatch_state["session"]
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
+    monkeypatch.setattr(session, "review", MagicMock(side_effect=RuntimeError("review failed")))
+    session.start_autodispatch(**start_kwargs)
+    wait_for(lambda: len(autodispatch_state["panes"]) == 1)
+    # Closing the pane listing ends the pane wait so the session reaches review.
+    autodispatch_state["panes"].clear()
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "failed")
+    autodispatch_state["failed_snapshot"] = session.autodispatch_sessions()[0]
+
+
+@given(
+    "a failed autodispatch session with its own agent, group, and automerge is visible in progress"
+)
+def failed_custom_session_in_progress(autodispatch_state, monkeypatch):
+    _fail_at_review_after_launch(
+        autodispatch_state,
+        monkeypatch,
+        scope="owner/repo#42",
+        group="project",
+        agent="pi",
+        automerge=True,
+    )
+
+
+@given("a failed autodispatch session that was working on an item within its scope")
+def failed_tree_session_in_progress(autodispatch_state, monkeypatch):
+    autodispatch_state["next_item"] = "owner/repo#ISSUE-2"
+    _fail_at_review_after_launch(autodispatch_state, monkeypatch, scope="owner/repo#ISSUE-1")
+
+
+@given("a failed autodispatch session whose retry fails again with a new error")
+def failed_session_whose_retry_fails(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
+    autodispatch_state["failure"] = "dispatch failed: first error"
+    autodispatch_state["retry_failure"] = "dispatch failed: second error"
+    monkeypatch.setattr(session, "prepare_autodispatch", lambda _: None)
+    monkeypatch.setattr(
+        session,
+        "dispatch_once",
+        MagicMock(
+            side_effect=[
+                RuntimeError(autodispatch_state["failure"]),
+                RuntimeError(autodispatch_state["retry_failure"]),
+            ]
+        ),
+    )
+    stub_session_dispatch(monkeypatch, session)
+    session.start_autodispatch(scope="owner/repo#42")
+    wait_for(lambda: session.autodispatch_sessions()[0]["status"] == "failed")
+    autodispatch_state["failed_snapshot"] = session.autodispatch_sessions()[0]
+
+
+@when("the user presses Shift+Tab and r on the failed session")
+def retry_failed_from_progress(autodispatch_state, monkeypatch):
+    session = autodispatch_state["session"]
+    # Keep the replacement alive at review while the scenario inspects it.
+    monkeypatch.setattr(session, "review", lambda **_: {"status": "nothing_to_review"})
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await pilot.press("shift+tab")
+        autodispatch_state["progress_before_retry"] = progress.render().plain
+        await pilot.press("r")
+        # Retry runs off the UI thread under a busy screen; the failure row leaves
+        # progress only once the replacement session is fetched and redrawn.
+        await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
+        autodispatch_state["progress_after_retry"] = progress.render().plain
+        autodispatch_state["sessions_after_retry"] = session.autodispatch_sessions()
+
+    run_app(work_items=[], session=session, interactions=interact)
+
+
+@when("the user presses Shift+Tab and r on the failed session and the retry fails again")
+def retry_failed_from_progress_fails_again(autodispatch_state):
+    session = autodispatch_state["session"]
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        footer = app.query_one("#autodispatch-footer", Static)
+        await pilot.press("shift+tab")
+        await pilot.press("r")
+        # The retried session fails on its own thread; wait for the dashboard to show it.
+        await wait_for_ui(lambda: autodispatch_state["retry_failure"] in progress.render().plain)
+        autodispatch_state["progress_after_retry"] = progress.render().plain
+        autodispatch_state["footer_after_retry"] = footer.render().plain
+        autodispatch_state["sessions_after_retry"] = session.autodispatch_sessions()
+
+    run_app(work_items=[], session=session, interactions=interact)
+
+
+@then("the progress shows the replacement session instead of the failure")
+def progress_shows_retry_replacement(autodispatch_state):
+    before = autodispatch_state["progress_before_retry"]
+    after = autodispatch_state["progress_after_retry"]
+    old_id = autodispatch_state["failed_snapshot"]["id"]
+    assert "Failed:" in before
+    assert old_id in before
+    assert "Failed:" not in after
+    assert old_id not in after
+
+
+@then("the replacement keeps the failed session's scope, agent, group, and automerge")
+def retry_replacement_keeps_settings(autodispatch_state):
+    failed = autodispatch_state["failed_snapshot"]
+    sessions = autodispatch_state["sessions_after_retry"]
+    assert len(sessions) == 1
+    replacement = sessions[0]
+    assert replacement["id"] != failed["id"]
+    for key in ("scope", "agent", "group", "automerge"):
+        assert replacement[key] == failed[key], key
+
+
+@then("the replacement session keeps the original scope instead of narrowing to that item")
+def retry_replacement_keeps_tree_scope(autodispatch_state):
+    failed = autodispatch_state["failed_snapshot"]
+    assert failed["current_item"] != failed["scope"]
+    sessions = autodispatch_state["sessions_after_retry"]
+    assert len(sessions) == 1
+    replacement = sessions[0]
+    assert replacement["id"] != failed["id"]
+    assert replacement["scope"] == failed["scope"]
+    assert replacement["scope"] != failed["current_item"]
+
+
+@then("the progress shows the new error instead of the old one")
+def progress_shows_new_retry_error(autodispatch_state):
+    after = autodispatch_state["progress_after_retry"]
+    assert autodispatch_state["retry_failure"] in after
+    assert autodispatch_state["failure"] not in after
+
+
+@then("the progress actions still offer Retry")
+def progress_still_offers_retry(autodispatch_state):
+    assert "(r)etry" in autodispatch_state["footer_after_retry"]
+
+
 @given(parsers.re(r"issue `owner/repo#ISSUE-1` has an? (?P<condition>.+)"))
 def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, request, condition):
     github = scenario_state["github"]
@@ -1551,6 +1850,44 @@ def address_original_review_briefing(scenario_state):
 def request_rereview(scenario_state):
     scenario_state["github"].pull_requests["owner/repo#9"]["review_requests"] = ["reviewer"]
     scenario_state["panes"].clear()
+
+
+@when("a reviewer requests changes again")
+def request_changes_again(scenario_state):
+    # The baseline count gates the next briefing assertion on the coming dispatch.
+    scenario_state["review_round_baseline"] = len(scenario_state.get("agent_launches", []))
+    scenario_state["github"].pull_requests["owner/repo#9"].update(
+        review_decision="CHANGES_REQUESTED",
+        review_requests=[],
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+
+
+def _latest_review_briefing(scenario_state) -> str:
+    baseline = scenario_state.get("review_round_baseline", 0)
+    wait_for(lambda: len(scenario_state.get("agent_launches", [])) > baseline)
+    return scenario_state["agent_launches"][-1][1]
+
+
+@then("the latest briefing names no review round")
+def latest_briefing_names_no_round(scenario_state):
+    prompt = _latest_review_briefing(scenario_state)
+    assert "changes requested by reviewer" in prompt
+    assert "review round" not in prompt
+
+
+@then(parsers.parse("the latest briefing says this is review round {number}"))
+def latest_briefing_names_round(scenario_state, number):
+    prompt = _latest_review_briefing(scenario_state)
+    assert f"This is review round {number} for this work item." in prompt
+    assert "seriously consider a simpler approach" not in prompt
+
+
+@then(parsers.parse("the latest briefing urges a simpler direction in review round {number}"))
+def latest_briefing_urges_simpler_direction(scenario_state, number):
+    prompt = _latest_review_briefing(scenario_state)
+    assert f"This is review round {number} for this work item." in prompt
+    assert "seriously consider a simpler approach" in prompt
 
 
 @then("the session waits without merging the pull request")
@@ -2476,3 +2813,64 @@ def info_shows_item_while_checking(autodispatch_state, capsys, item):
     short = control_module.format_short_item_label(item)
     assert f"item={short} stage=checking" in output
     autodispatch_state["release_recheck"].set()
+
+
+# ----- F-AUTODISPATCH-S067: the progress timer counts seconds in the current iteration -----
+
+
+@given(
+    parsers.parse(
+        "an autodispatch session that has worked on `{item}` for two minutes in dashboard progress"
+    )
+)
+def session_worked_two_minutes(autodispatch_state, monkeypatch, item):
+    session = autodispatch_state["session"]
+    session.config.workdir = None
+    clock = {"now": 1000.0}
+    # A fake clock makes the two-minute wait instant and deterministic.
+    monkeypatch.setattr(
+        "workdash.autodispatch.time", SimpleNamespace(monotonic=lambda: clock["now"])
+    )
+    autodispatch_state["next_item"] = item
+    session.start_autodispatch(scope="owner/repo")
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["stage"] == "developing"
+            and entry["current_item"] == item
+        )
+    )
+    clock["now"] += 120
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await wait_for_ui(lambda: "developing" in progress.render().plain)
+        assert progress.render().plain.endswith("  1/120s")
+
+    run_app(work_items=[], session=session, interactions=interact)
+
+
+@when(parsers.parse("the session starts its next iteration on `{item}`"))
+def session_starts_next_iteration(autodispatch_state, item):
+    session = autodispatch_state["session"]
+    autodispatch_state["next_item"] = item
+    autodispatch_state["panes"].clear()
+    wait_for(
+        lambda: (
+            (entry := session.autodispatch_sessions()[0])["iteration"] == 2
+            and entry["current_item"] == item
+            and entry["stage"] == "developing"
+        )
+    )
+
+
+@then("dashboard progress shows `2/0s` for that issue")
+def progress_timer_restarts(autodispatch_state):
+    session = autodispatch_state["session"]
+    label = control_module.format_short_item_label(autodispatch_state["next_item"])
+
+    async def interact(app, pilot):
+        progress = app.query_one("#autodispatch-progress", Static)
+        await wait_for_ui(lambda: label in progress.render().plain)
+        assert progress.render().plain.endswith("  2/0s")
+
+    run_app(work_items=[], session=session, interactions=interact)

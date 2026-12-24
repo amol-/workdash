@@ -281,8 +281,8 @@ _RECENT_TRACKED_ITEM_FRAGMENT = (
     "... on PullRequest { id number title url createdAt updatedAt state repository { nameWithOwner } } "
     f"... on Issue {{ {_ISSUE_FIELDS} }}"
 )
-_TRANSIENT_RETRIES = 2
-_TRANSIENT_RETRY_DELAY_SECONDS = 2.0
+_TRANSIENT_RETRIES = 6
+_TRANSIENT_RETRY_DELAY_SECONDS = 4.0
 # gh never surfaces the `Retry-After` header on rate-limit errors (it is
 # dropped before the CLI formats its error text), so this is a fixed stand-in
 # for GitHub's own guidance to wait about a minute before retrying.
@@ -296,8 +296,8 @@ _RATE_LIMIT_RETRY_DELAY_SECONDS = 70.0
 # Each of these can succeed on a later retry, so the caller should retain the
 # URL in the included-items store and retry on the next refresh.
 _TRANSIENT_HTTP_STATUS_RE = re.compile(r"(?:HTTP |status code:?\s*)5\d{2}", re.IGNORECASE)
-# Rate-limit shapes get the longer _RATE_LIMIT_RETRY_DELAY_SECONDS instead of
-# _TRANSIENT_RETRY_DELAY_SECONDS: retrying a rate limit after 2s just digs the
+# Rate-limit shapes get the fixed _RATE_LIMIT_RETRY_DELAY_SECONDS instead of the
+# exponential backoff: retrying a rate limit after a few seconds just digs the
 # penalty deeper, unlike a 5xx or network blip.
 _RATE_LIMIT_SUBSTRINGS = (
     "http 429",
@@ -307,6 +307,7 @@ _RATE_LIMIT_SUBSTRINGS = (
 _TRANSIENT_SUBSTRINGS = (
     *_RATE_LIMIT_SUBSTRINGS,
     "dial tcp",
+    "error connecting to api.github.com",
     "connection refused",
     "connection reset",
     "no such host",
@@ -326,6 +327,17 @@ _REPOSITORY_AUTHORIZATION_SUBSTRINGS = (
 
 class BlockerLookupError(RuntimeError):
     """An open blocked issue's blockers could not be identified."""
+
+
+def _lookup_error(subject: str, error: RuntimeError | OSError) -> RuntimeError:
+    """Return the lookup failure to defer, keeping a RuntimeError intact.
+
+    A raw OSError carries no subject, so it is wrapped in one that names the
+    issue, blocker, or pull request the lookup was for.
+    """
+    if isinstance(error, RuntimeError):
+        return error
+    return RuntimeError(f"Could not inspect {subject}: {error}")
 
 
 class MergeHeadChangedError(RuntimeError):
@@ -508,7 +520,7 @@ def _run_gh_command_with_retry(
     :param float | None deadline: Monotonic time limit for an optional read; do not retry.
     """
 
-    for attempt in range(6):
+    for attempt in range(_TRANSIENT_RETRIES + 1):
         timeout = None if deadline is None else deadline - time.monotonic()
         if timeout is not None and timeout <= 0:
             raise TransientFetchError(f"{failure_message_prefix}: timed out")
@@ -557,22 +569,15 @@ def _run_gh_command_with_retry(
                             return subprocess.CompletedProcess(
                                 command, error.returncode, stdout=error.stdout, stderr=stderr
                             )
-            retries = (
-                5
-                if _TRANSIENT_HTTP_STATUS_RE.search(stderr) and not _is_rate_limit_error(stderr)
-                else _TRANSIENT_RETRIES
-            )
-            if deadline is None and attempt < retries and transient:
-                if retries == 5:
-                    delay = _TRANSIENT_RETRY_DELAY_SECONDS * 2**attempt
-                elif _is_rate_limit_error(stderr):
+            if deadline is None and attempt < _TRANSIENT_RETRIES and transient:
+                if _is_rate_limit_error(stderr):
                     delay = _RATE_LIMIT_RETRY_DELAY_SECONDS
                 else:
-                    delay = _TRANSIENT_RETRY_DELAY_SECONDS
+                    delay = _TRANSIENT_RETRY_DELAY_SECONDS * 2**attempt
                 if retry_label is not None:
                     report_progress(
                         f"{retry_label} got transient error, "
-                        f"retrying in {delay:.0f}s ({attempt + 1}/{retries})..."
+                        f"retrying in {delay:.0f}s ({attempt + 1}/{_TRANSIENT_RETRIES})..."
                     )
                 time.sleep(delay)
                 continue
@@ -1318,9 +1323,17 @@ class GitHubClient:
                 raise
             return [self.confirm_ready_ci(state) for state in evaluated]
 
+        blocker_error = None
+        blockers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        followed: set[tuple[str, int]] = set()
         if issue is not None:
             issues = self.resolve_issue_scope(*issue, todo_repository=todo_repository)
             scope_issue = issues[0]
+            scope = {(entry.item.repo.lower(), entry.item.number) for entry in issues}
+            issues, blocker_error, blockers = self._follow_open_blockers(
+                issues, todo_repository=todo_repository
+            )
+            followed = {(entry.item.repo.lower(), entry.item.number) for entry in issues} - scope
         else:
             scope_issue = None
             names: dict[str, str] = {}
@@ -1395,12 +1408,17 @@ class GitHubClient:
             {(entry.item.repo.lower(), entry.item.number): entry for entry in issues}.values()
         )
         resume_pr_stages = issue is not None and scope_issue.has_open_descendants
-        pull_requests = {
-            (repo.lower(), number): (repo, number)
-            for entry in issues
-            if entry.is_open and not entry.blocked
-            for repo, number in entry.open_pull_requests
-        }
+        # Route each open, unblocked issue's pull requests by whether a followed
+        # blocker reached the issue: only those lookups defer on failure.
+        pull_requests: dict[tuple[str, int], tuple[str, int]] = {}
+        followed_pull_requests: dict[tuple[str, int], tuple[str, int]] = {}
+        for entry in issues:
+            if not entry.is_open or entry.blocked:
+                continue
+            key = (entry.item.repo.lower(), entry.item.number)
+            refs = followed_pull_requests if key in followed else pull_requests
+            for repo, number in entry.open_pull_requests:
+                refs[(repo.lower(), number)] = (repo, number)
         states.update(
             {
                 (state.item.repo.lower(), state.item.number): state
@@ -1409,17 +1427,43 @@ class GitHubClient:
                 )
             }
         )
-        return ScopedReadyWork(
-            select_ready_work(
-                issues,
-                states,
-                github_username,
-                include_shared_pr_issues,
-                resume_pr_stages=resume_pr_stages,
-                automerge=automerge,
-            ),
-            scope_issue,
+        # A followed blocker whose pull requests cannot be read is as unworkable as
+        # one whose issue lookup failed: defer the error and leave it out of the
+        # selection, so other ready work in scope still proceeds.
+        try:
+            states.update(
+                {
+                    (state.item.repo.lower(), state.item.number): state
+                    for state in evaluate(
+                        [ref for key, ref in followed_pull_requests.items() if key not in states]
+                    )
+                }
+            )
+        except (RuntimeError, OSError) as lookup_error:
+            blocker_error = blocker_error or _lookup_error(
+                ", ".join(f"{repo}#{number}" for repo, number in followed_pull_requests.values()),
+                lookup_error,
+            )
+            issues = [
+                entry
+                for entry in issues
+                if (entry.item.repo.lower(), entry.item.number) not in followed
+                or all(
+                    (repo.lower(), number) in states for repo, number in entry.open_pull_requests
+                )
+            ]
+        selected = select_ready_work(
+            issues,
+            states,
+            github_username,
+            include_shared_pr_issues,
+            resume_pr_stages=resume_pr_stages,
+            automerge=automerge,
+            followed=followed,
         )
+        if not selected and blocker_error is not None:
+            raise blocker_error
+        return ScopedReadyWork(selected, scope_issue, () if selected else blockers)
 
     @staticmethod
     def project_issue_details(
@@ -1664,6 +1708,39 @@ class GitHubClient:
                         return node["repository"]["nameWithOwner"], node["number"]
                 if not connection["pageInfo"]["hasNextPage"]:
                     return None
+                after = json.dumps(connection["pageInfo"]["endCursor"])
+
+    def merged_closing_pull_requests(
+        self, repo: str, number: int, *, deadline: float | None = None
+    ) -> tuple[tuple[str, int], ...]:
+        """Return every merged pull request that ever referenced the issue as closing.
+
+        The references accumulate over an issue's lifetime, so the connection is
+        paged through rather than read from one window.
+
+        :param float | None deadline: Monotonic time limit for an optional read; do not retry.
+        """
+        owner, name = repo.split("/", 1)
+        subject = f"{repo}#{number}"
+        merged = []
+        after = "null"
+        while True:
+            query = (
+                f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
+                f"{{ issue(number: {number}) {{ closedByPullRequestsReferences(first: 100, after: {after}) "
+                "{ nodes { number state repository { nameWithOwner } } "
+                "pageInfo { hasNextPage endCursor } } } } }"
+            )
+            data = self._graphql(query, subject, deadline=deadline)
+            with _github_payload(subject):
+                connection = data["repository"]["issue"]["closedByPullRequestsReferences"]
+                merged.extend(
+                    (node["repository"]["nameWithOwner"], node["number"])
+                    for node in connection["nodes"]
+                    if node["state"] == "MERGED"
+                )
+                if not connection["pageInfo"]["hasNextPage"]:
+                    return tuple(merged)
                 after = json.dumps(connection["pageInfo"]["endCursor"])
 
     def linked_authored_open_pull_request_context(
@@ -2762,6 +2839,61 @@ class GitHubClient:
         )
         return data["repository"]["issue"]
 
+    def _follow_open_blockers(
+        self, issues: list[IssueWorkState], *, todo_repository: str
+    ) -> tuple[list[IssueWorkState], RuntimeError | None, tuple[tuple[str, tuple[str, ...]], ...]]:
+        """Expand an issue scope with the open blockers of its issues, recursively.
+
+        Each blocker brings its own sub-issues, and a blocker shared by several
+        issues is resolved once per pass. A blocker that cannot be inspected is
+        left out and returned as the error, so the caller can report it when no
+        other work in scope can proceed; the issue it blocks stays blocked. An
+        issue whose blockers all closed since the tree query counts as unblocked.
+        The open blockers of each blocked issue are returned as well, so the
+        caller can name what an empty scope is waiting on.
+        """
+
+        expanded = list(issues)
+        seen = {(entry.item.repo.lower(), entry.item.number) for entry in expanded}
+        error = None
+        blockers = []
+        index = 0
+        while index < len(expanded):
+            entry = expanded[index]
+            index += 1
+            if not entry.is_open or not entry.blocked:
+                continue
+            subject = f"{entry.item.repo}#{entry.item.number}"
+            try:
+                refs = self.open_issue_blockers(entry.item.repo, entry.item.number)
+            except (RuntimeError, OSError) as lookup_error:
+                error = error or _lookup_error(subject, lookup_error)
+                continue
+            if not refs:
+                # Every blocker closed since the tree query: the issue is unblocked now.
+                expanded[index - 1] = replace(entry, blocked=False)
+                continue
+            blockers.append((subject, tuple(refs)))
+            for ref in refs:
+                repo, _, number = ref.rpartition("#")
+                key = (repo.lower(), int(number))
+                if key in seen:
+                    continue
+                try:
+                    branch = self.resolve_issue_scope(
+                        repo, int(number), todo_repository=todo_repository
+                    )
+                except (RuntimeError, OSError) as lookup_error:
+                    error = error or _lookup_error(ref, lookup_error)
+                    seen.add(key)
+                    continue
+                for state in branch:
+                    state_key = (state.item.repo.lower(), state.item.number)
+                    if state_key not in seen:
+                        seen.add(state_key)
+                        expanded.append(state)
+        return expanded, error, tuple(blockers)
+
     def _owner_repositories(self, owner: str) -> list[str]:
         nodes = self._all_nodes(
             f"{owner}/*",
@@ -3148,14 +3280,16 @@ class GitHubClient:
                     return nodes
                 after = json.dumps(connection["pageInfo"]["endCursor"])
 
-    def _graphql(self, query: str, subject: str) -> dict:
+    def _graphql(self, query: str, subject: str, *, deadline: float | None = None) -> dict:
         # gh exits non-zero on any GraphQL error, so a partial answer fails the lookup.
+        if deadline is None:
+            deadline = self._work_state_deadline
         completed = _run_gh_command_with_retry(
             ["gh", "api", "graphql", "-f", f"query={query}"],
             not_found_message="Failed to run gh work state lookup: "
             "gh CLI is not installed or not on PATH.",
             failure_message_prefix=f"Failed to look up {subject} via gh",
-            deadline=self._work_state_deadline,
+            deadline=deadline,
         )
         try:
             payload = json.loads(completed.stdout)
@@ -3164,7 +3298,7 @@ class GitHubClient:
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             raise RuntimeError(f"Invalid gh payload for {subject}: missing data.")
-        if self._work_state_deadline is not None and payload.get("errors"):
+        if deadline is not None and payload.get("errors"):
             raise RuntimeError(f"GitHub could not provide {subject}.")
         return data
 

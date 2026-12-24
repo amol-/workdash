@@ -44,7 +44,9 @@ def setup_cli(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(workdash, "load_config", partial(config.load_config, path))
     monkeypatch.setattr(launcher, "_WORKDASH_LOCAL_BIN", path.parent / "bin")
     monkeypatch.setattr(
-        workdash.WorkdashCommands, "interactive", lambda self: pytest.fail("unexpected dashboard")
+        workdash.WorkdashCommands,
+        "_run_dashboard",
+        lambda *args: pytest.fail("unexpected dashboard"),
     )
     monkeypatch.setattr(
         urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected download")
@@ -56,7 +58,10 @@ def setup_cli(tmp_path, monkeypatch, capsys):
             f'#!/bin/sh\ncase "$*" in ("--version") echo "{command} test version";; (*) exit 1;; esac\n'
         )
         if command == "zellij":
-            script.write_text('#!/bin/sh\n[ "$*" = "list-sessions --no-formatting" ]\n')
+            script.write_text(
+                f'#!/bin/sh\nif [ "$1" = --version ]; then echo "zellij {config.ZELLIJ_VERSION}"; '
+                'else [ "$*" = "list-sessions --no-formatting" ]; fi\n'
+            )
         elif command == "gh":
             script.write_text(
                 '#!/bin/sh\ncase "$*" in ("--version") echo "gh test version";; '
@@ -596,6 +601,7 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
         "TERM": "xterm-256color",
         "WORKDASH_HOST": _free_dashboard_address(),
         "ZELLIJ_SOCKET_DIR": sockets.name,
+        "ZELLIJ_CONFIG_FILE": str(zellij_config),
         **{
             f"XDG_{name.upper()}_HOME": str(tmp_path / name) for name in ("config", "cache", "data")
         },
@@ -613,6 +619,26 @@ def relaunch_dashboard(setup_cli, tmp_path, request):
     request.addfinalizer(lambda: _cleanup_sessions(zellij, env, [(session, pid, fd)]))
     _wait_for_initial_pty_output(fd, b"Type    Repo", timeout=15)
     setup_cli["dashboard"] = (zellij, env, fd, session)
+
+
+@when("the user approves the Workdash permission prompt in Zellij")
+def approve_workdash_plugin(setup_cli):
+    from test_zellij_integration import _wait_for_plugin_permission_prompt
+
+    zellij, env, _, session = setup_cli["dashboard"]
+
+    def action(*args, check=True):
+        return subprocess.run(
+            [zellij, "--session", session, "action", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=check,
+        )
+
+    _wait_for_plugin_permission_prompt(action)
+    action("write-chars", "y")
 
 
 @then(parsers.parse('the dashboard shows the tracked issue "{title}"'))

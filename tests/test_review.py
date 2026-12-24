@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import subprocess
 import sys
@@ -33,6 +34,10 @@ def install_agent(monkeypatch, run):
 
 @pytest.fixture
 def setup_review(monkeypatch, tmp_path):
+    return _setup_review(monkeypatch, tmp_path)
+
+
+def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)):
     monkeypatch.setattr("workdash.review.time.sleep", lambda _: None)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(
@@ -88,6 +93,7 @@ def setup_review(monkeypatch, tmp_path):
         work_items=[issue, pr],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=primary_address,
     )
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
     monkeypatch.setattr(control, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
@@ -302,61 +308,19 @@ def test_review_ignores_unpublished_work_in_the_development_worktree(
         assert (path / ".workdash" / "artifact.txt").read_text() == "review artifact"
 
 
-@pytest.mark.parametrize(
-    "change",
-    ["commit", "untracked", "review_error", "clean", "ignored", "artifact", "pytest_cache"],
-)
-def test_review_checkout_preserves_reviewer_work(setup_review, monkeypatch, caplog, change):
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize("change", ["clean", "untracked", "commit", "ignored", "review_error"])
+def test_review_checkout_is_removed_regardless_of_leftover_work(setup_review, monkeypatch, change):
     session, path = setup_review
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(path),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "first",
-        ],
-        check=True,
-    )
     head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-    (path / ".git" / "info" / "exclude").write_text(".pytest_cache/\n")
-    session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head
-    )
-    session.backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
-    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
+    if change == "ignored":
+        (path / ".git" / "info" / "exclude").write_text(".pytest_cache/\n")
     checkout = None
 
     def review(*args, cwd, **kwargs):
         nonlocal checkout
         checkout = Path(cwd)
-        if change == "pytest_cache":
-            cache = checkout / ".pytest_cache"
-            (cache / "v" / "cache").mkdir(parents=True)
-            (cache / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
-            (cache / ".gitignore").write_text("# Created by pytest automatically.\n*\n")
-            (cache / "v" / "cache" / "nodeids").write_text('["test_example"]')
-        elif change in ("ignored", "artifact"):
-            directory = checkout / (".pytest_cache" if change == "ignored" else ".workdash")
-            directory.mkdir()
-            (directory / "data").write_text("preserved")
-            if change == "ignored":
-                (directory / ".gitignore").write_text("# Created by pytest automatically.\n*\n")
-                (directory / "CACHEDIR.TAG").write_text(
-                    "Signature: 8a477f597d28d172789f06886806bc55\n"
-                )
-        elif change != "clean":
+        if change in ("untracked", "commit"):
             (checkout / "reviewer.txt").write_text("reviewer work")
-        if change == "review_error":
-            raise RuntimeError("review failed")
         if change == "commit":
             subprocess.run(["git", "-C", cwd, "add", "reviewer.txt"], check=True)
             subprocess.run(
@@ -374,84 +338,96 @@ def test_review_checkout_preserves_reviewer_work(setup_review, monkeypatch, capl
                 ],
                 check=True,
             )
+        elif change == "ignored":
+            cache = checkout / ".pytest_cache"
+            cache.mkdir()
+            (cache / "data").write_text("cache")
+        if change == "review_error":
+            raise RuntimeError("review failed")
         return {"status": "reviewed"}
 
     monkeypatch.setattr(control, "review_pull_request", review)
-    caplog.set_level("INFO", logger=control.logger.name)
-    if change in ("clean", "ignored", "artifact", "pytest_cache"):
+    if change == "review_error":
+        with pytest.raises(RuntimeError, match="review failed"):
+            session.review(target="owner/repo#PR-2")
+    else:
         assert session.review(target="owner/repo#PR-2")["head_sha"] == head
-        assert checkout is not None
-        if change == "clean":
-            assert not checkout.exists()
-        else:
-            directory = checkout / (
-                ".pytest_cache" if change in ("ignored", "pytest_cache") else ".workdash"
-            )
-            if change == "pytest_cache":
-                assert (directory / "v" / "cache" / "nodeids").read_text() == '["test_example"]'
-            else:
-                assert (directory / "data").read_text() == "preserved"
-            assert str(checkout) in caplog.text
-            subprocess.run(
-                ["git", "worktree", "remove", "--force", str(checkout)], cwd=path, check=True
-            )
-            checkout.parent.rmdir()
-        return
-    with pytest.raises(RuntimeError) as error:
-        session.review(target="owner/repo#PR-2")
     assert checkout is not None
-    assert str(checkout) in str(error.value)
-    assert (checkout / "reviewer.txt").read_text() == "reviewer work"
-    subprocess.run(["git", "worktree", "remove", "--force", str(checkout)], cwd=path, check=True)
+    assert not checkout.parent.exists()
+    worktrees = subprocess.check_output(
+        ["git", "-C", str(path), "worktree", "list", "--porcelain"], text=True
+    )
+    assert str(checkout) not in worktrees
+
+
+@pytest.mark.parametrize("review_error", [False, True])
+def test_review_checkout_removal_failure_is_logged_and_preserves_the_review_result(
+    setup_review, monkeypatch, caplog, review_error
+):
+    session, path = setup_review
+    head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+    checkout = None
+
+    def review(*args, cwd, **kwargs):
+        nonlocal checkout
+        checkout = Path(cwd)
+        # A locked worktree needs `remove -f -f`, so the plain --force cleanup fails.
+        subprocess.run(["git", "-C", str(path), "worktree", "lock", cwd], check=True)
+        if review_error:
+            raise RuntimeError("review failed")
+        return {"status": "reviewed"}
+
+    monkeypatch.setattr(control, "review_pull_request", review)
+    caplog.set_level("WARNING", logger=control.logger.name)
+    if review_error:
+        with pytest.raises(RuntimeError, match="review failed"):
+            session.review(target="owner/repo#PR-2")
+    else:
+        assert session.review(target="owner/repo#PR-2")["head_sha"] == head
+    assert checkout is not None
+    assert checkout.exists()
+    assert str(checkout) in caplog.text
+    subprocess.run(["git", "-C", str(path), "worktree", "unlock", str(checkout)], check=True)
+    subprocess.run(
+        ["git", "-C", str(path), "worktree", "remove", "--force", str(checkout)], check=True
+    )
     checkout.parent.rmdir()
 
 
-@pytest.mark.parametrize("change", ["commit", "untracked", "artifact"])
-def test_review_rechecks_the_review_checkout_after_review(setup_review, monkeypatch, change):
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize("review_error", [False, True])
+def test_review_checkout_parent_dir_leftover_is_logged_and_preserves_the_review_result(
+    setup_review, monkeypatch, caplog, review_error
+):
     session, path = setup_review
-
-    def commit(cwd, message):
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(cwd),
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "--allow-empty",
-                "-qm",
-                message,
-            ],
-            check=True,
-        )
-
-    commit(path, "first")
     head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-    session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head
-    )
+    checkout = None
 
     def review(*args, cwd, **kwargs):
-        if change == "commit":
-            commit(cwd, "second")
-        elif change == "untracked":
-            (Path(cwd) / "new.txt").write_text("local work")
-        else:
-            (Path(cwd) / ".workdash").mkdir()
-            (Path(cwd) / ".workdash" / "artifact.txt").write_text("review artifact")
+        nonlocal checkout
+        checkout = Path(cwd)
+        # A file outside checkout/ keeps the temp parent dir non-empty, so
+        # os.rmdir fails after the worktree removal succeeded.
+        (checkout.parent / "notes.md").write_text("note")
+        if review_error:
+            raise RuntimeError("review failed")
         return {"status": "reviewed"}
 
     monkeypatch.setattr(control, "review_pull_request", review)
-    if change == "artifact":
-        assert session.review(target="owner/repo#PR-2")["head_sha"] == head
-    else:
-        with pytest.raises(RuntimeError, match="preserved for recovery"):
+    caplog.set_level("WARNING", logger=control.logger.name)
+    if review_error:
+        with pytest.raises(RuntimeError, match="review failed"):
             session.review(target="owner/repo#PR-2")
+    else:
+        assert session.review(target="owner/repo#PR-2")["head_sha"] == head
+    assert checkout is not None
+    assert not checkout.exists()
+    assert str(checkout) in caplog.text
+    worktrees = subprocess.check_output(
+        ["git", "-C", str(path), "worktree", "list", "--porcelain"], text=True
+    )
+    assert str(checkout) not in worktrees
+    (checkout.parent / "notes.md").unlink()
+    checkout.parent.rmdir()
 
 
 def test_issue_resolves_pr_and_retries_with_existing_threads(setup_review, monkeypatch):
@@ -1303,7 +1279,7 @@ def test_background_review_failure_is_logged(setup_review, monkeypatch, caplog):
     assert "RuntimeError: agent failed" in caplog.text
 
 
-def test_real_server_cli_returns_while_agent_is_blocked(request, monkeypatch, capsys):
+def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, capsys):
     import socket
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -1313,8 +1289,7 @@ def test_real_server_cli_returns_while_agent_is_blocked(request, monkeypatch, ca
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-        monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
-        session, worktree = request.getfixturevalue("setup_review")
+    session, worktree = _setup_review(monkeypatch, tmp_path, primary_address=("127.0.0.1", port))
     running, release, finished = (threading.Event() for _ in range(3))
     log_info = control.logger.info
 
@@ -1342,6 +1317,7 @@ def test_real_server_cli_returns_while_agent_is_blocked(request, monkeypatch, ca
     launch = MagicMock(side_effect=wait_in_pane)
     monkeypatch.setattr(zellij, "launch_pane_and_wait", launch)
     monkeypatch.setattr(control.logger, "info", completed)
+    monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
     server = app_module.WorkdashControlServer(session)
     server.start()
     try:
@@ -1514,6 +1490,42 @@ def test_failed_review_retries_without_reusing_stale_document(setup_review, monk
     assert all(
         "pending review" in prompt and "existing review threads" in prompt for prompt in attempts
     )
+
+
+def test_failed_review_attempts_are_logged(setup_review, monkeypatch, caplog):
+    session, _ = setup_review
+    attempts = []
+
+    def run(*, item, prompt, command_tokens, cwd):
+        attempts.append(prompt)
+        return "agent output without a completion document"
+
+    install_agent(monkeypatch, run)
+    with caplog.at_level(logging.WARNING, logger="workdash.review"):
+        with pytest.raises(RuntimeError, match="after 10 attempts"):
+            session.review(target="owner/repo#PR-2")
+    assert len(attempts) == 10
+    records = [record for record in caplog.records if record.name == "workdash.review"]
+    assert len(records) == 10
+    assert (
+        "Review attempt 1 for owner/repo#2 failed: completion document missing or empty"
+        in caplog.text
+    )
+
+
+def test_failed_review_attempt_logs_the_agent_error_through_safe_error(
+    setup_review, monkeypatch, caplog
+):
+    session, _ = setup_review
+
+    def run(*, item, prompt, command_tokens, cwd):
+        raise RuntimeError("agent failed")
+
+    install_agent(monkeypatch, run)
+    with caplog.at_level(logging.WARNING, logger="workdash.review"):
+        with pytest.raises(RuntimeError, match="after 10 attempts"):
+            session.review(target="owner/repo#PR-2")
+    assert "agent error: RuntimeError: agent failed" in caplog.text
 
 
 @pytest.mark.parametrize("outcome", ["retry", "success_with_error", "exhausted"])

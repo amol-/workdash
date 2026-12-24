@@ -655,7 +655,7 @@ def test_list_open_authored_prs_surfaces_transient_ci_lookup_failures(
 
     with pytest.raises(TransientFetchError, match="504 Gateway Timeout"):
         GitHubClient().list_open_authored_prs("testuser")
-    assert ci_attempts == 6
+    assert ci_attempts == 7
 
 
 def test_list_open_authored_prs_raises_clear_error_for_bad_json(
@@ -1568,6 +1568,60 @@ def test_list_recent_tracked_items_retries_on_transient_http_5xx(
     assert call_count == 2
 
 
+def test_list_recent_tracked_items_retries_error_connecting_to_api_github_com(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connectivity blip to api.github.com is transient: 6 retries with
+    exponential backoff from 4s, then TransientFetchError."""
+    call_count = 0
+
+    def fake_run(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=args[0],
+            stderr="error connecting to api.github.com",
+        )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("workdash.github_client.time.sleep", sleeps.append)
+
+    with pytest.raises(TransientFetchError, match="error connecting to api.github.com"):
+        GitHubClient().list_recent_tracked_items("user:owner")
+
+    assert call_count == 7
+    assert sleeps == [4.0, 8.0, 16.0, 32.0, 64.0, 128.0]
+
+
+def test_list_recent_tracked_items_rate_limit_keeps_its_fixed_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rate limit is the only exception to the uniform backoff: same 6
+    retries, but the fixed 70s delay instead of 4/8/16/32/64/128s."""
+    call_count = 0
+
+    def fake_run(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=args[0],
+            stderr="API rate limit exceeded",
+        )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("workdash.github_client.time.sleep", sleeps.append)
+
+    with pytest.raises(TransientFetchError, match="rate limit"):
+        GitHubClient().list_recent_tracked_items("user:owner")
+
+    assert call_count == 7
+    assert sleeps == [70.0] * 6
+
+
 def test_list_recent_tracked_items_waits_longer_for_a_secondary_rate_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1810,6 +1864,7 @@ def test_fetch_item_by_url_raises_transient_for_malformed_timestamp(
         ("stderr:HTTP 503: Service Unavailable", "transient"),
         ("stderr:API rate limit exceeded", "transient"),
         ("stderr:dial tcp: lookup api.github.com: no such host", "transient"),
+        ("stderr:error connecting to api.github.com", "transient"),
         ("missing_gh", "transient"),
         # Permanent-drop bucket: state != OPEN and permanent gh errors (e.g.
         # "could not resolve to a PullRequest" = 404) must return None so the
@@ -2443,7 +2498,7 @@ def test_transient_partial_response_retries_without_usable_summary_only_data(
     monkeypatch.setattr("workdash.github_client.time.sleep", lambda _: None)
     with pytest.raises(TransientFetchError):
         GitHubClient().list_recent_tracked_items("repo:owner/repo")
-    assert len(calls) == 3
+    assert len(calls) == 7
 
 
 @pytest.mark.parametrize("source", ["assigned", "tracked"])
@@ -2935,6 +2990,26 @@ def test_post_merge_github_requests_obey_deadline(monkeypatch, method):
             client.fetch_linked_issues_for_pull_request("owner/repo", 1, deadline=15.0)
         else:
             client.branch_issue("owner/repo", 1, deadline=15.0)
+
+
+def test_merged_closing_pull_requests_obey_deadline(monkeypatch):
+    """A deadline disables retry: a rate-limited read fails fast, not after minutes."""
+    monkeypatch.setattr("workdash.github_client.time.monotonic", lambda: 10.0)
+    attempts = []
+    delays = []
+
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5.0
+        attempts.append(command)
+        raise subprocess.CalledProcessError(1, command, stderr="API rate limit exceeded")
+
+    monkeypatch.setattr("workdash.github_client.subprocess.run", run)
+    monkeypatch.setattr("workdash.github_client.time.sleep", delays.append)
+    client = github_client_module.GitHubClient()
+    with pytest.raises(RuntimeError, match="rate limit"):
+        client.merged_closing_pull_requests("owner/repo", 1, deadline=15.0)
+    assert len(attempts) == 1
+    assert delays == []
 
 
 def test_server_errors_retry_with_backoff(monkeypatch):

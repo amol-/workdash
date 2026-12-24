@@ -48,7 +48,7 @@ Feature: Control autodispatch from the dashboard
 
   @id:F-AUTODISPATCH-S027
   Scenario: Report when an issue has no ready work because of a dependency
-    Given an issue blocked by an open dependency selected in the dashboard
+    Given an issue blocked by an open dependency awaiting review selected in the dashboard
     When the user presses d and chooses an autodispatch agent
     Then an autodispatch session starts for the selected issue
     And the dashboard reports that the issue is blocked by its open dependency
@@ -64,6 +64,26 @@ Feature: Control autodispatch from the dashboard
     Given a failed autodispatch session is visible in progress
     When the user presses Shift+Tab and s on the failed session
     Then the failed session disappears from progress
+
+  @id:F-AUTODISPATCH-S071
+  Scenario: Retry a failed session from dashboard progress
+    Given a failed autodispatch session with its own agent, group, and automerge is visible in progress
+    When the user presses Shift+Tab and r on the failed session
+    Then the progress shows the replacement session instead of the failure
+    And the replacement keeps the failed session's scope, agent, group, and automerge
+
+  @id:F-AUTODISPATCH-S072
+  Scenario: Retry resumes the whole scope of a session that failed on one of its items
+    Given a failed autodispatch session that was working on an item within its scope
+    When the user presses Shift+Tab and r on the failed session
+    Then the replacement session keeps the original scope instead of narrowing to that item
+
+  @id:F-AUTODISPATCH-S073
+  Scenario: Retry stays available when the retried session fails again
+    Given a failed autodispatch session whose retry fails again with a new error
+    When the user presses Shift+Tab and r on the failed session and the retry fails again
+    Then the progress shows the new error instead of the old one
+    And the progress actions still offer Retry
 
   @id:F-AUTODISPATCH-S034
   Scenario: Change automerge for the session selected in progress
@@ -149,3 +169,14 @@ Feature: Control autodispatch from the dashboard
     Given a queued autodispatch session visible in dashboard progress
     When the user presses Shift+Tab and s to stop the queued session
     Then the session disappears from progress
+
+  @id:F-AUTODISPATCH-S067
+  Scenario Outline: The progress timer counts seconds in the current iteration
+    Given an autodispatch session that has worked on `owner/repo#ISSUE-1` for two minutes in dashboard progress
+    When the session starts its next iteration on `<issue>`
+    Then dashboard progress shows `2/0s` for that issue
+
+    Examples:
+      | issue              |
+      | owner/repo#ISSUE-1 |
+      | owner/repo#ISSUE-2 |

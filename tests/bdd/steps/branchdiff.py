@@ -22,6 +22,7 @@ from textual.widgets import TextArea
 
 import workdash.branchdiff as branchdiff_module
 import workdash.launcher as launcher
+from workdash.git import BinaryFileError
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.workdash import main as workdash_main
@@ -744,11 +745,38 @@ def _see_wide_line_end(scenario_state):
     assert "BEGIN" in left and "END" not in left
 
 
+@given("the diff viewer lists a changed text file and a binary file")
+def _text_and_binary_files(scenario_state):
+    scenario_state["diffs"] = {
+        "a.txt": ("old renderer\n", "new renderer\n"),
+        "blob.wasm": BinaryFileError("blob.wasm"),
+    }
+
+
+@when("I select the binary file")
+def _select_binary_file(scenario_state, monkeypatch, tmp_path):
+    async def select(app, pilot):
+        await pilot.press("k")
+        scenario_state["binary_screen"] = _screen_text(app)
+
+    _review_diff(scenario_state["diffs"], monkeypatch, tmp_path, (130, 20), select)
+
+
+@then("I see a message that the diff is not available for binary files")
+def _see_binary_diff_message(scenario_state):
+    assert "Diff not available for binary files" in scenario_state["binary_screen"]
+
+
 def _review_diff(diffs, monkeypatch, tmp_path, size, interact):
     monkeypatch.setenv("COLORTERM", "truecolor")
-    monkeypatch.setattr(
-        branchdiff_module.GitHelper, "get_file_diff", lambda self, file, *_: diffs[file]
-    )
+
+    def get_file_diff(self, file, *_):
+        content = diffs[file]
+        if isinstance(content, Exception):
+            raise content
+        return content
+
+    monkeypatch.setattr(branchdiff_module.GitHelper, "get_file_diff", get_file_diff)
     app = branchdiff_module.BranchDiffApp(list(diffs), tmp_path, "main")
 
     async def run():

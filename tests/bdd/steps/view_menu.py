@@ -12,7 +12,12 @@ from pathlib import Path
 
 from pytest_bdd import given, parsers, then, when
 
-from test_zellij_integration import ZELLIJ_TEST_CONFIG, _shared_socket_dir, live_zellij_session
+from test_zellij_integration import (
+    ZELLIJ_TEST_CONFIG,
+    _approve_workdash_plugin,
+    _shared_socket_dir,
+    live_zellij_session,
+)
 from view_fake import ISSUE_URL, issue_routes
 
 
@@ -145,7 +150,9 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
         "PYTHONPATH": str(root / "src"),
     }.items():
         monkeypatch.setenv(env_key, value)
-    name = resources.enter_context(live_zellij_session(monkeypatch, config=zellij_config))
+    name = resources.enter_context(
+        live_zellij_session(monkeypatch, config=zellij_config, name=f"workdash-{port}")
+    )
 
     def run_action(*args, timeout=5):
         return subprocess.run(
@@ -208,8 +215,9 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
 
     (dashboard,) = wait_for_terminals("one startup terminal", lambda panes: len(panes) == 1)
     dashboard_id = f"terminal_{dashboard['id']}"
-    action("write-chars", "--pane-id", dashboard_id, "workdash --persistent-pane")
+    action("write-chars", "--pane-id", dashboard_id, "workdash")
     action("send-keys", "--pane-id", dashboard_id, "Enter")
+    _approve_workdash_plugin(run_action)
     screen = screen_containing(
         "(v)iew", "--pane-id", dashboard_id, timeout=15, phase="dashboard startup"
     )

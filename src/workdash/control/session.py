@@ -65,7 +65,13 @@ from ..repo_worktree import (
 )
 from ..review import review_pull_request
 from ..work_instruction import NOTHING_TO_DO, autostart_briefing
-from ..work_state import IssueWorkState, PullRequestWorkState, ReadyWork, ScopedReadyWork
+from ..work_state import (
+    IssueWorkState,
+    PullRequestWorkState,
+    ReadyWork,
+    ScopedReadyWork,
+    WorkAction,
+)
 
 logger = logging.getLogger("workdash.control")
 
@@ -88,6 +94,10 @@ _LAUNCH_VISIBILITY_INTERVAL_SECONDS = 0.5
 # An unconfirmed launch may still have started an agent, so the worktree refuses
 # new launches for this long unless its pane shows up first.
 _UNCONFIRMED_LAUNCH_TTL_SECONDS = 60.0
+# The merge-state read behind the review round count is optional, so it gets one
+# shared monotonic deadline that disables retry: a rate-limited dispatch skips
+# the count instead of stalling the launch.
+_MERGE_STATE_LOOKUP_SECONDS = 5.0
 
 
 def parse_item_target(target: str) -> tuple[str, int, WorkItemType | None, bool] | None:
@@ -131,8 +141,13 @@ def format_item_kind_hint(repo: str, number: int, item_type: WorkItemType) -> st
 
 
 def server_address(value: str | None = None, *, bind: bool = False) -> tuple[str, int]:
-    """Resolve a control address; listener addresses must be IPv4."""
+    """Resolve HOST[:PORT], defaulting to WORKDASH_HOST or the built-in address.
+
+    WORKDASH_HOST must be IPv4. An explicit client --host may also be a DNS
+    name. A server bind always requires non-wildcard IPv4, regardless of source.
+    """
     label = "WORKDASH_HOST" if value is None else "--host"
+    ipv4_only = value is None or bind
     value = os.environ.get("WORKDASH_HOST", SERVER_HOST) if value is None else value
     host, separator, port = value.partition(":")
     if (
@@ -141,13 +156,15 @@ def server_address(value: str | None = None, *, bind: bool = False) -> tuple[str
         or (separator and (not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535))
     ):
         raise ValueError(f"Invalid {label} {value!r}: expected HOST or HOST:PORT")
-    if bind or label == "WORKDASH_HOST":
+    if ipv4_only:
         try:
             IPv4Address(host)
         except ValueError as error:
             raise ValueError(
                 f"Invalid {label} {value!r}: expected IPv4 address or IPv4:PORT"
             ) from error
+    if bind and host == "0.0.0.0":
+        raise ValueError(f"Invalid {label} {value!r}: wildcard listener binds are not allowed")
     return host, int(port) if separator else SERVER_PORT
 
 
@@ -188,28 +205,38 @@ class WorkdashSession:
         work_items: Sequence[WorkItem],
         suggestion_markers: SuggestionMarkers,
         zellij_session: str | None,
+        primary_address: tuple[str, int],
+        zellij_session_id: str | None = None,
+        zellij_socket_namespace: str | None = None,
         items_changed_callback: Callable[[], None] | None = None,
-        bind_address: tuple[str, int] | None = None,
     ) -> None:
         self.config = config
         self.backend = backend
         self.work_items = list(work_items)
         self.suggestion_markers = dict(suggestion_markers)
         self.zellij_session = zellij_session
-        pane_id = os.environ.get("ZELLIJ_PANE_ID", "")
-        self._dashboard_pane_id = (
-            f"terminal_{pane_id}" if pane_id.isascii() and pane_id.isdecimal() else None
-        )
+        self._zellij_session_id = zellij_session_id
+        self._zellij_socket_namespace = zellij_socket_namespace
         self.version = version("workdash")
-        self.bind_address = bind_address or server_address()
-        host, port = self.bind_address
-        self.addresses = [f"{host}:{port}"]
+        self.primary_address = primary_address
+        self.listeners = config.listener_addresses()
         self.items_changed_callback = items_changed_callback
         self.autodispatch_completed_callback: Callable[[AutodispatchCompletion], None] | None = None
         self._lock = threading.RLock()
         self._todo_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
         self._unconfirmed_launches: dict[str, float] = {}
+        # Pane IDs this server launched without autoclose (TUI, CLI, or API manual
+        # launches). A taking-over dispatch respects these panes as active claims
+        # instead of closing them as orphaned; the set dies with the server, so a
+        # pane left behind by a previous server is taken over like any orphan.
+        self._manual_panes: set[str] = set()
+        # Issue identity (or the pull request's own, when it closes no issue) -> how
+        # many implement actions have been dispatched for that work.
+        self._implement_rounds: dict[str, int] = {}
+        # Issue identity -> the closing pull requests whose merges the count already
+        # accounts for; a merge outside this set ended the attempt and resets the count.
+        self._round_merges: dict[str, frozenset[tuple[str, int]]] = {}
         self._git = GitHelper()
         self.autoclose = AutocloseSupervisor(
             config=config,
@@ -256,7 +283,9 @@ class WorkdashSession:
                 self.work_items, self.suggestion_markers = self.backend.load_items()
                 notify_items_changed = True
             visible_items = dashboard_items(self.work_items, self.config.excluded_repositories)
-            payload = _work_items_payload(visible_items, self.suggestion_markers, self.bind_address)
+            payload = _work_items_payload(
+                visible_items, self.suggestion_markers, self.primary_address
+            )
         if notify_items_changed:
             self._notify_items_changed()
         return payload
@@ -273,10 +302,16 @@ class WorkdashSession:
                 status=HTTPStatus.CONFLICT,
             )
         if panes == "none":
+            primary_host, port = self.primary_address
             return {
                 "session": self.zellij_session,
-                "dashboard_pane_id": self._dashboard_pane_id,
-                "addresses": self.addresses,
+                "session_id": self._zellij_session_id,
+                "socket_namespace": self._zellij_socket_namespace,
+                "primary_address": f"{primary_host}:{port}",
+                "addresses": [
+                    f"{host}:{port}"
+                    for host in dict.fromkeys([primary_host, *(host for host, _ in self.listeners)])
+                ],
                 "version": self.version,
             }
         with self._lock:
@@ -302,7 +337,7 @@ class WorkdashSession:
     def show_config(self) -> dict[str, object]:
         """Return configured automation choices visible to local API clients."""
 
-        return show_config_payload(self.config)
+        return show_config_payload(self.config, address=self.primary_address)
 
     def include_item_by_url(self, url: str) -> IncludeResult:
         """Include a GitHub URL in the shared dashboard session."""
@@ -867,30 +902,22 @@ class WorkdashSession:
 
                     def cleanup_review_checkout():
                         try:
-                            if self.git.has_unpublished_work(review_cwd, state.head_sha):
-                                raise RuntimeError("Checkout contains unpublished work.")
-                            status = subprocess.run(
-                                ["git", "status", "--porcelain", "--ignored"],
-                                cwd=review_cwd,
-                                check=True,
-                                capture_output=True,
-                                text=True,
-                            )
-                            if status.stdout:
-                                logger.info("Review checkout preserved at %s", review_cwd)
-                                return
                             subprocess.run(
-                                ["git", "worktree", "remove", review_cwd],
+                                ["git", "worktree", "remove", "--force", review_cwd],
                                 cwd=cwd,
                                 check=True,
                                 capture_output=True,
                                 text=True,
                             )
-                        except Exception as error:
-                            raise RuntimeError(
-                                f"Review checkout preserved for recovery at {review_cwd}: {error}"
-                            ) from error
-                        os.rmdir(directory)
+                            os.rmdir(directory)
+                        except (subprocess.CalledProcessError, OSError) as error:
+                            # A leftover temporary checkout must not fail an already
+                            # delivered review or mask a review error.
+                            logger.warning(
+                                "Could not clean up review checkout at %s: %s",
+                                review_cwd,
+                                safe_error(error),
+                            )
 
                     stack.callback(cleanup_review_checkout)
                     result = review_pull_request(
@@ -906,10 +933,6 @@ class WorkdashSession:
                         stop_event=stop_event,
                     )
                     result["agent"] = selected
-                    if self.git.has_unpublished_work(review_cwd, state.head_sha):
-                        raise RuntimeError(
-                            "Review worktree has unpublished work or does not match the pull request head."
-                        )
                     result["head_sha"] = state.head_sha
             except BaseException as error:
                 with self._review_lock:
@@ -959,6 +982,7 @@ class WorkdashSession:
         group: str | None = None,
         autoclose: bool = False,
         decompose: bool = False,
+        take_over: bool = False,
         before_launch: Callable[[], None] | None = None,
         include_launch_reason: bool = False,
     ) -> dict[str, object]:
@@ -974,6 +998,12 @@ class WorkdashSession:
             from GitHub state and closing it when the work is done. Needs ``autostart``.
         :param bool decompose: Also brief the agent to decompose the issue it implements
             into GitHub sub-issues. Only autodispatch sets this; no client payload can.
+        :param bool take_over: Take over orphaned coding panes on the target worktree —
+            panes this server neither supervises, launched manually, nor deliberately
+            left open — by closing them immediately before the launch and launching a
+            supervised replacement, instead of returning ``already_running``. A
+            supervised, manually launched, or deliberately preserved pane keeps its
+            claim. Only autodispatch sets this; no client payload can.
         """
 
         return self._code(
@@ -983,6 +1013,7 @@ class WorkdashSession:
             group=group,
             autoclose=autoclose,
             decompose=decompose,
+            take_over=take_over,
             before_launch=before_launch,
             include_launch_reason=include_launch_reason,
         )
@@ -996,6 +1027,7 @@ class WorkdashSession:
         group: str | None = None,
         autoclose: bool = False,
         decompose: bool = False,
+        take_over: bool = False,
         before_launch: Callable[[], None] | None = None,
         include_launch_reason: bool = False,
     ) -> dict[str, object]:
@@ -1027,7 +1059,15 @@ class WorkdashSession:
                     item_id, repo_path, self._live_panes(), autoclose=autoclose
                 )
 
-        if autostart and resumed is None and (claimed := existing_claim(item, item_id)) is not None:
+        # A taking-over dispatch skips this fast exit: it settles claims under the
+        # launch lock below, so closing an orphaned pane and launching its
+        # replacement stay one atomic step no earlier failure can split.
+        if (
+            autostart
+            and resumed is None
+            and not take_over
+            and (claimed := existing_claim(item, item_id)) is not None
+        ):
             return claimed
         analysis_item = (
             item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
@@ -1089,20 +1129,64 @@ class WorkdashSession:
                 ) from error
 
         github_context = self.backend.github_client.fetch_launch_context(item)
+        # The work items carrying the round count this dispatch continues. A pull
+        # request closing no issue counts under its own identity, which no merge can
+        # reset; an issue counts only when this dispatch read its merged closing pull
+        # requests, so a stale count never takes part in the shared number.
+        counting_keys: list[str] = []
+        observed_merges: list[tuple[str, frozenset[tuple[str, int]]]] = []
+        if autostart and launch_reason in (WorkAction.IMPLEMENT, WorkAction.ADDRESS_REVIEW):
+            merge_state_deadline = time.monotonic() + _MERGE_STATE_LOOKUP_SECONDS
+            round_items = (
+                work.linked_issues
+                if item.item_type == WorkItemType.PR
+                and isinstance(work, PullRequestWorkState)
+                and work.linked_issues
+                else (item,)
+            )
+            for issue in round_items:
+                key = format_work_item_id(issue)
+                if issue.item_type != WorkItemType.ISSUE:
+                    counting_keys.append(key)
+                    continue
+                try:
+                    merged = self.backend.github_client.merged_closing_pull_requests(
+                        issue.repo, issue.number, deadline=merge_state_deadline
+                    )
+                except RuntimeError:
+                    continue
+                counting_keys.append(key)
+                observed_merges.append(
+                    (key, frozenset((repo.lower(), number) for repo, number in merged))
+                )
+        # A resumed target arrives only from autodispatch's resumed launch, which always
+        # takes over orphaned panes; an explicit target takes them over when asked.
+        take_over_orphans = take_over or resumed is not None
         with self._lock:
             panes = self._live_panes()
+            # Paths whose claims this launch settles; orphaned panes on them are
+            # closed immediately before the launch, not during the checks below.
+            checked_paths: list[Path] = []
             # Reuse a live agent before updating its checkout.
             if resumed:
                 selection = self._select_resumed_checkout(resumed)
                 for path in selection.claim_paths:
-                    if claimed := self._claimed_launch(item_id, path, panes, autoclose=autoclose):
+                    checked_paths.append(path)
+                    if claimed := self._active_claim(
+                        item_id, path, panes, autoclose=autoclose, take_over=take_over_orphans
+                    ):
                         return claimed
                 repo_path = selection.prepare(github_client=self.backend.github_client)
             else:
                 repo_path = self._code_checkout_path(item, analysis_item, selected_head)
                 if repo_path is not None:
-                    if claimed := self._claimed_launch(
-                        item_id, repo_path, panes, autoclose=autoclose
+                    checked_paths.append(repo_path)
+                    if claimed := self._active_claim(
+                        item_id,
+                        repo_path,
+                        panes,
+                        autoclose=autoclose,
+                        take_over=take_over_orphans,
                     ):
                         return claimed
                     verify_pr_checkout(repo_path, selected_head, git=self.git)
@@ -1114,8 +1198,10 @@ class WorkdashSession:
                     todo_repository=self.config.todo_repository,
                 )
                 verify_pr_checkout(repo_path, selected_head, git=self.git)
-            claimed = self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
-            if claimed is not None:
+            checked_paths.append(Path(repo_path))
+            if claimed := self._active_claim(
+                item_id, repo_path, panes, autoclose=autoclose, take_over=take_over_orphans
+            ):
                 return claimed
             if before_launch is not None:
                 before_launch()
@@ -1127,6 +1213,24 @@ class WorkdashSession:
                     or analysis_item.repo.lower() == self.config.todo_repository.lower()
                 )
             )
+            # Count the implement actions dispatched for this work under the issues
+            # carrying it, so the count survives the work moving between an issue and
+            # the pull requests that carry it; from the third review round the
+            # briefing suggests a simpler approach. A closing pull request that merged
+            # ended the attempt the count belongs to, so a reopened issue starts over.
+            review_round = 0
+            if counting_keys:
+                for key, merged in observed_merges:
+                    # A merge outside the recorded baseline ended the attempt the
+                    # count belongs to; with no baseline recorded, historical merges
+                    # must not pop a live count.
+                    if key in self._round_merges and merged - self._round_merges[key]:
+                        self._implement_rounds.pop(key, None)
+                    self._round_merges[key] = merged
+                review_round = (
+                    max((self._implement_rounds.get(key, 0) for key in counting_keys), default=0)
+                    + 1
+                )
             prompt = prepare_launch_agent_prompt(
                 item,
                 repo_path,
@@ -1150,8 +1254,16 @@ class WorkdashSession:
                     and launch_reason == "implement"
                 ),
                 item_id=item_id,
+                review_round=review_round,
             )
-            return self._launch_coding_pane(
+            # Settle orphaned claims immediately before the launch: every fallible step
+            # above ran while the existing pane was still alive, and an active pane that
+            # appeared meanwhile keeps its claim instead of a double launch.
+            if take_over_orphans and (
+                claimed := self._close_orphaned_claims(item_id, checked_paths, autoclose=autoclose)
+            ):
+                return claimed
+            launched = self._launch_coding_pane(
                 item,
                 item_id,
                 repo_path,
@@ -1161,6 +1273,11 @@ class WorkdashSession:
                 autoclose=autoclose,
                 launch_reason=launch_reason if autostart and include_launch_reason else None,
             )
+            if review_round:
+                # A launch that failed before reaching an agent is retried, not a round.
+                for key in counting_keys:
+                    self._implement_rounds[key] = review_round
+            return launched
 
     def edit(self, *, target: str, editor: str | None = None) -> dict[str, object]:
         """Open a configured editor on an explicit target's worktree.
@@ -1262,7 +1379,6 @@ class WorkdashSession:
         agent: str,
         group: str,
         before_launch: Callable[[], None],
-        take_over: bool,
         allow_behind: bool,
         leave_if_clean: bool,
     ) -> tuple[dict[str, object], Path | None]:
@@ -1285,9 +1401,12 @@ class WorkdashSession:
                 )
             ):
                 return no_launch, None
-            if take_over:
-                self._close_coding_panes([checkout])
-            if claim := self._find_resumed_work_claim(item_id, selection.claim_paths):
+            # A resumed launch always takes over orphaned panes: nothing supervises
+            # them, so waiting on one never converges. Active panes stay claims, and
+            # the orphaned ones are closed immediately before the launch below.
+            if claim := self._find_resumed_work_claim(
+                item_id, selection.claim_paths, take_over=True
+            ):
                 return claim, None
             if not pr.reasons:
                 if not checkout.exists():
@@ -1305,6 +1424,11 @@ class WorkdashSession:
                     with suppress(subprocess.CalledProcessError, OSError):
                         self.git.pull_ff_only(checkout)
                 before_launch()
+                # Settle orphaned claims immediately before the launch, as `_code` does.
+                if claim := self._close_orphaned_claims(
+                    item_id, selection.claim_paths, autoclose=True
+                ):
+                    return claim, None
                 result = self._launch_coding_pane(
                     pr.item,
                     item_id,
@@ -1366,7 +1490,14 @@ class WorkdashSession:
                 )
                 if path not in paths:
                     paths += (path,)
-            yield checkout, self._find_resumed_work_claim(format_work_item_id(target.issue), paths)
+            item_id = format_work_item_id(target.issue)
+            # Orphaned panes never converge a wait, so the scan settles them instead of
+            # reporting them as claims: an active pane keeps its claim, and orphaned ones
+            # are closed here so no wait or merge runs under a live, unsupervised agent.
+            claim = self._find_resumed_work_claim(item_id, paths, take_over=True)
+            if claim is None:
+                claim = self._close_orphaned_claims(item_id, paths, autoclose=True)
+            yield checkout, claim
 
     def _select_resumed_checkout(self, target: _ResumedPullRequestTarget) -> PullRequestCheckout:
         """Rediscover the exact PR's checkout while holding the launch lock."""
@@ -1381,13 +1512,15 @@ class WorkdashSession:
         )
 
     def _find_resumed_work_claim(
-        self, item_id: str, paths: tuple[Path, ...]
+        self, item_id: str, paths: tuple[Path, ...], *, take_over: bool = False
     ) -> dict[str, object] | None:
         """Check candidate checkouts using one pane listing, under the session lock."""
         if paths:
             panes = self._live_panes()
             for path in paths:
-                if claim := self._claimed_launch(item_id, path, panes, autoclose=True):
+                if claim := self._active_claim(
+                    item_id, path, panes, autoclose=True, take_over=take_over
+                ):
                     return claim
         return None
 
@@ -1483,6 +1616,10 @@ class WorkdashSession:
                 launched_at=launched_at,
             )
             launched["autoclose_enabled"] = True
+        else:
+            # A manual launch stays this server's active claim, so a taking-over
+            # dispatch respects it instead of closing it as an orphaned pane.
+            self._manual_panes.add(pane_id)
         return launched
 
     def _linked_issue_for_pr(self, item: WorkItem, target: str) -> WorkItem | None:
@@ -1543,6 +1680,67 @@ class WorkdashSession:
             )
         return None
 
+    def _is_active_pane(self, pane: dict[str, object]) -> bool:
+        """Whether this server actively manages the pane.
+
+        Active means supervised, deliberately released by autoclose while still alive,
+        or launched manually here; anything else is orphaned.
+        """
+        pane_id = pane.get("id")
+        if not isinstance(pane_id, int):
+            return False
+        formatted = launcher._format_zellij_pane_id(pane_id)
+        return formatted in self._manual_panes or self.autoclose.is_active(
+            self.zellij_session, formatted
+        )
+
+    def _active_claim(
+        self,
+        item_id: str,
+        repo_path: os.PathLike[str] | str,
+        panes: list[dict[str, object]],
+        *,
+        autoclose: bool,
+        take_over: bool,
+    ) -> dict[str, object] | None:
+        """Return the live claim on a worktree, or None when only orphaned panes hold it.
+
+        Called with the session lock held. With ``take_over``, a claim counts only
+        when an active pane holds the worktree; orphaned panes — nothing will ever
+        close them, so waiting on one never converges — are left for the close
+        immediately before the launch instead of being settled here.
+        """
+        claimed = self._claimed_launch(item_id, repo_path, panes, autoclose=autoclose)
+        if claimed is None or not take_over:
+            return claimed
+        claiming = _agent_panes_in_worktree(panes, repo_path)
+        if any(self._is_active_pane(pane) for pane in claiming):
+            return claimed
+        return None
+
+    def _close_orphaned_claims(
+        self, item_id: str, paths: Iterable[os.PathLike[str] | str], *, autoclose: bool
+    ) -> dict[str, object] | None:
+        """Close orphaned claiming panes on ``paths`` immediately before a launch.
+
+        Called with the session lock held, after every fallible step before the
+        launch, so a failure above leaves the existing pane alive. Returns the claim
+        of an active pane that appeared since the earlier checks, so the caller skips
+        the launch; otherwise closes the orphaned panes and returns None.
+        """
+        panes = self._live_panes()
+        orphaned = []
+        for path in paths:
+            claiming = _agent_panes_in_worktree(panes, path)
+            if not claiming:
+                continue
+            if any(self._is_active_pane(pane) for pane in claiming):
+                return self._claimed_launch(item_id, path, panes, autoclose=autoclose)
+            orphaned.append(path)
+        if orphaned:
+            self._close_coding_panes(orphaned)
+        return None
+
     def terminal(self, *, target: str, group: str | None = None) -> dict[str, object]:
         """Open a terminal for an explicit target."""
 
@@ -1579,12 +1777,14 @@ class WorkdashSession:
         """
 
         with self._blocking("Checking ready work..."):
-            return {
+            readiness = self._ready(scope, fail_unconfirmed)
+            result: dict[str, object] = {
                 "scope": scope,
-                "items": [
-                    _ready_work_payload(work) for work in self._ready(scope, fail_unconfirmed).items
-                ],
+                "items": [_ready_work_payload(work) for work in readiness.items],
             }
+            if readiness.blockers:
+                result["blockers"] = _blockers_payload(readiness.blockers)
+            return result
 
     def _ready(
         self,
@@ -1594,8 +1794,15 @@ class WorkdashSession:
         include_shared_pr_issues: bool = False,
         automerge: bool | None = None,
         panes: Sequence[dict[str, object]] | None = None,
+        take_over: bool = False,
     ) -> ScopedReadyWork:
-        """Return the ready work of a scope; ``panes`` overrides the live panes that claim it."""
+        """Return the ready work of a scope; ``panes`` overrides the live panes that claim it.
+
+        With ``take_over``, work held only by orphaned panes — panes this server
+        neither supervises, launched manually, nor deliberately left open — stays
+        ready: the dispatch takes those panes over at launch instead of skipping the
+        work. Active panes still hide their work.
+        """
 
         issue = None
         if scope == "todo":
@@ -1646,6 +1853,17 @@ class WorkdashSession:
                             self._claimed_launch(
                                 format_work_item_id(claim), path, panes, autoclose=False
                             )
+
+            def holds_claim(path) -> bool:
+                """Whether a live agent pane holds the claim on path and hides the work."""
+                claiming = _agent_panes_in_worktree(panes, path)
+                if take_over:
+                    # A taking-over dispatch closes orphaned panes at launch, so only
+                    # an active pane — supervised, released while alive, or launched
+                    # manually by this server — hides ready work from it.
+                    return any(self._is_active_pane(pane) for pane in claiming)
+                return bool(claiming)
+
             # An agent launch `code` has not confirmed yet holds its worktree too.
             unclaimed = [
                 work
@@ -1654,13 +1872,13 @@ class WorkdashSession:
                     (path := existing_worktree_path(self.config.workdir, claim, git=self.git))
                     is not None
                     and (
-                        _agent_panes_in_worktree(panes, path)
+                        holds_claim(path)
                         or self._unconfirmed_launches.get(_normalized_path(path), 0.0) > now
                     )
                     for claim in work.claims
                 )
             ]
-        return ScopedReadyWork(unclaimed, readiness.scope_issue)
+        return ScopedReadyWork(unclaimed, readiness.scope_issue, readiness.blockers)
 
     def start_autodispatch(
         self,
@@ -1748,6 +1966,27 @@ class WorkdashSession:
             automerge=automerge,
             _selected_pr=selected_pr,
         )
+
+    def retry_autodispatch(self, session_id: str) -> dict[str, object]:
+        """Re-run a failed session with its own settings, PR pin included.
+
+        The settings come from the live session, so the pull-request pin a row
+        dispatch set survives and the replacement resumes the same pull request.
+        The same-scope start replaces the failed session.
+        """
+        with self._autodispatch_lock:
+            entry = self._autodispatch.get(session_id)
+            if entry is None:
+                raise WorkdashControlError(
+                    "not_found", "Autodispatch session not found.", status=HTTPStatus.NOT_FOUND
+                )
+            return self.start_autodispatch(
+                scope=entry.scope,
+                group=entry.group,
+                agent=entry.agent,
+                automerge=entry.automerge,
+                _selected_pr=entry.selected_pr,
+            )
 
     def prepare_autodispatch(self, scope: str, *, take_over: bool = True) -> IssueWorkState | None:
         """Resolve an exact issue and take over ready implementation work.
@@ -1979,11 +2218,18 @@ class WorkdashSession:
         on_ready: Callable[[], None] | None = None,
         decompose: bool = False,
         automerge: bool | None = None,
+        take_over: bool = False,
     ) -> dict[str, object]:
         """Launch at most one currently ready issue, in ready order.
 
         :param bool decompose: Brief the launched agent to decompose its issue into
             GitHub sub-issues. Only autodispatch sets this; no client payload can.
+        :param bool take_over: Take over orphaned coding panes on the target worktree —
+            panes this server neither supervises, launched manually, nor deliberately
+            left open — closing them immediately before the launch and launching a
+            supervised replacement. Supervised, manually launched, or deliberately
+            preserved panes keep their claim. Only autodispatch sets this; no client
+            payload can.
         """
         return self._dispatch_once(
             scope=scope,
@@ -1993,6 +2239,7 @@ class WorkdashSession:
             on_ready=on_ready,
             decompose=decompose,
             automerge=automerge,
+            take_over=take_over,
         )
 
     def _dispatch_once(
@@ -2007,6 +2254,7 @@ class WorkdashSession:
         exclude_item_id: str | None = None,
         automerge: bool | None = None,
         resume_pull_request: Callable[[ReadyWork], dict[str, object] | None] | None = None,
+        take_over: bool = False,
     ) -> dict[str, object]:
         if group is not None and (not isinstance(group, str) or not group.strip()):
             raise WorkdashControlError(
@@ -2017,6 +2265,7 @@ class WorkdashSession:
             True,
             include_shared_pr_issues=True,
             automerge=automerge,
+            take_over=take_over,
         )
         candidates = readiness.items
         if exclude_item_id is not None:
@@ -2032,7 +2281,7 @@ class WorkdashSession:
         for candidate in candidates:
             candidate_id = format_work_item_id(candidate.item)
             had_pull_request = candidate.pull_request is not None
-            current = self._ready(candidate_id, True, automerge=automerge)
+            current = self._ready(candidate_id, True, automerge=automerge, take_over=take_over)
             candidate = next(
                 (work for work in current.items if format_work_item_id(work.item) == candidate_id),
                 None,
@@ -2063,6 +2312,7 @@ class WorkdashSession:
                     autostart=True,
                     autoclose=True,
                     decompose=decompose,
+                    take_over=take_over,
                     include_launch_reason=True,
                     **(
                         {"before_launch": notify_before_launch} if before_launch or on_ready else {}
@@ -2084,6 +2334,8 @@ class WorkdashSession:
         ):
             item = readiness.scope_issue.item
             result["blocked_issue"] = (item.repo, item.number)
+        if readiness.blockers:
+            result["blockers"] = _blockers_payload(readiness.blockers)
         return result
 
     def pane_content(self, *, pane_id: str, full: bool = False) -> dict[str, object]:
@@ -2170,9 +2422,9 @@ class WorkdashSession:
             )
 
     def analysis_url(self, item: WorkItem) -> str:
-        """Return the HTTP URL under which this item's analysis markdown is served."""
+        """Return the HTTP URL serving the item's cached analysis."""
 
-        return _analysis_http_url(item, self.bind_address)
+        return _analysis_http_url(item, self.primary_address)
 
     def pin_item_worktree(self, item: WorkItem, stack: ExitStack) -> tuple[Path, int] | None:
         """Pin the item's existing checkout until the caller closes the stack."""
@@ -2356,8 +2608,8 @@ def format_targeted_todo_id(repo: str, number: int) -> str:
     return f"{repo}#ISSUE-WT{number}"
 
 
-def show_config_payload(config: WorkdashConfig) -> dict[str, object]:
-    host, port = server_address()
+def show_config_payload(config: WorkdashConfig, *, address: tuple[str, int]) -> dict[str, object]:
+    host, port = address
     return {
         "agents": {
             "analyze": config.configured_analyze_agents(),
@@ -2398,12 +2650,19 @@ def _work_items_payload(
                     suggestion_markers.get((item.item_type, item.repo, item.number), "")
                 ),
                 "analysis_available": item.analysis is not None,
-                "analysis_url": _analysis_http_url(item, address)
-                if item.analysis is not None
-                else None,
+                "analysis_url": (
+                    _analysis_http_url(item, address) if item.analysis is not None else None
+                ),
             }
         )
     return {"items": items}
+
+
+def _blockers_payload(
+    blockers: tuple[tuple[str, tuple[str, ...]], ...],
+) -> list[dict[str, object]]:
+    """Format the open blockers of a scope with no ready work for API clients."""
+    return [{"issue": issue, "blocked_by": list(refs)} for issue, refs in blockers]
 
 
 def _ready_work_payload(work: ReadyWork) -> dict[str, object]:

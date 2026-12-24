@@ -5,20 +5,17 @@ resurrection, so each runs against its own private socket dir instead of the
 session-wide shared server used by the rest of the suite.
 """
 
-import fcntl
+import errno
 import json
 import os
-import pty
 import shlex
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -27,21 +24,32 @@ import pytest
 from capture import drive, zellij_teardown
 from capture.zellij_teardown import ZellijTeardownError, teardown_zellij
 
-from conftest import _teardown_shared_zellij_server
+import zellij_test_teardown
 from test_zellij_integration import (
     ZELLIJ_TEST_CONFIG,
+    _approve_workdash_plugin,
+    _assert_workdash_plugin_hidden,
     _cleanup_sessions,
-    _kill_and_verify_owned_processes,
-    _live_processes,
+    _dashboard_startup_environment,
     _private_socket_dir,
+    _private_zellij_env,
+    _select_workdash_plugin_prompt,
     _session_name_for_address,
-    _session_processes,
+    _shared_zellij_env,
     _start_dashboard_terminal,
-    _temporary_home,
+    _start_live_zellij_session,
     _wait_for_initial_pty_output,
+    _workdash_plugin_panes,
 )
 from test_zellij_integration import (
     private_live_zellij_session as live_zellij_session,
+)
+from zellij_test_teardown import (
+    live_processes,
+    reap_owned_zellij_processes,
+    teardown_test_socket_dir,
+    zellij_resurrection_stops,
+    zellij_session_processes,
 )
 
 pytestmark = pytest.mark.private_zellij_server
@@ -51,8 +59,7 @@ pytestmark = pytest.mark.private_zellij_server
 @pytest.mark.parametrize("case", ["healthy", "failed-delete", "failed-delete-ps", "unverifiable"])
 def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
     if case == "failed-delete-ps":
-        if sys.platform == "linux":
-            monkeypatch.setattr(zellij_teardown, "sys", SimpleNamespace(platform="darwin"))
+        _install_renamed_zellij(tmp_path / "bin", monkeypatch)
     elif sys.platform != "linux":
         pytest.skip("Linux directory discovery")
     zellij = shutil.which("zellij")
@@ -69,6 +76,7 @@ def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
     clients = []
     owned = {}
     run = subprocess.run
+    run_teardown = zellij_test_teardown._run_teardown_command
     kill = os.kill
     delete_attempted = False
 
@@ -86,7 +94,7 @@ def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
         clients.append((env, pid, fd))
         _wait_for_initial_pty_output(fd, b"pane-ready", timeout=15)
         pane, child = map(int, (cache / "pids").read_text().split())
-        live = _live_processes()
+        live = live_processes()
         server = live[pane].parent
         assert server > 1 and live[child].parent == pane
         pids = {server, pane, child}
@@ -107,7 +115,7 @@ def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
                     return subprocess.CompletedProcess(
                         command, 1, stderr=b"injected delete failure"
                     )
-            return run(command, **kwargs)
+            return run_teardown(command, **kwargs)
 
         def refuse_server_kill(pid, sig):
             assert (pid, sig) != (owned_server, signal.SIGKILL), "delete did not stop the server"
@@ -122,20 +130,22 @@ def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
                 # The server still runs after its socket disappears.
                 socket_version.rename(Path(sockets) / "hidden")
             with monkeypatch.context() as fault:
-                fault.setattr(subprocess, "run", during_teardown)
+                fault.setattr(zellij_test_teardown, "_run_teardown_command", during_teardown)
+                if case == "failed-delete-ps" and sys.platform == "linux":
+                    fault.setattr(zellij_teardown, "sys", SimpleNamespace(platform="darwin"))
                 if case == "unverifiable":
+                    (Path(sockets) / "executable").unlink()
                     fault.setattr(shutil, "which", lambda _: None)
-                if case == "unverifiable":
                     with pytest.raises(
                         ZellijTeardownError, match=rf"surviving PIDs:.*\b{owned_server}\b"
                     ):
-                        _teardown_shared_zellij_server(sockets)
+                        teardown_test_socket_dir(sockets)
                     assert (Path(sockets) / "hidden" / socket_id).is_socket()
                     assert _running_pids(expected_gone | foreign) == expected_gone | foreign
                     return
                 if case == "healthy":
                     fault.setattr(os, "kill", refuse_server_kill)
-                _teardown_shared_zellij_server(sockets)
+                teardown_test_socket_dir(sockets)
             assert _running_pids(expected_gone | foreign) == foreign
             assert delete_attempted
             assert not Path(sockets).exists()
@@ -149,7 +159,7 @@ def test_worker_teardown_removes_owned_processes(tmp_path, monkeypatch, case):
             )
             assert any(not pane["is_plugin"] for pane in json.loads(answer.stdout))
         finally:
-            _kill_and_verify_owned_processes(owned)
+            reap_owned_zellij_processes(owned)
             for env, pid, fd in clients:
                 _cleanup_sessions(zellij, env, [(name, pid, fd)])
 
@@ -217,7 +227,7 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
         def capture_steps():
             yield "until", ("capture-pane-ready", 10)
             # Keep emergency cleanup independent of capture's teardown path.
-            live = _live_processes()
+            live = live_processes()
             session = launch_session.read_text()
             for pid in map(int, pids.read_text().split()):
                 owned[pid, live[pid].started] = session
@@ -251,12 +261,12 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
                         time.sleep(0.01)
                     late_pid = int(late_ready.read_text())
                     server, pane, _ = map(int, pids.read_text().split())
-                    live = _live_processes()
+                    live = live_processes()
                     owned[late_pid, live[late_pid].started] = launch_session.read_text()
                     assert live[late_pid].parent == pane
                     assert live[late_pid].pgid == live[pane].pgid == pane
                     result = run(command, **kwargs)
-                    while server in (live := _live_processes()) or pane in live:
+                    while server in (live := live_processes()) or pane in live:
                         assert time.monotonic() < deadline, "pane was not orphaned by deletion"
                         time.sleep(0.01)
                     assert late_pid in live and live[late_pid].parent != pane
@@ -286,7 +296,7 @@ def test_site_capture_tears_down_real_zellij(tmp_path, monkeypatch, case):
                 assert not survivors
         finally:
             # Detached panes may no longer be discoverable through the server.
-            _kill_and_verify_owned_processes(owned)
+            reap_owned_zellij_processes(owned)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux PID fallback")
@@ -331,7 +341,7 @@ def test_directory_teardown_rechecks_survivors_after_failed_delete(
                     elapsed += kwargs["timeout"]
                     raise subprocess.TimeoutExpired(command, kwargs["timeout"])
                 if fault == "slow-scan" and process == "survivor":
-                    elapsed += 1.05
+                    elapsed += 5.05
             listing = f"{pid} {zellij} --server {socket}\n" if process == "original" else ""
             return subprocess.CompletedProcess(command, 0, listing)
         assert command == [zellij, "delete-session", "--force", socket.name]
@@ -453,6 +463,44 @@ def _running_pids(pids):
     }
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process lineage")
+def test_owned_process_reaping_uses_current_lineage(monkeypatch):
+    with subprocess.Popen(["sleep", "60"], start_new_session=True) as child:
+        try:
+            owned = {(child.pid, live_processes()[child.pid].started): "probe"}
+            run = subprocess.run
+
+            def stale_ps(command, **kwargs):
+                result = run(command, **kwargs)
+                if command[0] == "ps" and "ucomm=" in command:
+                    lines = result.stdout.splitlines()
+                    for index, line in enumerate(lines):
+                        if line.lstrip().startswith(f"{child.pid} "):
+                            pid, _, rest = line.split(maxsplit=2)
+                            lines[index] = f"{pid} 1 {rest}"
+                    result.stdout = "\n".join(lines)
+                return result
+
+            with monkeypatch.context() as fault:
+                fault.setattr(subprocess, "run", stale_ps)
+                reap_owned_zellij_processes(owned)
+            assert child.wait(timeout=1) == -signal.SIGKILL
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def _install_renamed_zellij(bin_dir, monkeypatch):
+    bin_dir.mkdir()
+    # Keep the resolved name short enough for ps ucomm.
+    binary = bin_dir / "test-mux"
+    shutil.copy2(shutil.which("zellij"), binary)
+    link = bin_dir / "zellij"
+    link.symlink_to(binary)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    return str(link)
+
+
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
 @pytest.mark.parametrize(
     "case",
@@ -486,24 +534,7 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
         if case == "non-ascii-binary-dir":
             bin_dir = tmp_path / "bin-è"
             monkeypatch.setenv("LC_ALL", "C")
-        bin_dir.mkdir()
-        binary = bin_dir / "terminal-multiplexer"
-        shutil.copy2(zellij, binary)
-        link = bin_dir / "zellij"
-        link.symlink_to(binary)
-        monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
-        zellij = str(link)
-    elif case == "debug-server":
-        wrapper = tmp_path / "zellij"
-        wrapper.write_text(
-            "#!/bin/sh\n"
-            'if [ "$#" -eq 2 ] && [ "$1" = --session ]; then set -- "$@" --debug; fi\n'
-            f'exec {shlex.quote(zellij)} "$@"\n',
-            encoding="utf-8",
-        )
-        wrapper.chmod(0o700)
-        monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
-        zellij = str(wrapper)
+        zellij = _install_renamed_zellij(bin_dir, monkeypatch)
     elif case == "long-tmpdir":
         long_tmpdir = tmp_path / ("long-" * 24)
         long_tmpdir.mkdir()
@@ -522,6 +553,7 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
     fallback = {}
     kill = os.kill
     run = subprocess.run
+    run_teardown = zellij_test_teardown._run_teardown_command
     previous_socket_dir = os.environ.get("ZELLIJ_SOCKET_DIR")
 
     def kill_except_pane(pid, sig):
@@ -556,16 +588,16 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
                 assert time.monotonic() < deadline, "late child did not start"
                 time.sleep(0.01)
             late_pid = int(late_ready.read_text())
-            live = _live_processes()
+            live = live_processes()
             fallback[late_pid, live[late_pid].started] = name
             assert live[late_pid].parent == pane_pid
             assert os.getpgid(late_pid) == os.getpgid(pane_pid)
-        result = run(command, **kwargs)
+        result = (run_teardown if delete else run)(command, **kwargs)
         if delete:
             deleted = result.returncode == 0
             if case == "late-child":
                 deadline = time.monotonic() + 5
-                while server_pid in (live := _live_processes()):
+                while server_pid in (live := live_processes()):
                     assert time.monotonic() < deadline, "Zellij server did not exit"
                     time.sleep(0.01)
                 assert (late_pid, live[late_pid].started) in fallback
@@ -594,348 +626,923 @@ def test_zellij_cleanup_kills_hup_ignoring_pane(tmp_path, monkeypatch, case):
         previous_interrupt_handler if case == "ctrl-c-verify" else signal.default_int_handler
     )
     try:
-        with (
-            expected as cleanup_error,
-            monkeypatch.context() as fault,
-            live_zellij_session(monkeypatch, config=config) as name,
-        ):
-            socket_dir = os.environ["ZELLIJ_SOCKET_DIR"]
-            assert socket_dir != previous_socket_dir
-            subprocess.run(
-                [
-                    zellij,
-                    "--session",
+        with _private_zellij_env(monkeypatch) as session_env:
+            with (
+                expected as cleanup_error,
+                monkeypatch.context() as fault,
+                _start_live_zellij_session(session_env, config, debug=case == "debug-server") as (
                     name,
-                    "action",
-                    "new-pane",
-                    "--",
-                    sys.executable,
-                    "-c",
-                    "import os, signal, time\nfrom pathlib import Path\n"
-                    "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
-                    "child = os.fork()\n"
-                    "if child:\n"
-                    f"    ready = Path({str(ready)!r})\n"
-                    "    pending = ready.with_suffix('.tmp')\n"
-                    "    pending.write_text(f'{os.getpid()} {child}')\n"
-                    "    pending.rename(ready)\n"
-                    f"    if {case == 'late-child'}:\n"
-                    f"        while not Path({str(release)!r}).exists(): time.sleep(0.01)\n"
-                    "        late = os.fork()\n"
-                    "        if late:\n"
-                    f"            ready = Path({str(late_ready)!r})\n"
-                    "            pending = ready.with_suffix('.tmp')\n"
-                    "            pending.write_text(str(late))\n"
-                    "            pending.rename(ready)\n"
-                    "time.sleep(120)\n",
-                ],
-                check=True,
-                capture_output=True,
-                timeout=5,
-            )
-            deadline = time.monotonic() + 10
-            while not ready.exists():
-                assert time.monotonic() < deadline, "pane did not start"
-                time.sleep(0.05)
-            pane_pid, child_pid = map(int, ready.read_text().split())
-            live = _live_processes()
-            # Zellij starts the pane directly; discovery must not supply the expected server PID.
-            server_pid = live[pane_pid].parent
-            assert server_pid > 1
-            fallback = {(pid, live[pid].started): name for pid in (server_pid, pane_pid, child_pid)}
-            if require_delete:
-                # Force-delete can kill the server but report failure before its first cache write.
-                cache = Path(os.environ["XDG_CACHE_HOME"])
-                while not any(cache.rglob("session-layout.kdl")):
-                    assert time.monotonic() < deadline, (
-                        f"Zellij did not serialize {name} in {cache}"
-                    )
+                    _,
+                ),
+            ):
+                socket_dir = os.environ["ZELLIJ_SOCKET_DIR"]
+                assert socket_dir != previous_socket_dir
+                subprocess.run(
+                    [
+                        zellij,
+                        "--session",
+                        name,
+                        "action",
+                        "new-pane",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "import os, signal, time\nfrom pathlib import Path\n"
+                        "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+                        "child = os.fork()\n"
+                        "if child:\n"
+                        f"    ready = Path({str(ready)!r})\n"
+                        "    pending = ready.with_suffix('.tmp')\n"
+                        "    pending.write_text(f'{os.getpid()} {child}')\n"
+                        "    pending.rename(ready)\n"
+                        f"    if {case == 'late-child'}:\n"
+                        f"        while not Path({str(release)!r}).exists(): time.sleep(0.01)\n"
+                        "        late = os.fork()\n"
+                        "        if late:\n"
+                        f"            ready = Path({str(late_ready)!r})\n"
+                        "            pending = ready.with_suffix('.tmp')\n"
+                        "            pending.write_text(str(late))\n"
+                        "            pending.rename(ready)\n"
+                        "time.sleep(120)\n",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=5,
+                )
+                deadline = time.monotonic() + 10
+                while not ready.exists():
+                    assert time.monotonic() < deadline, "pane did not start"
                     time.sleep(0.05)
-            if case == "debug-server":
-                argv = Path(f"/proc/{server_pid}/cmdline").read_bytes().split(b"\0")
-                assert b"--debug" in argv[3:]
-            owned = _session_processes(zellij, os.environ, {name: set()})
-            if interrupt_cleanup or case in {"two-initial-ps-timeouts", "late-child"}:
-                fault.setattr(subprocess, "run", run_during_teardown)
+                pane_pid, child_pid = map(int, ready.read_text().split())
+                live = live_processes()
+                # Zellij starts the pane directly; discovery must not supply the expected server PID.
+                server_pid = live[pane_pid].parent
+                assert server_pid > 1
+                fallback = {
+                    (pid, live[pid].started): name for pid in (server_pid, pane_pid, child_pid)
+                }
+                if require_delete:
+                    # Force-delete can kill the server but report failure before its first cache write.
+                    cache = Path(os.environ["XDG_CACHE_HOME"])
+                    while not any(cache.rglob("session-layout.kdl")):
+                        assert time.monotonic() < deadline, (
+                            f"Zellij did not serialize {name} in {cache}"
+                        )
+                        time.sleep(0.05)
+                if case == "debug-server":
+                    argv = Path(f"/proc/{server_pid}/cmdline").read_bytes().split(b"\0")
+                    assert b"--debug" in argv[3:]
+                owned = zellij_session_processes(zellij, os.environ, {name: set()})
+                if interrupt_cleanup or case in {"two-initial-ps-timeouts", "late-child"}:
+                    fault.setattr(
+                        subprocess,
+                        "run",
+                        lambda command, **kwargs: (
+                            run_during_teardown if command[0] == "ps" else run
+                        )(command, **kwargs),
+                    )
+                    fault.setattr(
+                        zellij_test_teardown, "_run_teardown_command", run_during_teardown
+                    )
+                if interrupt_cleanup:
+                    signal.signal(signal.SIGINT, prior_handler)
+                if leave_survivor:
+                    fault.setattr(os, "kill", kill_except_pane)
+                if body_error:
+                    raise body_error("interrupted test body")
             if interrupt_cleanup:
-                signal.signal(signal.SIGINT, prior_handler)
+                assert sent_interrupt
+                assert signal.getsignal(signal.SIGINT) is prior_handler
             if leave_survivor:
-                fault.setattr(os, "kill", kill_except_pane)
-            if body_error:
-                raise body_error("interrupted test body")
+                assert f"{name}: PID {pane_pid} (" in str(cleanup_error.value)
+            if case == "two-initial-ps-timeouts":
+                assert initial_timeouts == 2 and deleted
+            live = live_processes()
+            assert {server_pid, pane_pid, child_pid} <= {pid for pid, _ in owned}
+            survivors = {
+                pid
+                for pid, started in owned | fallback
+                if pid in live and live[pid].started == started
+            }
+            assert survivors == ({pane_pid} if leave_survivor else set())
+            if case == "late-child":
+                assert deleted and len(fallback) == 4
         assert os.environ.get("ZELLIJ_SOCKET_DIR") == previous_socket_dir
         assert not os.path.exists(socket_dir)
-        if interrupt_cleanup:
-            assert sent_interrupt
-            assert signal.getsignal(signal.SIGINT) is prior_handler
-        if leave_survivor:
-            assert f"{name}: PID {pane_pid} (" in str(cleanup_error.value)
-        if case == "two-initial-ps-timeouts":
-            assert initial_timeouts == 2 and deleted
-        live = _live_processes()
-        assert {server_pid, pane_pid, child_pid} <= {pid for pid, _ in owned}
-        survivors = {
-            pid for pid, started in owned | fallback if pid in live and live[pid].started == started
-        }
-        assert survivors == ({pane_pid} if leave_survivor else set())
-        if case == "late-child":
-            assert deleted and len(fallback) == 4
     finally:
         if interrupt_cleanup:
             signal.signal(signal.SIGINT, original_handler)
         if owned or fallback:
-            _kill_and_verify_owned_processes(owned | fallback)
+            reap_owned_zellij_processes(owned | fallback)
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
-def test_startup_resurrects_exited_session_with_work_pane(tmp_path):
-    import socket
-
+@pytest.mark.parametrize(
+    "install_dir", ["install workdash", "install #workdash"], ids=["space", "hash"]
+)
+def test_resurrected_dashboard_keeps_its_pending_permission_prompt(tmp_path, install_dir):
+    from workdash import launcher
     from workdash.control.client import WorkdashControlClient
     from workdash.control.session import WorkdashControlError
 
     zellij = shutil.which("zellij")
-    script = tmp_path / "workdash"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import workdash.workdash as cli\n"
-        "from workdash.config import WorkdashConfig, AgentConfig\n"
-        "cli.GitHubClient.check_authentication = lambda self: None\n"
-        "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
-        "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
-        "agents={'agent': AgentConfig(launch='sh')}, conversational_agent='agent', "
-        "repositories=('owner/repo',), "
-        f"workdir={str(tmp_path)!r}, todo_repository='test/todos')\n"
-        "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
-        "raise SystemExit(cli.main())\n"
+    installed = tmp_path / install_dir
+    shutil.copytree(
+        Path(launcher.__file__).parent,
+        installed / "workdash",
+        ignore=shutil.ignore_patterns("target", "__pycache__"),
     )
-    script.chmod(0o755)
+    with _private_socket_dir() as sockets:
+        script, env = _dashboard_startup_environment(tmp_path, sockets)
+        env["PYTHONPATH"] = str(installed)
+        imported = subprocess.check_output(
+            [sys.executable, "-c", "from workdash import launcher; print(launcher.__file__)"],
+            env=env,
+            text=True,
+            timeout=5,
+        )
+        assert Path(imported.strip()) == installed / "workdash" / "launcher.py"
+        address = env["WORKDASH_HOST"]
+        name = _session_name_for_address(address)
+        clients = []
+        client = WorkdashControlClient(address)
+
+        def dashboard_running():
+            try:
+                assert client.dashboard_session(timeout=2) == name
+            except WorkdashControlError as error:
+                if error.code == "server_unreachable":
+                    return False
+                raise
+            return True
+
+        def run(*args, check=True):
+            return subprocess.run(
+                [zellij, *args], env=env, capture_output=True, text=True, timeout=5, check=check
+            )
+
+        def action(*args):
+            return run("--session", name, "action", *args)
+
+        def start():
+            pid, fd = _start_dashboard_terminal(script, env)
+            clients.append((pid, fd))
+            output = b""
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                result = run("--session", name, "action", "list-clients", check=False)
+                if (
+                    result.stdout.startswith("CLIENT_ID")
+                    and result.stdout.splitlines()[1:]
+                    and dashboard_running()
+                ):
+                    return
+                try:
+                    output = (output + os.read(fd, 65536))[-2000:]
+                except BlockingIOError:
+                    pass
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                time.sleep(0.1)
+            pytest.fail(f"Workdash did not attach to {name}: {result}; PTY: {output!r}")
+
+        def plugin_panes():
+            return [
+                pane
+                for pane in json.loads(action("list-panes", "--json", "--all").stdout)
+                if pane["is_plugin"] and not pane["plugin_url"].startswith("zellij:")
+            ]
+
+        try:
+            with zellij_resurrection_stops(zellij, env, name, clients) as stop_session:
+                start()
+                _select_workdash_plugin_prompt(action)
+                [pending] = plugin_panes()
+                stop_session()
+                deadline = time.monotonic() + 10
+                while (
+                    f"{name} [Created"
+                    not in (sessions := run("list-sessions", "--no-formatting").stdout)
+                    or "(EXITED" not in sessions
+                    or dashboard_running()
+                ):
+                    assert time.monotonic() < deadline, sessions
+                    time.sleep(0.1)
+                [saved] = Path(env["XDG_CACHE_HOME"]).rglob("session-layout.kdl")
+                assert pending["plugin_url"] in saved.read_text()
+
+                start()
+                _approve_workdash_plugin(action)
+                screen = action("dump-screen").stdout
+                assert "ERROR IN PLUGIN" not in screen, screen
+                restored = plugin_panes()
+                assert len(restored) == 1, restored
+                assert restored[0]["plugin_url"] == pending["plugin_url"]
+                assert restored[0]["is_suppressed"]
+        finally:
+            _cleanup_sessions(zellij, env, [(name, pid, fd) for pid, fd in clients])
+
+
+@pytest.fixture
+def exited_dashboard(tmp_path):
+    from workdash.control.client import WorkdashControlClient
+    from workdash.control.session import WorkdashControlError
+
+    zellij = shutil.which("zellij")
+    if zellij is None:
+        pytest.skip("Zellij is not installed")
     command = tmp_path / "saved-command"
     runs = tmp_path / "command-runs"
     command.write_text(f"#!/bin/sh\ntrap '' HUP\necho $$ >> {shlex.quote(str(runs))}\nsleep 120\n")
     command.chmod(0o755)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    name = _session_name_for_address(f"127.0.0.1:{port}")
-    config = tmp_path / "config.kdl"
-    config.write_text(
-        ZELLIJ_TEST_CONFIG
-        + "session_serialization false\ndisable_session_metadata true\nserialization_interval 1\n"
-    )
     with _private_socket_dir() as sockets:
-        env = os.environ.copy()
-        for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
-            env.pop(key, None)
-        env.update(
-            TERM="xterm-256color",
-            HOME=_temporary_home(tmp_path),
-            SHELL="/bin/sh",
-            WORKDASH_HOST=f"127.0.0.1:{port}",
-            ZELLIJ_SOCKET_DIR=sockets,
-            ZELLIJ_CONFIG_FILE=str(config),
-            XDG_CACHE_HOME=str(tmp_path / "cache"),
-            XDG_DATA_HOME=str(tmp_path / "data"),
-            XDG_CONFIG_HOME=str(tmp_path / "config"),
-        )
+        script, env = _dashboard_startup_environment(tmp_path, sockets)
+        address = env.pop("WORKDASH_HOST")
+        name = _session_name_for_address(address)
+        env.pop("ZELLIJ_CONFIG_FILE")
+        env.pop("ZELLIJ_CONFIG_DIR", None)
+        config = Path(env["HOME"]) / ".config/zellij/config.kdl"
+        config.write_text(ZELLIJ_TEST_CONFIG + 'env { WORKDASH_TEST_SENTINEL "from-config"; }\n')
         clients = []
-        previously_owned = {}
+        client = WorkdashControlClient(address)
 
-        def start(command):
-            pid, fd = pty.fork()
-            if pid == 0:
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-                os.execve(command[0], command, env)
-            clients.append((pid, fd))
-
-        def run(*args):
-            return subprocess.run([zellij, *args], env=env, capture_output=True, text=True)
-
-        def stop_for_resurrection():
-            previously_owned.update(
-                _session_processes(zellij, env, {name: {pid for pid, _ in clients}})
+        def run(*args, launch_env=env):
+            return subprocess.run(
+                [zellij, *args], env=launch_env, capture_output=True, text=True, timeout=10
             )
-            assert run("kill-session", name).returncode == 0
+
+        def stop_for_resurrection(*, save=True, pane_pid=None):
+            stop_session(save=save, pane_pid=pane_pid)
             deadline = time.monotonic() + 15
+            probe = "not queried before session exit"
             while time.monotonic() < deadline:
                 sessions = run("list-sessions", "--no-formatting").stdout
                 if any(
                     line.startswith(f"{name} ") and "(EXITED" in line
                     for line in sessions.splitlines()
                 ):
-                    return
+                    try:
+                        # Pane queries can fail while the old dashboard still serves HTTP.
+                        probe = client.request("info", {"panes": "none"}, timeout=2)
+                    except WorkdashControlError as error:
+                        if error.code == "server_unreachable":
+                            return
+                        probe = str(error)
                 time.sleep(0.1)
-            pytest.fail(f"session did not exit: {sessions}")
+            pytest.fail(f"session or dashboard did not exit: {sessions}; startup info: {probe}")
 
-        try:
-            start([str(script)])
-            client = WorkdashControlClient(f"127.0.0.1:{port}")
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                try:
-                    client.request("info")
-                    break
-                except WorkdashControlError:
-                    time.sleep(0.1)
-            else:
-                pytest.fail("initial dashboard did not start")
-            assert (
-                run(
-                    "--session", name, "action", "new-tab", "--name", "work", "--cwd", str(tmp_path)
-                ).returncode
-                == 0
-            )
-            assert (
-                run(
-                    "--session",
-                    name,
-                    "action",
-                    "new-pane",
-                    "--name",
-                    "saved-command",
-                    "--",
-                    str(command),
-                ).returncode
-                == 0
-            )
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                layouts = list((tmp_path / "cache").rglob("session-layout.kdl"))
-                if (
-                    runs.exists()
-                    and runs.read_text()
-                    and any(
-                        'name="work"' in layout.read_text() and str(command) in layout.read_text()
-                        for layout in layouts
-                    )
-                ):
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail(f"work tab was not serialized: {layouts}")
-            saved_pid = int(runs.read_text())
-            stop_for_resurrection()
-            assert saved_pid in _live_processes(), "the saved pane did not survive the session stop"
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                try:
-                    client.request("info")
-                except WorkdashControlError:
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail("original dashboard did not stop")
-            start([str(script)])
+        def reopen():
+            clients.append(_start_dashboard_terminal(script, env, "--host", address))
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 try:
                     info = client.request("info")
-                    break
+                    assert info["session"] == name
+                    return
                 except WorkdashControlError:
                     time.sleep(0.1)
-            else:
-                pytest.fail("resurrected dashboard did not start")
-            assert info["session"] == name
-            assert client.request("list")["items"] == []
+            output = bytearray()
+            try:
+                while chunk := os.read(clients[-1][1], 65536):
+                    output.extend(chunk)
+            except OSError:
+                pass
+            pytest.fail(f"dashboard did not start at {address}; PTY: {output[-4000:]!r}")
+
+        def attach():
+            pid, fd = _start_dashboard_terminal(zellij, env, "attach", name)
+            clients.append((pid, fd))
+            return fd
+
+        try:
+            with zellij_resurrection_stops(zellij, env, name, clients) as stop_session:
+                reopen()
+                deadline = time.monotonic() + 10
+                while not run("--session", name, "action", "list-clients").stdout.splitlines()[1:]:
+                    assert time.monotonic() < deadline, "the first terminal did not attach"
+                    time.sleep(0.1)
+                panes = run("--session", name, "action", "list-panes", "--json", "--all")
+                [plugin] = _workdash_plugin_panes(json.loads(panes.stdout))
+                tab = run(
+                    "--session", name, "action", "new-tab", "--name", "work", "--cwd", str(tmp_path)
+                )
+                assert tab.returncode == 0 and tab.stdout.strip().isdigit(), tab
+                assert (
+                    run(
+                        "--session",
+                        name,
+                        "action",
+                        "new-pane",
+                        "--tab-id",
+                        tab.stdout.strip(),
+                        "--name",
+                        "saved-command",
+                        "--",
+                        str(command),
+                    ).returncode
+                    == 0
+                )
+                deadline = time.monotonic() + 20
+                while not (runs.exists() and runs.read_text()):
+                    assert time.monotonic() < deadline, "saved command did not start"
+                    time.sleep(0.1)
+                saved_pid = int(runs.read_text())
+                closed = run(
+                    "--session", name, "action", "close-pane", "-p", f"plugin_{plugin['id']}"
+                )
+                assert closed.returncode == 0, closed.stderr
+                assert "workdash.wasm" not in run("--session", name, "action", "dump-layout").stdout
+                stop_for_resurrection(pane_pid=saved_pid)
+                assert saved_pid in live_processes(), (
+                    "the saved pane did not survive the session stop"
+                )
+                yield SimpleNamespace(
+                    name=name,
+                    address=address,
+                    script=script,
+                    env=env,
+                    config=config,
+                    run=run,
+                    client=client,
+                    reopen=reopen,
+                    attach=attach,
+                    stop=stop_for_resurrection,
+                    runs=runs,
+                    saved_pid=saved_pid,
+                )
+        finally:
+            _cleanup_sessions(zellij, env, [(name, pid, fd) for pid, fd in clients])
+        assert saved_pid not in live_processes(), "cleanup missed the pane from the first stop"
+
+
+def test_resurrected_work_panes_and_later_tabs_survive_another_exit(
+    tmp_path, monkeypatch, exited_dashboard
+):
+    from workdash.launcher import find_zellij_pane
+    from workdash.launcher import zellij as zellij_client
+
+    session = exited_dashboard
+    name, run, runs, saved_pid = session.name, session.run, session.runs, session.saved_pid
+    sockets = session.env["ZELLIJ_SOCKET_DIR"]
+    recovery_config = (
+        session.config.read_text().replace(
+            "env {",
+            f'env {{ ZELLIJ_SOCKET_DIR "{sockets}"; XDG_RUNTIME_DIR "/not-the-socket-dir";',
+        )
+        + "disable_session_metadata true\nserialization_interval 1\n"
+    )
+    for conflicting, diagnostic in (
+        (
+            recovery_config.replace("env {", 'env { WORKDASH_SESSION_ADDRESS "127.0.0.1";'),
+            f"Remove WORKDASH_SESSION_ADDRESS from {session.config}",
+        ),
+        (
+            recovery_config.replace(f'"{sockets}"', f'"{sockets}/."'),
+            "set it in the launching terminal instead",
+        ),
+    ):
+        session.config.write_text(conflicting)
+        refused = subprocess.run(
+            [session.script, "--host", session.address],
+            env=session.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert refused.returncode == 1, refused
+        assert diagnostic in refused.stderr
+        assert any(
+            line.startswith(f"{name} ") and "(EXITED" in line
+            for line in run("list-sessions", "--no-formatting").stdout.splitlines()
+        )
+        assert session.config.read_text() == conflicting
+
+    def recovered_panes():
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
             panes = json.loads(
                 run("--session", name, "action", "list-panes", "--json", "--all").stdout
             )
-            assert runs.read_text().splitlines() == [str(saved_pid)]
-            assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
-            work = next(
-                p
-                for p in panes
-                if p["tab_name"] == "work" and not p["is_plugin"] and not p["is_held"]
+            if len(_workdash_plugin_panes(panes)) == 1:
+                return panes
+            time.sleep(0.1)
+        pytest.fail(f"Expected a single Workdash plugin after attaching: {panes!r}")
+
+    session.config.write_text(recovery_config)
+    session.reopen()
+    assert session.client.request("list")["items"] == []
+    panes = recovered_panes()
+    assert runs.read_text().splitlines() == [str(saved_pid)]
+    assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
+    work = next(
+        p for p in panes if p["tab_name"] == "work" and not p["is_plugin"] and not p["is_held"]
+    )
+    pane_id = f"terminal_{work['id']}"
+    assert (
+        run(
+            "--session",
+            name,
+            "action",
+            "write-chars",
+            "--pane-id",
+            pane_id,
+            'printf "%s\\n" "$WORKDASH_HOST" "$WORKDASH_SESSION_ADDRESS" "$WORKDASH_TEST_SENTINEL" > preserved.tmp '
+            "&& mv preserved.tmp preserved.txt",
+        ).returncode
+        == 0
+    )
+    assert (
+        run("--session", name, "action", "send-keys", "--pane-id", pane_id, "Enter").returncode == 0
+    )
+    deadline = time.monotonic() + 10
+    while not (tmp_path / "preserved.txt").exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert (tmp_path / "preserved.txt").read_text().splitlines() == [
+        session.address,
+        session.address,
+        "from-config",
+    ]
+
+    def action(*args):
+        return run("--session", name, "action", *args)
+
+    for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+        monkeypatch.setenv(key, session.env[key])
+    [plugin] = _workdash_plugin_panes(panes)
+    _approve_workdash_plugin(action)
+    dashboard = next(p for p in panes if p["title"] == "workdash tui" and not p["is_held"])
+    [client] = action("list-clients").stdout.splitlines()[1:]
+    focus = client.split()[:2]
+    assert focus[1] != pane_id
+    moved = zellij_client.move_live_panes_to_group_tab(
+        name, [pane_id], dashboard["tab_name"], context="test"
+    )
+    assert moved["pane_ids"] == [pane_id]
+    assert (
+        find_zellij_pane(zellij_client.load_zellij_panes(name), pane_id)["tab_id"]
+        == dashboard["tab_id"]
+    )
+    assert _assert_workdash_plugin_hidden(zellij_client, name) == plugin["id"]
+    [client] = action("list-clients").stdout.splitlines()[1:]
+    assert client.split()[:2] == focus
+
+    assert session.config.read_text() == recovery_config
+    session.config.write_text(recovery_config.replace("from-config", "reloaded"))
+    result_file = tmp_path / "new-pane-env"
+    deadline = time.monotonic() + 8
+    while True:
+        result = run(
+            "--session",
+            name,
+            "action",
+            "new-pane",
+            "--block-until-exit",
+            "--close-on-exit",
+            "--",
+            "/bin/sh",
+            "-c",
+            'printf "%s\\n" "$WORKDASH_HOST" "$WORKDASH_SESSION_ADDRESS" "$WORKDASH_TEST_SENTINEL" '
+            f"> {shlex.quote(str(result_file))}",
+        )
+        assert result.returncode == 0, result.stderr
+        values = result_file.read_text().splitlines()
+        if values[-1] == "reloaded":
+            break
+        assert time.monotonic() < deadline, f"Zellij did not reload {session.config}: {values}"
+        time.sleep(0.2)
+    assert values == [session.address, session.address, "reloaded"]
+    assert run("--session", name, "action", "new-tab", "--name", "unsaved-work").returncode == 0
+    panes = json.loads(run("--session", name, "action", "list-panes", "--json", "--all").stdout)
+    assert any(p["tab_name"] == "unsaved-work" for p in panes)
+    # With a one-second interval, an autosave would have time to pick up the new tab.
+    time.sleep(4)
+    session.stop(save=False)
+    session.reopen()
+    panes = recovered_panes()
+    assert any(p["tab_name"] == "work" for p in panes)
+    assert not any(p["tab_name"] == "unsaved-work" for p in panes)
+
+    assert run("--session", name, "action", "new-tab", "--name", "later-work").returncode == 0
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        tabs = run("--session", name, "action", "list-tabs")
+        if tabs.returncode == 0 and "later-work" in tabs.stdout:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail(f"tab added after recovery did not go live: {tabs!r}")
+    session.stop()
+    session.reopen()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            panes = json.loads(
+                run("--session", name, "action", "list-panes", "--json", "--all").stdout
             )
-            pane_id = f"terminal_{work['id']}"
-            assert (
-                run(
-                    "--session",
-                    name,
-                    "action",
-                    "write-chars",
-                    "--pane-id",
-                    pane_id,
-                    "echo preserved > preserved.txt",
-                ).returncode
-                == 0
+            if any(p["tab_name"] == "later-work" for p in panes) and any(
+                p["title"] == "workdash tui" and not p["is_held"] for p in panes
+            ):
+                break
+        except json.JSONDecodeError:
+            pass
+        time.sleep(0.1)
+    else:
+        pytest.fail("tab added after recovery did not survive the next recovery")
+    assert runs.read_text().splitlines() == [str(saved_pid)]
+    assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
+    assert any(p["tab_name"] == "work" and not p["is_plugin"] for p in panes)
+    dashboard = next(p for p in panes if p["title"] == "workdash tui" and not p["is_held"])
+    dashboard_id = f"terminal_{dashboard['id']}"
+    assert (
+        run("--session", name, "action", "write-chars", "--pane-id", dashboard_id, "q").returncode
+        == 0
+    )
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        screen = run("--session", name, "action", "dump-screen", "--pane-id", dashboard_id).stdout
+        if "Ctrl+Q" in screen:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail(f"dashboard did not respond to quit: {screen}")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux controller-death cleanup")
+@pytest.mark.parametrize("termination", ["kill", "kill-xdist", "timeout"])
+def test_controller_death_reaps_zellij(request, tmp_path, monkeypatch, termination):
+    # Keep the copied binary in the serial case so no worker can clean it up.
+    _run_controller_probe(
+        request,
+        tmp_path,
+        monkeypatch,
+        "_hold_live_sessions",
+        termination=termination,
+        workers=int(termination != "kill"),
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux controller-death cleanup")
+@pytest.mark.parametrize(
+    "teardown",
+    ["session", "directory", "resurrection", "in-flight-directory", "in-flight-directory-timeout"],
+)
+def test_controller_death_during_teardown_reaps_zellij(request, tmp_path, monkeypatch, teardown):
+    probe = "_hold_after_resurrection_stop" if teardown == "resurrection" else "_hold_after_delete"
+    _run_controller_probe(request, tmp_path, monkeypatch, probe, teardown=teardown)
+
+
+def _run_controller_probe(
+    request, tmp_path, monkeypatch, probe_name, *, termination="kill", workers=0, teardown=""
+):
+    zellij = shutil.which("zellij")
+    if zellij is None:
+        pytest.skip("Zellij is not installed")
+    probe = tmp_path / "test_probe.py"
+    probe.write_text(
+        "from test_zellij_server_lifecycle import (\n"
+        f"    {probe_name} as test_hold,\n"
+        "    exited_dashboard,\n"
+        "    probe_zellij_env,\n"
+        ")\n"
+    )
+    ready = probe.with_suffix(".json")
+    run_root = probe.with_suffix(".root")
+    parents = {os.getpid()}
+    if hasattr(request.config, "workerinput"):
+        parents.add(os.getppid())
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "conftest",
+        "-n",
+        str(workers),
+        "--basetemp",
+        str(tmp_path / "probe-tmp"),
+        str(probe),
+    ]
+    if termination == "timeout":
+        timeout = shutil.which("timeout")
+        if (
+            timeout is None
+            or "GNU coreutils"
+            not in subprocess.run(
+                [timeout, "--version"], capture_output=True, text=True, timeout=5
+            ).stdout
+        ):
+            pytest.skip("GNU timeout is not installed")
+        command = [timeout, "90", *command]
+
+    def recorded(kind):
+        return {
+            (pid, tuple(start) if isinstance(start, list) else start): "probe"
+            for record in tmp_path.glob(f"{kind}-*.json")
+            for pid, start in json.loads(record.read_text())
+        }
+
+    log_path = tmp_path / "log"
+    teardown_command = {}
+    with live_zellij_session(monkeypatch) as foreign, log_path.open("w") as log:
+        outer_root = Path(os.environ["WORKDASH_TEST_ROOT"])
+        controller = subprocess.Popen(
+            command,
+            cwd=Path(__file__).parents[1],
+            env={
+                **os.environ,
+                "PYTHONPATH": "tests:site:src",
+                "PYTEST_ADDOPTS": "",
+                "PROBE_TERMINATION": termination,
+                "PROBE_TEARDOWN": teardown,
+                "PROBE_PARENTS": ",".join(map(str, parents)),
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        verified = False
+        try:
+            deadline = time.monotonic() + 45
+            while not ready.exists():
+                assert controller.poll() is None and time.monotonic() < deadline, (
+                    log_path.read_text()
+                )
+                time.sleep(0.05)
+            root = Path(run_root.read_text())
+            assert root.parent == Path("/tmp") and root.name.startswith("wd-z")
+            assert root != outer_root
+            paths = [root, *map(Path, json.loads(ready.read_text()))]
+            live = live_processes()
+            processes = recorded("owned")
+            if teardown.startswith("in-flight-"):
+                command_pid = int(probe.with_suffix(".pid").read_text())
+                parent = live[command_pid].parent
+                assert parent == controller.pid or live[parent].parent == controller.pid
+                teardown_command[command_pid, live[command_pid].started] = "in-flight teardown"
+            assert sum(pid in live and live[pid].started == start for pid, start in processes) == (
+                3 if teardown in {"session", "directory", "resurrection"} else 4
             )
-            assert (
-                run(
-                    "--session", name, "action", "send-keys", "--pane-id", pane_id, "Enter"
-                ).returncode
-                == 0
-            )
-            deadline = time.monotonic() + 10
-            while not (tmp_path / "preserved.txt").exists() and time.monotonic() < deadline:
-                time.sleep(0.1)
-            assert (tmp_path / "preserved.txt").read_text().strip() == "preserved"
-            assert (
-                run("--session", name, "action", "new-tab", "--name", "later-work").returncode == 0
-            )
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                tabs = run("--session", name, "action", "list-tabs")
-                if tabs.returncode == 0 and "later-work" in tabs.stdout:
-                    break
-                time.sleep(0.1)
+            pids = {
+                pid
+                for pid, start in processes | recorded("launcher") | teardown_command
+                if pid in live and live[pid].started == start
+            }
+            assert all(path.exists() for path in paths)
+            if termination == "kill-xdist":
+                assert any(live[pid].parent == controller.pid for pid in pids), (
+                    "xdist worker was not live before controller death"
+                )
+            if termination == "timeout":
+                # Trigger GNU timeout only after the nested run has live panes.
+                controller.send_signal(signal.SIGALRM)
             else:
-                pytest.fail(f"tab added after recovery did not go live: {tabs!r}")
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                layouts = {
-                    layout: layout.read_text()
-                    for layout in (tmp_path / "cache").rglob("session-layout.kdl")
-                }
-                if any('name="later-work"' in contents for contents in layouts.values()):
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail(f"live tab was not serialized: {tabs!r}\ncached layouts: {layouts!r}")
-            stop_for_resurrection()
-            start([str(script)])
+                controller.kill()
+            assert controller.wait(timeout=12) == (
+                124 if termination == "timeout" else -signal.SIGKILL
+            )
+            if teardown == "in-flight-directory-timeout":
+                # Allow scheduling slack beyond the five-second command deadline.
+                deadline = time.monotonic() + 8
+                while _running_pids({command_pid}):
+                    assert time.monotonic() < deadline, "blocked teardown command did not exit"
+                    time.sleep(0.05)
             deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                try:
-                    client.request("info")
-                    panes = json.loads(
-                        run("--session", name, "action", "list-panes", "--json", "--all").stdout
-                    )
-                    if any(p["tab_name"] == "later-work" for p in panes) and any(
-                        p["title"] == "workdash tui" and not p["is_held"] for p in panes
-                    ):
-                        break
-                except (WorkdashControlError, json.JSONDecodeError):
-                    pass
-                time.sleep(0.1)
-            else:
-                pytest.fail("tab added after recovery did not survive the next recovery")
-            assert runs.read_text().splitlines() == [str(saved_pid)]
-            assert any(p["title"] == "saved-command" and p["is_held"] for p in panes)
-            assert any(p["tab_name"] == "work" and not p["is_plugin"] for p in panes)
-            dashboard = next(p for p in panes if p["title"] == "workdash tui" and not p["is_held"])
-            dashboard_id = f"terminal_{dashboard['id']}"
-            assert (
-                run(
-                    "--session", name, "action", "write-chars", "--pane-id", dashboard_id, "q"
-                ).returncode
-                == 0
+            while (remaining := [path for path in paths if path.exists()]) or _running_pids(pids):
+                assert time.monotonic() < deadline, (remaining, _running_pids(pids))
+                time.sleep(0.05)
+            verified = True
+            if teardown == "in-flight-directory":
+                assert probe.with_suffix(".delete-started").exists(), (
+                    "teardown command timed out before reaching the real delete"
+                )
+            subprocess.run(
+                [zellij, "-s", foreign, "action", "list-panes"],
+                check=True,
+                capture_output=True,
+                timeout=5,
             )
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                screen = run(
-                    "--session", name, "action", "dump-screen", "--pane-id", dashboard_id
-                ).stdout
-                if "Ctrl+Q" in screen:
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail(f"dashboard did not respond to quit: {screen}")
         finally:
-            _cleanup_sessions(
-                zellij,
-                env,
-                [(name, pid, fd) for pid, fd in clients],
-                previously_owned=previously_owned,
+            if not verified:
+                if controller.poll() is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(controller.pid, signal.SIGKILL)
+                    controller.wait(timeout=5)
+                # Stop launchers first so they cannot recreate a server during cleanup.
+                reap_owned_zellij_processes(recorded("launcher") | teardown_command)
+                root = Path(run_root.read_text()) if run_root.exists() else None
+                try:
+                    if root is not None:
+                        assert root.parent == Path("/tmp") and root.name.startswith("wd-z")
+                        assert root != outer_root
+                        for sockets in root.glob("s-*"):
+                            if sockets.is_dir() and not sockets.is_symlink():
+                                with suppress(FileNotFoundError):
+                                    teardown_test_socket_dir(sockets)
+                finally:
+                    reap_owned_zellij_processes(recorded("owned"))
+                if root is not None:
+                    with suppress(FileNotFoundError):
+                        shutil.rmtree(root)
+
+
+@pytest.fixture
+def probe_zellij_env(request, tmp_path):
+    root = request.path.with_suffix(".root")
+    root.with_suffix(".pending").write_text(os.environ["WORKDASH_TEST_ROOT"])
+    root.with_suffix(".pending").replace(root)
+    if hasattr(request.config, "workerinput"):
+        _record_probe_processes(request, "launcher", {os.getpid()})
+    config = tmp_path / "config.kdl"
+    config.write_text(ZELLIJ_TEST_CONFIG)
+    shell = tmp_path / "shell"
+    shell.write_text(
+        "#!/bin/sh\ntrap '' HUP\n"
+        'printf "%s" "$ZELLIJ_SESSION_NAME" > "$XDG_CACHE_HOME/session"\n'
+        'if [ "$PROBE_TEARDOWN" ]; then sleep 60 & first=$!; sleep 60 & second=$!; fi\n'
+        'echo "$PPID $$ $first $second" > "$XDG_CACHE_HOME/pids"\necho pane-ready\n'
+        'if [ "$PROBE_TEARDOWN" ]; then wait; else exec sleep 60; fi\n'
+    )
+    shell.chmod(0o700)
+    return {"SHELL": str(shell), "TERM": "xterm-256color", "ZELLIJ_CONFIG_FILE": str(config)}
+
+
+def _hold_live_sessions(request, tmp_path, monkeypatch, probe_zellij_env):
+    paths = []
+    servers = set()
+    with _shared_zellij_env(monkeypatch), ExitStack() as stack:
+        for private in (False, True):
+            if private:
+                if os.environ["PROBE_TERMINATION"] == "kill":
+                    _install_renamed_zellij(tmp_path / "bin", monkeypatch)
+                sockets = stack.enter_context(_private_socket_dir())
+                cache = f"{sockets}/cache"
+            else:
+                sockets = os.environ["ZELLIJ_SOCKET_DIR"]
+                cache = os.environ["XDG_CACHE_HOME"]
+            env = {
+                **os.environ,
+                **probe_zellij_env,
+                "ZELLIJ_SOCKET_DIR": sockets,
+                "XDG_CACHE_HOME": cache,
+            }
+            Path(cache).mkdir(exist_ok=True)
+            _start_probe_client(request, env)
+            server, pane = map(int, (Path(cache) / "pids").read_text().split())
+            live = live_processes()
+            assert live[pane].parent == server > 1
+            _record_probe_processes(request, "owned", {server, pane}, live=live)
+            servers.add(server)
+            paths.extend([sockets, cache])
+        assert len(servers) == 2
+        _hold_probe(request, paths)
+
+
+def _hold_after_delete(request, tmp_path, monkeypatch, probe_zellij_env):
+    teardown = os.environ["PROBE_TEARDOWN"]
+    zellij = shutil.which("zellij")
+    with _private_socket_dir() as sockets:
+        cache = Path(sockets) / "cleanup-cache"
+        cache.mkdir()
+        env = {
+            **os.environ,
+            **probe_zellij_env,
+            "ZELLIJ_SOCKET_DIR": sockets,
+            "XDG_CACHE_HOME": str(cache),
+        }
+        run_teardown = zellij_test_teardown._run_teardown_command
+        server = None
+        orphans = set()
+
+        def remember_pane():
+            nonlocal server
+            server, pane, *children = map(int, (cache / "pids").read_text().split())
+            live = live_processes()
+            assert live[pane].parent == server > 1 and len(children) == 2
+            assert all(live[child].parent == pane for child in children)
+            orphans.update([pane, *children])
+            _record_probe_processes(request, "owned", {server} | orphans, live=live)
+            subprocess.run(
+                [zellij, "--session", (cache / "session").read_text(), "action", "save-session"],
+                env=env,
+                check=True,
+                timeout=5,
             )
-        assert saved_pid not in _live_processes(), "cleanup missed the pane from the first stop"
+
+        def pause_after_delete(command, **kwargs):
+            if teardown.startswith("in-flight-") and command[1:3] == ["delete-session", "--force"]:
+                ready = request.path.with_suffix(".json")
+                pending = ready.with_suffix(".pending")
+                pending.write_text(json.dumps([sockets, str(cache)]))
+                return run_teardown(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os, sys, time; from pathlib import Path; "
+                        "pid, pending, ready, marker, delay, *command = sys.argv[1:]; "
+                        "Path(pid).write_text(str(os.getpid())); os.rename(pending, ready); "
+                        "time.sleep(float(delay)); Path(marker).touch(); "
+                        "os.execv(command[0], command)",
+                        request.path.with_suffix(".pid"),
+                        pending,
+                        ready,
+                        request.path.with_suffix(".delete-started"),
+                        "60" if teardown == "in-flight-directory-timeout" else "4",
+                        *command,
+                    ],
+                    **kwargs,
+                )
+            result = run_teardown(command, **kwargs)
+            if command[1:3] == ["delete-session", "--force"]:
+                deadline = time.monotonic() + 5
+                while server in _running_pids({server}):
+                    assert time.monotonic() < deadline, "deleted session's server is still alive"
+                    time.sleep(0.05)
+                assert _running_pids(orphans) == orphans
+                _hold_probe(request, [sockets, str(cache)])
+            return result
+
+        if teardown == "directory":
+            # Reproduce /tmp aliasing without putting a longer path in the socket env.
+            alias = tmp_path / "run-alias"
+            alias.symlink_to(Path(sockets).parent, target_is_directory=True)
+            monkeypatch.setenv("WORKDASH_TEST_ROOT", str(alias))
+        client = _start_probe_client(request, env)
+        remember_pane()
+        with patch.object(zellij_test_teardown, "_run_teardown_command", pause_after_delete):
+            if teardown == "directory" or teardown.startswith("in-flight-"):
+                teardown_test_socket_dir(sockets)
+            else:
+                _cleanup_sessions(zellij, env, [client])
+
+
+def _hold_after_resurrection_stop(request, tmp_path, probe_zellij_env):
+    release = tmp_path / "release"
+    late_pid = tmp_path / "late-pid"
+    pending = shlex.quote(str(late_pid.with_suffix(".pending")))
+    sleep = tmp_path / "sleep"
+    real_sleep = shlex.quote(shutil.which("sleep"))
+    sleep.write_text(
+        f'#!/bin/sh\n[ "$1" = 120 ] || exec {real_sleep} "$@"\n'
+        f"while [ ! -e {shlex.quote(str(release))} ]; do {real_sleep} .05; done\n"
+        f"{real_sleep} 120 &\n"
+        f'echo "$!" > {pending}\n'
+        f"mv {pending} {shlex.quote(str(late_pid))}\n"
+        "wait\n"
+    )
+    sleep.chmod(0o700)
+    run_teardown = zellij_test_teardown._run_teardown_command
+
+    def pause_after_stop(command, **kwargs):
+        if command[1:2] != ["kill-session"]:
+            return run_teardown(command, **kwargs)
+        # The saved pane forks only after resurrection has recorded its snapshot.
+        release.touch()
+        deadline = time.monotonic() + 5
+        while not late_pid.exists():
+            assert time.monotonic() < deadline, "saved pane did not fork a late child"
+            time.sleep(0.05)
+        child = int(late_pid.read_text())
+        pane = int((tmp_path / "command-runs").read_text())
+        live = live_processes()
+        shell = live[child].parent
+        server = live[pane].parent
+        assert server > 1 and live[shell].parent == pane and live[child].pgid == pane
+        _record_probe_processes(request, "owned", {server, pane, shell, child}, live=live)
+        result = run_teardown(command, **kwargs)
+        while _running_pids({server}):
+            assert time.monotonic() < deadline, "stopped session's server is still alive"
+            time.sleep(0.05)
+        _hold_probe(request, [kwargs["env"]["ZELLIJ_SOCKET_DIR"]])
+        return result
+
+    with patch.object(zellij_test_teardown, "_run_teardown_command", pause_after_stop):
+        request.getfixturevalue("exited_dashboard")
+
+
+def _start_probe_client(request, env):
+    pid, fd = _start_dashboard_terminal(shutil.which("zellij"), env, "--session", "probe")
+    _record_probe_processes(request, "launcher", {pid})
+    _wait_for_initial_pty_output(fd, b"pane-ready", timeout=15)
+    return "probe", pid, fd
+
+
+def _record_probe_processes(request, kind, pids, *, live=None):
+    live = live_processes() if live is None else live
+    record = request.path.with_name(f"{kind}-{min(pids)}.json")
+    pending = record.with_suffix(".pending")
+    pending.write_text(json.dumps([(pid, live[pid].started) for pid in pids if pid in live]))
+    pending.replace(record)
+
+
+def _hold_probe(request, paths):
+    ready = request.path.with_suffix(".ready")
+    ready.write_text(json.dumps(paths))
+    ready.rename(ready.with_suffix(".json"))
+    # Watch only the outer harness so xdist handles its own controller's death.
+    parents = set(map(int, os.environ["PROBE_PARENTS"].split(",")))
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and _running_pids(parents) == parents:
+        time.sleep(0.1)

@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 from html import escape
 from html.parser import HTMLParser
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock
 from urllib.parse import unquote, urlsplit
@@ -429,6 +430,151 @@ def test_site_staging(tmp_path, news_site):
     assert "workdash list --json" in (published_site / "control.html").read_text()
 
 
+@pytest.mark.parametrize(
+    "corrupt",
+    [None, b"regular", b"bold"],
+    ids=["valid", "regular-checksum", "bold-checksum"],
+)
+def test_setup_downloads_and_verifies_pinned_assets(tmp_path, monkeypatch, corrupt):
+    monkeypatch.syspath_prepend(str(SITE))
+    generate = importlib.import_module("generate")
+    assets = (
+        (
+            "agg-1.5.0",
+            "https://github.com/asciinema/agg/releases/download/v1.5.0/"
+            "agg-x86_64-unknown-linux-gnu",
+            b"agg",
+            "59673469d625df6f55c72159c84ffbb7af1348ac379d0e79db43f4b80fb986a3",
+        ),
+        (
+            "fonts/NotoEmoji.ttf",
+            "https://raw.githubusercontent.com/google/fonts/"
+            "b979dba422e445492b0eb9951ac52ee0b4d648c3/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf",
+            b"noto",
+            "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551",
+        ),
+        (
+            "fonts/JetBrainsMono-Regular.ttf",
+            "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/fonts/ttf/"
+            "JetBrainsMono-Regular.ttf",
+            b"regular",
+            "a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f",
+        ),
+        (
+            "fonts/JetBrainsMono-Bold.ttf",
+            "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/fonts/ttf/"
+            "JetBrainsMono-Bold.ttf",
+            b"bold",
+            "5590990c82e097397517f275f430af4546e1c45cff408bde4255dad142479dcb",
+        ),
+    )
+    contents = {url: data for _, url, data, _ in assets}
+    digests = {data: digest for _, _, data, digest in assets}
+    open_request = MagicMock(side_effect=lambda url: BytesIO(contents[url]))
+
+    def hash_sample(data):
+        digest = MagicMock()
+        digest.hexdigest.return_value = "0" * 64 if data == corrupt else digests[data]
+        return digest
+
+    sha256 = MagicMock(side_effect=hash_sample)
+    monkeypatch.setattr(generate.urllib.request, "urlopen", open_request)
+    monkeypatch.setattr(generate.hashlib, "sha256", sha256)
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--setup", "--work", str(tmp_path)])
+
+    if corrupt:
+        name = next(Path(path).name for path, _, data, _ in assets if data == corrupt)
+        with pytest.raises(RuntimeError, match=f"{name} checksum mismatch"):
+            generate.main()
+        assert not (tmp_path / "fonts" / name).exists()
+        return
+
+    assert generate.main() == 0
+    assert [call.args[0] for call in open_request.call_args_list] == [
+        url for _, url, _, _ in assets
+    ]
+    assert [call.args[0] for call in sha256.call_args_list] == [data for _, _, data, _ in assets]
+    for path, _, data, _ in assets:
+        assert (tmp_path / path).read_bytes() == data
+    assert (tmp_path / "agg-1.5.0").stat().st_mode & 0o111
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "agg-1.5.0",
+        "fonts/NotoEmoji.ttf",
+        "fonts/JetBrainsMono-Regular.ttf",
+        "fonts/JetBrainsMono-Bold.ttf",
+    ],
+)
+def test_capture_requires_renderer_and_every_font(tmp_path, monkeypatch, capsys, missing):
+    monkeypatch.syspath_prepend(str(SITE))
+    generate = importlib.import_module("generate")
+    required = (
+        "agg-1.5.0",
+        "fonts/NotoEmoji.ttf",
+        "fonts/JetBrainsMono-Regular.ttf",
+        "fonts/JetBrainsMono-Bold.ttf",
+    )
+    for name in required:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if name != missing:
+            path.touch()
+    monkeypatch.setattr(sys, "argv", ["generate.py", "dashboard", "--work", str(tmp_path)])
+    monkeypatch.setattr(generate, "config_snapshot", MagicMock(return_value={}))
+    build = MagicMock()
+    monkeypatch.setattr(generate, "build", build)
+    monkeypatch.setattr(generate, "capture", MagicMock())
+    monkeypatch.setattr(generate, "render", MagicMock())
+    monkeypatch.setattr(generate, "validate_capture", MagicMock())
+    monkeypatch.setattr(generate, "report", MagicMock(return_value=0))
+
+    with pytest.raises(SystemExit) as exit_info:
+        generate.main()
+
+    assert exit_info.value.code == 2
+    assert "run --setup first" in capsys.readouterr().err
+    build.assert_not_called()
+
+
+def test_render_selects_jetbrains_mono(tmp_path, monkeypatch):
+    from capture import render
+
+    run = MagicMock()
+    monkeypatch.setattr(render.subprocess, "run", run)
+    image = MagicMock()
+    image.__enter__.return_value = image
+    image.n_frames = 1
+    monkeypatch.setattr("PIL.Image.open", MagicMock(return_value=image))
+    renderer = tmp_path / "agg-1.5.0"
+    cast = tmp_path / "dashboard.cast"
+    output = tmp_path / "output.gif"
+
+    render.render_cast(renderer, cast, output)
+
+    run.assert_called_once_with(
+        [
+            str(renderer),
+            "--font-dir",
+            str(tmp_path / "fonts"),
+            "--font-family",
+            "JetBrains Mono",
+            "--font-size",
+            "16",
+            "--theme",
+            "asciinema",
+            "--idle-time-limit",
+            "1",
+            str(cast),
+            str(tmp_path / "dashboard.gif"),
+        ],
+        check=True,
+    )
+    image.convert.return_value.save.assert_called_once_with(output)
+
+
 def test_full_site_build_refreshes_news_and_demo_digests(site_copy, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(SITE))
     generate = importlib.import_module("generate")
@@ -436,6 +582,8 @@ def test_full_site_build_refreshes_news_and_demo_digests(site_copy, tmp_path, mo
     (tmp_path / "agg-1.5.0").touch()
     (tmp_path / "fonts").mkdir()
     (tmp_path / "fonts/NotoEmoji.ttf").touch()
+    (tmp_path / "fonts/JetBrainsMono-Regular.ttf").touch()
+    (tmp_path / "fonts/JetBrainsMono-Bold.ttf").touch()
     monkeypatch.setattr(sys, "argv", ["generate.py", "--work", str(tmp_path)])
     monkeypatch.setattr(generate, "build", MagicMock(return_value={}))
     capture = MagicMock()
@@ -495,6 +643,8 @@ def test_capture_preserves_failure_when_configuration_changes(tmp_path, monkeypa
     (tmp_path / "agg-1.5.0").touch()
     (tmp_path / "fonts").mkdir()
     (tmp_path / "fonts/NotoEmoji.ttf").touch()
+    (tmp_path / "fonts/JetBrainsMono-Regular.ttf").touch()
+    (tmp_path / "fonts/JetBrainsMono-Bold.ttf").touch()
     monkeypatch.setattr(sys, "argv", ["generate.py", "dashboard", "--work", str(tmp_path)])
     monkeypatch.setattr(
         generate, "config_snapshot", MagicMock(side_effect=[{}, {"changed": "hash"}])
@@ -522,6 +672,8 @@ def test_capture_keeps_scratch_when_zellij_teardown_cannot_be_verified(
     (tmp_path / "agg-1.5.0").touch()
     (tmp_path / "fonts").mkdir()
     (tmp_path / "fonts/NotoEmoji.ttf").touch()
+    (tmp_path / "fonts/JetBrainsMono-Regular.ttf").touch()
+    (tmp_path / "fonts/JetBrainsMono-Bold.ttf").touch()
     monkeypatch.setattr(sys, "argv", ["generate.py", "dashboard", "--work", str(tmp_path)])
     monkeypatch.setattr(generate, "config_snapshot", MagicMock(return_value={}))
 
@@ -611,6 +763,8 @@ def test_capture_rejects_missing_claimed_content(tmp_path, monkeypatch, shot, te
     (tmp_path / "agg-1.5.0").touch()
     (tmp_path / "fonts").mkdir()
     (tmp_path / "fonts/NotoEmoji.ttf").touch()
+    (tmp_path / "fonts/JetBrainsMono-Regular.ttf").touch()
+    (tmp_path / "fonts/JetBrainsMono-Bold.ttf").touch()
     monkeypatch.setattr(sys, "argv", ["generate.py", shot, "--work", str(tmp_path)])
     monkeypatch.setattr(generate, "build", MagicMock(return_value={}))
 

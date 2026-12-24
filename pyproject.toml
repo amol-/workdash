@@ -29,8 +29,10 @@ classifiers = [
 ]
 dependencies = [
   "kajiki>=1.0.3",
+  "kdl-py>=1.2,<1.3",
   "markdown>=3.6",
   "nh3>=0.3.0",
+  "psutil>=5.9",
   "TurboGears2>=2.5.0",
   "textual>=0.58",
   "textual-diff-view>=0.1.0",
@@ -65,10 +67,11 @@ workdash = [
     "skills/workdash-control/*",
     "plugins/*.wasm",
     "plugins/README.md",
-    "plugins/move_panes/Cargo.toml",
-    "plugins/move_panes/Cargo.lock",
-    "plugins/move_panes/rust-toolchain.toml",
-    "plugins/move_panes/src/*.rs",
+    "plugins/workdash/Cargo.toml",
+    "plugins/workdash/Cargo.lock",
+    "plugins/workdash/rust-toolchain.toml",
+    "plugins/workdash/README.md",
+    "plugins/workdash/src/*.rs",
 ]
 
 [tool.pytest.ini_options]

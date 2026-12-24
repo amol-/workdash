@@ -47,7 +47,7 @@ def test_analysis_images_and_control_security_in_browser(tmp_path, monkeypatch):
     images = ThreadingHTTPServer(("127.0.0.1", 0), Images)
     thread = threading.Thread(target=images.serve_forever, daemon=True)
     thread.start()
-    session = MagicMock(version=version("workdash"), bind_address=("127.0.0.1", 0))
+    session = MagicMock(version=version("workdash"), primary_address=("127.0.0.1", 0), listeners=())
     session.show_config.return_value = {"ok": True}
     requests = []
     make_app = control_app.make_control_app

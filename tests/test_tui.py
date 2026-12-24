@@ -1040,6 +1040,7 @@ def test_workdash_app_uses_session_state_for_first_render() -> None:
         work_items=[initial_item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(
         work_items=session.work_items,
@@ -1334,6 +1335,7 @@ def _dashboard_session() -> WorkdashSession:
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
 
 
@@ -2698,6 +2700,7 @@ def test_workdash_app_include_updates_server_session_state() -> None:
         work_items=[existing_item],
         suggestion_markers={(WorkItemType.PR, "owner/repo", 22): "*"},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(
         work_items=session.work_items,
@@ -2930,6 +2933,7 @@ def test_dashboard_exclusions_remain_after_refresh_and_search() -> None:
         work_items=[hidden, visible, other],
         suggestion_markers=markers,
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, refresh_callback=lambda: session.list_items(refresh=True))
 
@@ -3249,6 +3253,7 @@ def test_reincluding_a_hidden_issue_saves_its_url_without_selecting_it(tmp_path)
         work_items=[hidden, visible],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(
         session=session, include_callback=lambda url, _: session.include_item_by_url(url)
@@ -3599,6 +3604,7 @@ def test_autodispatch_refresh_coalesces_transitions_without_blocking(monkeypatch
         work_items=[first, second],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     entry = {
         "id": "s",
@@ -3679,6 +3685,7 @@ def test_autodispatch_refresh_retries_after_failure_without_blocking() -> None:
         work_items=[item, replace(item, number=2, title="Other")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.autodispatch_sessions = MagicMock(return_value=[])
     app = WorkdashApp(session=session, now_utc=now)
@@ -3734,6 +3741,7 @@ def test_autodispatch_updates_known_linked_pull_request_status() -> None:
         work_items=[pr],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -3782,6 +3790,7 @@ def test_autodispatch_refresh_updates_filtered_linked_pr_status() -> None:
         work_items=[issue, pr],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     entry = {
         "id": "s",
@@ -3836,6 +3845,7 @@ def test_autodispatch_progress_preserves_scroll_away_from_selection() -> None:
         work_items=items,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.autodispatch_sessions = MagicMock(return_value=[])
     app = WorkdashApp(session=session, now_utc=now)
@@ -3904,6 +3914,7 @@ def test_autodispatch_refresh_preserves_scroll_away_from_selection() -> None:
         work_items=items,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -3951,6 +3962,7 @@ def test_autodispatch_refresh_preserves_search_selection_and_viewport() -> None:
         work_items=items,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -4006,6 +4018,7 @@ def test_autodispatch_refresh_updates_search_membership() -> None:
         work_items=items,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -4063,6 +4076,7 @@ def test_autodispatch_refresh_updates_all_displayed_linked_pull_requests() -> No
         work_items=items,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -4107,6 +4121,7 @@ def test_autodispatch_refresh_sorts_and_preserves_selection_and_scroll() -> None
         work_items=items,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -4162,6 +4177,7 @@ def test_autodispatch_refresh_preserves_scrolled_selection_when_timestamp_change
         work_items=items,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -4205,6 +4221,7 @@ def test_autodispatch_lifecycle_refreshes_completed_issue_and_highlights_next(mo
         work_items=[first, second],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.prepare_autodispatch = MagicMock()
     session.dispatch_once = MagicMock(
@@ -4307,6 +4324,7 @@ def test_autodispatch_highlights_linked_prs_when_issue_row_is_absent() -> None:
         work_items=[pr, cross, scope, parent],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     entry = {
         "id": "s",
@@ -4382,6 +4400,7 @@ def test_autodispatch_retries_all_pr_rows_after_fetch_failure() -> None:
         work_items=prs,
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -4439,6 +4458,7 @@ def test_autodispatch_refresh_removes_selected_nonmatching_search_result() -> No
         work_items=[item, replace(item, number=2, title="Match second")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -4519,6 +4539,7 @@ def test_loaded_linked_pr_tracks_autodispatch_stop(monkeypatch) -> None:
         work_items=items,
         suggestion_markers=markers,
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.prepare_autodispatch = MagicMock()
     session.dispatch_once = MagicMock(
@@ -4628,6 +4649,7 @@ def test_autodispatch_refresh_displays_successes_and_retries_failed_rows() -> No
         work_items=[issue, *prs],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session, now_utc=now)
 
@@ -4687,6 +4709,7 @@ def test_included_pull_request_highlights_running_autodispatch() -> None:
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.autodispatch_sessions = MagicMock(
         return_value=[
@@ -4794,6 +4817,7 @@ def test_refresh_does_not_restore_todo_closed_after_capture() -> None:
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(
         session=session,
@@ -4860,6 +4884,7 @@ def test_include_closed_todo_is_pruned_on_refresh(tmp_path, duplicate: bool) -> 
         work_items=[item] if duplicate else [],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(
         session=session,
@@ -4909,6 +4934,7 @@ def test_done_key_on_todo_row_reports_close_failure_and_keeps_the_row() -> None:
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.close_todo = MagicMock(side_effect=RuntimeError("API down"))
     app = WorkdashApp(session=session)
@@ -4948,6 +4974,7 @@ def test_progress_command_hint_tracks_selection_and_focus():
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     running = {
         "id": "running",
@@ -4977,12 +5004,176 @@ def test_progress_command_hint_tracks_selection_and_focus():
             assert not table_footer.display
             assert progress_footer.display
             assert progress_footer.render().plain == "(f)ocus (m)erge off (s)top"
-            for _ in range(2):
-                await pilot.press("down")
-                assert progress_footer.render().plain == "(f)ocus (m)erge (s)top"
+            await pilot.press("down")
+            assert progress_footer.render().plain == "(f)ocus (m)erge (s)top"
+            await pilot.press("down")
+            assert progress_footer.render().plain == "(f)ocus (m)erge (s)top (r)etry"
             await pilot.press("tab")
             assert table_footer.display and "(d)ispatch" in table_footer.render().plain
             assert not progress_footer.display
+
+    asyncio.run(run())
+
+
+def test_progress_r_retries_only_the_selected_failed_session(monkeypatch):
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    running = {
+        "id": "running",
+        "status": "running",
+        "scope": "owner/repo#1",
+        "current_item": "owner/repo#1",
+        "selected_group": None,
+        "stage": "developing",
+        "launch_reason": None,
+        "iteration": 1,
+        "elapsed_seconds": 0,
+        "error": None,
+        "automerge": False,
+    }
+    failed = {
+        **running,
+        "id": "failed",
+        "status": "failed",
+        "scope": "owner/repo#2",
+        "current_item": "owner/repo#9",
+        "error": "boom",
+        "automerge": True,
+    }
+    replacement = {**failed, "id": "replacement", "status": "running", "error": None}
+    session.autodispatch_sessions = MagicMock(return_value=[running, failed])
+
+    def retry_autodispatch(session_id):
+        # The server replaces the failed session with the running replacement.
+        session.autodispatch_sessions.return_value = [running, replacement]
+        return replacement
+
+    session.retry_autodispatch = MagicMock(side_effect=retry_autodispatch)
+    app = WorkdashApp(session=session)
+    # Keep the 1s poll from refreshing progress behind the retry's own refresh.
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await pilot.press("shift+tab")
+            # The running session is selected first: r stays the Refresh key.
+            await pilot.press("r")
+            session.retry_autodispatch.assert_not_called()
+            assert app.query_one("#status-footer", Static).render().plain == "Refresh skipped."
+            # Selecting the failed session makes r retry that session by id.
+            await pilot.press("down", "r")
+            # Retry runs off the UI thread under a busy screen; wait for its redraw.
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
+            session.retry_autodispatch.assert_called_once_with("failed")
+
+    asyncio.run(run())
+
+
+def test_progress_r_ignores_a_second_press_while_retry_is_starting(monkeypatch):
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    failed = {
+        "id": "failed",
+        "status": "failed",
+        "scope": "owner/repo#2",
+        "current_item": "owner/repo#2",
+        "selected_group": None,
+        "stage": "developing",
+        "launch_reason": None,
+        "iteration": 1,
+        "elapsed_seconds": 0,
+        "error": "boom",
+        "automerge": False,
+    }
+    replacement = {**failed, "id": "replacement", "status": "running", "error": None}
+    session.autodispatch_sessions = MagicMock(return_value=[failed])
+    fetch_started = threading.Event()
+    finish_fetch = threading.Event()
+
+    def retry_autodispatch(session_id):
+        def blocked_sessions():
+            # The snapshot fetch blocks on the session lock while the dashboard
+            # is interactive again, the window a second "r" press could hit.
+            fetch_started.set()
+            finish_fetch.wait(timeout=5)
+            return [replacement]
+
+        session.autodispatch_sessions = MagicMock(side_effect=blocked_sessions)
+        return replacement
+
+    session.retry_autodispatch = MagicMock(side_effect=retry_autodispatch)
+    app = WorkdashApp(session=session)
+    # Keep the 1s poll from refreshing progress behind the retry's own refresh.
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await pilot.press("shift+tab", "r")
+            await wait_for_ui(lambda: fetch_started.is_set())
+            # The busy screen is gone and the failed row is still selected: a second
+            # press must stay the Refresh key, not replace the just-started session.
+            await pilot.press("r")
+            session.retry_autodispatch.assert_called_once()
+            assert app.query_one("#status-footer", Static).render().plain == "Refresh skipped."
+            finish_fetch.set()
+            progress = app.query_one("#autodispatch-progress", Static)
+            await wait_for_ui(lambda: "Failed:" not in progress.render().plain)
+
+    asyncio.run(run())
+
+
+def test_progress_retry_start_failure_notifies_and_offers_retry_again(monkeypatch):
+    session = WorkdashSession(
+        config=_DEFAULT_TUI_CONFIG,
+        backend=MagicMock(),
+        work_items=[],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    failed = {
+        "id": "failed",
+        "status": "failed",
+        "scope": "owner/repo#2",
+        "current_item": "owner/repo#2",
+        "selected_group": None,
+        "stage": "developing",
+        "launch_reason": None,
+        "iteration": 1,
+        "elapsed_seconds": 0,
+        "error": "boom",
+        "automerge": False,
+    }
+    session.autodispatch_sessions = MagicMock(return_value=[failed])
+    session.retry_autodispatch = MagicMock(side_effect=RuntimeError("server unreachable"))
+    app = WorkdashApp(session=session)
+    notifications = []
+    app.notify = lambda message, **kwargs: notifications.append((message, kwargs.get("severity")))
+    # Keep the 1s poll from refreshing progress behind the retry's own refresh.
+    monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await pilot.press("shift+tab", "r")
+            await wait_for_ui(lambda: len(notifications) == 1)
+            assert notifications[0] == ("Retry failed: server unreachable", "error")
+            # The failed start clears the in-flight guard, so r retries again.
+            await pilot.press("r")
+            await wait_for_ui(lambda: len(notifications) == 2)
+            assert session.retry_autodispatch.call_count == 2
 
     asyncio.run(run())
 
@@ -5005,6 +5196,7 @@ def test_progress_selects_and_stops_a_blocked_session():
         ],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     entry = {
         "id": "first",
@@ -5676,6 +5868,7 @@ def test_dismissed_failed_session_stays_gone_in_new_dashboard():
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
     session.start_autodispatch(scope="owner/repo")
     entry = next(iter(session._autodispatch.values()))
@@ -5702,6 +5895,7 @@ def test_progress_stops_selected_running_session_and_rejects_failed_merge():
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     running = {
         "id": "running",
@@ -5822,6 +6016,7 @@ def test_standalone_unpublished_blocker_in_progress():
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.autoclose.blocked_panes = MagicMock(return_value=[])
     session.stop_autodispatch = MagicMock()
@@ -5860,6 +6055,7 @@ def test_existing_dashboard_clears_standalone_blocker_after_cleanup():
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.autoclose.blocked_panes = MagicMock(
         return_value=[
@@ -5887,6 +6083,7 @@ def test_progress_does_not_duplicate_managed_blocker_with_standalone_blocker():
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.autodispatch_sessions = MagicMock(
         return_value=[

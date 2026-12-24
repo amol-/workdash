@@ -862,6 +862,7 @@ def test_project_reports_launch_work_in_the_viewers_session(
         ],
         suggestion_markers={},
         zellij_session="workdash-test",
+        primary_address=("127.0.0.1", 18765),
     )
     session.git = MagicMock()
     session.git.worktree_proves_item.side_effect = lambda path, item: path == worktrees[item.number]

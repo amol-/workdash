@@ -8,6 +8,8 @@ import subprocess
 import sys
 import urllib.request
 from contextlib import asynccontextmanager
+from dataclasses import replace
+from functools import partial
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -21,7 +23,7 @@ from pane_launch_fake import install_pane_launch
 from view_fake import fake_gh_view_run
 from workdash import launcher, view, workdash
 from workdash.backend import WorkdashBackend
-from workdash.config import AgentConfig, WorkdashConfig
+from workdash.config import AgentConfig, WorkdashConfig, load_config, save_config
 from workdash.control.httpserver import app as control_app
 from workdash.control.session import (
     WorkdashSession,
@@ -174,14 +176,14 @@ def _offline_github():
     'the user opens the saved analysis with "a" then "v" and chooses a coding agent with "c"',
     target_fixture="coding_status",
 )
-def _code_from_saved_analysis(analysis_dashboard, monkeypatch, offline_github):
+def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline_github):
     backend = analysis_dashboard["backend"]
-    config = backend.config
+    config = replace(backend.config, conversational_agent="studio", open_command="/bin/true")
     issue = analysis_dashboard["issue"]
     viewer_args = []
 
     def open_viewer(session, argv, *, executable):
-        assert session == "workdash-main"
+        assert session == "workdash-18765"
         executable_index = argv.index(executable)
         viewer_args.extend(argv[executable_index + 1 :])
         return "terminal_17"
@@ -193,25 +195,40 @@ def _code_from_saved_analysis(analysis_dashboard, monkeypatch, offline_github):
             await pilot.press("v")
             await _wait_for(pilot, lambda: bool(viewer_args))
 
-    monkeypatch.setattr(launcher.zellij, "open_viewer", open_viewer)
+    dashboard_address = "127.0.0.1:18765"
+    config_path = tmp_path / "config.json"
+    save_config(config, config_path)
+    backend.github_client.check_authentication.return_value = None
+    monkeypatch.setattr(workdash, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(workdash, "load_config", partial(load_config, config_path))
+    monkeypatch.setattr(workdash, "GitHubClient", lambda: backend.github_client)
     monkeypatch.setattr(
-        workdash.WorkdashCommands, "_load_config_and_backend", lambda _: (config, backend)
+        workdash,
+        "WorkdashBackend",
+        partial(
+            WorkdashBackend,
+            analysis_cache=backend.analysis_cache,
+            included_items_store=backend.included_items_store,
+        ),
     )
+    monkeypatch.setattr(launcher.zellij, "open_viewer", open_viewer)
     monkeypatch.setattr(control_app, "WorkdashControlServer", MagicMock())
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-main")
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8766")
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setenv("ZELLIJ", "1")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-18765")
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
+    monkeypatch.setenv("WORKDASH_HOST", dashboard_address)
+    monkeypatch.setenv("WORKDASH_SESSION_ADDRESS", dashboard_address)
     with patch.object(WorkdashApp, "run", lambda app, **_: asyncio.run(open_saved_analysis(app))):
-        assert workdash.WorkdashCommands().interactive() == 0
-
-    dashboard_address = "127.0.0.1:8766"
+        assert workdash.main([]) == 0
 
     def open_request(request, *, timeout):
         if request.host != dashboard_address:
             raise ConnectionRefusedError(request.host)
         if request.selector == "/api/v0/info":
-            result = {"session": "workdash-main"}
+            result = {"session": "workdash-18765"}
         elif request.selector == "/api/v0/show_config":
-            result = show_config_payload(config)
+            result = show_config_payload(config, address=("127.0.0.1", 18765))
         else:
             assert request.selector == "/api/v0/code"
             assert json.loads(request.data) == {"target": issue["url"], "agent": "studio"}
@@ -427,6 +444,7 @@ async def _analysis_menu(dashboard):
         work_items=items,
         suggestion_markers={},
         zellij_session=zellij_session,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(
         work_items=items,

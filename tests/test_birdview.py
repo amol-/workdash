@@ -29,6 +29,7 @@ def test_snapshot_reports_loaded_work_without_fetching(monkeypatch, tmp_path):
         work_items=[issue, pr],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session,
@@ -97,6 +98,7 @@ def test_pending_review_request_in_snapshot(monkeypatch, tmp_path, decision, com
         work_items=[pr],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
@@ -130,6 +132,7 @@ def test_pull_requests_match_visible_dashboard(monkeypatch, tmp_path):
         work_items=[pr, excluded],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
@@ -157,6 +160,7 @@ def test_telegram_omits_whole_entries(monkeypatch, tmp_path):
         work_items=items,
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
@@ -179,6 +183,7 @@ def test_autodispatch_links_unloaded_references(monkeypatch, tmp_path, format, s
         work_items=[],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session,
@@ -218,6 +223,7 @@ def test_shared_checkout_agent_shows_known_items_and_blocked_status(monkeypatch,
         work_items=[issue, pr],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session,
@@ -259,6 +265,7 @@ def test_queued_session_included_in_autodispatch_section(monkeypatch, tmp_path, 
         work_items=[],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         session,
@@ -301,6 +308,7 @@ def test_same_pane_title_in_different_checkouts_stays_unknown(monkeypatch, tmp_p
         work_items=[issue, pr],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(session, "autodispatch_sessions", lambda: [])
     monkeypatch.setattr(
@@ -342,6 +350,7 @@ def test_cli_top_and_format_parity(monkeypatch, tmp_path, capsys):
         work_items=items,
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []

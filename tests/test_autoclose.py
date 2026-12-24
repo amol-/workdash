@@ -126,6 +126,7 @@ class Supervision:
             ],
             suggestion_markers={},
             zellij_session="workdash-main",
+            primary_address=("127.0.0.1", 18765),
         )
 
         monkeypatch.setattr(
@@ -758,6 +759,20 @@ def test_a_pull_request_closed_without_merging_leaves_its_pane_for_review(
     assert (
         "Pane terminal_21 needs review: its pull request was closed without merging" in caplog.text
     )
+
+
+def test_a_taking_over_launch_respects_a_pane_released_for_review(monkeypatch, tmp_path):
+    supervision = Supervision(monkeypatch, tmp_path)
+    supervision.launch(autoclose=True)
+    supervision.github.pull_requests["owner/repo#51"]["state"] = "CLOSED"
+    supervision.poll(IDLE_MINUTES)
+    assert not supervision.closed
+
+    result = supervision.launch(autoclose=True, take_over=True)
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_21")
+    assert supervision.closed == []
+    assert [pane["id"] for pane in supervision.panes] == [21]
 
 
 def test_an_instruction_is_not_typed_into_a_pane_that_left_before_the_action(

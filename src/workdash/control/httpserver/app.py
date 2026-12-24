@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Collection, Sequence
+from collections.abc import Collection
 from importlib.metadata import version
 from ipaddress import ip_address
 from pathlib import Path
@@ -33,6 +33,8 @@ _LOGGED_LOGGERS = (
     "workdash.control",
     "workdash.autoclose",
     "workdash.github_client",
+    "workdash.launcher",
+    "workdash.review",
 )
 
 
@@ -90,19 +92,8 @@ class ApiController(TGController):
 class WorkdashControlServer:
     """Background HTTP listeners for a server-backed Workdash session."""
 
-    def __init__(
-        self,
-        session: WorkdashSession,
-        *,
-        listeners: Sequence[tuple[str, Sequence[str]]] = (),
-    ) -> None:
+    def __init__(self, session: WorkdashSession) -> None:
         self._session = session
-        self._listeners = listeners
-        host, port = session.bind_address
-        self._session.addresses = [
-            f"{address}:{port}"
-            for address in dict.fromkeys([host, *(address for address, _ in listeners)])
-        ]
         self._httpds: list[BaseServer] = []
         self._threads: list[threading.Thread] = []
         self._log_handler: logging.Handler | None = None
@@ -111,11 +102,12 @@ class WorkdashControlServer:
     def start(self) -> None:
         """Bind every listener before serving the shared JSON API."""
 
-        primary_host, port = self._session.bind_address
+        primary_host, port = self._session.primary_address
+        listeners = self._session.listeners
         accepted_ips = {
             "127.0.0.1",
             primary_host,
-            *(ip for _host, ips in self._listeners for ip in ips),
+            *(ip for _host, ips in listeners for ip in ips),
         }
         host = primary_host
         try:
@@ -124,7 +116,7 @@ class WorkdashControlServer:
             )
             for host in [
                 primary_host,
-                *(host for host, _ips in self._listeners if host != primary_host),
+                *(host for host, _ips in listeners if host != primary_host),
             ]:
                 httpd = make_server(host, port, app)
                 self._httpds.append(httpd)

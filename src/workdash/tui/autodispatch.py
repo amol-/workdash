@@ -69,6 +69,8 @@ class AutodispatchPanel(Vertical):
         self._dispatch_notice_active = False
         self._progress_index = 0
         self._progress_entries: list[dict[str, object]] = []
+        # Set while a retry is starting, so a second "r" press stays the Refresh key.
+        self._retry_pending = False
         self._dismissed_autodispatch: set[str] = set()
         self._known_autodispatch: set[str] = set()
         # Latest autodispatch snapshot. The 1s poll fills it from a thread, so redraws
@@ -157,7 +159,18 @@ class AutodispatchPanel(Vertical):
 
     def on_key(self, event: events.Key) -> None:
         scroll = self.query_one("#autodispatch-scroll", VerticalScroll)
-        if not scroll.has_focus or event.key not in {"up", "down"}:
+        if not scroll.has_focus:
+            return
+        if event.key == "r":
+            # "r" retries only a failed session; otherwise it stays the Refresh key.
+            entry = self._selected_failed_session()
+            if entry is not None:
+                event.prevent_default()
+                event.stop()
+                self._retry_pending = True
+                asyncio.create_task(self._retry_failed_session(str(entry["id"])))
+            return
+        if event.key not in {"up", "down"}:
             return
         count = len(self._progress_entries)
         self._progress_index = max(
@@ -167,6 +180,39 @@ class AutodispatchPanel(Vertical):
         self._redraw()
         event.prevent_default()
         event.stop()
+
+    def _selected_failed_session(self) -> dict[str, object] | None:
+        """The failed session selected in progress, if the selection is one."""
+        if self._retry_pending:
+            return None
+        entries = self._progress_entries[self._progress_index : self._progress_index + 1]
+        if entries and not entries[0].get("standalone") and entries[0].get("status") == "failed":
+            return entries[0]
+        return None
+
+    async def _retry_failed_session(self, session_id: str) -> None:
+        """Re-run the failed session with its own settings, PR pin included.
+
+        The server replaces the same-scope session, so the failed row gives way to
+        the replacement instead of duplicating it.
+        """
+        try:
+            started = await self.app.run_with_busy_screen(
+                message="Retrying autodispatch...",
+                callback=lambda: self._session.retry_autodispatch(session_id),
+            )
+        except Exception as error:
+            self.app.update_status(f"Retry failed: {error}")
+            self.app.notify(f"Retry failed: {error}", severity="error", timeout=10)
+        else:
+            self._queue_dispatch_notice(str(started["id"]), str(started["scope"]))
+            # The server already replaced the failed session; refresh now, not at the next poll.
+            self._autodispatch_sessions = await asyncio.to_thread(
+                self._session.autodispatch_sessions
+            )
+            self._redraw()
+        finally:
+            self._retry_pending = False
 
     def action_stop_blocked(self) -> None:
         entries = self._progress_entries
@@ -304,7 +350,8 @@ class AutodispatchPanel(Vertical):
             hint = Text("(f)ocus")
         else:
             action = "(m)erge off" if entries and entries[0].get("automerge") else "(m)erge"
-            hint = Text(f"(f)ocus {action} (s)top")
+            retry = " (r)etry" if entries and entries[0].get("status") == "failed" else ""
+            hint = Text(f"(f)ocus {action} (s)top{retry}")
         for match in re.finditer(r"\((.)\)", hint.plain):
             hint.stylize("bold", match.start() + 1, match.end() - 1)
         footer = self.query_one("#autodispatch-footer", Static)

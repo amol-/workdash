@@ -1,15 +1,21 @@
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
+import psutil
 import pytest
 
 import workdash.analyzer as analyzer_module
 from pane_launch_fake import install_pane_launch
 from workdash import launcher
+from workdash.agent_execution import _kill_pane_process_tree
 from workdash.analyzer import Analyzer
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
@@ -525,6 +531,102 @@ def test_analyze_reports_a_pane_that_never_ran(
         match="Failed to generate analysis for issue owner/repo#42: the Zellij pane never ran",
     ):
         analyze(make_work_item(WorkItemType.ISSUE), ["codex", "exec"], cwd=tmp_path)
+
+
+def test_analyze_kills_the_orphaned_pane_when_its_zellij_client_exits_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_gh(monkeypatch, _issue_view)
+    install_user_shell(tmp_path, monkeypatch)
+    agent = install_agent(
+        tmp_path,
+        "import os, pathlib, time\n"
+        "pathlib.Path(__file__).parent.joinpath('agent.pid').write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+    )
+    closed = []
+    monkeypatch.setattr(
+        launcher.zellij,
+        "close_zellij_pane",
+        lambda session, pane_id: closed.append((session, pane_id)),
+    )
+    panes = []
+
+    def early_client_exit(
+        repo_path, command, *, context, work_action, zellij_session, group, pane_callback=None
+    ):
+        # The Zellij client dies right after the pane starts; the pane keeps running.
+        process = subprocess.Popen(command, cwd=repo_path, start_new_session=True)
+        panes.append(process)
+        pid_path = Path(re.search(r"echo \$\$ > (\S+);", command[2]).group(1))
+        agent_pid = tmp_path / "agent.pid"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (pid_path.exists() and agent_pid.exists()):
+            time.sleep(0.01)
+        assert pid_path.exists() and agent_pid.exists(), "the pane did not start"
+        return "terminal_77"
+
+    monkeypatch.setattr(launcher.zellij, "launch_pane_and_wait", early_client_exit)
+
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="Failed to generate analysis for issue owner/repo#42: the Zellij pane never ran",
+        ):
+            analyze(make_work_item(WorkItemType.ISSUE), agent, cwd=tmp_path)
+
+        # The retry must start from a clean slate: the pane is closed and no
+        # process of the orphaned pane's session is left running.
+        assert closed == [(ZELLIJ_SESSION, "terminal_77")]
+        assert panes[0].wait(timeout=5) is not None
+        sid = panes[0].pid
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            survivors = []
+            for process in psutil.process_iter():
+                try:
+                    if os.getsid(process.pid) == sid:
+                        survivors.append(process.pid)
+                except OSError:
+                    pass
+            if not survivors:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"orphaned pane processes survived the cleanup: {survivors}")
+    finally:
+        for process in panes:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        agent_pid = tmp_path / "agent.pid"
+        if agent_pid.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(agent_pid.read_text()), signal.SIGKILL)
+
+
+def test_kill_pane_process_tree_leaves_a_recycled_pid_alone(tmp_path: Path) -> None:
+    bystander = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    pid_path = tmp_path / "pid"
+    try:
+        # A recycled PID: the pane wrote the file before this process existed.
+        pid_path.write_text(str(bystander.pid), encoding="utf-8")
+        created = psutil.Process(bystander.pid).create_time()
+        os.utime(pid_path, (created - 5, created - 5))
+        _kill_pane_process_tree(pid_path)
+        assert bystander.poll() is None, "the cleanup killed an unrelated session"
+
+        # Control: a file written after the process started names the leader that
+        # wrote it, and that leader's session must be killed. psutil may reap the
+        # child first, so the exit code is not reliable; wait() returning proves
+        # the process is gone.
+        os.utime(pid_path, None)
+        _kill_pane_process_tree(pid_path)
+        assert bystander.wait(timeout=5) is not None
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(bystander.pid, signal.SIGKILL)
 
 
 def test_analyze_runs_the_agent_through_the_user_shell_in_a_posix_pipeline(

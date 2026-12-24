@@ -12,6 +12,8 @@ monolithic conftest.
 
 from __future__ import annotations
 
+from test_zellij_server_lifecycle import exited_dashboard as exited_dashboard
+
 from .steps import (
     analysis_tui as _analysis_tui,
 )
@@ -112,7 +114,6 @@ for _step_module in (
     for _name in dir(_step_module):
         if _name.startswith("pytestbdd_stepdef_") or _name in {
             "scenario_state",
-            "dashboard_lifecycle",
             "analysis_dashboard",
             "review_state",
             "work_items",

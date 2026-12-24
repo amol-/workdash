@@ -86,8 +86,7 @@ def _work_item(
     )
 
 
-def test_list_api_reads_cached_items_and_refreshes_shared_state(monkeypatch) -> None:
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:8765")
+def test_list_api_reads_cached_items_and_refreshes_shared_state() -> None:
     initial_item = replace(_work_item(number=1, title="Initial"), analysis="Cached analysis")
     refreshed_item = _work_item(number=2, title="Refreshed", item_type=WorkItemType.PR)
     authored_pr = replace(
@@ -108,6 +107,7 @@ def test_list_api_reads_cached_items_and_refreshes_shared_state(monkeypatch) -> 
         work_items=[initial_item, authored_pr, review_pr],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
         items_changed_callback=lambda: repainted_item_ids.append(
             [format_work_item_id(item) for item in session.work_items]
         ),
@@ -168,7 +168,7 @@ def test_list_api_reads_cached_items_and_refreshes_shared_state(monkeypatch) -> 
             "updated_at": "2026-02-01T00:00:00+00:00",
             "suggested": False,
             "analysis_available": True,
-            "analysis_url": "http://127.0.0.1:8765/api/items/owner/repo%23ISSUE-1/analysis",
+            "analysis_url": "http://127.0.0.1:18765/api/items/owner/repo%23ISSUE-1/analysis",
         },
     ]
     backend.load_items.assert_not_called()
@@ -203,6 +203,7 @@ def test_autodispatch_refresh_updates_issue_and_linked_pr() -> None:
         work_items=[pr, issue],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     session.refresh_autodispatch_item("owner/repo#ISSUE-1")
@@ -225,6 +226,7 @@ def test_autodispatch_refresh_uses_changed_todo_target(target, monkeypatch) -> N
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     ensure = MagicMock(return_value=Path("/worktree"))
     monkeypatch.setattr(control_module, "ensure_worktree", ensure)
@@ -273,6 +275,7 @@ def test_autodispatch_refresh_keeps_status_symbols_for_authored_prs_only(kind, e
         work_items=[pr],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     session.refresh_autodispatch_item("owner/repo#ISSUE-1")
@@ -293,6 +296,7 @@ def test_autodispatch_refresh_clears_stale_analysis() -> None:
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     session.refresh_autodispatch_item("owner/repo#ISSUE-1")
@@ -332,6 +336,7 @@ def test_analysis_survives_metadata_refresh_after_item_resolution(tmp_path, monk
         work_items=[item],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     require_item = session.require_item
 
@@ -359,6 +364,7 @@ def test_autodispatch_refresh_finds_cross_repository_linked_pr() -> None:
         work_items=[pr],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     session.refresh_autodispatch_item("OTHER/repo#ISSUE-1")
@@ -386,6 +392,7 @@ def test_autodispatch_refresh_updates_pr_links() -> None:
         work_items=[pr],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     session.refresh_autodispatch_item("owner/repo#ISSUE-1")
@@ -418,6 +425,7 @@ def test_analysis_lookup_does_not_block_dashboard_and_uses_current_item(tmp_path
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     path = tmp_path / "analysis.md"
     path.write_text("Analysis")
@@ -451,6 +459,7 @@ def test_autodispatch_refresh_retries_after_concurrent_full_refresh() -> None:
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     backend.load_items.return_value = ([replace(item, title="Full refresh")], {})
 
@@ -477,6 +486,7 @@ def test_session_list_payload_keeps_copy_paste_id_plain_and_display_type_include
         work_items=[included_item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     result = session.list_items()
@@ -503,6 +513,7 @@ def test_session_include_notifies_items_changed_callback() -> None:
         work_items=[initial_item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
         items_changed_callback=lambda: repainted_item_ids.append(
             [format_work_item_id(item) for item in session.work_items]
         ),
@@ -573,6 +584,7 @@ def test_agent_panes_map_an_authored_pr_to_the_worktree_of_the_issue_it_closes(
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
 
     assert [pane["item"] for pane in session.info()["panes"]] == ["owner/repo#PR-42149"]
@@ -596,6 +608,7 @@ def test_todo_notifies_the_live_tui_after_capturing(body, monkeypatch) -> None:
         work_items=[initial_item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
         items_changed_callback=lambda: repainted_item_ids.append(
             [format_work_item_id(item) for item in session.work_items]
         ),
@@ -625,6 +638,7 @@ def test_todo_session_rejects_invalid_input_before_contacting_github(text, targe
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     with pytest.raises(WorkdashControlError, match=message):
@@ -681,6 +695,7 @@ def test_todo_api_validates_input_and_captures_the_issue(
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     request = _local_control_request(
         "/api/v0/todo",
@@ -750,6 +765,7 @@ def test_capture_and_refresh_use_todo_metadata_over_conflicting_body_details(tmp
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     title = "Fix the flaky test"
     conflicting_metadata = todo_body("wrong/repository")
@@ -831,6 +847,7 @@ def _ready_session(tmp_path, *, repositories: tuple[str, ...] = ()) -> WorkdashS
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
 
 
@@ -1169,6 +1186,8 @@ def test_ready_exact_leaf_scope_does_not_fall_back_to_the_repository(
     github = install_fake_github(monkeypatch)
     if blocker is not None:
         github.add_issue(blocker)
+        # A pull request of another author keeps the blocker from being workable.
+        github.add_pull_request("owner/blockers#9", closes=(blocker,), author="someone-else")
     github.add_issue("owner/repo#42", state=state, blocked_by=(blocker,) if blocker else ())
     github.add_issue("owner/repo#43")
     if check is not None:
@@ -1181,6 +1200,21 @@ def test_ready_exact_leaf_scope_does_not_fall_back_to_the_repository(
     assert [(item["id"], item["action"]) for item in items] == (
         [("owner/repo#ISSUE-42", action)] if action else []
     )
+
+
+def test_ready_reports_the_blockers_of_an_issue_scope_with_no_ready_work(
+    monkeypatch, ready_session
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#2")
+    # A pull request of another author keeps the blocker from being workable.
+    github.add_pull_request("owner/repo#3", closes=("owner/repo#2",), author="someone-else")
+    github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
+
+    result = ready_session.ready(scope="owner/repo#1")
+
+    assert result["items"] == []
+    assert result["blockers"] == [{"issue": "owner/repo#1", "blocked_by": ["owner/repo#2"]}]
 
 
 @pytest.mark.parametrize("state", ["OPEN", "CLOSED"])
@@ -1479,6 +1513,7 @@ def test_session_analyze_returns_cached_analysis_without_configured_agents(
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     monkeypatch.setattr(
@@ -1497,7 +1532,7 @@ def test_session_analyze_returns_cached_analysis_without_configured_agents(
     assert result == {
         "item_id": "owner/repo#ISSUE-1",
         "path": str(cached_path),
-        "url": "http://127.0.0.1:8765/api/items/owner/repo%23ISSUE-1/analysis",
+        "url": "http://127.0.0.1:18765/api/items/owner/repo%23ISSUE-1/analysis",
         "agent": "cached",
         "cache_used": True,
         "status": "cached",
@@ -1539,6 +1574,7 @@ def test_session_rejects_agents_that_are_unknown_or_cannot_do_the_action(
         work_items=[_work_item(number=1, title="Issue")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     with pytest.raises(control_module.WorkdashControlError) as error:
@@ -1554,6 +1590,7 @@ def test_session_without_agents_reports_no_agent_for_each_action() -> None:
         work_items=[_work_item(number=1, title="Issue")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     for action, message in [
@@ -1570,7 +1607,12 @@ def test_session_without_agents_reports_no_agent_for_each_action() -> None:
 
 
 def _coding_session(
-    monkeypatch, tmp_path, panes, *, zellij_session="workdash-main"
+    monkeypatch,
+    tmp_path,
+    panes,
+    *,
+    zellij_session="workdash-main",
+    primary_address=("127.0.0.1", 18765),
 ) -> tuple[WorkdashSession, Path, MagicMock, MagicMock]:
     """A session whose item worktree exists, with Zellij reporting ``panes``."""
 
@@ -1603,6 +1645,7 @@ def _coding_session(
         work_items=[_work_item(number=1, title="Issue")],
         suggestion_markers={},
         zellij_session=zellij_session,
+        primary_address=primary_address,
     )
     return session, worktree, ensure_worktree, launch_agent
 
@@ -2335,6 +2378,419 @@ def test_autostart_full_briefing_publishes(monkeypatch, tmp_path, conflict):
         assert "force-push unless the repository's explicit policy authorizes it" not in prompt
 
 
+def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    prompts = []
+    # The first dispatch implements the issue before any pull request exists.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompts.append(_launched_prompt(launch_agent))
+    panes.clear()
+    # The agent opens a pull request; the following dispatches address its reviews.
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(4):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        prompts.append(_launched_prompt(launch_agent))
+        panes.clear()
+
+    # The issue and the pull request carrying its work share one round count.
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5}
+    assert "review round" not in prompts[0]
+    assert "review round" not in prompts[1]
+    assert "This is review round 3 for this work item." in prompts[2]
+    assert "seriously consider a simpler approach" not in prompts[2]
+    assert "This is review round 4 for this work item." in prompts[3]
+    assert "seriously consider a simpler approach" not in prompts[3]
+    assert "This is review round 5 for this work item." in prompts[4]
+    assert "seriously consider a simpler approach" in prompts[4]
+
+
+def test_a_failed_launch_does_not_count_as_a_review_round(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    # Two dispatches reach an agent: the implement and the first review round.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    panes.clear()
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    panes.clear()
+
+    # A dispatch whose agent exits right after launch fails and counts no round.
+    side_effect = launch_agent.side_effect
+    launch_agent.side_effect = lambda repo, *_args, **_kwargs: (
+        panes.append(
+            {"id": 8, "title": f"code_{Path(repo).name}", "pane_cwd": repo, "is_held": True}
+        )
+        or SimpleNamespace(
+            session=None, pane_id="terminal_8", pane_title=f"code_{Path(repo).name}", cwd=repo
+        )
+    )
+    with pytest.raises(control_module.WorkdashControlError) as error:
+        session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert error.value.code == "agent_exited"
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
+    panes.clear()
+    launch_agent.side_effect = side_effect
+
+    # The retry briefs the round the failed launch attempted, not the next one.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "This is review round 3 for this work item." in prompt
+    assert "review round 4" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3}
+
+
+def test_review_rounds_share_one_count_across_the_issues_a_pull_request_closes(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    # One pull request closes both issues; dispatches alternate between the
+    # co-owner issues and the pull request itself.
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1", "owner/repo#2"),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    prompts = []
+    for target in (
+        "owner/repo#ISSUE-1",
+        "owner/repo#ISSUE-2",
+        "owner/repo#PR-51",
+        "owner/repo#ISSUE-2",
+        "owner/repo#PR-51",
+    ):
+        result = session.code(target=target, agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        prompts.append(_launched_prompt(launch_agent))
+        panes.clear()
+
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5, "owner/repo#ISSUE-2": 5}
+    assert "review round" not in prompts[0]
+    assert "review round" not in prompts[1]
+    assert "This is review round 3 for this work item." in prompts[2]
+    assert "This is review round 4 for this work item." in prompts[3]
+    assert "This is review round 5 for this work item." in prompts[4]
+    assert "seriously consider a simpler approach" in prompts[4]
+
+
+def test_review_rounds_continue_on_a_successor_pull_request(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(5):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        panes.clear()
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5}
+
+    # The agent follows the round-5 advice: it closes the pull request unmerged and
+    # opens a successor for the same still-open issue.
+    github.pull_requests["owner/repo#51"]["state"] = "CLOSED"
+    github.add_pull_request(
+        "owner/repo#52",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "This is review round 6 for this work item." in prompt
+    assert "seriously consider a simpler approach" in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 6}
+
+
+def test_a_merged_pull_request_resets_the_rounds_of_a_reopened_issue(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(3):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        panes.clear()
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3}
+
+    # The pull request merges and closes the issue; a human reopens it for new work.
+    github.pull_requests["owner/repo#51"]["state"] = "MERGED"
+    github.issues["owner/repo#1"]["state"] = "CLOSED"
+    github.issues["owner/repo#1"]["state"] = "OPEN"
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "review round" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 1}
+    panes.clear()
+
+    # The reset happens once: the next dispatch counts on from the new attempt.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "review round" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
+
+
+def test_an_unread_merge_lookup_keeps_a_co_owner_issue_out_of_the_shared_count(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_issue("owner/repo#2")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1", "owner/repo#2"),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(3):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        panes.clear()
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3, "owner/repo#ISSUE-2": 3}
+
+    # The pull request merges; a successor carries the reopened issues' work.
+    github.pull_requests["owner/repo#51"]["state"] = "MERGED"
+    github.add_pull_request(
+        "owner/repo#52",
+        closes=("owner/repo#1", "owner/repo#2"),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+
+    # Issue #2's merge lookup fails: its stale pre-merge count takes no part in the number.
+    real_lookup = session.backend.github_client.merged_closing_pull_requests
+    failing = {"issue_2": True}
+
+    def lookup(repo, number, deadline=None):
+        if failing["issue_2"] and number == 2:
+            raise RuntimeError("GitHub unavailable")
+        return real_lookup(repo, number, deadline=deadline)
+
+    monkeypatch.setattr(session.backend.github_client, "merged_closing_pull_requests", lookup)
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "review round" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 1, "owner/repo#ISSUE-2": 3}
+    panes.clear()
+
+    # Once the lookup recovers, the stale count drops and the new attempt counts on.
+    failing["issue_2"] = False
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "review round" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2, "owner/repo#ISSUE-2": 2}
+    panes.clear()
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    prompt = _launched_prompt(launch_agent)
+    assert "This is review round 3 for this work item." in prompt
+    assert "seriously consider a simpler approach" not in prompt
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 3, "owner/repo#ISSUE-2": 3}
+
+
+def test_dispatches_with_an_unread_merge_state_count_no_round(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    # A long-merged pull request from a previous attempt still references the issue.
+    github.add_pull_request("owner/repo#40", closes=("owner/repo#1",), state="MERGED")
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+
+    # Every merge lookup fails: the dispatches launch but count no round.
+    real_lookup = session.backend.github_client.merged_closing_pull_requests
+    failing = {"on": True}
+
+    def lookup(repo, number, deadline=None):
+        if failing["on"]:
+            raise RuntimeError("GitHub unavailable")
+        return real_lookup(repo, number, deadline=deadline)
+
+    monkeypatch.setattr(session.backend.github_client, "merged_closing_pull_requests", lookup)
+
+    for _ in range(3):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        assert "review round" not in _launched_prompt(launch_agent)
+        panes.clear()
+    assert session._implement_rounds == {}
+
+    # The lookup recovers: the historical merge pops nothing, and the count starts over.
+    failing["on"] = False
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    assert "review round" not in _launched_prompt(launch_agent)
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 1}
+    panes.clear()
+
+    for expected in (2, 3):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        assert session._implement_rounds == {"owner/repo#ISSUE-1": expected}
+        panes.clear()
+    prompt = _launched_prompt(launch_agent)
+    assert "This is review round 3 for this work item." in prompt
+
+
+def test_launch_funnel_gives_the_merge_state_lookup_a_deadline(monkeypatch, tmp_path) -> None:
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    deadlines = []
+    real_lookup = session.backend.github_client.merged_closing_pull_requests
+
+    def lookup(repo, number, deadline=None):
+        deadlines.append(deadline)
+        return real_lookup(repo, number, deadline=deadline)
+
+    monkeypatch.setattr(session.backend.github_client, "merged_closing_pull_requests", lookup)
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    assert len(deadlines) == 1
+    assert deadlines[0] is not None
+
+
+def test_a_merge_past_the_first_reference_page_still_resets_the_count(
+    monkeypatch, tmp_path
+) -> None:
+    github = install_fake_github(monkeypatch)
+    github.page_size = 2
+    github.add_issue("owner/repo#1")
+    panes = []
+    session, _worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    monkeypatch.setattr(
+        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+    )
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    # Closed-unmerged references fill the first pages of the issue's history.
+    github.add_pull_request("owner/repo#40", closes=("owner/repo#1",), state="CLOSED")
+    github.add_pull_request("owner/repo#41", closes=("owner/repo#1",), state="CLOSED")
+    github.add_pull_request(
+        "owner/repo#51",
+        closes=("owner/repo#1",),
+        reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
+    )
+    for _ in range(2):
+        result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+        assert result["status"] == "launched"
+        panes.clear()
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
+
+    # The pull request merges; its reference sits past the first page.
+    github.pull_requests["owner/repo#51"]["state"] = "MERGED"
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 1}
+    panes.clear()
+
+    # The reset happens once: the next dispatch counts on from the new attempt.
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
+    assert result["status"] == "launched"
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 2}
+
+
 @pytest.mark.parametrize("autostart", [False, True])
 def test_code_on_a_live_agent_sends_nothing_and_reads_no_github_state_even_when_it_is_down(
     monkeypatch, tmp_path, autostart
@@ -2838,6 +3294,40 @@ def test_dispatch_api_ignores_a_decompose_key_in_the_payload() -> None:
     session.dispatch_once.assert_called_once_with(scope="owner/repo", agent=None)
 
 
+def test_code_api_ignores_a_take_over_key_in_the_payload() -> None:
+    session = MagicMock()
+    session.code.return_value = {"status": "launched"}
+    request = _local_control_request(
+        "/api/v0/code",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps({"target": "owner/repo#1", "take_over": True}).encode(),
+    )
+
+    response = request.get_response(make_control_app(session))
+
+    assert response.status_int == 200
+    session.code.assert_called_once_with(
+        target="owner/repo#1", agent=None, autostart=False, autoclose=False
+    )
+
+
+def test_dispatch_api_ignores_a_take_over_key_in_the_payload() -> None:
+    session = MagicMock()
+    session.dispatch_once.return_value = {"status": "no_ready_task"}
+    request = _local_control_request(
+        "/api/v0/dispatch",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps({"scope": "owner/repo", "take_over": True}).encode(),
+    )
+
+    response = request.get_response(make_control_app(session))
+
+    assert response.status_int == 200
+    session.dispatch_once.assert_called_once_with(scope="owner/repo", agent=None)
+
+
 def test_code_api_rejects_autoclose_without_autostart(monkeypatch, tmp_path) -> None:
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
     session, _, _, launch_agent = _coding_session(monkeypatch, tmp_path, [])
@@ -2895,6 +3385,7 @@ def test_list_api_hides_repositories_without_restricting_explicit_targets(tmp_pa
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     app = make_control_app(session)
     expected_item_ids = [format_work_item_id(item) for item in items]
@@ -2967,6 +3458,7 @@ def test_analyze_api_runs_the_configured_agent(monkeypatch, tmp_path, fields, ag
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
 
     response = _post_item_action(session, "analyze", "owner/repo#ISSUE-1", **fields)
@@ -3135,6 +3627,7 @@ def test_actions_use_items_outside_the_dashboard_without_including_them(
         work_items=[visible_item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
 
     fields = {"analyze": {"agent": "codex"}, "code": {"agent": "pi"}}
@@ -3189,6 +3682,7 @@ def test_terminal_resolves_issue_references(monkeypatch, tmp_path, target, hidde
         work_items=[pull_request] if hidden else [],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     worktree = str(tmp_path / "owner_repo_42")
     prepare = MagicMock(return_value=worktree)
@@ -3224,6 +3718,7 @@ def _terminal_group_session(monkeypatch, tmp_path):
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     worktree = str(tmp_path / "owner_repo_1")
     monkeypatch.setattr(control_module, "ensure_worktree", MagicMock(return_value=worktree))
@@ -3440,6 +3935,7 @@ def test_terminal_api_rejects_unusable_targets_before_preparing_a_worktree(
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     prepare = MagicMock()
     monkeypatch.setattr(control_module, "ensure_worktree", prepare)
@@ -3466,6 +3962,7 @@ def test_analyze_uses_the_cached_analysis_of_an_item_fetched_from_github(tmp_pat
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
 
     result = session.analyze(target="other/tool#7")
@@ -3524,6 +4021,7 @@ def test_explicit_targets_are_checked_against_what_github_reports(
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
 
     with pytest.raises(control_module.WorkdashControlError) as error:
@@ -3571,25 +4069,25 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, t
     )
     create_todo = MagicMock(side_effect=AssertionError("denied request executed a todo"))
 
+    hosts = ("127.0.0.1", "127.0.0.2", "127.0.0.3")
     session = WorkdashSession(
-        config=WorkdashConfig(),
+        config=WorkdashConfig(
+            listens=(
+                f"{hosts[0]}@127.0.0.18",
+                f"{hosts[1]}@127.0.0.0/29",
+                f"{hosts[2]}@127.0.0.21",
+            ),
+        ),
         backend=SimpleNamespace(
             github_client=SimpleNamespace(create_todo=create_todo),
             analysis_cache=AnalysisCache(tmp_path),
         ),
         work_items=[_work_item(number=1, title="Shared item")],
         suggestion_markers={},
-        zellij_session=None,
+        zellij_session="project",
+        primary_address=(hosts[0], port),
     )
-    hosts = ("127.0.0.1", "127.0.0.2", "127.0.0.3")
-    server = app_module.WorkdashControlServer(
-        session,
-        listeners=(
-            (hosts[0], ("127.0.0.18",)),
-            (hosts[1], ("127.0.0.0/29",)),
-            (hosts[2], ("127.0.0.21",)),
-        ),
-    )
+    server = app_module.WorkdashControlServer(session)
     server.start()
     httpds, threads = list(server._httpds), list(server._threads)
     try:
@@ -3640,9 +4138,21 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, t
             finally:
                 denied.close()
         # The real urllib client reaches both hostname and alternate-IP listeners.
+        list_workdash_panes = MagicMock()
+        monkeypatch.setattr(launcher_module.zellij, "list_workdash_panes", list_workdash_panes)
         for host in ("localhost", hosts[1]):
-            result = client_module.WorkdashControlClient(host).request("list")
+            client = client_module.WorkdashControlClient(host)
+            result = client.request("list")
             assert result["items"][0]["id"] == "owner/repo#ISSUE-1"
+            assert client.request("info", {"panes": "none"}) == {
+                "session": "project",
+                "version": version("workdash"),
+                "primary_address": f"{hosts[0]}:{port}",
+                "addresses": [f"{address}:{port}" for address in hosts],
+                "session_id": None,
+                "socket_namespace": None,
+            }
+        list_workdash_panes.assert_not_called()
         create_todo.assert_not_called()
     finally:
         server.stop()
@@ -3654,19 +4164,19 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, t
             replacement.bind((host, port))
 
 
-def test_starting_the_server_starts_autoclose_and_stopping_it_ends_its_worker(monkeypatch) -> None:
+def test_starting_the_server_starts_autoclose_and_stopping_it_ends_its_worker() -> None:
     import socket
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setattr(control_module, "SERVER_PORT", port)
     session = WorkdashSession(
         config=WorkdashConfig(),
         backend=MagicMock(),
         work_items=[_work_item(number=1, title="Shared item")],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", port),
     )
     server = app_module.WorkdashControlServer(session)
 
@@ -3686,13 +4196,13 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setattr(control_module, "SERVER_PORT", port)
     session = WorkdashSession(
         config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
         backend=MagicMock(),
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", port),
     )
     entered, release = threading.Event(), threading.Event()
     original = session.start_autodispatch
@@ -3716,7 +4226,9 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
     results = []
     request = threading.Thread(
         target=lambda: results.append(
-            client_module.WorkdashControlClient().request("autodispatch", {"scope": "owner/repo"})
+            client_module.WorkdashControlClient(f"127.0.0.1:{port}").request(
+                "autodispatch", {"scope": "owner/repo"}
+            )
         )
     )
     request.start()
@@ -3755,10 +4267,12 @@ def test_listener_bind_failure_releases_all_earlier_sockets(monkeypatch) -> None
         occupied.listen()
         port = occupied.getsockname()[1]
         server = app_module.WorkdashControlServer(
-            MagicMock(bind_address=("127.0.0.1", port)),
-            listeners=(
-                ("127.0.0.2", ("192.0.2.1",)),
-                (failing_host, ("192.0.2.2",)),
+            MagicMock(
+                primary_address=("127.0.0.1", port),
+                listeners=(
+                    ("127.0.0.2", ("192.0.2.1",)),
+                    (failing_host, ("192.0.2.2",)),
+                ),
             ),
         )
         with pytest.raises(RuntimeError, match=f"{failing_host}:{port}") as error:
@@ -3783,8 +4297,10 @@ def test_duplicate_extra_listener_fails_and_releases_sockets() -> None:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     server = app_module.WorkdashControlServer(
-        MagicMock(bind_address=("127.0.0.1", port)),
-        listeners=(("127.0.0.2", ("192.0.2.1",)), ("127.0.0.2", ("192.0.2.2",))),
+        MagicMock(
+            primary_address=("127.0.0.1", port),
+            listeners=(("127.0.0.2", ("192.0.2.1",)), ("127.0.0.2", ("192.0.2.2",))),
+        ),
     )
     try:
         with pytest.raises(RuntimeError, match="127.0.0.2") as error:
@@ -3805,7 +4321,7 @@ def test_wildcard_listener_is_rejected_and_closed() -> None:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     server = app_module.WorkdashControlServer(
-        MagicMock(bind_address=("127.0.0.1", port)), listeners=(("0.0.0.0", ("192.0.2.1",)),)
+        MagicMock(primary_address=("127.0.0.1", port), listeners=(("0.0.0.0", ("192.0.2.1",)),))
     )
     with pytest.raises(RuntimeError, match="Cannot bind Workdash server"):
         server.start()
@@ -3919,32 +4435,12 @@ def test_client_names_selected_host_when_unreachable(monkeypatch) -> None:
     assert error.value.__cause__ is failure
 
 
-@pytest.mark.parametrize(
-    ("reported_pane", "expected_pane"),
-    [("terminal_3", "terminal_3"), ("plugin_3", None), ("terminal_3\n", None), (None, None)],
-)
-def test_probe_decodes_only_terminal_dashboard_pane_ids(monkeypatch, reported_pane, expected_pane):
-    address = "dashboard.lan:9432"
-    reply = MagicMock()
-    reply.geturl.return_value = f"http://{address}/api/v0/info"
-    reply.read.return_value = json.dumps(
-        {"ok": True, "result": {"session": "project", "dashboard_pane_id": reported_pane}}
-    ).encode()
-    monkeypatch.setattr(
-        client_module.urllib.request, "urlopen", lambda *a, **kw: nullcontext(reply)
-    )
-
-    assert probe_dashboard_session(address) == ("project", expected_pane)
-    assert client_module.WorkdashControlClient(address).dashboard_session(timeout=1) == "project"
-
-
 def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None:
     import socket
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.2:{port}")
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda session: [])
     session = WorkdashSession(
         config=WorkdashConfig(),
@@ -3952,7 +4448,9 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
-        bind_address=("127.0.0.1", port),
+        zellij_session_id="test-instance",
+        zellij_socket_namespace="test-namespace",
+        primary_address=("127.0.0.1", port),
     )
     server = app_module.WorkdashControlServer(session)
     real_build_opener = client_module.urllib.request.build_opener
@@ -3973,7 +4471,12 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
     server.start()
     try:
         with session._lock:
-            assert probe_dashboard_session(f"127.0.0.1:{port}") == ("project", None)
+            assert probe_dashboard_session(f"127.0.0.1:{port}") == {
+                "session": "project",
+                "session_id": "test-instance",
+                "socket_namespace": "test-namespace",
+                "primary_address": f"127.0.0.1:{port}",
+            }
         request = opened[0]
         assert request.get_method() == "POST"
         assert request.full_url == f"http://127.0.0.1:{port}/api/v0/info"
@@ -4008,8 +4511,8 @@ def test_probe_refuses_a_server_that_is_not_a_dashboard(monkeypatch) -> None:
         thread.join()
 
 
-def test_show_config_api_reports_session_agents_and_default_server(monkeypatch):
-    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+def test_show_config_api_reports_session_agents_and_primary_address(monkeypatch):
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     session = WorkdashSession(
         config=WorkdashConfig(
             agents={
@@ -4022,6 +4525,7 @@ def test_show_config_api_reports_session_agents_and_default_server(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = make_control_app(session)
     request = _local_control_request(
@@ -4039,19 +4543,11 @@ def test_show_config_api_reports_session_agents_and_default_server(monkeypatch):
     assert payload["result"] == {
         "agents": {"analyze": ["codex", "claude"], "code": ["codex", "claude", "pi"]},
         "editors": [],
-        "server": {"host": "127.0.0.1", "port": 8765},
+        "server": {"host": "127.0.0.1", "port": 18765},
     }
 
 
-def test_show_config_payload_reports_environment_server_address(monkeypatch):
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:18765")
-    assert control_module.show_config_payload(WorkdashConfig())["server"] == {
-        "host": "127.0.0.1",
-        "port": 18765,
-    }
-
-
-def test_control_server_checks_loopback_alias_sources(monkeypatch):
+def test_control_server_checks_loopback_alias_sources():
     import errno
     import socket
     from http.client import HTTPConnection
@@ -4070,16 +4566,15 @@ def test_control_server_checks_loopback_alias_sources(monkeypatch):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     host = "127.0.0.1"
-    monkeypatch.setenv("WORKDASH_HOST", f"{host}:{port}")
     session = WorkdashSession(
-        config=WorkdashConfig(),
+        config=WorkdashConfig(listens=(f"{host}@127.0.0.2",)),
         backend=MagicMock(),
         work_items=[_work_item(number=1, title="Isolated")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=(host, port),
     )
-    listeners = ((host, ("127.0.0.2",)),)
-    server = app_module.WorkdashControlServer(session, listeners=listeners)
+    server = app_module.WorkdashControlServer(session)
     server.start()
     try:
         for source, status in sources:
@@ -4117,21 +4612,29 @@ def test_two_control_servers_route_cli_by_address(monkeypatch, capsys):
                 port = sock.getsockname()[1]
             assert port not in ports
             ports.append(port)
-            monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
+            item = replace(_work_item(number=number, title=f"Server {number}"), analysis="Cached")
             session = WorkdashSession(
                 config=WorkdashConfig(),
                 backend=MagicMock(),
-                work_items=[_work_item(number=number, title=f"Server {number}")],
+                work_items=[item],
                 suggestion_markers={},
                 zellij_session=None,
+                primary_address=("127.0.0.1", port),
             )
             server = app_module.WorkdashControlServer(session)
             server.start()
             servers.append(server)
-        assert cli.main(["list", "--json"]) == 0
-        assert json.loads(capsys.readouterr().out)["items"][0]["title"] == "Server 2"
-        assert cli.main(["--host", f"127.0.0.1:{ports[0]}", "list", "--json"]) == 0
-        assert json.loads(capsys.readouterr().out)["items"][0]["title"] == "Server 1"
+        monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{ports[1]}")
+        for number, host_flag in ((2, []), (1, ["--host", f"127.0.0.1:{ports[0]}"])):
+            port = ports[number - 1]
+            assert cli.main([*host_flag, "list", "--json"]) == 0
+            item = json.loads(capsys.readouterr().out)["items"][0]
+            assert item["title"] == f"Server {number}"
+            assert item["analysis_url"] == (
+                f"http://127.0.0.1:{port}/api/items/owner/repo%23ISSUE-{number}/analysis"
+            )
+            config = client_module.WorkdashControlClient(f"127.0.0.1:{port}").request("show-config")
+            assert config["server"] == {"host": "127.0.0.1", "port": port}
     finally:
         for server in servers:
             server.stop()
@@ -4153,6 +4656,7 @@ def test_explicit_host_only_client_uses_default_port(monkeypatch, capsys):
         work_items=[_work_item(number=1, title="Default port")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", port),
     )
     server = app_module.WorkdashControlServer(session)
     server.start()
@@ -4215,6 +4719,7 @@ def test_local_non_loopback_primary_accepts_default_client(monkeypatch, host_onl
         work_items=[_work_item(number=1, title="Local network")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=(host, port),
     )
     server = app_module.WorkdashControlServer(session)
     server.start()
@@ -4225,7 +4730,7 @@ def test_local_non_loopback_primary_accepts_default_client(monkeypatch, host_onl
         server.stop()
 
 
-def test_selected_primary_accepts_itself_but_not_an_unlisted_peer(monkeypatch):
+def test_selected_primary_accepts_itself_but_not_an_unlisted_peer():
     import errno
     import socket
     from http.client import HTTPConnection
@@ -4241,13 +4746,13 @@ def test_selected_primary_accepts_itself_but_not_an_unlisted_peer(monkeypatch):
                     raise
                 pytest.skip(f"loopback alias {peer} is unavailable")
             port = probe.getsockname()[1]
-    monkeypatch.setenv("WORKDASH_HOST", f"{host}:{port}")
     session = WorkdashSession(
         config=WorkdashConfig(),
         backend=MagicMock(),
         work_items=[_work_item(number=1, title="Work")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=(host, port),
     )
     server = app_module.WorkdashControlServer(session)
     server.start()
@@ -4281,7 +4786,7 @@ def test_wildcard_primary_is_rejected_without_opening_listeners():
         probe.bind(("0.0.0.0", 0))
         port = probe.getsockname()[1]
     server = app_module.WorkdashControlServer(
-        MagicMock(bind_address=("0.0.0.0", port)), listeners=(("127.0.0.2", ("192.0.2.1",)),)
+        MagicMock(primary_address=("0.0.0.0", port), listeners=(("127.0.0.2", ("192.0.2.1",)),))
     )
     with pytest.raises(RuntimeError, match="Wildcard listener binds"):
         server.start()
@@ -4364,6 +4869,7 @@ def test_code_rejects_blank_group_before_looking_up_item():
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     with pytest.raises(control_module.WorkdashControlError) as error:
         session.code(target="owner/repo#1", group="  ")
@@ -4410,6 +4916,7 @@ def test_compressed_item_file_response(
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         control_module,
@@ -4466,6 +4973,7 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     worktree_path = worktree
     if symlinked_worktree:
@@ -4586,6 +5094,7 @@ def test_item_files_reject_symlink_substitution(tmp_path, monkeypatch, component
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         control_module,
@@ -4672,6 +5181,7 @@ def test_item_files_reject_worktree_symlink_substitution(tmp_path, monkeypatch, 
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     original_open = control_module.os.open
@@ -4714,6 +5224,7 @@ def test_item_files_listing_validates_pinned_entries_after_replacement(tmp_path,
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         control_module,
@@ -4753,6 +5264,7 @@ def test_item_files_listing_rejects_directory_substitution(tmp_path, monkeypatch
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         control_module,
@@ -4795,6 +5307,7 @@ def test_item_files_list_and_read_from_issue_worktree(tmp_path):
         work_items=[_work_item(number=1, title="Issue")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = make_control_app(session)
     base = "/api/items/owner/repo%23ISSUE-1/files/"
@@ -4854,6 +5367,7 @@ def test_item_files_resolve_shared_pr_and_targeted_todo_worktrees(
         work_items=[pr, todo],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = make_control_app(session)
     for item_id, expected in (("owner/repo%23PR-2", "shared"), ("owner/repo%23ISSUE-WT3", "todo")):
@@ -4899,6 +5413,7 @@ def test_item_files_reject_worktree_replacement_after_resolution(tmp_path, monke
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     original = control_module.existing_worktree_path
 
@@ -4961,6 +5476,7 @@ def test_item_files_pins_worktree_before_git_validation(tmp_path, monkeypatch):
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = make_control_app(session)
     request = _local_control_request(
@@ -5058,6 +5574,471 @@ def test_coding_shared_worktree_does_not_report_the_requested_agent(monkeypatch,
         None,
     )
     launch.assert_called_once()
+
+
+def _take_over_session(monkeypatch, tmp_path, panes=None):
+    """A coding session whose Zellij reports ``panes``; one unsupervised pane by default."""
+
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    worktree = tmp_path / "owner_repo_1"
+    if panes is None:
+        panes = [{"id": 7, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)}]
+    session, worktree, _ensure, launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, panes
+    )
+    closed = []
+
+    def close(_session, pane_id):
+        closed.append(pane_id)
+        panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
+
+    monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close)
+    return session, worktree, panes, closed, launch_agent
+
+
+def _supervise_pane(session, worktree, pane_id, item):
+    """Register a pane with the autoclose supervisor, as a confirmed launch would."""
+    session.autoclose.supervise(
+        session=session.zellij_session,
+        pane_id=f"terminal_{pane_id}",
+        pane_title=f"code_{worktree.name}",
+        item=item,
+        repo_path=str(worktree),
+        launched_at=datetime.now(UTC),
+    )
+
+
+def _resumed_target(monkeypatch, session, worktree):
+    """A resumed PR target whose checkout claim paths hold the item worktree."""
+    from workdash.autodispatch import _ResumedPullRequestTarget
+    from workdash.work_state import WorkAction
+
+    issue = session.work_items[0]
+    pr = replace(
+        _work_item(number=25, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+    )
+    monkeypatch.setattr(
+        control_module,
+        "autostart_briefing",
+        lambda item, **kwargs: (item, None, WorkAction.ADDRESS_REVIEW),
+    )
+    selection = SimpleNamespace(
+        claim_paths=(worktree,),
+        path=worktree,
+        prepare=lambda **kwargs: str(worktree),
+        verify=lambda: None,
+        has_unpublished_work=lambda *args, **kwargs: True,
+    )
+    monkeypatch.setattr(session, "_select_resumed_checkout", lambda _target: selection)
+    return _ResumedPullRequestTarget(issue, pr, explicit=False)
+
+
+def test_code_take_over_closes_the_existing_pane_and_launches_a_supervised_replacement(
+    monkeypatch, tmp_path
+):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    supervise = MagicMock()
+    monkeypatch.setattr(session.autoclose, "supervise", supervise)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    assert supervise.call_args.kwargs["pane_id"] == result["pane_id"]
+    launch_agent.assert_called_once()
+
+
+def test_code_without_take_over_keeps_the_existing_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True)
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_7")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_lookup_failure_leaves_the_existing_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    def boom(_item):
+        raise RuntimeError("transient GitHub failure")
+
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", boom)
+
+    with pytest.raises(RuntimeError, match="transient GitHub failure"):
+        session.code(
+            target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+        )
+
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_supervised_pane_launched_while_reading_github(
+    monkeypatch, tmp_path
+):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+
+    def launch_context(_item):
+        # Another session opens a supervised pane on the worktree during the lookups.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        _supervise_pane(session, worktree, 8, session.work_items[0])
+        return {}
+
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", launch_context)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [8]
+    launch_agent.assert_not_called()
+
+
+def test_dispatch_once_take_over_replaces_an_orphaned_pane_on_the_target_worktree(
+    monkeypatch, tmp_path
+):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    supervise = MagicMock()
+    monkeypatch.setattr(session.autoclose, "supervise", supervise)
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    assert supervise.call_args.kwargs["pane_id"] == result["pane_id"]
+    launch_agent.assert_called_once()
+
+
+def test_dispatch_once_take_over_respects_a_supervised_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    _supervise_pane(session, worktree, 7, session.work_items[0])
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "no_ready_task"
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_resumed_launch_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    result = session._code(target=target, agent="pi", autostart=True, autoclose=True)
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    launch_agent.assert_called_once()
+
+
+def test_code_resumed_launch_respects_a_supervised_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    _supervise_pane(session, worktree, 7, session.work_items[0])
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+
+    result = session._code(target=target, agent="pi", autostart=True, autoclose=True)
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_7")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_resumed_work_claim_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    claim = session._resumed_work_claim(target)
+
+    assert claim is None
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == []
+
+
+def test_resumed_work_claim_respects_a_supervised_pane(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    _supervise_pane(session, worktree, 7, session.work_items[0])
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    claim = session._resumed_work_claim(target)
+
+    assert (claim["status"], claim["pane_id"]) == ("already_running", "terminal_7")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+
+
+def test_protect_resumed_checkout_closes_an_orphaned_pane_before_the_merge(monkeypatch, tmp_path):
+    session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
+    )
+
+    with session._protect_resumed_checkout(target, "head") as (claim, unpublished):
+        assert claim is None
+        assert unpublished is True
+
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == []
+
+
+def test_dispatch_once_forwards_take_over_to_the_launch(monkeypatch, tmp_path):
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, _worktree, _ensure, _launch_agent, _prepare = _authored_session(
+        monkeypatch, tmp_path, []
+    )
+    code = MagicMock(
+        return_value={
+            "status": "launched",
+            "item_id": "owner/repo#ISSUE-1",
+            "pane_id": "terminal_30",
+            "session": "workdash-main",
+        }
+    )
+    monkeypatch.setattr(session, "code", code)
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "launched"
+    assert code.call_args.kwargs["take_over"] is True
+    session._dispatch_once(scope="owner/repo", agent="pi")
+    assert code.call_args.kwargs["take_over"] is False
+
+
+def test_code_take_over_before_launch_failure_leaves_the_existing_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+
+    def boom():
+        raise RuntimeError("selection limit reached")
+
+    with pytest.raises(RuntimeError, match="selection limit reached"):
+        session.code(
+            target="owner/repo#ISSUE-1",
+            agent="pi",
+            autostart=True,
+            autoclose=True,
+            take_over=True,
+            before_launch=boom,
+        )
+
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [7]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_supervised_pane_launched_while_preparing_the_prompt(
+    monkeypatch, tmp_path
+):
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+
+    def prepare(*args, **kwargs):
+        # Another session opens a supervised pane on the worktree during prompt prep.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        _supervise_pane(session, worktree, 8, session.work_items[0])
+        return "PROMPT"
+
+    monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", prepare)
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [8]
+    launch_agent.assert_not_called()
+
+
+def test_code_take_over_respects_a_manually_launched_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    first = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False)
+    assert first["status"] == "launched"
+
+    result = session.code(
+        target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=True, take_over=True
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", first["pane_id"])
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [30]
+    assert launch_agent.call_count == 1
+
+
+def test_dispatch_once_take_over_respects_a_manually_launched_pane(monkeypatch, tmp_path):
+    session, _worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    first = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False)
+    assert first["status"] == "launched"
+
+    result = session._dispatch_once(scope="owner/repo", agent="pi", take_over=True)
+
+    assert result["status"] == "no_ready_task"
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [30]
+    assert launch_agent.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("ci_status", "failing_checks"),
+    [("failing", ("tests",)), ("passing", ())],
+    ids=["needs-repair", "clean-reconcile"],
+)
+def test_launch_resumed_work_takes_over_an_orphaned_pane(
+    monkeypatch, tmp_path, ci_status, failing_checks
+):
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path)
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+    pr_state = PullRequestWorkState(
+        item=target.pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status=ci_status,
+        failing_checks=failing_checks,
+        feedback=(),
+    )
+
+    result, _reconciliation = session._launch_resumed_work(
+        target=target,
+        pr=pr_state,
+        agent="pi",
+        group="owner_repo",
+        before_launch=lambda: None,
+        allow_behind=False,
+        leave_if_clean=False,
+    )
+
+    assert result["status"] == "launched"
+    assert closed == ["terminal_7"]
+    assert [pane["id"] for pane in panes] == [30]
+    launch_agent.assert_called_once()
+
+
+def test_launch_resumed_work_respects_a_supervised_pane_opened_while_preparing_the_launch(
+    monkeypatch, tmp_path
+):
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, panes, closed, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+    pr_state = PullRequestWorkState(
+        item=target.pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+
+    def before_launch():
+        # Another session opens a supervised pane on the checkout during preparation.
+        panes.append({"id": 8, "title": f"code_{worktree.name}", "pane_cwd": str(worktree)})
+        _supervise_pane(session, worktree, 8, session.work_items[0])
+
+    result, _reconciliation = session._launch_resumed_work(
+        target=target,
+        pr=pr_state,
+        agent="pi",
+        group="owner_repo",
+        before_launch=before_launch,
+        allow_behind=False,
+        leave_if_clean=False,
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", "terminal_8")
+    assert closed == []
+    assert [pane["id"] for pane in panes] == [8]
+    launch_agent.assert_not_called()
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["supervised", "manual"])
+def test_launch_resumed_work_respects_an_active_pane_present_at_entry(
+    monkeypatch, tmp_path, manual
+):
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, panes, closed, launch_agent = _take_over_session(
+        monkeypatch, tmp_path, [] if manual else None
+    )
+    if manual:
+        first = session.code(
+            target="owner/repo#ISSUE-1", agent="pi", autostart=True, autoclose=False
+        )
+        assert first["status"] == "launched"
+        pane_id = first["pane_id"]
+    else:
+        _supervise_pane(session, worktree, 7, session.work_items[0])
+        pane_id = "terminal_7"
+    target = _resumed_target(monkeypatch, session, worktree)
+    monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
+    pr_state = PullRequestWorkState(
+        item=target.pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    launches_before = launch_agent.call_count
+
+    result, _reconciliation = session._launch_resumed_work(
+        target=target,
+        pr=pr_state,
+        agent="pi",
+        group="owner_repo",
+        before_launch=lambda: None,
+        allow_behind=False,
+        leave_if_clean=False,
+    )
+
+    assert (result["status"], result["pane_id"]) == ("already_running", pane_id)
+    assert closed == []
+    assert launch_agent.call_count == launches_before
 
 
 @pytest.mark.parametrize("autostart", [False, True])
@@ -5474,11 +6455,12 @@ def test_remote_dispatch_cli_through_http(monkeypatch, tmp_path, capsys):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setenv("WORKDASH_HOST", f"127.0.0.1:{port}")
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
     panes = []
-    session, _, _, launch = _coding_session(monkeypatch, tmp_path, panes)
+    session, _, _, launch = _coding_session(
+        monkeypatch, tmp_path, panes, primary_address=("127.0.0.1", port)
+    )
     session.config = replace(session.config, github_username="testuser")
     start = launch.side_effect
 
@@ -6840,6 +7822,7 @@ def test_ready_and_code_share_replaceable_github_state(monkeypatch, tmp_path):
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     session.git = git
     prompts = []
@@ -6932,6 +7915,7 @@ def test_zellij_replacement_tracks_terminal_and_coding_lifecycle(monkeypatch, tm
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-test",
+        primary_address=("127.0.0.1", 18765),
     )
     launch = session.terminal(target="owner/repo#ISSUE-1")
     pane_id = launch["pane_id"]
@@ -7010,6 +7994,7 @@ def test_session_uses_its_git_to_identify_worktrees_for_ready_and_panes(monkeypa
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
 
     assert len(session.ready(scope="owner/repo", fail_unconfirmed=True)["items"]) == 1
@@ -7030,6 +8015,7 @@ def test_terminal_api_prepares_worktree_with_session_git(monkeypatch, tmp_path) 
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
@@ -7075,6 +8061,7 @@ def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, t
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     worktree = str(tmp_path / "owner_repo_1")
     prepare = MagicMock(return_value=worktree)
@@ -7126,6 +8113,7 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-main",
+        primary_address=("127.0.0.1", 18765),
     )
     panes = []
     monkeypatch.setattr(control_module, "ensure_worktree", lambda *_, **kwargs: str(worktree))
@@ -7278,6 +8266,7 @@ def _terminal_session(workdir: Path, item: WorkItem) -> WorkdashSession:
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash",
+        primary_address=("127.0.0.1", 18765),
     )
 
 
@@ -7545,6 +8534,7 @@ def test_analysis_links_serve_cached_documents_without_a_version_header(tmp_path
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = make_control_app(session)
     path = "/api/items/owner/repo%23ISSUE-1/analysis"
@@ -7615,6 +8605,7 @@ def test_browser_read_exemption_requires_a_canonical_path(tmp_path, monkeypatch)
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.backend.analysis_cache.load_analysis.return_value = "# Analysis"
     monkeypatch.setattr(
@@ -7744,6 +8735,7 @@ def test_static_controller_serves_artifact_names_with_literal_percent(tmp_path, 
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         control_module,
@@ -7793,6 +8785,7 @@ def test_control_imports_server_and_webdav_only_when_needed():
                     work_items=[],
                     suggestion_markers={},
                     zellij_session=None,
+                    primary_address=("127.0.0.1", 18765),
                 )
                 app = make_control_app(session, server_version="test")
                 assert "workdash.control.httpserver.webdav" not in sys.modules, "App setup loaded WebDAV"
@@ -7973,6 +8966,7 @@ def test_static_controller_rejects_trailing_slash_on_artifacts(tmp_path, monkeyp
         work_items=[_work_item(number=1, title="one")],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         control_module,
@@ -8010,6 +9004,7 @@ def test_fresh_analysis_needs_a_session_before_preparing_worktree(tmp_path, monk
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     with pytest.raises(
@@ -8074,6 +9069,7 @@ def test_issue_analysis_uses_disposable_default_branch_worktree(tmp_path, monkey
         work_items=[item],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     if outcome == "success":
         result = session.analyze(target="owner/repo#ISSUE-1", prefer_cache=False)
@@ -8163,6 +9159,7 @@ def test_targeted_todo_analysis_uses_target_default_branch(tmp_path, monkeypatch
         work_items=[item],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     if fail:
         with pytest.raises(RuntimeError, match="agent failed"):
@@ -8224,6 +9221,7 @@ def test_issue_analysis_reuses_existing_worktree_with_local_changes(tmp_path):
         work_items=[item],
         suggestion_markers={},
         zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
     )
     assert session.analyze(target="owner/repo#ISSUE-1")["status"] == "generated"
     assert (worktree / "code.txt").read_text() == "local work"
@@ -8322,6 +9320,7 @@ def test_close_todo_api_closes_correct_issue_and_notifies(reference, monkeypatch
         work_items=[item, other],
         suggestion_markers={(WorkItemType.ISSUE, "testuser/todos", 10): "*"},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
         items_changed_callback=lambda: notifications.append(list(session.work_items)),
     )
     assert [entry["suggested"] for entry in session.list_items()["items"]] == [True, False]
@@ -8360,6 +9359,7 @@ def test_close_todo_absent_from_dashboard(targeted):
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     reference = "owner/repo#ISSUE-WT10" if targeted else "10"
     result = session.close_todo(item=reference)
@@ -8381,6 +9381,7 @@ def test_close_todo_api_rejects_wrong_repository_and_preserves_state_on_failure(
         work_items=[item],
         suggestion_markers=markers.copy(),
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
         items_changed_callback=notifications,
     )
     app = make_control_app(session)
@@ -8419,6 +9420,7 @@ def test_close_todo_rejects_mismatched_target_without_closing():
         work_items=[item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     response = _local_control_request(
         "/api/v0/todo_close",
@@ -8457,6 +9459,7 @@ def test_todo_github_calls_do_not_block_session_reads(operation):
         work_items=[] if operation == "resolve" else [item],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     with ThreadPoolExecutor(max_workers=2) as executor:
         if operation == "create":
@@ -8491,6 +9494,7 @@ def test_refresh_during_todo_creation_does_not_duplicate_item():
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     result = session.todo(text="todo", target="owner/repo")
 
@@ -8535,6 +9539,7 @@ def test_included_todo_during_capture_keeps_target_and_can_be_closed(monkeypatch
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
 
     def create_with_include(**kwargs):
@@ -8592,6 +9597,7 @@ def test_close_targeted_todo_included_independently_by_url(reference, closes, mo
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     session.include_item_by_url(url)
     response = _local_control_request(
@@ -8631,6 +9637,7 @@ def test_close_waits_for_inflight_todo_creation():
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     with ThreadPoolExecutor(max_workers=2) as executor:
         creation = executor.submit(session.todo, text="todo")
@@ -8674,6 +9681,7 @@ def test_close_todo_api_updates_tui_table():
         work_items=[todo, other],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     app = WorkdashApp(session=session)
     session.items_changed_callback = lambda: app.call_from_thread(app.refresh_from_session)
@@ -8709,9 +9717,11 @@ def test_close_todo_api_updates_tui_table():
     asyncio.run(exercise())
 
 
-def test_dispatch_api_does_not_expose_blocked_scope_metadata(monkeypatch, tmp_path):
+def test_dispatch_api_reports_blockers_and_keeps_blocked_issue_internal(monkeypatch, tmp_path):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#2")
+    # A pull request of another author keeps the blocker from being dispatchable.
+    github.add_pull_request("owner/repo#3", closes=("owner/repo#2",), author="someone-else")
     github.add_issue("owner/repo#1", blocked_by=("owner/repo#2",))
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda _: [])
     session = _ready_session(tmp_path)
@@ -8727,6 +9737,7 @@ def test_dispatch_api_does_not_expose_blocked_scope_metadata(monkeypatch, tmp_pa
     assert json.loads(response.text)["result"] == {
         "status": "no_ready_task",
         "scope": "owner/repo#1",
+        "blockers": [{"issue": "owner/repo#1", "blocked_by": ["owner/repo#2"]}],
     }
 
 
@@ -8780,6 +9791,7 @@ def test_info_api_filters_unrelated_panes_unless_all_requested(monkeypatch, tmp_
         work_items=[item],
         suggestion_markers={},
         zellij_session="project",
+        primary_address=("127.0.0.1", 18765),
     )
     app = make_control_app(session)
     for payload in ({}, {"panes": "work"}, {"panes": "all"}):
@@ -8896,6 +9908,7 @@ def test_pane_api_calls_zellij_and_reports_result(
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
+        primary_address=("127.0.0.1", 18765),
     )
     action = MagicMock(return_value=output)
     monkeypatch.setattr(launcher_module.zellij, zellij_action, action)
@@ -8920,6 +9933,7 @@ def test_pane_api_reports_zellij_failure(monkeypatch, endpoint, zellij_action):
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
+        primary_address=("127.0.0.1", 18765),
     )
     monkeypatch.setattr(
         launcher_module.zellij,
@@ -8936,35 +9950,6 @@ def test_pane_api_reports_zellij_failure(monkeypatch, endpoint, zellij_action):
     assert response.json == {
         "ok": False,
         "error": {"code": "server_error", "message": "Zellij rejected terminal_404"},
-    }
-
-
-def test_info_without_panes_identifies_dashboard_without_listing(monkeypatch):
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.2:9876")
-    monkeypatch.setenv("ZELLIJ_PANE_ID", "7")
-    session = WorkdashSession(
-        config=WorkdashConfig(),
-        backend=MagicMock(),
-        work_items=[],
-        suggestion_markers={},
-        zellij_session="project",
-    )
-    app_module.WorkdashControlServer(session, listeners=(("127.0.0.3", ("127.0.0.1",)),))
-    monkeypatch.setattr(control_module, "_pane_info_payload", MagicMock(side_effect=AssertionError))
-    app = make_control_app(session)
-    request = _local_control_request(
-        "/api/v0/info",
-        method="POST",
-        content_type="application/json",
-        body=b'{"panes":"none"}',
-    )
-    response = request.get_response(app)
-    assert response.status_int == 200
-    assert response.json["result"] == {
-        "session": "project",
-        "dashboard_pane_id": "terminal_7",
-        "version": version("workdash"),
-        "addresses": ["127.0.0.2:9876", "127.0.0.3:9876"],
     }
 
 
@@ -8988,6 +9973,7 @@ def test_running_server_refuses_cli_after_installed_version_changes(monkeypatch,
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
+        primary_address=("127.0.0.1", port),
     )
     server = app_module.WorkdashControlServer(session)
     server.start()
@@ -9036,6 +10022,7 @@ def test_info_rejects_invalid_panes():
         work_items=[],
         suggestion_markers={},
         zellij_session="project",
+        primary_address=("127.0.0.1", 18765),
     )
     app = make_control_app(session)
     request = _local_control_request(
@@ -9063,6 +10050,7 @@ def test_create_api_creates_a_root_issue_and_reports_it(monkeypatch):
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     request = _local_control_request(
         "/api/v0/create",
@@ -9113,6 +10101,7 @@ def test_create_api_links_a_cross_repository_parent_as_a_native_sub_issue(monkey
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     request = _local_control_request(
         "/api/v0/create",
@@ -9150,6 +10139,7 @@ def test_create_api_resolves_the_todo_alias_and_keeps_todo_conventions(monkeypat
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     request = _local_control_request(
         "/api/v0/create",
@@ -9226,6 +10216,7 @@ def test_create_api_rejects_invalid_input_without_creating_an_issue(
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     request = _local_control_request(
         "/api/v0/create",
@@ -9259,6 +10250,7 @@ def test_create_api_rejects_a_pull_request_parent_without_creating_an_issue(monk
         work_items=[],
         suggestion_markers={},
         zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     request = _local_control_request(
         "/api/v0/create",
