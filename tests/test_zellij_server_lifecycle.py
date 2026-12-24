@@ -38,6 +38,7 @@ from test_zellij_integration import (
     _shared_zellij_env,
     _start_dashboard_terminal,
     _start_live_zellij_session,
+    _vertical_split,
     _wait_for_initial_pty_output,
     _workdash_plugin_panes,
 )
@@ -1072,9 +1073,29 @@ def test_resurrected_work_panes_and_later_tabs_survive_another_exit(
         monkeypatch.setenv(key, session.env[key])
     [plugin] = _workdash_plugin_panes(panes)
     _approve_workdash_plugin(action)
-    dashboard = next(p for p in panes if p["title"] == "workdash tui" and not p["is_held"])
-    [client] = action("list-clients").stdout.splitlines()[1:]
-    focus = client.split()[:2]
+    dashboard_id = f"terminal_{session.client.request('info', {'panes': 'none'})['pane_id']}"
+    # Approval can unblock attach repair, which still moves panes before focusing the TUI.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        restored = zellij_client.load_zellij_panes(name)
+        dashboard = find_zellij_pane(restored, dashboard_id)
+        clients = action("list-clients").stdout.splitlines()[1:]
+        if (
+            len(clients) == 1
+            and (focus := clients[0].split()[:2])[1] == dashboard_id
+            and dashboard is not None
+            and any(
+                p["title"] == "workdash assistant"
+                and not p["is_held"]
+                and _vertical_split(dashboard, p)
+                for p in restored
+            )
+        ):
+            break
+    else:
+        pytest.fail(
+            f"Dashboard {dashboard_id} did not recover its split and sole-client focus: {clients!r}, {restored!r}"
+        )
     assert focus[1] != pane_id
     moved = zellij_client.move_live_panes_to_group_tab(
         name, [pane_id], dashboard["tab_name"], context="test"
