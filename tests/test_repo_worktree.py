@@ -2162,8 +2162,12 @@ def test_branch_lookup_excludes_the_shared_checkout(tmp_path, monkeypatch, clone
             "ssh://git@git.example:8443/group/owner/repo.git",
             "https://git.example:8443/group/owner/repo",
         ),
+        (
+            "https://oauth2@git.example:8443/group/owner/repo.git",
+            "https://git.example:8443/group/owner/repo.git",
+        ),
     ],
-    ids=["authenticated-https-to-ssh", "ssh-to-https"],
+    ids=["authenticated-https-to-ssh", "ssh-to-https", "https-to-credential-helper"],
 )
 def test_only_existing_todo_reuses_a_cached_checkout_after_an_origin_edit(
     tmp_path, monkeypatch, clone_seed, origin, edited_origin
@@ -2194,10 +2198,18 @@ def test_only_existing_todo_reuses_a_cached_checkout_after_an_origin_edit(
         ensure_project_checkout(workdir, target, git=git, github_client=github, unattended=Event())
 
 
-def test_retargeted_todo_does_not_reuse_distinct_self_hosted_https_paths(
-    tmp_path, monkeypatch, clone_seed
+@pytest.mark.parametrize(
+    "edited_origin",
+    [
+        "https://git.example/team/repo",
+        "https://git.example:443/team/repo.git",
+    ],
+    ids=["distinct-literal-path", "distinct-explicit-port"],
+)
+def test_retargeted_todo_does_not_reuse_distinct_self_hosted_https_coordinates(
+    tmp_path, monkeypatch, clone_seed, edited_origin
 ):
-    origin = "https://git.example/team/repo.git"
+    origin = "https://oauth2@git.example/team/repo.git"
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     git = GitHelper()
@@ -2205,7 +2217,7 @@ def test_retargeted_todo_does_not_reuse_distinct_self_hosted_https_paths(
     worktree = Path(ensure_worktree(str(tmp_path), todo, git=git))
     (worktree / "draft.md").write_text("unpublished Todo work")
 
-    todo.todo_target = origin.removesuffix(".git")
+    todo.todo_target = edited_origin
     assert existing_worktree_path(str(tmp_path), todo, git=git) is None
     with pytest.raises(RuntimeError, match="belongs to a different repository"):
         ensure_worktree(str(tmp_path), todo, git=git)

@@ -56,6 +56,8 @@ class RepositoryTarget:
         if self.host != target.host or self.todo_path != target.todo_path:
             return False
         transports = {self.transport, target.transport}
+        if transports == {"https"}:
+            return urlsplit(self.reference).path == urlsplit(target.reference).path
         if "https" not in transports or not transports & _SSH_TRANSPORTS:
             return False
         # An HTTPS username authenticates the request; an SSH login can select a namespace.

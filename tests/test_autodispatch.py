@@ -4390,6 +4390,79 @@ def test_automerge_waits_for_readiness(monkeypatch, merge_session, pending, outc
         github.merge_pull_request.assert_not_called()
 
 
+def test_automerge_waits_for_a_chat_to_clone_the_fork(monkeypatch, tmp_path, clone_seed):
+    from bdd.steps.common import ensure_api_session, install_zellij_agent_fakes
+
+    origin = "https://github.com/fork/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=clone_seed, text=True).strip()
+    fake = install_fake_github(monkeypatch)
+    issue = fake.add_issue("owner/repo#1")
+    pr = fake.add_pull_request(
+        "owner/repo#2",
+        closes=("owner/repo#1",),
+        review_decision="APPROVED",
+        head=head,
+        checks={head: [check_run("tests")]},
+    )
+    state = {}
+    session = ensure_api_session(state, [_issue_item(1)], tmp_path)
+    install_zellij_agent_fakes(state, monkeypatch)
+    github = session.backend.github_client
+    monkeypatch.setattr(github, "fetch_worktree_head", lambda item: ("issue-1", "fork/repo"))
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+
+    ready_to_merge, cloning, release_clone = (threading.Event() for _ in range(3))
+    read_pr = github.work_pull_request
+
+    def read_pr_for_merge(*args, **kwargs):
+        pr_state = read_pr(*args, **kwargs)
+        # Start chat after the initial checkout check but before merge authorization.
+        ready_to_merge.set()
+        assert cloning.wait(5), "chat did not reach the clone"
+        return pr_state
+
+    def clone(repo, destination, **kwargs):
+        assert repo == "github.com/fork/repo"
+        cloning.set()
+        assert release_clone.wait(10)
+        session.git.clone_repository(origin, destination, **kwargs)
+
+    def merge(repo, number, sha):
+        pr["state"] = "MERGED"
+        issue["state"] = "CLOSED"
+
+    merge_pull_request = MagicMock(side_effect=merge)
+    monkeypatch.setattr(github, "work_pull_request", read_pr_for_merge)
+    monkeypatch.setattr(github, "clone_repository", clone)
+    monkeypatch.setattr(github, "merge_pull_request", merge_pull_request)
+    session_id = session.start_autodispatch(scope="owner/repo#1", agent="codex", automerge=True)[
+        "id"
+    ]
+    entry = session._autodispatch[session_id]
+    try:
+        assert ready_to_merge.wait(5), entry.error
+        chat = session.start_chat(project="fork/repo", agent="codex")
+        wait_for(lambda: entry.stage == "waiting" or entry.status != "running", timeout=5)
+        assert cloning.is_set()
+        assert entry.status == "running", entry.error
+        merge_pull_request.assert_not_called()
+
+        release_clone.set()
+        wait_for(lambda: "job_id" not in session.poll_chat(chat["job_id"]), timeout=5)
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        merge_pull_request.assert_called_once_with("owner/repo", 2, head)
+    finally:
+        release_clone.set()
+        session.stop_autodispatch(session_id)
+        session.stop_chat_jobs()
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+
+
 @pytest.mark.parametrize("disable_before_lookup", [False, True])
 def test_automerge_does_not_resume_after_disabled_observation(
     monkeypatch, merge_session, disable_before_lookup

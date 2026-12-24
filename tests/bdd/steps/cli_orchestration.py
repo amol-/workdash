@@ -670,6 +670,7 @@ def _mirror_is_available(
             args = ["git", "clone", "https://github.com/owner/repo", args[4]]
         run_clone(args, repository=repository, unattended=unattended)
 
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
     for index, (origin, seed) in enumerate(
         (
@@ -798,15 +799,16 @@ def _mirror_todo_preserves_notes(scenario_state):
 @when(
     "the user saves a draft, closes the coding pane, and switches the Todo checkout's origin to SSH"
 )
-def _switch_todo_origin(scenario_state):
+@when(
+    parsers.parse(
+        "the user saves a draft, closes the coding pane, and switches the Todo checkout's origin to `{origin}`"
+    )
+)
+def _switch_todo_origin(scenario_state, origin="git@git.example:group/owner/repo"):
     checkout = Path(scenario_state["agent_launches"][-1][0])
     (checkout / "draft.txt").write_text("local work", encoding="utf-8")
     scenario_state["panes"].pop()
-    subprocess.run(
-        ["git", "remote", "set-url", "origin", "git@git.example:group/owner/repo"],
-        cwd=checkout,
-        check=True,
-    )
+    subprocess.run(["git", "remote", "set-url", "origin", origin], cwd=checkout, check=True)
     scenario_state["todo_checkout"] = checkout
 
 

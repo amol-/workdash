@@ -707,9 +707,12 @@ class _AutodispatchSession:
             self._diagnostic_stage = "merge"
             try:
                 while self._automerge_enabled():
-                    outcome = self._attempt_merge(
-                        item, head, resumed, require_approval=bool(approved)
-                    )
+                    try:
+                        outcome = self._attempt_merge(
+                            item, head, resumed, require_approval=bool(approved)
+                        )
+                    except CheckoutCloneInProgress:
+                        outcome = "waiting"
                     if outcome in {"merged", "merged_unclosed"}:
                         self._merged_pr = item
                         return False
