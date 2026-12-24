@@ -3316,7 +3316,10 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                             lambda text: "Protected item document" in text,
                             "item viewer did not render",
                         )
-                before = {pid: panes()[pid] for pid in work}
+                protected = [*work, item] if case == "dashboard-group" else work
+                before = {pid: panes()[pid] for pid in protected}
+                if case == "dashboard-group":
+                    assert before[item]["is_floating"]
             else:
                 action("new-tab", "--name", "project")
                 [plugin] = _workdash_plugin_panes(
@@ -3369,8 +3372,15 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                     assert "Protected item document" in run["screen"](item)
                 assert all(
                     current[pid][key] == before[pid][key]
-                    for pid in work
-                    for key in ("tab_id", "pane_x", "pane_y", "pane_rows", "pane_columns")
+                    for pid in protected
+                    for key in (
+                        "tab_id",
+                        "pane_x",
+                        "pane_y",
+                        "pane_rows",
+                        "pane_columns",
+                        "is_floating",
+                    )
                 )
             else:
                 assert (

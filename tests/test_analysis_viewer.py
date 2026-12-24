@@ -102,7 +102,10 @@ def test_pane_viewer_receives_literal_local_markdown_url_and_focus(tmp_path, mon
     )
 
     open_viewer.assert_called_once_with(
-        "workdash-main", ["term-view", "--quiet", path.as_uri()], executable="term-view"
+        "workdash-main",
+        ["term-view", "--quiet", path.as_uri()],
+        executable="term-view",
+        built_in=False,
     )
     focus.assert_called_once_with("workdash-main", "terminal_17")
 
@@ -129,11 +132,11 @@ def test_builtin_analysis_viewer_receives_item_as_target_argument(
         item_target=item_target,
     )
 
+    if needs_pane:
+        assert opened.call_args.kwargs["built_in"] is True
     argv = opened.call_args.args[1] if needs_pane else process.call_args.args[0]
-    # The viewer command named in the analysis is what receives the item, and nothing wraps it.
-    launched = argv[argv.index("view") - 1 :]
-    assert Path(launched[0]).name == "workdash"
-    assert launched[1:] == ["view", path.as_uri(), "--target", item_target]
+    assert Path(argv[0]).name == "workdash"
+    assert argv[1:] == ["view", path.as_uri(), "--target", item_target]
 
 
 def test_direct_analysis_viewer_keeps_running_without_blocking(tmp_path):
@@ -512,7 +515,7 @@ def test_external_link_honours_the_configured_pane_viewer(monkeypatch):
     _drive_viewer(monkeypatch, app, follow)
 
     opened.assert_called_once_with(
-        "session", ["viewer", "https://example.com"], executable="viewer"
+        "session", ["viewer", "https://example.com"], executable="viewer", built_in=False
     )
     assert statuses == ["Opened https://example.com with viewer"]
 

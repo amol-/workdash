@@ -103,7 +103,7 @@ def analysis_dashboard(tmp_path, monkeypatch):
         assert release.wait(10), "test did not release analysis pane"
         run_agent(*args, **kwargs)
 
-    def open_viewer(session, argv, *, executable):
+    def open_viewer(session, argv, *, executable, built_in):
         subprocess.run(argv, check=True, capture_output=True)
         return "terminal_17"
 
@@ -182,7 +182,7 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
     issue = analysis_dashboard["issue"]
     viewer_args = []
 
-    def open_viewer(session, argv, *, executable):
+    def open_viewer(session, argv, *, executable, built_in):
         assert session == "workdash-18765"
         executable_index = argv.index(executable)
         viewer_args.extend(argv[executable_index + 1 :])

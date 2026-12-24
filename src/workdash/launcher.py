@@ -64,7 +64,6 @@ _PANE_WRAPPER_NAME = "workdash-pane"
 _WORK_GROUP_PANE_WRAPPER_NAME = "workdash-group-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 _LEGACY_ITEM_VIEW_SCRIPT = '"$@" || { printf "\\nPress Enter to close this pane.\\n"; read -r _; }'
-_ITEM_VIEW_WRAPPER = ("/bin/sh", "-c", _LEGACY_ITEM_VIEW_SCRIPT, _ITEM_VIEW_WRAPPER_NAME)
 # Terminal control sequences in text captured from a pane or an error message.
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Concurrent launches for one group must not each create their own tab.
@@ -177,12 +176,13 @@ def _run_browser_open(
             )
         try:
             executable = command_tokens[0]
-            if built_in_viewer:
-                if resolved := shutil.which(executable):
-                    executable = command_tokens[0] = os.path.abspath(resolved)
-                command_tokens = [*_ITEM_VIEW_WRAPPER, *command_tokens]
+            if built_in_viewer and (resolved := shutil.which(executable)):
+                executable = command_tokens[0] = os.path.abspath(resolved)
             pane_id = zellij.open_viewer(
-                session, [*command_tokens, *arguments], executable=executable
+                session,
+                [*command_tokens, *arguments],
+                executable=executable,
+                built_in=built_in_viewer,
             )
             if focus:
                 zellij.focus_zellij_pane(session, pane_id)
@@ -1234,16 +1234,18 @@ def _find_workdash_plugin(panes: list[dict[str, object]], path: Path) -> dict[st
 class Zellij:
     """All Zellij interactions must go through this object."""
 
-    def open_viewer(self, session: str, command: list[str], *, executable: str) -> str:
+    def open_viewer(
+        self, session: str, command: list[str], *, executable: str, built_in: bool = False
+    ) -> str:
+        if built_in:
+            command = ["/bin/sh", "-c", _LEGACY_ITEM_VIEW_SCRIPT, _ITEM_VIEW_WRAPPER_NAME, *command]
         pane_id = _launch_zellij_pane(
             command,
             zellij_session=session,
             name=Path(command[0]).name,
             floating=True,
             checked_executable=executable,
-            wrapper_name=_ITEM_VIEW_WRAPPER_NAME
-            if tuple(command[: len(_ITEM_VIEW_WRAPPER)]) == _ITEM_VIEW_WRAPPER
-            else _PANE_WRAPPER_NAME,
+            wrapper_name=_ITEM_VIEW_WRAPPER_NAME if built_in else _PANE_WRAPPER_NAME,
         )
         if pane_id is None:
             raise RuntimeError("Zellij did not return the viewer pane ID.")

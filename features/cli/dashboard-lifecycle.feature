@@ -1,26 +1,8 @@
 @feature:F-CLI-DASHBOARD-LIFECYCLE
 Feature: Start and reopen a persistent dashboard
 
-  When reopening from another terminal, the user may need to select the
-  `dashboard` tab there. With several terminals attached, Workdash does not
-  automatically change focus or move panes between tabs. Reopen with just
-  one terminal attached to finish any deferred layout repair. Repair leaves
-  project tabs and their work intact. If another terminal joins during
-  repair, Workdash leaves tab selection to the user. If startup takes too
-  long to confirm, Workdash leaves the pane open so it can finish. If the
-  assistant has already exited when its pane opens, Workdash warns and
-  leaves the pane open so the user can inspect its output. A restored
-  assistant receives the same instructions as on first launch.
-
-  Cleanup leaves existing Workdash groups intact, including groups named
-  `user` or `dashboard`. A standalone viewer can move out of `dashboard`
-  while work groups and built-in item viewers stay in place. Shells left by
-  earlier dashboard restarts can still share the `user` tab. Workdash reuses
-  a recognized assistant after an upgrade or rename and leaves uncertain
-  layouts alone. If another terminal joins before a move, Workdash
-  defers it.
-  Detaching while the dashboard starts returns to the launching terminal
-  without stopping the dashboard.
+  Start or return to a Workdash dashboard and its conversational assistant
+  without losing ongoing work in the session.
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
   Scenario: Use the CLI in a new pane after reopening an exited session
