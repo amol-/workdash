@@ -89,6 +89,8 @@ _DASHBOARD_AUTH_KEYS = (
     "GITHUB_TOKEN",
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
+    "GH_CONFIG_DIR",
+    "GH_HOST",
 )
 _DASHBOARD_AUTH_HANDOFF = "_WORKDASH_DASHBOARD_AUTH_HANDOFF"
 _DASHBOARD_SWAP_LAYOUT = f'''\
@@ -432,7 +434,7 @@ def running_dashboard_in_session(
 
 
 def exec_dashboard_shell() -> None:
-    """Leave the persistent dashboard pane open without credentials scoped to its TUI."""
+    """Leave the persistent dashboard pane open without GitHub settings scoped to its TUI."""
     if os.environ.pop(_DASHBOARD_AUTH_HANDOFF, None):
         for key in _DASHBOARD_AUTH_KEYS:
             os.environ.pop(key, None)
@@ -639,7 +641,15 @@ def _dashboard_assistant_command(tokens: Sequence[str], workdir: str) -> tuple[l
     ).strip()
     # The marker follows the prompt in the running agent's arguments, even after a pane rename.
     command = build_agent_command_line(tokens, prompt + _DASHBOARD_ASSISTANT_MARKER)
-    return [os.environ.get("SHELL", "/bin/sh"), "-ic", command], str(directory)
+    return [
+        "/bin/sh",
+        "-c",
+        '"$@" || { status=$?; printf \'\nWorkdash assistant failed (exit %s).\n\' "$status" >&2; exit "$status"; }',
+        "workdash-assistant",
+        os.environ.get("SHELL", "/bin/sh"),
+        "-ic",
+        command,
+    ], str(directory)
 
 
 def _launch_zellij_pane(
@@ -665,6 +675,7 @@ def _launch_zellij_pane(
         *(["--tab-id", str(tab_id)] if tab_id is not None else []),
         *(["--name", name] if name is not None else []),
         *(["--cwd", cwd] if cwd is not None else []),
+        "--close-on-exit",
     ]
     return _launch_zellij_command(
         action,
@@ -710,7 +721,6 @@ def _launch_zellij_command(
             preflight += '[ -f "$cmd" ] && [ -x "$cmd" ] || claim=missing; '
         argv = [
             *action,
-            "--close-on-exit",
             *(["--block-until-exit"] if blocking else []),
             "--",
             "/bin/sh",
@@ -1965,7 +1975,7 @@ class Zellij:
             action.extend(["new-tab", "--layout-string", _DASHBOARD_NEW_TAB_LAYOUT])
         else:
             action.extend(["new-pane", "--tab-id", str(tab), "--name", "workdash tui"])
-        action.append("--no-focus")
+        action.extend(["--no-focus", "--close-on-exit"])
 
         # Zellij saves pane commands; only the private auth file path may appear in argv.
         with tempfile.TemporaryDirectory(prefix="workdash-auth-") as directory:
@@ -2111,11 +2121,19 @@ class Zellij:
             return False
 
         if tui.get("tab_name") != "dashboard":
-            if not can_move(tui_id):
-                return
-            self.move_live_panes_to_group_tab(
-                session, [tui_id], "dashboard", context="Failed to move the dashboard TUI"
-            )
+            if (
+                tui.get("tab_id") is not None
+                and assistant is not None
+                and assistant.get("tab_id") == tui["tab_id"]
+                and not any(p.get("tab_name") == "dashboard" for p in panes)
+            ):
+                action("rename-tab", "--tab-id", str(tui["tab_id"]), "dashboard")
+            else:
+                if not can_move(tui_id):
+                    return
+                self.move_live_panes_to_group_tab(
+                    session, [tui_id], "dashboard", context="Failed to move the dashboard TUI"
+                )
         panes = self.load_zellij_panes(session)
         tui = find_zellij_pane(panes, tui_id)
         if tui is None or tui.get("tab_id") is None:
@@ -2159,7 +2177,7 @@ class Zellij:
             print(f"Warning: Dashboard cleanup skipped: {error}", file=sys.stderr, flush=True)
 
         # Keep the source tab occupied during cleanup: closing it can shift the user tab's position.
-        if not extras and assistant_id and assistant and assistant.get("tab_name") != "dashboard":
+        if not extras and assistant_id and assistant and assistant.get("tab_id") != tab_id:
             if not can_move(assistant_id):
                 return
             self.move_live_panes_to_group_tab(
@@ -2218,6 +2236,8 @@ class Zellij:
             except (OSError, RuntimeError, ValueError) as error:
                 raise RuntimeError(f"cannot restore the dashboard assistant: {error}") from error
             panes = self.load_zellij_panes(session)
+            if (pane := find_zellij_pane(panes, assistant_id)) and pane.get("is_held"):
+                return  # The assistant pane already shows its exit output.
 
         if not self._has_dashboard_split(panes, tui_id, assistant_id) and not extras:
             try:

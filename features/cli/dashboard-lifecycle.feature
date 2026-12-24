@@ -142,9 +142,17 @@ Feature: Start and reopen a persistent dashboard
     And the legacy shell stays open in the `user` tab
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S001
-  Scenario: Reopen after renaming the conversational agent pane
+  Scenario: Reopen after renaming the dashboard tab and its assistant pane
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
-    When the user renames the conversational agent pane and opens Workdash again
-    Then the renamed pane still holds the user's work below the original dashboard
+    When the user renames the dashboard tab and its assistant pane and opens Workdash again
+    Then the original tab is named `dashboard` again and the renamed assistant still holds the user's work below the original dashboard
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S040 @private_zellij_server
+  Scenario: Inspect a failed assistant without losing the running dashboard
+    Given the user has configured a conversational agent
+    When the user starts a new Workdash session
+    And approves Workdash's first Zellij permission prompt
+    And the user closes the assistant and reopens Workdash but the assistant fails to start
+    Then the original dashboard is still usable and the assistant pane shows its startup failure

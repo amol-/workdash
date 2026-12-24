@@ -2881,6 +2881,83 @@ def test_reattach_returns_live_panes_to_dashboard_tab(tmp_path, attempt):
 
 
 @pytest.mark.parametrize("attempt", range(2))
+def test_reattach_cleans_up_later_shell_after_renaming_dashboard(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes, wait = run["action"], run["panes"], run["wait_for"]
+            original_tab = panes()[tui]["tab_id"]
+            action("rename-tab", "--tab-id", str(original_tab), "old dashboard")
+            action("new-tab", "--name", "work")
+            run["reattach"]((tui, assistant))
+            restored = run["wait_for_split"](tui, assistant)
+            shell = action(
+                "new-pane", "--tab-id", str(restored[tui]["tab_id"]), "--no-focus"
+            ).strip()
+            run["type_in"](shell, "draft=preserved; echo SHELL_READY", enter=True)
+            wait(
+                lambda: run["screen"](shell),
+                lambda text: "SHELL_READY" in text.splitlines(),
+                "shell not ready",
+            )
+
+            fd = run["start"]()
+            wait(
+                lambda: (panes(), run["cli_output"][fd]),
+                lambda result: (
+                    result[0][shell]["tab_name"] == "user"
+                    or b"Zellij tab ID differs from its position" in result[1]
+                ),
+                "second attach did not repair the dashboard",
+            )
+            assert panes()[shell]["tab_name"] == "user"
+            assert run["wait_for_split"](tui, assistant)[tui]["tab_id"] == original_tab
+            run["type_in"](shell, 'printf "DRAFT:%s\\n" "$draft"', enter=True)
+            wait(
+                lambda: run["screen"](shell),
+                lambda text: "DRAFT:preserved" in text.splitlines(),
+                "shell lost its draft",
+            )
+
+
+def test_reattach_does_not_rename_the_project_tab_containing_only_the_tui(tmp_path, monkeypatch):
+    from workdash.launcher import zellij as zellij_client
+
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, panes = run["action"], run["panes"]
+            action("rename-tab", "--tab-id", str(panes()[tui]["tab_id"]), "old dashboard")
+            project = int(action("new-tab", "--name", "project").strip())
+            (shell,) = [pid for pid, pane in panes().items() if pane["tab_id"] == project]
+            with monkeypatch.context() as patch:
+                for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
+                    patch.setenv(key, run["env"][key])
+                zellij_client.move_live_panes_to_group_tab(
+                    _session_name_for_address(run["env"]["WORKDASH_HOST"]),
+                    [tui],
+                    "project",
+                    context="move TUI for test",
+                )
+            assert panes()[assistant]["tab_name"] == "old dashboard"
+            assert panes()[tui]["tab_id"] == project
+            action("focus-pane-id", shell, check=False)
+            run["wait_for"](
+                run["clients"], lambda clients: shell in clients.values(), "project not focused"
+            )
+
+            run["reattach"]((tui, assistant))
+            restored = run["wait_for_split"](tui, assistant)
+            assert restored[tui]["tab_id"] != project
+            assert restored[shell]["tab_id"] == project
+            assert restored[shell]["tab_name"] == "project"
+
+
+@pytest.mark.parametrize("attempt", range(2))
 def test_reattach_does_not_move_another_clients_focused_shell(tmp_path, attempt):
     with _private_socket_dir() as sockets:
         for run in dashboard_restart(tmp_path, sockets):

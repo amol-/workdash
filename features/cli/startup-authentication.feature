@@ -21,3 +21,11 @@ Feature: Sign in to GitHub before opening the dashboard
     Then the dashboard opens in the `dashboard` tab and shows "Fix the issue"
     When the user quits the dashboard and checks GitHub authentication in its replacement shell
     Then the replacement shell no longer uses the one-command token
+
+  @id:F-STARTUP-PREFLIGHT-S005
+  Scenario: Open the dashboard using a one-command GitHub CLI profile
+    Given the system is running inside a Zellij session
+    And the GitHub CLI is installed but not authenticated
+    And the user has a tracked issue titled "Fix the issue"
+    When the user selects an authenticated GitHub CLI profile and host only for `workdash`
+    Then the dashboard opens in the `dashboard` tab and shows "Fix the issue"

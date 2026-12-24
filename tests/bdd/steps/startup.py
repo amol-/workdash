@@ -164,7 +164,8 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
     gh.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        f'  "auth status") test "${{GH_TOKEN-}}" = workdash-test-token || test -f {shlex.quote(str(signed_in))} ;;\n'
+        f'  "auth status") test "${{GH_TOKEN-}}" = workdash-test-token || test -f {shlex.quote(str(signed_in))} '
+        '|| { test "${GH_HOST-}" = github.example.test && test -f "${GH_CONFIG_DIR-}/hosts.yml"; } ;;\n'
         f'  "auth login") touch {shlex.quote(str(signed_in))} ;;\n'
         "  *) exit 1 ;;\nesac\n"
     )
@@ -245,6 +246,15 @@ def _user_starts_interactive_dashboard(startup_pane):
 def _start_with_github_token(startup_pane):
     type_command, _ = startup_pane
     type_command("GH_TOKEN=workdash-test-token workdash")
+
+
+@when("the user selects an authenticated GitHub CLI profile and host only for `workdash`")
+def _start_with_github_profile(startup_pane, tmp_path):
+    profile = tmp_path / "GitHub profile"
+    profile.mkdir()
+    (profile / "hosts.yml").touch()
+    type_command, _ = startup_pane
+    type_command(f"GH_CONFIG_DIR={shlex.quote(str(profile))} GH_HOST=github.example.test workdash")
 
 
 @then("Workdash tells the user to sign in with `gh auth login`")
@@ -1002,23 +1012,62 @@ def _legacy_shell_moved(existing_session):
     assert lifecycle["panes"]()[shell]["tab_name"] == "user"
 
 
-@when("the user renames the conversational agent pane and opens Workdash again")
+@when(
+    "the user renames the dashboard tab and its assistant pane and opens Workdash again",
+    target_fixture="renamed_dashboard_tab",
+)
 def _reattach_with_renamed_assistant(dashboard_lifecycle, original_panes):
-    dashboard_lifecycle["action"]("rename-pane", "-p", original_panes[1], "conversation")
+    tui, assistant = original_panes
+    tab = dashboard_lifecycle["panes"]()[tui]["tab_id"]
+    dashboard_lifecycle["action"]("rename-pane", "-p", assistant, "conversation")
+    dashboard_lifecycle["action"]("rename-tab", "--tab-id", str(tab), "my dashboard")
+    dashboard_lifecycle["reattach"](original_panes)
+    return tab
+
+
+@then(
+    "the original tab is named `dashboard` again and the renamed assistant still holds the user's work below the original dashboard"
+)
+def _renamed_assistant_preserved(dashboard_lifecycle, original_panes, renamed_dashboard_tab):
+    tui, assistant = original_panes
+    panes = dashboard_lifecycle["wait_for_split"](tui, assistant)
+    assert panes[tui]["tab_id"] == renamed_dashboard_tab
+    assert panes[assistant]["title"] == "conversation"
+    assert "work-in-progress" in dashboard_lifecycle["screen"](assistant)
+
+
+@when("the user closes the assistant and reopens Workdash but the assistant fails to start")
+def _reattach_with_failing_assistant(dashboard_lifecycle, original_panes, tmp_path):
+    (tmp_path / "agent").write_text("#!/bin/sh\necho 'Could not load agent settings'\nexit 23\n")
+    dashboard_lifecycle["action"]("close-pane", "-p", original_panes[1])
     dashboard_lifecycle["reattach"](original_panes)
 
 
-@then("the renamed pane still holds the user's work below the original dashboard")
-def _renamed_assistant_preserved(dashboard_lifecycle, original_panes):
+@then("the original dashboard is still usable and the assistant pane shows its startup failure")
+def _assistant_failure_is_visible(dashboard_lifecycle, original_panes):
     tui, assistant = original_panes
-    dashboard_lifecycle["wait_for_split"](tui, assistant)
-    panes = dashboard_lifecycle["panes"]()
-    assert panes[assistant]["title"] == "conversation"
-    dashboard_lifecycle["wait_for"](
-        lambda: dashboard_lifecycle["screen"](assistant),
-        lambda text: "work-in-progress" in text,
-        "renamed assistant lost the draft",
+    lifecycle = dashboard_lifecycle
+    panes = lifecycle["wait_for"](
+        lifecycle["panes"],
+        lambda panes: any(
+            p["title"] == "workdash assistant" and p["exited"] for p in panes.values()
+        ),
+        "failed assistant pane did not stay open",
     )
+    (failed,) = [pid for pid, p in panes.items() if p["title"] == "workdash assistant"]
+    assert failed != assistant
+    assert panes[failed]["tab_id"] == panes[tui]["tab_id"]
+    assert panes[tui]["pane_y"] < panes[failed]["pane_y"]
+    output = lifecycle["screen"](failed)
+    assert "Could not load agent settings" in output
+    assert "Workdash assistant failed (exit 23)" in output
+    lifecycle["type_in"](tui, "/")
+    lifecycle["wait_for"](
+        lambda: lifecycle["screen"](tui),
+        lambda text: "Filter items by type" in text,
+        "original dashboard did not respond",
+    )
+    assert len(lifecycle["clients"]()) == 2
 
 
 @given(
