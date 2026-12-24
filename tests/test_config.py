@@ -2218,6 +2218,7 @@ def test_failed_automatic_installer_write_leaves_previous_install_usable(
     assert {file.name for file in destination.parent.iterdir()} == expected_files
 
 
+@pytest.mark.real_installer
 @pytest.mark.parametrize("on_path", [True, False])
 def test_dependencies_keep_existing_executables(tmp_path, monkeypatch, capsys, on_path):
     config_path = tmp_path / "settings" / "config.json"
