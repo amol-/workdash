@@ -482,11 +482,9 @@ def test_ensure_worktree_creates_a_target_clone_branch_for_a_targeted_todo(
     assert result == str(tmp_path / "owner_repo_todo_110")
     clone = Path(next(cmd[-1] for cmd in calls if cmd[:-1] == [*clone_command, target]))
     assert not any(cmd[:3] == ["gh", "issue", "view"] for cmd in calls)
+    assert clone == tmp_path / "owner_repo"
     if clone_command[0] == "git":
-        assert clone.is_relative_to(tmp_path / ".workdash-chat")
         assert not any(cmd[0] == "gh" for cmd in calls)
-    else:
-        assert clone == tmp_path / "owner_repo"
     wt_add = next(cmd for cmd in calls if cmd[:3] == ["git", "worktree", "add"])
     assert "wt-110" in wt_add
     assert "origin/HEAD" in wt_add
@@ -1447,6 +1445,7 @@ def test_ensure_new_issue_worktree_fast_forwards_parent_and_child_to_origin_defa
     ("target", "origin", "matches"),
     [
         ("https://codeberg.org/owner/repo.git", "git@codeberg.org:owner/repo", True),
+        ("https://gitlab.com/group/owner/repo.git", "https://gitlab.com/group/owner/repo", True),
         ("ssh://git@gitlab.com/group/owner/repo", "git://gitlab.com/group/owner/repo.git", True),
         ("https://codeberg.org/owner/repo", "https://github.com/owner/repo", False),
         ("owner/repo", "https://codeberg.org/owner/repo", False),
@@ -1455,10 +1454,25 @@ def test_ensure_new_issue_worktree_fast_forwards_parent_and_child_to_origin_defa
         ("https://github.com/owner/repo", "git@github.com:Owner/Repo.git", True),
         ("https://codeberg.org/owner/repo", "git@codeberg.org:Owner/Repo.git", False),
         ("https://gitlab.com/group/owner/repo", "https://gitlab.com/other/owner/repo", False),
-        ("alice@git.example:owner/repo.git", "bob@git.example:owner/repo.git", False),
+        ("https://forge.example/owner/repo.git", "git@forge.example:owner/repo.git", True),
+        (
+            "https://forge.example:2222/owner/repo.git",
+            "ssh://git@forge.example:2222/owner/repo",
+            True,
+        ),
+        ("https://forge.example/owner/repo.git", "ssh://git@forge.example:2222/owner/repo", False),
+        ("alice@forge.example:owner/repo.git", "bob@forge.example:owner/repo.git", False),
+        (
+            "https://alice@forge.example/owner/repo.git",
+            "ssh://bob@forge.example/owner/repo",
+            False,
+        ),
+        ("https://forge.example/owner/repo.git", "alice@forge.example:owner/repo", False),
+        ("alice@gitlab.com:owner/repo.git", "bob@gitlab.com:owner/repo", True),
+        ("https://forge.example//owner/repo.git", "git@forge.example:owner/repo", False),
     ],
 )
-def test_targeted_todo_discovery_requires_host_and_full_path(
+def test_targeted_todo_discovery_accepts_exact_or_compatible_remotes(
     tmp_path, monkeypatch, target, origin, matches
 ):
     candidate = tmp_path / "owner_repo_todo_110"
@@ -1649,11 +1663,9 @@ def test_first_chat_clone_honors_git_config_scoped_to_the_shared_checkout(
         )
         gh.chmod(0o755)
         monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
-    checkout = main_repo_path(workdir, target, git=git)
+    cache = Path(workdir) / ".workdash-chat"
     config = tmp_path / "gitconfig"
-    config.write_text(
-        f'[includeIf "gitdir:{checkout.resolve()}/.git"]\n\tpath = checkout.gitconfig\n'
-    )
+    config.write_text(f'[includeIf "gitdir:{cache.resolve()}/"]\n\tpath = checkout.gitconfig\n')
     (tmp_path / "checkout.gitconfig").write_text(
         f'[url "{clone_seed.as_uri()}"]\n\tinsteadOf = {origin}\n'
     )
@@ -1662,14 +1674,98 @@ def test_first_chat_clone_honors_git_config_scoped_to_the_shared_checkout(
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     monkeypatch.delenv("GIT_CONFIG_COUNT")
 
-    assert (
-        ensure_project_checkout(
-            workdir, target, git=git, github_client=GitHubClient(), unattended=Event()
-        )
-        == checkout
+    checkout = ensure_project_checkout(
+        workdir, target, git=git, github_client=GitHubClient(), unattended=Event()
     )
+    assert checkout.is_relative_to(cache)
     assert (checkout / "README.md").read_text() == "project files"
     assert git.remote_url(checkout, "origin") == origin
+
+
+def test_targeted_todos_with_different_ssh_logins_use_separate_bases(
+    tmp_path, monkeypatch, clone_seed
+):
+    alice_origin = "alice@forge.example:team/project.git"
+    bob_origin = "bob@forge.example:team/project.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", alice_origin)
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{clone_seed}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", bob_origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    workdir = str(tmp_path / "work")
+    git = GitHelper()
+
+    alice = Path(ensure_worktree(workdir, make_targeted_todo(target=alice_origin), git=git))
+    bob = Path(ensure_worktree(workdir, make_targeted_todo(111, target=bob_origin), git=git))
+
+    assert git.remote_url(alice, "origin") == alice_origin
+    assert git.remote_url(bob, "origin") == bob_origin
+    assert (bob / "README.md").read_text() == "project files"
+
+
+def test_cold_chats_with_different_ssh_logins_can_clone_concurrently(tmp_path, monkeypatch):
+    alice = "alice@forge.example:team/project.git"
+    bob = "bob@forge.example:team/project.git"
+    started, release = Event(), Event()
+    git = GitHelper()
+    github = MagicMock(spec=GitHubClient)
+
+    def clone(url, path, **kwargs):
+        subprocess.run(["git", "init", "-q", path], check=True)
+        subprocess.run(["git", "remote", "add", "origin", url], cwd=path, check=True)
+        if url == alice:
+            started.set()
+            assert release.wait(5)
+
+    def chat(url):
+        return ensure_project_checkout(
+            str(tmp_path),
+            git.resolve_repository(url),
+            git=git,
+            github_client=github,
+            unattended=Event(),
+        )
+
+    monkeypatch.setattr(git, "clone_repository", clone)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(chat, alice)
+        try:
+            assert started.wait(5)
+            bob_path = pool.submit(chat, bob).result(timeout=2)
+            assert git.remote_url(bob_path, "origin") == bob
+        finally:
+            release.set()
+        assert git.remote_url(first.result(timeout=5), "origin") == alice
+
+
+@pytest.mark.parametrize("todo", [False, True], ids=["issue", "targeted-todo"])
+def test_url_todo_base_does_not_take_a_future_item_worktree_path(
+    tmp_path, monkeypatch, clone_seed, todo
+):
+    suffix = "_todo_42" if todo else "_42"
+    url = f"https://gitlab.com/team/tools{suffix}.git"
+    github_origin = "https://github.com/team/tools.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{clone_seed}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", github_origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    subprocess.run(["git", "-C", str(clone_seed), "branch", "issue-42"], check=True)
+    git = GitHelper()
+    github = MagicMock(spec=GitHubClient)
+    github.clone_repository.side_effect = lambda _, dest: git.clone_repository(github_origin, dest)
+    workdir = str(tmp_path / "work")
+
+    first = Path(ensure_worktree(workdir, make_targeted_todo(target=url), git=git))
+    (first / "draft.md").write_text("Todo work")
+    item = make_targeted_todo(42, "team/tools") if todo else make_issue(42, "team/tools")
+    second = Path(ensure_worktree(workdir, item, git=git, github_client=github))
+
+    assert second.name == f"team_tools{suffix}"
+    assert git.remote_url(first, "origin") == url
+    assert git.remote_url(second, "origin") == github_origin
+    assert (first / "draft.md").read_text() == "Todo work"
+    assert (second / "README.md").read_text() == "project files"
 
 
 def test_chat_does_not_clone_into_a_linked_worktree_being_created(
@@ -1688,7 +1784,6 @@ def test_chat_does_not_clone_into_a_linked_worktree_being_created(
     target = git.resolve_repository("owner/tools_42")
     assert target is not None
     checkout = tmp_path / "owner_Tools_42"
-    chat_checkout = tmp_path / "owner_tools_42"
     started, release_worktree, stop_chat = Event(), Event(), Event()
     create_worktree = git.create_worktree
 
@@ -1715,24 +1810,44 @@ def test_chat_does_not_clone_into_a_linked_worktree_being_created(
                 github_client=github,
                 unattended=stop_chat,
             )
-            with pytest.raises(TimeoutError):
-                chat.result(timeout=0.5)
+            chat_checkout = chat.result(timeout=2)
+            assert chat_checkout != checkout
+            assert git.remote_url(chat_checkout, "origin") == chat_origin
+            github.clone_repository.assert_called_once()
             release_worktree.set()
             assert coding.result(timeout=5) == str(checkout)
-            if chat_checkout.exists() and chat_checkout.samefile(checkout):
-                with pytest.raises(RuntimeError, match="belongs to a different repository"):
-                    chat.result(timeout=5)
-                github.clone_repository.assert_not_called()
-            else:
-                assert chat.result(timeout=5) == chat_checkout
-                github.clone_repository.assert_called_once()
-                assert git.remote_url(chat_checkout, "origin") == chat_origin
         finally:
             release_worktree.set()
             stop_chat.set()
 
     assert (checkout / "draft.md").read_text() == "uncommitted work"
     assert git.branch_tracks_repository(checkout, "issue-42", "owner/Tools")
+
+
+def test_chat_does_not_reuse_a_linked_worktree_with_the_matching_origin(
+    tmp_path, monkeypatch, clone_seed
+):
+    origin = "https://codeberg.org/owner/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git = GitHelper()
+    checkout = tmp_path / "base"
+    git.clone_repository(origin, checkout)
+    linked = tmp_path / "owner_repo"
+    subprocess.run(["git", "worktree", "add", "-b", "draft", str(linked)], cwd=checkout, check=True)
+    (linked / "README.md").write_text("unpublished work")
+
+    shared = ensure_project_checkout(
+        str(tmp_path),
+        git.resolve_repository(origin),
+        git=git,
+        github_client=MagicMock(spec=GitHubClient),
+        unattended=Event(),
+    )
+
+    assert shared != linked
+    assert (shared / "README.md").read_text() == "project files"
+    assert (linked / "README.md").read_text() == "unpublished work"
 
 
 @pytest.mark.parametrize("locked_before", [False, True])
@@ -1755,7 +1870,7 @@ def test_chat_reuses_a_checkout_in_a_read_only_work_directory(
         origin, dest, **kw
     )
     if locked_before:
-        ensure_project_checkout(
+        shared = ensure_project_checkout(
             str(workdir), target, git=git, github_client=github, unattended=Event()
         )
         github.reset_mock()
@@ -1783,7 +1898,6 @@ def test_chat_preserves_a_checkout_created_by_another_git_clone(tmp_path, monkey
     git = GitHelper()
     target = git.resolve_repository("owner/repo")
     assert target is not None
-    checkout = tmp_path / "owner_repo"
     github = MagicMock(spec=GitHubClient)
 
     def clone(_repo, destination, **kwargs):
@@ -1796,13 +1910,69 @@ def test_chat_preserves_a_checkout_created_by_another_git_clone(tmp_path, monkey
         ensure_project_checkout(
             str(tmp_path), target, git=git, github_client=github, unattended=Event()
         )
+    checkout = github.clone_repository.call_args.args[1]
     assert f"Inspect {checkout} and move it aside before retrying" in str(error.value)
     assert git.repository_matches(checkout, target)
     assert (checkout / "draft.md").read_text() == "unpublished work"
 
 
-def test_chat_and_coding_refuse_a_checkout_left_by_an_interrupted_chat_clone(
+def test_chat_does_not_reuse_a_checkout_about_to_be_removed_by_cancelled_clone(
     tmp_path, monkeypatch, clone_seed
+):
+    origin = "https://github.com/owner/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    writer_git, reader_git = GitHelper(), GitHelper()
+    target = writer_git.resolve_repository("owner/repo")
+    assert target is not None
+    github = MagicMock(spec=GitHubClient)
+    cloned, cancel = Event(), Event()
+
+    def clone(_repo, path, **kwargs):
+        writer_git.clone_repository(origin, path, **kwargs)
+        cloned.set()
+        assert cancel.wait(10)
+
+    github.clone_repository.side_effect = clone
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(
+            ensure_project_checkout,
+            str(tmp_path),
+            target,
+            git=writer_git,
+            github_client=github,
+            unattended=cancel,
+        )
+        matches = reader_git.repository_matches
+
+        def cancel_after_origin_proof(path, expected):
+            result = matches(path, expected)
+            if result:
+                cancel.set()
+                with pytest.raises(RuntimeError, match="server is stopping"):
+                    writer.result(timeout=5)
+                assert not path.exists()
+            return result
+
+        monkeypatch.setattr(reader_git, "repository_matches", cancel_after_origin_proof)
+        try:
+            assert cloned.wait(5)
+            with pytest.raises(RuntimeError, match="owner/repo is busy; retry"):
+                ensure_project_checkout(
+                    str(tmp_path), target, git=reader_git, github_client=github, unattended=Event()
+                )
+        finally:
+            cancel.set()
+        with pytest.raises(RuntimeError, match="server is stopping"):
+            writer.result(timeout=5)
+
+    assert not github.clone_repository.call_args.args[1].exists()
+    github.clone_repository.assert_called_once()
+
+
+@pytest.mark.parametrize("coding", [False, True], ids=["chat", "coding"])
+def test_chat_and_coding_refuse_a_checkout_left_by_an_interrupted_clone(
+    tmp_path, monkeypatch, clone_seed, coding
 ):
     origin = "https://github.com/owner/tools_42.git"
     coding_origin = "https://github.com/owner/Tools.git"
@@ -1818,21 +1988,25 @@ import sys
 from threading import Event
 from workdash.git import GitHelper
 from workdash.github_client import GitHubClient
-from workdash.repo_worktree import ensure_project_checkout
+from test_repo_worktree import make_issue
+from workdash.repo_worktree import ensure_project_checkout, ensure_worktree
 
-workdir, origin = sys.argv[1:]
+workdir, origin, mode = sys.argv[1:]
 git, github = GitHelper(), GitHubClient()
-def clone(repo, destination, *, unattended, config):
-    subprocess.run(['git', 'clone', '--no-checkout', '--config', config, origin, str(destination)],
-                   check=True)
+def clone(repo, destination, *, unattended=None, config=None):
+    subprocess.run(['git', 'clone', '--no-checkout', origin, str(destination)], check=True)
+    print(destination, flush=True)
     os._exit(23)
 
 github.clone_repository = clone
-ensure_project_checkout(workdir, git.resolve_repository('owner/tools_42'), git=git,
-                        github_client=github, unattended=Event())
+if mode == 'coding':
+    ensure_worktree(workdir, make_issue(1, 'owner/tools_42'), git=git, github_client=github)
+else:
+    ensure_project_checkout(workdir, git.resolve_repository('owner/tools_42'), git=git,
+                            github_client=github, unattended=Event())
 """
     stopped = subprocess.run(
-        [sys.executable, "-c", child_code, str(tmp_path), origin],
+        [sys.executable, "-c", child_code, str(tmp_path), origin, "coding" if coding else "chat"],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
         capture_output=True,
         text=True,
@@ -1842,7 +2016,7 @@ ensure_project_checkout(workdir, git.resolve_repository('owner/tools_42'), git=g
     git = GitHelper()
     target = git.resolve_repository("owner/tools_42")
     assert target is not None
-    checkout = tmp_path / "owner_tools_42"
+    checkout = Path(stopped.stdout.strip())
     assert git.repository_matches(checkout, target)
     assert not (checkout / "README.md").exists()
 
@@ -1857,7 +2031,7 @@ ensure_project_checkout(workdir, git.resolve_repository('owner/tools_42'), git=g
         )
     github.clone_repository.assert_not_called()
     alias = tmp_path / "owner_Tools_42"
-    if not alias.exists():
+    if not coding and not alias.exists():
         subprocess.run(["git", "-C", str(clone_seed), "branch", "issue-42"], check=True)
         git.clone_repository(coding_origin, tmp_path / "owner_tools")
         assert ensure_worktree(str(tmp_path), make_issue(42, "owner/Tools"), git=git) == str(alias)
@@ -1880,11 +2054,11 @@ ensure_project_checkout(workdir, git.resolve_repository('owner/tools_42'), git=g
         ensure_project_checkout(
             str(tmp_path), target, git=git, github_client=github, unattended=Event()
         )
-        == checkout
+        == tmp_path / "owner_tools_42"
     )
 
 
-def test_chat_waits_for_another_process_and_preserves_its_linked_worktree(
+def test_chat_can_retry_an_external_clone_and_preserve_its_linked_worktree(
     tmp_path, monkeypatch, clone_seed
 ):
     origin = "https://github.com/owner/repo.git"
@@ -1939,11 +2113,17 @@ subprocess.run(['git', '-C', worktree, '-c', 'user.name=Test', '-c', 'user.email
                 github_client=github,
                 unattended=stop,
             )
-            with pytest.raises(TimeoutError):
-                chat.result(timeout=0.5)
+            with pytest.raises(RuntimeError, match="owner/repo is busy; retry"):
+                chat.result(timeout=2)
+            assert not (Path(workdir) / ".workdash-chat").exists()
             _, stderr = child.communicate("release\n", timeout=5)
             assert child.returncode == 0, stderr
-            assert chat.result(timeout=5) == Path(workdir) / "owner_repo"
+            assert (
+                ensure_project_checkout(
+                    workdir, target, git=git, github_client=github, unattended=stop
+                )
+                == Path(workdir) / "owner_repo"
+            )
         finally:
             stop.set()
             if child.poll() is None:
@@ -1972,6 +2152,68 @@ def test_branch_lookup_excludes_the_shared_checkout(tmp_path, monkeypatch, clone
 
 
 @pytest.mark.parametrize(
+    "origin, edited_origin",
+    [
+        (
+            "https://alice@git.example:8443/group/owner/repo.git",
+            "ssh://git@git.example:8443/group/owner/repo",
+        ),
+        (
+            "ssh://git@git.example:8443/group/owner/repo.git",
+            "https://git.example:8443/group/owner/repo",
+        ),
+    ],
+    ids=["authenticated-https-to-ssh", "ssh-to-https"],
+)
+def test_only_existing_todo_reuses_a_cached_checkout_after_an_origin_edit(
+    tmp_path, monkeypatch, clone_seed, origin, edited_origin
+):
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    workdir = str(tmp_path / "work")
+    git = GitHelper()
+    target = git.resolve_repository(origin)
+    assert target is not None
+    github = MagicMock(spec=GitHubClient)
+
+    assert existing_worktree_for_branch(workdir, origin, "draft", git=git) is None
+    assert not Path(workdir).exists()
+    shared = ensure_project_checkout(
+        workdir, target, git=git, github_client=github, unattended=Event()
+    )
+    linked = Path(workdir) / "owner_repo_todo_110"
+    subprocess.run(["git", "worktree", "add", "-qb", "draft", str(linked)], cwd=shared, check=True)
+    assert existing_worktree_for_branch(workdir, origin, "draft", git=git) == linked
+    subprocess.run(["git", "remote", "set-url", "origin", edited_origin], cwd=shared, check=True)
+
+    assert existing_worktree_for_branch(workdir, origin, "draft", git=git) is None
+    (linked / "draft.md").write_text("unpublished Todo work")
+    todo = make_targeted_todo(target=origin)
+    assert ensure_worktree(workdir, todo, git=git, github_client=github) == str(linked)
+    assert (linked / "draft.md").read_text() == "unpublished Todo work"
+    with pytest.raises(RuntimeError, match="belongs to a different repository"):
+        ensure_project_checkout(workdir, target, git=git, github_client=github, unattended=Event())
+
+
+def test_retargeted_todo_does_not_reuse_distinct_self_hosted_https_paths(
+    tmp_path, monkeypatch, clone_seed
+):
+    origin = "https://git.example/team/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git = GitHelper()
+    todo = make_targeted_todo(target=origin)
+    worktree = Path(ensure_worktree(str(tmp_path), todo, git=git))
+    (worktree / "draft.md").write_text("unpublished Todo work")
+
+    todo.todo_target = origin.removesuffix(".git")
+    assert existing_worktree_path(str(tmp_path), todo, git=git) is None
+    with pytest.raises(RuntimeError, match="belongs to a different repository"):
+        ensure_worktree(str(tmp_path), todo, git=git)
+    assert git.remote_url(worktree, "origin") == origin
+    assert (worktree / "draft.md").read_text() == "unpublished Todo work"
+
+
+@pytest.mark.parametrize(
     "legacy_repo",
     [None, "Owner/Repo", "other/repo"],
     ids=["new-checkout", "mixed-case-legacy", "mixed-case-other-repo"],
@@ -1983,7 +2225,6 @@ def test_github_case_variants_share_chat_and_coding_checkout(
     origin = "https://github.com/Owner/Repo"
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
     legacy = Path(workdir) / "Owner_Repo"
-    base = legacy if legacy_repo == "Owner/Repo" else Path(workdir) / "owner_repo"
     git = GitHelper()
     github = MagicMock(spec=GitHubClient)
 
@@ -1999,23 +2240,27 @@ def test_github_case_variants_share_chat_and_coding_checkout(
             check=True,
         )
         (legacy / "notes.txt").write_text("local notes")
-        if legacy_repo == "other/repo" and base.exists():
-            pytest.skip("case-insensitive filesystem cannot hold both checkout paths")
 
-    for project in ("OWNER/Repo", "owner/repo"):
-        target = git.resolve_repository(project)
-        assert target is not None
-        assert (
-            ensure_project_checkout(
-                workdir, target, git=git, github_client=github, unattended=Event()
-            )
-            == base
+    checkouts = [
+        ensure_project_checkout(
+            workdir,
+            git.resolve_repository(project),
+            git=git,
+            github_client=github,
+            unattended=Event(),
         )
+        for project in ("OWNER/Repo", "owner/repo")
+    ]
+    assert checkouts[0] == checkouts[1]
+    if legacy_repo == "Owner/Repo":
+        assert checkouts[0] == legacy
+    else:
+        assert checkouts[0].is_relative_to(Path(workdir) / ".workdash-chat")
 
     worktree = Path(ensure_worktree(workdir, make_issue(1), git=git, github_client=github))
     assert git.branch_tracks_repository(worktree, "issue-1", "owner/repo")
     assert existing_worktree_for_branch(workdir, "Owner/REPO", "issue-1", git=git) == worktree
-    assert github.clone_repository.call_count == (0 if base == legacy else 1)
+    assert github.clone_repository.call_count == (0 if legacy_repo == "Owner/Repo" else 1)
     if legacy_repo is not None:
         assert (legacy / "notes.txt").read_text() == "local notes"
         assert (
@@ -2045,7 +2290,6 @@ def test_chat_reuses_the_ordinary_checkout_without_blocking_ordinary_work(
     git = GitHelper()
     github = GitHubClient()
     first_clone_started, finish_first_clone = Event(), Event()
-    chat_started = Event()
     chat_stop = Event()
     clones = []
 
@@ -2066,7 +2310,6 @@ def test_chat_reuses_the_ordinary_checkout_without_blocking_ordinary_work(
     assert target is not None
 
     def prepare_chat():
-        chat_started.set()
         return ensure_project_checkout(
             workdir,
             target,
@@ -2086,17 +2329,12 @@ def test_chat_reuses_the_ordinary_checkout_without_blocking_ordinary_work(
         try:
             assert first_clone_started.wait(5)
             overlapping = pool.submit(second)
-            if coding_first:
-                assert chat_started.wait(5)
-                with pytest.raises(TimeoutError):
-                    overlapping.result(timeout=0.5)
-            else:
-                with pytest.raises(RuntimeError, match="clone.*in progress.*retry"):
-                    overlapping.result(timeout=2)
+            with pytest.raises(RuntimeError, match="(busy|in progress).*retry"):
+                overlapping.result(timeout=2)
             finish_first_clone.set()
             if coding_first:
                 worktree = blocked.result(timeout=5)
-                base = overlapping.result(timeout=5)
+                base = prepare_chat()
             else:
                 base = blocked.result(timeout=5)
                 worktree = prepare_code()
@@ -2105,16 +2343,12 @@ def test_chat_reuses_the_ordinary_checkout_without_blocking_ordinary_work(
             chat_stop.set()
 
     assert clones == (["coding"] if coding_first else ["chat"])
-    assert main_repo_path(workdir, project) == base
     legacy = Path(workdir) / "owner_repo"
-    if mirror:
+    if coding_first:
+        assert base == legacy
+    else:
         assert not legacy.exists()
         assert base.is_relative_to(Path(workdir) / ".workdash-chat")
-        chat_stop = Event()
-        assert prepare_chat() == base
-        assert clones == (["coding"] if coding_first else ["chat"])
-    else:
-        assert base == legacy
     assert git.repository_matches(base, project)
     assert (base / "local.md").read_text() == ("coding" if coding_first else "chat")
     assert (worktree / "README.md").read_text() == "project files"
@@ -2124,6 +2358,58 @@ def test_chat_reuses_the_ordinary_checkout_without_blocking_ordinary_work(
         )
         == worktree
     )
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["cached-chat", "cold-chat"])
+def test_chat_can_open_while_another_host_downloads_a_same_named_repo(
+    tmp_path, monkeypatch, clone_seed, warm
+):
+    codeberg = "https://codeberg.org/owner/repo.git"
+    gitlab = "https://gitlab.com/owner/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", codeberg)
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{clone_seed}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", gitlab)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git = GitHelper()
+    github = MagicMock(spec=GitHubClient)
+    workdir = str(tmp_path / "work")
+    started, release = Event(), Event()
+    real_clone = git.clone_repository
+
+    def clone(url, destination, **kwargs):
+        real_clone(url, destination, **kwargs)
+        if url == gitlab:
+            started.set()
+            assert release.wait(5)
+
+    def chat(url):
+        return ensure_project_checkout(
+            workdir, git.resolve_repository(url), git=git, github_client=github, unattended=Event()
+        )
+
+    cached = chat(codeberg) if warm else None
+    if cached is not None:
+        (cached / "draft.md").write_text("Chat work")
+    monkeypatch.setattr(git, "clone_repository", clone)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        coding = pool.submit(ensure_worktree, workdir, make_targeted_todo(target=gitlab), git=git)
+        try:
+            assert started.wait(5)
+            with pytest.raises(RuntimeError, match="busy.*retry"):
+                pool.submit(chat, gitlab).result(timeout=2)
+            checkout = pool.submit(chat, codeberg).result(timeout=2)
+            assert git.remote_url(checkout, "origin") == codeberg
+            if cached is not None:
+                assert checkout == cached
+                assert (checkout / "draft.md").read_text() == "Chat work"
+            assert not coding.done()
+        finally:
+            release.set()
+        worktree = Path(coding.result(timeout=5))
+
+    assert chat(codeberg) == checkout
+    assert git.remote_url(chat(gitlab), "origin") == git.remote_url(worktree, "origin") == gitlab
 
 
 def test_ordinary_work_can_reuse_a_checkout_while_chat_verifies_it(
@@ -2170,49 +2456,6 @@ def test_ordinary_work_can_reuse_a_checkout_while_chat_verifies_it(
     github.clone_repository.assert_not_called()
 
 
-def test_cancelling_chat_does_not_wait_for_an_ordinary_clone(tmp_path, monkeypatch, clone_seed):
-    workdir = str(tmp_path / "work")
-    origin = "https://github.com/owner/repo"
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
-    git, github = GitHelper(), GitHubClient()
-    target = git.resolve_repository("owner/repo")
-    assert target is not None
-    clone_started, release_clone, chat_started, chat_stop = Event(), Event(), Event(), Event()
-
-    def clone(repo, destination, *, unattended=None):
-        assert unattended is None
-        destination.mkdir()
-        clone_started.set()
-        assert release_clone.wait(10)
-        subprocess.run(["git", "clone", "-q", origin, str(destination)], check=True)
-
-    def prepare_chat():
-        chat_started.set()
-        return ensure_project_checkout(
-            workdir, target, git=git, github_client=github, unattended=chat_stop
-        )
-
-    monkeypatch.setattr(github, "clone_repository", clone)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        ordinary = pool.submit(
-            ensure_worktree, workdir, make_issue(1), git=git, github_client=github
-        )
-        try:
-            assert clone_started.wait(5)
-            chat = pool.submit(prepare_chat)
-            assert chat_started.wait(5)
-            with pytest.raises(TimeoutError):
-                chat.result(timeout=0.5)
-            chat_stop.set()
-            with pytest.raises(RuntimeError, match="server is stopping"):
-                chat.result(timeout=2)
-            assert not ordinary.done()
-        finally:
-            chat_stop.set()
-            release_clone.set()
-        assert (Path(ordinary.result(timeout=5)) / "README.md").read_text() == "project files"
-
-
 @pytest.mark.parametrize("occupied", ["main", "worktree", "branch"])
 def test_targeted_todo_conflicts_never_mutate_another_repository(tmp_path, monkeypatch, occupied):
     main = tmp_path / "owner_repo"
@@ -2224,8 +2467,8 @@ def test_targeted_todo_conflicts_never_mutate_another_repository(tmp_path, monke
     marker = candidate / "work.txt"
     marker.write_text("uncommitted work")
     item = make_targeted_todo()
-    host = "github.com" if occupied == "main" else "codeberg.org"
-    item.todo_target = f"https://{host}/owner/repo.git"
+    if occupied != "main":
+        item.todo_target = "https://codeberg.org/owner/repo.git"
     calls = []
 
     def fake_run(command, **kwargs):
@@ -2235,6 +2478,8 @@ def test_targeted_todo_conflicts_never_mutate_another_repository(tmp_path, monke
             origin = "https://gitlab.com/owner/repo" if wrong else item.todo_target
             return subprocess.CompletedProcess(command, 0, stdout=origin, stderr="")
         if command == ["git", "rev-parse", "--show-toplevel"]:
+            if occupied == "main":
+                return subprocess.CompletedProcess(command, 128, stdout="")
             return _git_show_toplevel(command, kwargs["cwd"])
         if command == ["git", "worktree", "list", "--porcelain"]:
             return subprocess.CompletedProcess(
@@ -2250,16 +2495,20 @@ def test_targeted_todo_conflicts_never_mutate_another_repository(tmp_path, monke
     assert all(command[0] == "git" for command in calls)
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["new-scoped-base", "existing-legacy-base"])
-def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monkeypatch, legacy):
+@pytest.mark.parametrize(
+    "repo,legacy",
+    [("repo", False), ("repo", True), ("repo_42", True)],
+    ids=["new-legacy-base", "existing-legacy-base", "existing-item-shaped-legacy-base"],
+)
+def test_url_target_clone_worktree_reuse_and_missing_default_head(
+    tmp_path, monkeypatch, repo, legacy
+):
     # Only the final checkout directory opts into the local transport rewrite.
     workdir = tmp_path / "workdir"
-    scoped = workdir / ".workdash-chat"
-    legacy_base = workdir / "owner_repo"
-    checkout = legacy_base if legacy else scoped / "*" / "owner_repo"
+    main = workdir / f"owner_{repo}"
     config = tmp_path / "gitconfig"
     rewrite = tmp_path / "rewrite.gitconfig"
-    config.write_text(f'[includeIf "gitdir:{checkout}/.git"]\n    path = {rewrite}\n')
+    config.write_text(f'[includeIf "gitdir:{main}/.git"]\n    path = {rewrite}\n')
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
@@ -2270,8 +2519,9 @@ def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monk
     (origin / "source.py").write_text("value = 42\n")
     subprocess.run(["git", "add", "."], cwd=origin, check=True)
     subprocess.run(["git", "commit", "-m", "initial"], cwd=origin, check=True, capture_output=True)
-    target = "https://gitlab.com/group/owner/repo.git"
-    rewrite.write_text(f'[url "{origin}"]\n    insteadOf = {target}\n')
+    target = f"https://gitlab.com/group/owner/{repo}.git"
+    ssh = f"git@gitlab.com:group/owner/{repo}.git"
+    rewrite.write_text(f'[url "{origin}"]\n    insteadOf = {target}\n    insteadOf = {ssh}\n')
     real_run = subprocess.run
     issue_bodies = []
 
@@ -2291,29 +2541,24 @@ def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monk
     )
     item.todo_target = todo_target_from_body(issue_bodies[0])
     assert item.todo_target == target
-    assert display_repo(item) == "owner/repo"
+    assert display_repo(item) == f"owner/{repo}"
     if legacy:
         workdir.mkdir()
-        subprocess.run(["git", "clone", "-q", target, str(legacy_base)], check=True)
+        subprocess.run(["git", "clone", "-q", ssh, str(main)], check=True)
 
     worktree = Path(ensure_worktree(str(workdir), item))
 
-    assert worktree.name == "owner_repo_todo_110"
+    assert worktree.name == f"owner_{repo}_todo_110"
+    assert GitHelper().remote_url(worktree, "origin") == (ssh if legacy else target)
     assert (worktree / "source.py").read_text() == "value = 42\n"
     assert existing_worktree_path(str(workdir), item) == worktree
     assert ensure_worktree(str(workdir), item) == str(worktree)
-    item.todo_target = "https://gitlab.com/other-group/owner/repo.git"
+    item.todo_target = f"https://gitlab.com/other-group/owner/{repo}.git"
     assert existing_worktree_path(str(workdir), item) is None
     with pytest.raises(RuntimeError, match="belongs to a different repository"):
         ensure_worktree(str(workdir), item)
     assert (worktree / "source.py").read_text() == "value = 42\n"
     item.todo_target = target
-    if legacy:
-        assert not list(scoped.glob("*/owner_repo"))
-        main = legacy_base
-    else:
-        assert not legacy_base.exists()
-        main = next(scoped.glob("*/owner_repo"))
     subprocess.run(
         ["git", "symbolic-ref", "--delete", "refs/remotes/origin/HEAD"], cwd=main, check=True
     )
@@ -2343,7 +2588,7 @@ def test_url_clone_failures_have_context_and_preserve_cause(tmp_path, monkeypatc
 
     def fake_run(command, **kwargs):
         assert command[:-1] == ["git", "clone", item.todo_target]
-        assert Path(command[-1]).is_relative_to(tmp_path / ".workdash-chat")
+        assert Path(command[-1]) == tmp_path / "owner_repo"
         raise failure
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -2352,15 +2597,13 @@ def test_url_clone_failures_have_context_and_preserve_cause(tmp_path, monkeypatc
     ) as error:
         ensure_worktree(str(tmp_path), item)
     assert error.value.__cause__ is failure
+    assert not (tmp_path / ".workdash-chat").exists()
 
 
-@pytest.mark.parametrize("occupied", ["owner_repo", "owner_repo_42"])
-def test_github_issue_rejects_same_named_clone_or_worktree_on_another_host(
-    tmp_path, monkeypatch, occupied
-):
+def test_github_issue_rejects_same_named_item_worktree_on_another_host(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    candidate = tmp_path / occupied
+    candidate = tmp_path / "owner_repo_42"
     subprocess.run(["git", "init", str(candidate)], check=True, capture_output=True)
     subprocess.run(
         ["git", "remote", "add", "origin", "https://codeberg.org/owner/repo.git"],

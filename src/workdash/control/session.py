@@ -1876,13 +1876,18 @@ class WorkdashSession:
             backend=target.host,
             todo_target=quote(project),
         )
-        checkout = ensure_project_checkout(
-            self.config.workdir,
-            target,
-            git=self.git,
-            github_client=self.backend.github_client,
-            unattended=self._chat_stop,
-        )
+        try:
+            checkout = ensure_project_checkout(
+                self.config.workdir,
+                target,
+                git=self.git,
+                github_client=self.backend.github_client,
+                unattended=self._chat_stop,
+            )
+        except CheckoutCloneInProgress as error:
+            raise WorkdashControlError(
+                "project_busy", str(error), status=HTTPStatus.CONFLICT
+            ) from error
         self._require_chat_running()
         while not self._lock.acquire(timeout=0.1):
             self._require_chat_running()

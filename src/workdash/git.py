@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 
 _CLONE_TIMEOUT_SECONDS = 120
+_PUBLIC_FORGES = {"github.com", "gitlab.com", "codeberg.org"}
+_SSH_TRANSPORTS = {"ssh", "scp"}
 
 
 class BinaryFileError(ValueError):
@@ -27,14 +29,17 @@ class BinaryFileError(ValueError):
 
 @dataclass(frozen=True)
 class RepositoryTarget:
-    """Parsed repository coordinates and the key used to prove checkout identity."""
+    """Repository coordinates, with exact remote identity and local checkout compatibility."""
 
     reference: str
     host: str
     path: str
-    key: str
+    remote_identity: str
+    transport: str
     shorthand: bool
     has_embedded_credentials: bool
+    login: str | None
+    todo_path: str
 
     @property
     def clone_reference(self) -> str:
@@ -43,6 +48,19 @@ class RepositoryTarget:
     @property
     def repository_url(self) -> str:
         return f"https://{self.clone_reference}" if self.shorthand else self.reference
+
+    def _matches_named_todo(self, target: RepositoryTarget) -> bool:
+        """Keep existing Todo work across standard origin edits, not fresh clones."""
+        if self.remote_identity == target.remote_identity:
+            return True
+        if self.host != target.host or self.todo_path != target.todo_path:
+            return False
+        transports = {self.transport, target.transport}
+        if "https" not in transports or not transports & _SSH_TRANSPORTS:
+            return False
+        # An HTTPS username authenticates the request; an SSH login can select a namespace.
+        ssh = target if self.transport == "https" else self
+        return ssh.login == "git"
 
 
 class GitHelper:
@@ -404,13 +422,15 @@ class GitHelper:
         self, candidate: Path, item: WorkItem, *, directory: Path | None = None
     ) -> bool:
         if item.todo_target is not None:
-            # A targeted todo works on the target's code, so its worktree is a
-            # clone of the target under a name of its own.
-            if not self.repository_matches(candidate, item.todo_target, directory=directory):
+            checkout = directory or candidate
+            if not self.is_worktree_root(checkout):
+                return False
+            target = self.resolve_repository(item.todo_target)
+            origin = self.resolve_repository(self.remote_url(checkout, "origin") or "")
+            if target is None or origin is None or not origin._matches_named_todo(target):
                 return False
             name = self.worktree_name(item.todo_target, item.number, todo=True)
-            identity = self.repository_identity(item.todo_target)
-            if identity is not None and identity[0] == "github.com":
+            if target.host == "github.com":
                 return candidate.name.lower() == name.lower()
             return candidate.name == name
         if not self.is_worktree_root(directory or candidate):
@@ -531,29 +551,29 @@ class GitHelper:
             and merge.stdout.splitlines() == [ref]
             and configured_remote.returncode == 0
             and configured_remote.stdout.splitlines() == [remote]
-            and self._remote_matches_repository(candidate, remote, repo)
+            and self._remote_has_identity(candidate, remote, repo)
         )
 
-    def repository_matches(
-        self, candidate: Path, target: str | RepositoryTarget, *, directory: Path | None = None
-    ) -> bool:
-        """Prove repository identity using the origin host and full repository path."""
-        checkout = directory or candidate
-        return self.is_worktree_root(checkout) and self._remote_matches_repository(
-            checkout, "origin", target
+    def repository_matches(self, candidate: Path, target: str | RepositoryTarget) -> bool:
+        """Check origin's exact identity, including transport and login on unknown hosts."""
+        return self.is_worktree_root(candidate) and self._remote_has_identity(
+            candidate, "origin", target
         )
 
     @classmethod
     def resolve_repository(cls, target: str) -> RepositoryTarget | None:
-        """Resolve repository coordinates and the canonical checkout key."""
+        """Resolve repository coordinates and exact remote identity."""
         if _REPOSITORY_RE.fullmatch(target):
             return RepositoryTarget(
                 target,
                 "github.com",
                 target,
                 f"github.com/{target.lower()}",
+                transport="github",
                 shorthand=True,
                 has_embedded_credentials=False,
+                login=None,
+                todo_path=target.lower(),
             )
         if not target or any(char.isspace() for char in target):
             return None
@@ -579,26 +599,30 @@ class GitHelper:
             except ValueError:
                 return None
         host = host.lower()
-        path = server_path if transport == "scp" else server_path.lstrip("/")
-        path = path.rstrip("/").removesuffix(".git")
+        todo_path = server_path if transport == "scp" else server_path.removeprefix("/")
+        todo_path = todo_path.rstrip("/").removesuffix(".git")
+        path = todo_path if transport == "scp" else todo_path.lstrip("/")
         parts = path.split("/")
         if len(parts) < 2 or any(part in {"", ".", ".."} for part in parts):
             return None
-        if host in {"github.com", "gitlab.com", "codeberg.org"}:
-            key = f"{host}/{path.lower() if host == 'github.com' else path}"
+        if host in _PUBLIC_FORGES:
+            identity = f"{host}/{path.lower() if host == 'github.com' else path}"
         elif transport == "scp":
-            key = f"{login}@{host}:{server_path}"
+            identity = f"{login}@{host}:{server_path}"
         else:
             # Other servers may serve distinct repositories by login, transport, or literal path.
             authority = f"{login}@{host}" if login is not None else host
-            key = f"{transport}://{authority}{server_path}"
+            identity = f"{transport}://{authority}{server_path}"
         return RepositoryTarget(
             target,
             host,
             path,
-            key,
+            identity,
+            transport=transport,
             shorthand=False,
             has_embedded_credentials=has_embedded_credentials,
+            login=login,
+            todo_path=todo_path.lower() if host == "github.com" else todo_path,
         )
 
     @classmethod
@@ -924,12 +948,16 @@ class GitHelper:
             return ""
         return f"{parts[-2]}/{parts[-1]}"
 
-    def _remote_matches_repository(
+    def _remote_has_identity(
         self, candidate: Path, remote: str, target: str | RepositoryTarget
     ) -> bool:
         origin = self.resolve_repository(self.remote_url(candidate, remote) or "")
         expected = self.resolve_repository(target) if isinstance(target, str) else target
-        return origin is not None and expected is not None and origin.key == expected.key
+        return (
+            origin is not None
+            and expected is not None
+            and origin.remote_identity == expected.remote_identity
+        )
 
 
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")

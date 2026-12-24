@@ -4071,21 +4071,16 @@ def _stub_chat_pane(monkeypatch, session):
 
 
 @pytest.mark.parametrize(
-    "project,backend,checkout_name,clone_argv",
+    "project,backend,clone_argv",
     [
-        ("Owner/Repo", "github.com", "owner_repo", ["gh", "repo", "clone"]),
-        (
-            "https://gitlab.com/group/owner/repo.git",
-            "gitlab.com",
-            "owner_repo",
-            ["git", "clone"],
-        ),
-        ("git@codeberg.org:team/docs.git", "codeberg.org", "team_docs", ["git", "clone"]),
-        ("ssh://git@codeberg.org/owner/repo.git", "codeberg.org", "owner_repo", ["git", "clone"]),
+        ("Owner/Repo", "github.com", ["gh", "repo", "clone"]),
+        ("https://gitlab.com/group/owner/repo.git", "gitlab.com", ["git", "clone"]),
+        ("git@codeberg.org:team/docs.git", "codeberg.org", ["git", "clone"]),
+        ("ssh://git@codeberg.org/owner/repo.git", "codeberg.org", ["git", "clone"]),
     ],
 )
 def test_chat_api_clones_the_project_and_briefs_the_agent(
-    monkeypatch, tmp_path, chat_session, project, backend, checkout_name, clone_argv
+    monkeypatch, tmp_path, chat_session, project, backend, clone_argv
 ):
     session = chat_session
     monkeypatch.setenv("GH_HOST", "enterprise.example")
@@ -4113,11 +4108,10 @@ def test_chat_api_clones_the_project_and_briefs_the_agent(
 
     assert response.status_int == 200, response.json
     checkout = Path(response.json["result"]["cwd"])
-    assert checkout.name == checkout_name
     assert GitHelper().repository_matches(checkout, project)
     assert not list(tmp_path.rglob(".workdash-clone-*"))
+    assert checkout.is_relative_to(tmp_path / ".workdash-chat")
     if backend == "github.com":
-        assert checkout == tmp_path / checkout_name
         retry = _post_chat(session, {"project": project})
         assert retry.status_int == 200, retry.json
         assert retry.json["result"]["cwd"] == str(checkout)
@@ -4325,16 +4319,21 @@ def test_chat_api_rejects_bad_requests_before_cloning(monkeypatch, chat_session,
     clone.assert_not_called()
 
 
-def test_chat_api_does_not_launch_on_origin_collision(monkeypatch, tmp_path, chat_session):
-    checkout = tmp_path / "owner_repo"
-    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+def test_chat_api_does_not_launch_on_origin_collision(monkeypatch, chat_session):
+    def clone(args, **kwargs):
+        _init_chat_checkout(Path(args[4]), "owner/repo")
+
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    launch = _stub_chat_pane(monkeypatch, chat_session)
+    ready = _post_chat(chat_session, {"project": "owner/repo"})
+    assert ready.status_int == 200, ready.json
+    checkout = Path(ready.json["result"]["cwd"])
     subprocess.run(
-        ["git", "-C", str(checkout), "remote", "add", "origin", "https://other.invalid/owner/repo"],
+        ["git", "remote", "set-url", "origin", "https://other.invalid/owner/repo"],
+        cwd=checkout,
         check=True,
     )
     (checkout / "local.md").write_text("local work")
-    launch = MagicMock()
-    monkeypatch.setattr(launcher_module.zellij, "launch_pane", launch)
 
     response = _post_chat(chat_session, {"project": "owner/repo"})
 
@@ -4342,7 +4341,7 @@ def test_chat_api_does_not_launch_on_origin_collision(monkeypatch, tmp_path, cha
     assert "belongs to a different repository" in response.json["error"]["message"]
     assert (checkout / "local.md").read_text() == "local work"
     assert chat_session.git.remote_url(checkout, "origin") == "https://other.invalid/owner/repo"
-    launch.assert_not_called()
+    launch.assert_called_once()
 
 
 def test_chat_origin_verification_does_not_block_info(monkeypatch, tmp_path, chat_session):
@@ -4419,7 +4418,6 @@ def test_chat_api_cleans_up_without_launching_a_fresh_clone_with_the_wrong_origi
 
 
 def test_chat_clone_times_out_and_cleans_up_before_retry(monkeypatch, tmp_path, chat_session):
-    checkout = tmp_path / "owner_repo"
     marker = tmp_path / "clone-pids"
     completed = tmp_path / "clone-completed"
     gh = tmp_path / "gh"
@@ -4436,17 +4434,7 @@ def test_chat_clone_times_out_and_cleans_up_before_retry(monkeypatch, tmp_path, 
     monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     monkeypatch.setattr(git_module, "_CLONE_TIMEOUT_SECONDS", 0.5)
     session = chat_session
-    launch = MagicMock(
-        return_value=launcher_module.ZellijPaneLaunch(
-            session.zellij_session, "terminal_23", "chat_test", str(checkout)
-        )
-    )
-    monkeypatch.setattr(executor, "launch", launch)
-    monkeypatch.setattr(
-        launcher_module.zellij,
-        "list_workdash_panes",
-        lambda _: [{"id": 23, "title": "chat_test", "pane_cwd": str(checkout)}],
-    )
+    launch = _stub_chat_pane(monkeypatch, session)
 
     surviving = []
     try:
@@ -4481,6 +4469,7 @@ def test_chat_clone_times_out_and_cleans_up_before_retry(monkeypatch, tmp_path, 
     retry = _post_chat(session, {"project": "owner/repo"})
 
     assert retry.status_int == 200, retry.json
+    checkout = Path(clone[2])
     assert retry.json["result"]["cwd"] == str(checkout)
     assert (checkout / "README.md").read_text() == "project files"
     assert launch.call_args.args[0] == str(checkout)
@@ -4713,23 +4702,15 @@ def test_terminal_does_not_launch_when_todo_checkout_conflicts(monkeypatch, tmp_
     target = "https://codeberg.org/owner/repo.git"
     todo = _github_issue("testuser/todos", 1, todo_target=target)
     session.work_items.append(todo)
-    clone = repo_worktree.main_repo_path(str(tmp_path), target)
-    clone.mkdir(parents=True)
-    marker = clone / "work.txt"
+    worktree = tmp_path / "owner_repo_todo_1"
+    worktree.mkdir()
+    marker = worktree / "work.txt"
     marker.write_text("local changes")
 
     def run(cmd, *, cwd=None, **kwargs):
-        assert cmd[:2] != ["git", "clone"], "must not clone over an occupied checkout"
-        assert cwd == clone
-        match cmd:
-            case ["git", "rev-parse", "--show-toplevel"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{clone}\n")
-            case ["git", "config", "--local", "--get", "remote.origin.url"]:
-                return subprocess.CompletedProcess(
-                    cmd, 0, stdout="https://github.com/owner/repo.git\n"
-                )
-            case _:
-                pytest.fail(f"Unexpected command against the unrelated clone: {cmd}")
+        assert cwd == worktree
+        assert cmd == ["git", "rev-parse", "--show-toplevel"]
+        return subprocess.CompletedProcess(cmd, 128, stdout="")
 
     monkeypatch.setattr(subprocess, "run", run)
     launch = MagicMock()
@@ -9340,6 +9321,10 @@ def test_terminal_lookup_finds_worktree_reused_by_branch(tmp_path, monkeypatch, 
     worktree = tmp_path / "custom-checkout"
     worktree.mkdir()
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *args, **kwargs: None)
+    repo, branch = (
+        ("fork_repo", "pr-branch") if item_type == WorkItemType.PR else ("owner_repo", "issue-7")
+    )
+    (tmp_path / repo).mkdir()
     session.git = MagicMock()
     session.git.find_worktree_for_branch.return_value = worktree
     session.git.repository_matches.return_value = True
@@ -9353,9 +9338,6 @@ def test_terminal_lookup_finds_worktree_reused_by_branch(tmp_path, monkeypatch, 
         ],
     )
     assert session.get_terminal_panes_for_item(item)[0]["pane_id"] == "terminal_5"
-    repo, branch = (
-        ("fork_repo", "pr-branch") if item_type == WorkItemType.PR else ("owner_repo", "issue-7")
-    )
     session.git.find_worktree_for_branch.assert_called_once_with(tmp_path / repo, branch)
 
 
@@ -10116,11 +10098,7 @@ def test_targeted_todo_analysis_uses_target_default_branch(tmp_path, monkeypatch
     assert temporary_checkout.name == "owner_target_todo_1"
     assert not temporary_checkout.exists()
     workdir = tmp_path / "work"
-    main = (
-        next((workdir / ".workdash-chat").glob("*/owner_target"))
-        if target_url
-        else workdir / "owner_target"
-    )
+    main = workdir / "owner_target"
     assert len(git(main, "worktree", "list", "--porcelain").split("worktree ")) == 2
     assert "wt-1" not in git(main, "branch", "--list")
     if target_url:

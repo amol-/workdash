@@ -130,6 +130,10 @@ control API in the same process (default `127.0.0.1:8765`, override with
 
 `code`, `terminal`, and `chat` open their pane in the Zellij tab named by `--group`, defaulting to the project name (created if missing).
 
+Chat reuses a matching local base checkout when available. New chat checkouts live under `workdir/.workdash-chat`,
+as do coding clones whose usual path is occupied and URL-based clones that would take an item worktree's path.
+If you use Git `includeIf.gitdir` rules, include `workdir/.workdash-chat/` alongside your usual checkout paths.
+
 Global flags: `--configure` (rerun the setup wizard), `--host HOST[:PORT]`
 (launch outside Zellij or override the address for a client command), `--debug`, `--version`.
 

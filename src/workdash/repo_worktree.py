@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -24,29 +25,11 @@ class CheckoutCloneInProgress(RuntimeError):
     """The shared checkout is not ready to use yet."""
 
 
-def main_repo_path(
-    workdir: str, repo: str | RepositoryTarget, *, git: GitHelper | None = None
-) -> Path:
-    """Resolve the shared checkout, keeping verified legacy checkouts in place."""
+def main_repo_path(workdir: str, repo: str | RepositoryTarget) -> Path:
+    """Return the ordinary clone location."""
     target = _resolve_target(repo) if isinstance(repo, str) else repo
     name = "_".join(target.path.rsplit("/", 2)[-2:])
-    base = Path(workdir).expanduser()
-    git = git if git is not None else GitHelper()
-    if target.host == "github.com":
-        name = name.lower()
-        if base.is_dir():
-            for candidate in sorted(base.iterdir()):
-                if (
-                    candidate.name != name
-                    and candidate.name.lower() == name
-                    and git.repository_matches(candidate, target)
-                ):
-                    return candidate
-        return base / name
-    legacy = base / name
-    if legacy.exists() and git.repository_matches(legacy, target):
-        return legacy
-    return base / ".workdash-chat" / sha256(target.key.encode()).hexdigest() / name
+    return Path(workdir).expanduser() / (name.lower() if target.host == "github.com" else name)
 
 
 def ensure_project_checkout(
@@ -60,45 +43,42 @@ def ensure_project_checkout(
     """Return a verified shared checkout without updating it or prompting on the dashboard."""
     project = target.reference
     guidance = "Check repository access and configure Git credentials on the dashboard."
+
+    def clone_chat(path: Path) -> None:
+        nonlocal guidance
+        if unattended.is_set():
+            raise RuntimeError("The Workdash server is stopping.")
+        path.mkdir()
+        attempt = uuid4().hex
+        config = f"workdash.cloneAttempt={attempt}"
+        try:
+            clone = github_client.clone_repository if target.shorthand else git.clone_repository
+            clone(target.clone_reference, path, unattended=unattended, config=config)
+            if not git.repository_matches(path, target):
+                raise RuntimeError(
+                    f"Cloned checkout belongs to a different repository than {project}."
+                )
+            if unattended.is_set():
+                raise RuntimeError("The Workdash server is stopping.")
+        except BaseException:
+            _remove_failed_chat_checkout(path, attempt)
+            if os.path.lexists(path):
+                guidance = f"Inspect {path} and move it aside before retrying."
+            raise
+
     try:
-        main = main_repo_path(workdir, target, git=git)
-        with _reserve_checkout(
-            main, unattended=unattended, mark_incomplete_for_chat=True
-        ) as needs_clone:
-            if not needs_clone:
-                if not git.repository_matches(main, target):
-                    raise RuntimeError(
-                        f"Local directory {main} belongs to a different repository than {project}."
-                    )
-                return main
-            main.mkdir()
-            attempt = uuid4().hex
-            config = f"workdash.cloneAttempt={attempt}"
-            try:
-                if target.shorthand:
-                    github_client.clone_repository(
-                        target.clone_reference, main, unattended=unattended, config=config
-                    )
-                else:
-                    git.clone_repository(
-                        target.clone_reference, main, unattended=unattended, config=config
-                    )
-                if not git.repository_matches(main, target):
-                    raise RuntimeError(
-                        f"Cloned checkout belongs to a different repository than {project}."
-                    )
-                if unattended.is_set():
-                    raise RuntimeError("The Workdash server is stopping.")
-            except BaseException:
-                _remove_failed_chat_checkout(main, attempt)
-                if os.path.lexists(main):
-                    guidance = f"Inspect {main} and move it aside before retrying."
-                raise
+        if unattended.is_set():
+            raise RuntimeError("The Workdash server is stopping.")
+        main, _ = _reuse_or_clone_base(workdir, target, clone_chat, git=git)
+        return main
+    except CheckoutCloneInProgress as error:
+        raise CheckoutCloneInProgress(
+            f"Project {project} is busy; retry once it is ready."
+        ) from error
     except (OSError, RuntimeError) as error:
         raise RuntimeError(
             f"Cannot prepare the shared checkout for {project}: {error}\n{guidance}"
         ) from error
-    return main
 
 
 def worktree_path(workdir: str, repo: str, number: int, *, todo: bool = False) -> Path:
@@ -181,7 +161,10 @@ def existing_worktree_for_branch(
     """
     git = git if git is not None else GitHelper()
     target = _resolve_target(repo)
-    worktree = git.find_worktree_for_branch(main_repo_path(workdir, target, git=git), branch)
+    main = _find_base_checkout(_base_checkout_paths(workdir, target), target, git=git)
+    if main is None:
+        return None
+    worktree = git.find_worktree_for_branch(main, branch)
     if worktree is not None:
         _require_repository_paths(target, worktree, git=git)
     return worktree
@@ -562,22 +545,148 @@ def _prepare_ordinary_base(
     github_client: GitHubClient,
     branch: str | None = None,
 ) -> tuple[Path, Path | None]:
-    """Reserve and verify the base, then clone at the final path only if worktree checks allow it."""
-    main = main_repo_path(workdir, target, git=git)
-    with _reserve_checkout(main) as needs_clone:
-        _require_repository_paths(target, main, worktree, git=git)
-        existing = git.find_worktree_for_branch(main, branch) if branch is not None else None
-        if existing is not None:
-            _require_repository_paths(target, existing, git=git)
-            return main, existing
-        if worktree.exists():
-            raise RuntimeError(f"Worktree path {worktree} is already occupied.")
-        if needs_clone:
-            if target.shorthand:
-                git.clone_github_repository(target.reference, main, github_client=github_client)
-            else:
-                git.clone_repository(target.clone_reference, main)
+    """Reuse a base checkout or clone at the ordinary path when it is available."""
+    _require_repository_paths(target, worktree, git=git)
+
+    def clone_for_worktree(path: Path) -> None:
+        if target.shorthand:
+            git.clone_github_repository(target.reference, path, github_client=github_client)
+        else:
+            git.clone_repository(target.clone_reference, path)
+
+    main, cloned = _reuse_or_clone_base(
+        workdir, target, clone_for_worktree, git=git, worktree=worktree
+    )
+    if cloned:
         return main, None
+
+    existing = git.find_worktree_for_branch(main, branch) if branch is not None else None
+    if existing is not None:
+        _require_repository_paths(target, existing, git=git)
+    elif os.path.lexists(worktree):
+        raise RuntimeError(f"Worktree path {worktree} is already occupied.")
+    return main, existing
+
+
+def _reuse_or_clone_base(
+    workdir: str,
+    target: RepositoryTarget,
+    clone: Callable[[Path], None],
+    *,
+    git: GitHelper,
+    worktree: Path | None = None,
+) -> tuple[Path, bool]:
+    """Return the base and whether it was cloned, locking only on a cold launch."""
+    paths = _base_checkout_paths(workdir, target)
+    # Chat can skip busy candidates: a cold launch reserves its exact project and scoped path.
+    skip_busy = worktree is None
+    if main := _find_base_checkout(paths, target, git=git, skip_busy=skip_busy):
+        return main, False
+    with _coordinate_project_clone(workdir, target):
+        if main := _find_base_checkout(paths, target, git=git, skip_busy=skip_busy):
+            return main, False
+        ordinary, cache = paths
+        destination = cache
+        if worktree is not None and os.path.lexists(worktree):
+            raise RuntimeError(f"Worktree path {worktree} is already occupied.")
+        # New URL bases must leave item-shaped paths free for issues, PRs, and Todos.
+        if worktree is not None and (target.shorthand or not re.search(r"_\d+$", ordinary.name)):
+            if not os.path.lexists(ordinary):
+                destination = ordinary
+            # Shorthand coding still refuses unrecognized occupants of its usual path.
+            elif target.shorthand and not (
+                git.is_worktree_root(ordinary)
+                and GitHelper.resolve_repository(git.remote_url(ordinary, "origin") or "")
+            ):
+                raise RuntimeError(
+                    f"Local directory {ordinary} belongs to a different repository than {target.reference}."
+                )
+        with _clone_destination(destination, target):
+            clone(destination)
+        return destination, True
+
+
+def _base_checkout_paths(workdir: str, target: RepositoryTarget) -> tuple[Path, Path]:
+    ordinary = main_repo_path(workdir, target)
+    cache = (
+        ordinary.parent
+        / ".workdash-chat"
+        / sha256(target.remote_identity.encode()).hexdigest()
+        / ordinary.name
+    )
+    return ordinary, cache
+
+
+def _find_base_checkout(
+    paths: tuple[Path, Path], target: RepositoryTarget, *, git: GitHelper, skip_busy: bool = False
+) -> Path | None:
+    """Find a ready checkout without creating directories or locks."""
+    ordinary, cache = paths
+    legacy = []
+    if target.host == "github.com" and ordinary.parent.is_dir():
+        legacy = sorted(
+            path
+            for path in ordinary.parent.iterdir()
+            if path.name != ordinary.name and path.name.lower() == ordinary.name
+        )
+    busy = None
+    for path in (*legacy, ordinary, cache):
+        if not path.is_dir() or (path / ".git").is_file():
+            continue
+        lock = _destination_lock(path)
+        with contextlib.ExitStack() as proof:
+            try:
+                reader = proof.enter_context(lock.open("rb"))
+            except FileNotFoundError:
+                pass  # Legacy checkouts have no reservation to read.
+            else:
+                try:
+                    _try_lock(reader, fcntl.LOCK_SH, f"A clone of {path} is in progress")
+                except CheckoutCloneInProgress as error:
+                    # A different project can be using the same ordinary path.
+                    busy = busy or error
+                    continue
+            if not git.repository_matches(path, target):
+                continue
+            if _incomplete_checkout_marker(path, lock).exists():
+                raise RuntimeError(
+                    f"Found an incomplete checkout at {path}; move it aside and retry."
+                )
+            return path
+    if busy is not None and not skip_busy:
+        raise busy
+    return None
+
+
+def _coordinate_project_clone(workdir: str, target: RepositoryTarget):
+    """Serialize cold chat and coding launches even if their destinations differ."""
+    key = sha256(target.remote_identity.encode()).hexdigest()
+    lock = Path(workdir).expanduser() / ".workdash-checkout-locks" / f"project-{key}"
+    return _exclusive_lock(lock, f"Project {target.reference} is busy")
+
+
+@contextlib.contextmanager
+def _clone_destination(path: Path, target: RepositoryTarget):
+    lock = _destination_lock(path)
+    with _exclusive_lock(lock, f"A clone of {path} is in progress"):
+        if os.path.lexists(path):
+            raise RuntimeError(
+                f"Local directory {path} belongs to a different repository than {target.reference}; "
+                "inspect it and move it aside before retrying."
+            )
+        incomplete = _incomplete_checkout_marker(path, lock)
+        incomplete.parent.mkdir(exist_ok=True)
+        incomplete.touch()
+        try:
+            yield
+        except BaseException:
+            # A checkout left by a failed clone must not be mistaken for a ready base.
+            if not os.path.lexists(path):
+                with contextlib.suppress(OSError):
+                    incomplete.unlink()
+            raise
+        else:
+            incomplete.unlink()
 
 
 def _remove_failed_chat_checkout(path: Path, attempt: str) -> None:
@@ -606,89 +715,42 @@ def _remove_failed_chat_checkout(path: Path, attempt: str) -> None:
 
 
 def _add_worktree(main: Path, path: Path, branch: str, start_point: str, *, git: GitHelper) -> None:
-    with _reserve_checkout(path) as needs_checkout:
-        if not needs_checkout:
+    with _exclusive_lock(_destination_lock(path), f"Worktree {path} is busy"):
+        if os.path.lexists(path):
             raise RuntimeError(f"Worktree path {path} is already occupied.")
         git.create_worktree(main, path, branch, start_point)
 
 
-@contextlib.contextmanager
-def _reserve_checkout(
-    path: Path, *, unattended: Event | None = None, mark_incomplete_for_chat: bool = False
-):
-    """Yield whether the destination is reserved for creation rather than ready to reuse."""
+def _destination_lock(path: Path) -> Path:
     destination = path.resolve()
-    if unattended is not None and unattended.is_set():
-        raise RuntimeError("The Workdash server is stopping.")
-    locks = destination.parent / ".workdash-checkout-locks"
     # Different spellings can refer to the same checkout on a case-insensitive filesystem.
-    lock_path = locks / sha256(os.fsencode(str(destination).casefold())).hexdigest()
-    # Let the filesystem distinguish spellings here even when locking is conservative.
-    incomplete = locks / "incomplete" / destination.name
+    key = sha256(os.fsencode(str(destination).casefold())).hexdigest()
+    return destination.parent / ".workdash-checkout-locks" / key
 
-    def acquire(lock, mode: int) -> None:
-        while True:
-            try:
-                fcntl.flock(lock, mode | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as error:
-                if unattended is None:
-                    raise CheckoutCloneInProgress(
-                        f"A clone of {path} is in progress; retry once it finishes."
-                    ) from error
-                if unattended.wait(0.1):
-                    raise RuntimeError("The Workdash server is stopping.") from error
-        if unattended is not None and unattended.is_set():
-            raise RuntimeError("The Workdash server is stopping.")
 
-    def ready() -> bool:
-        if not path.exists():
-            return False
-        if incomplete.exists():
-            raise RuntimeError(f"Found an incomplete checkout at {path}; move it aside and retry.")
-        return True
+def _incomplete_checkout_marker(path: Path, lock: Path) -> Path:
+    return lock.parent / "incomplete" / path.resolve().name
 
-    # Writers create the persistent lock before the checkout, so legacy reuse needs no writes.
-    if path.exists():
-        try:
-            lock = lock_path.open("rb")
-        except FileNotFoundError:
-            yield False
-            return
-        with lock:
-            acquire(lock, fcntl.LOCK_SH)
-            exists = ready()
-        if exists:
-            yield False
-            return
 
-    locks.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("ab") as lock:
-        acquire(lock, fcntl.LOCK_EX)
-        if not ready():
-            if not mark_incomplete_for_chat:
-                incomplete.unlink(missing_ok=True)
-                yield True
-                return
-            incomplete.parent.mkdir(exist_ok=True)
-            with incomplete.open("ab") as marker:
-                os.fsync(marker.fileno())
-            try:
-                yield True
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    if not path.exists():
-                        incomplete.unlink()
-                raise
-            incomplete.unlink()
-            return
-    yield False
+@contextlib.contextmanager
+def _exclusive_lock(path: Path, conflict: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as lock:
+        _try_lock(lock, fcntl.LOCK_EX, conflict)
+        yield
+
+
+def _try_lock(lock, mode: int, conflict: str) -> None:
+    try:
+        fcntl.flock(lock, mode | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise CheckoutCloneInProgress(f"{conflict}; retry once it is ready.") from error
 
 
 def _require_repository_paths(target: RepositoryTarget, *paths: Path, git: GitHelper) -> None:
     """Reject occupied paths before any repository reuse can pull or fetch."""
     for path in paths:
-        if path.exists() and not git.repository_matches(path, target):
+        if os.path.lexists(path) and not git.repository_matches(path, target):
             raise RuntimeError(
                 f"Local directory {path} belongs to a different repository than {target.reference}."
             )

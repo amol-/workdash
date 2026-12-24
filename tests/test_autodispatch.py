@@ -1844,7 +1844,9 @@ def test_autodispatch_handles_checkout_clone_contention(
                 timeout=5,
             )
             assert entry.status == "running", entry.error
-        assert {pane["pane_cwd"] for pane in panes} == {str(workdir / "owner_repo"), str(worktree)}
+        checkout = clone_call.call_args.args[1]
+        assert {pane["pane_cwd"] for pane in panes} == {str(checkout), str(worktree)}
+        assert session.git.remote_url(checkout, "origin") == origin
         expected = ("issue-2", "other/repo") if scope == "any" else ("issue-1", "owner/repo")
         assert session.git.branch_tracks_repository(worktree, *expected)
         assert (worktree / ".git").is_file()
@@ -2028,7 +2030,8 @@ def test_autodispatch_waits_for_a_fork_checkout_before_review(monkeypatch, tmp_p
             assert not reviewed_heads
 
             release.set()
-            assert chat.result(timeout=5) == workdir / "fork_repo"
+            checkout = chat.result(timeout=5)
+            assert session.git.remote_url(checkout, "origin") == origin
             entry.thread.join(timeout=5)
             assert not entry.thread.is_alive()
             assert entry.status == "finished", entry.error

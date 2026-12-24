@@ -25,6 +25,7 @@ from workdash.control.client import WorkdashControlClient
 from workdash.control.httpserver import app as app_module
 from workdash.control.session import WorkdashControlError
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.repo_worktree import ensure_project_checkout
 
 from .common import NOW_UTC, ensure_api_session, install_zellij_agent_fakes, make_work_item
 
@@ -556,51 +557,163 @@ def _info_responded_during_chat(scenario_state):
     assert "Session: workdash-main" in scenario_state["info_output"]
 
 
-@given("the mirror and its GitHub counterpart are available")
-def _mirror_is_available(scenario_state, monkeypatch, tmp_path):
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
-    mirror = "https://codeberg.org/owner/repo.git"
-    seed = tmp_path / "seed"
-    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(seed),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "seed",
-        ],
-        check=True,
-    )
+@given("the user has opened a chat about `owner/docs`", target_fixture="project_download_gate")
+def _open_docs_chat(scenario_state, monkeypatch, capsys, cli_control_app):
+    started, finish = Event(), Event()
+    clones = scenario_state["chat_clones"] = []
 
-    subprocess.run(["git", "-C", str(seed), "branch", "issue-1"], check=True)
+    def clone(args, **kwargs):
+        ref, destination = args[3:5]
+        clones.append(ref)
+        if ref == "github.com/owner/repo":
+            started.set()
+            assert finish.wait(5)
+        subprocess.run(["git", "init", "-q", destination], check=True)
+        subprocess.run(
+            ["git", "-C", destination, "remote", "add", "origin", f"https://{ref}"], check=True
+        )
+
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    _run_chat(scenario_state, monkeypatch, capsys, cli_control_app, "owner/docs")
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    checkout = Path(scenario_state["agent_launches"][-1][0])
+    workdir = Path(scenario_state["api_session"].config.workdir)
+    assert checkout.is_relative_to(workdir / ".workdash-chat")
+    assert f"Cwd: {checkout}" in scenario_state["stdout"].splitlines()
+    return started, finish
+
+
+@when(
+    "another dashboard starts downloading `owner/repo`", target_fixture="other_dashboard_download"
+)
+def _other_dashboard_is_downloading(scenario_state, project_download_gate):
+    session = scenario_state["api_session"]
+    started, finish = project_download_gate
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        download = pool.submit(
+            ensure_project_checkout,
+            session.config.workdir,
+            session.git.resolve_repository("owner/repo"),
+            git=session.git,
+            github_client=session.backend.github_client,
+            unattended=Event(),
+        )
+        try:
+            assert started.wait(5)
+            yield finish, download
+        finally:
+            finish.set()
+
+
+@then("the command says the project is busy and asks the user to retry")
+def _retry_the_busy_project(scenario_state):
+    assert scenario_state["exit_code"] != 0
+    message = scenario_state["stderr"]
+    assert "owner/repo" in message and "busy" in message and "retry" in message
+    assert len(scenario_state["agent_launches"]) == 1
+
+
+@then("the chat reopens in the same shared checkout without downloading it again")
+def _cached_chat_is_available(scenario_state, other_dashboard_download):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    first, second = scenario_state["agent_launches"]
+    assert first[0] == second[0]
+    assert f"Cwd: {first[0]}" in scenario_state["stdout"].splitlines()
+    assert scenario_state["chat_clones"] == ["github.com/owner/docs", "github.com/owner/repo"]
+    assert not other_dashboard_download[1].done()
+
+
+@when("the other dashboard finishes downloading the project")
+def _other_dashboard_finishes(other_dashboard_download):
+    finish, download = other_dashboard_download
+    finish.set()
+    download.result(timeout=5)
+
+
+@given("the mirror and its GitHub counterpart are available", target_fixture="mirror_seed")
+@given(parsers.parse("`{mirror}` and its GitHub counterpart are available"))
+def _mirror_is_available(
+    scenario_state, monkeypatch, tmp_path, mirror="https://codeberg.org/owner/repo.git"
+):
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
+    scenario_state["mirror_url"] = mirror
+    github_seed, mirror_seed = tmp_path / "github", tmp_path / "mirror"
+    for seed in (github_seed, mirror_seed):
+        subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+        if seed == mirror_seed:
+            (seed / "mirror.txt").write_text("mirror project source\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed), "add", "mirror.txt"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(seed),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "seed",
+            ],
+            check=True,
+        )
+
+    subprocess.run(["git", "-C", str(github_seed), "branch", "issue-1"], check=True)
+
+    run_clone = git_module.run_repository_clone
 
     def clone(args, *, repository, unattended):
-        origin = "https://github.com/owner/repo" if repository == "owner/repo" else repository
-        destination = args[4] if args[0] == "gh" else args[-1]
-        subprocess.run(["git", "clone", "-q", origin, destination], check=True)
+        if args[0] == "gh":
+            args = ["git", "clone", "https://github.com/owner/repo", args[4]]
+        run_clone(args, repository=repository, unattended=unattended)
 
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
-    for index, origin in enumerate(("https://github.com/owner/repo", mirror)):
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
+    for index, (origin, seed) in enumerate(
+        (
+            ("https://github.com/owner/repo", github_seed),
+            (mirror, mirror_seed),
+            ("git@git.example:group/owner/repo", mirror_seed),
+        )
+    ):
         monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", f"url.{seed}.insteadOf")
         monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", origin)
     monkeypatch.setattr(git_module, "run_repository_clone", clone)
     scenario_state["real_worktree"] = True
+    return mirror_seed
+
+
+@given("Git is configured to access the mirror only for checkouts under `.workdash-chat/`")
+def _mirror_access_is_scoped(scenario_state, monkeypatch, tmp_path, mirror_seed):
+    scope = Path(scenario_state["api_session"].config.workdir).resolve() / ".workdash-chat"
+    config = tmp_path / "gitconfig"
+    config.write_text(f'[includeIf "gitdir:{scope}/"]\n\tpath = mirror.gitconfig\n')
+    (tmp_path / "mirror.gitconfig").write_text(
+        f'[url "{mirror_seed.as_uri()}"]\n\tinsteadOf = {scenario_state["mirror_url"]}\n'
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.delenv("GIT_CONFIG_COUNT")
 
 
 @given("todo #110 targets the mirror")
 def _mirror_todo(scenario_state):
+    target = json.dumps({"target": scenario_state["mirror_url"]})
     scenario_state["github"].add_issue(
         "testuser/todos#110",
-        body='Update the mirror\n\n```json\n{"target": "https://codeberg.org/owner/repo.git"}\n```',
+        body=f"Update the mirror\n\n```json\n{target}\n```",
     )
+
+
+@given("local notes occupy the mirror's usual checkout path")
+def _mirror_checkout_path_has_notes(scenario_state):
+    directory = Path(scenario_state["api_session"].config.workdir) / "owner_repo"
+    directory.mkdir(parents=True)
+    (directory / "notes.txt").write_text("local notes", encoding="utf-8")
+    scenario_state["mirror_notes"] = directory / "notes.txt"
 
 
 @given(
@@ -667,6 +780,42 @@ def _todo_uses_mirror_checkout(scenario_state):
     worktree = Path(scenario_state["api_session"].config.workdir) / "owner_repo_todo_110"
     assert f"Cwd: {worktree}" in scenario_state["stdout"].splitlines()
     assert git_module.GitHelper().find_worktree_for_branch(checkout, "wt-110") == worktree
+
+
+@then("the coding agent opens in a worktree for the mirror and the notes are unchanged")
+def _mirror_todo_preserves_notes(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    worktree = Path(scenario_state["agent_launches"][-1][0])
+    assert worktree == Path(scenario_state["api_session"].config.workdir) / "owner_repo_todo_110"
+    assert f"Cwd: {worktree}" in scenario_state["stdout"].splitlines()
+    assert git_module.GitHelper().remote_url(worktree, "origin") == scenario_state["mirror_url"]
+    assert (worktree / "mirror.txt").read_text(encoding="utf-8") == "mirror project source\n"
+    notes = scenario_state["mirror_notes"]
+    assert notes.read_text(encoding="utf-8") == "local notes"
+    assert list(notes.parent.iterdir()) == [notes]
+
+
+@when(
+    "the user saves a draft, closes the coding pane, and switches the Todo checkout's origin to SSH"
+)
+def _switch_todo_origin(scenario_state):
+    checkout = Path(scenario_state["agent_launches"][-1][0])
+    (checkout / "draft.txt").write_text("local work", encoding="utf-8")
+    scenario_state["panes"].pop()
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", "git@git.example:group/owner/repo"],
+        cwd=checkout,
+        check=True,
+    )
+    scenario_state["todo_checkout"] = checkout
+
+
+@then("the coding agent opens in the original Todo checkout with the draft intact")
+def _todo_reopens_original_checkout(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    checkout = scenario_state["todo_checkout"]
+    assert {"Status: launched", f"Cwd: {checkout}"} <= set(scenario_state["stdout"].splitlines())
+    assert (checkout / "draft.txt").read_text(encoding="utf-8") == "local work"
 
 
 @then("the chat reopens in the same mirror checkout")
@@ -925,12 +1074,13 @@ def _reports_markdown_link(scenario_state: dict[str, Any]) -> None:
 @then("the command identifies the new chat pane and shared checkout for `owner/repo`")
 def _identifies_chat_and_checkout(scenario_state):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
-    checkout = Path(scenario_state["api_session"].config.workdir) / "owner_repo"
+    checkout = scenario_state["agent_launches"][-1][0]
+    pane = scenario_state["panes"][-1]
     assert {
         "Project: owner/repo",
         f"Cwd: {checkout}",
         "Pane title: chat_owner_repo",
-        "Pane id: terminal_23",
+        f"Pane id: terminal_{pane['id']}",
     } <= set(scenario_state["stdout"].splitlines())
 
 
