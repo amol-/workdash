@@ -2065,13 +2065,6 @@ class Zellij:
     ) -> None:
         prefix = [_resolve_zellij_binary(), "--session", session, "action"]
 
-        def action(*args: str) -> None:
-            _run_launch_command(
-                [*prefix, *args],
-                context=f"Zellij {args[0]}",
-                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-            )
-
         panes = self.load_zellij_panes(session)
         tui = find_zellij_pane(panes, tui_id)
         if tui is None or not is_live_zellij_pane(tui):
@@ -2127,20 +2120,47 @@ class Zellij:
                 and assistant.get("tab_id") == tui["tab_id"]
                 and not any(p.get("tab_name") == "dashboard" for p in panes)
             ):
-                action("rename-tab", "--tab-id", str(tui["tab_id"]), "dashboard")
+                _run_launch_command(
+                    [*prefix, "rename-tab", "--tab-id", str(tui["tab_id"]), "dashboard"],
+                    context="Zellij rename-tab",
+                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                )
             else:
                 if not can_move(tui_id):
                     return
                 self.move_live_panes_to_group_tab(
                     session, [tui_id], "dashboard", context="Failed to move the dashboard TUI"
                 )
+        tab_id, remaining = self._clean_dashboard_tab(session, tui_id, assistant_id, can_move)
+
+        # Keep the source tab occupied during cleanup: closing it can shift the user tab's position.
+        if not remaining and assistant_id and assistant and assistant.get("tab_id") != tab_id:
+            if not can_move(assistant_id):
+                return
+            self.move_live_panes_to_group_tab(
+                session,
+                [assistant_id],
+                "dashboard",
+                context="Failed to move the dashboard assistant",
+            )
+        self._restore_dashboard_geometry(
+            session, prefix, tab_id, tui_id, assistant_id, remaining, config, focus=focus
+        )
+
+    def _clean_dashboard_tab(
+        self,
+        session: str,
+        tui_id: str,
+        assistant_id: str | None,
+        can_move: Callable[[str], bool],
+    ) -> tuple[object, list[dict[str, object]]]:
         panes = self.load_zellij_panes(session)
         tui = find_zellij_pane(panes, tui_id)
         if tui is None or tui.get("tab_id") is None:
             raise RuntimeError(f"cannot find the tab for TUI pane {tui_id}")
         tab_id = tui["tab_id"]
         plugin = _find_workdash_plugin(panes, _workdash_plugin_path("Dashboard cleanup"))
-        extras = [
+        candidates = [
             (f"plugin_{p['id']}" if p["is_plugin"] else f"terminal_{p['id']}", p)
             for p in panes
             if p.get("tab_id") == tab_id
@@ -2161,9 +2181,9 @@ class Zellij:
                 )
             )
         ]
-        extras = [(pid, p) for pid, p in extras if pid not in {tui_id, assistant_id}]
+        inventory = [(pid, p) for pid, p in candidates if pid not in {tui_id, assistant_id}]
         try:
-            movable = [pid for pid, _ in extras if can_move(pid)]
+            movable = [pid for pid, _ in inventory if can_move(pid)]
             if movable:
                 self.move_live_panes_to_group_tab(
                     session,
@@ -2172,28 +2192,39 @@ class Zellij:
                     context="Failed to move extra panes",
                     include_held=True,
                 )
-                extras = [(pid, p) for pid, p in extras if pid in protected_panes]
+                moved = set(movable)
+                return tab_id, [p for pid, p in inventory if pid not in moved]
         except RuntimeError as error:
             print(f"Warning: Dashboard cleanup skipped: {error}", file=sys.stderr, flush=True)
+        return tab_id, [p for _, p in inventory]
 
-        # Keep the source tab occupied during cleanup: closing it can shift the user tab's position.
-        if not extras and assistant_id and assistant and assistant.get("tab_id") != tab_id:
-            if not can_move(assistant_id):
-                return
-            self.move_live_panes_to_group_tab(
-                session,
-                [assistant_id],
-                "dashboard",
-                context="Failed to move the dashboard assistant",
+    def _restore_dashboard_geometry(
+        self,
+        session: str,
+        prefix: list[str],
+        tab_id: object,
+        tui_id: str,
+        assistant_id: str | None,
+        remaining: list[dict[str, object]],
+        config: WorkdashConfig | None,
+        *,
+        focus: bool,
+    ) -> None:
+        def action(*args: str) -> None:
+            _run_launch_command(
+                [*prefix, *args],
+                context=f"Zellij {args[0]}",
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
             )
+
         panes = self.load_zellij_panes(session)
         for pid in (tui_id, assistant_id):
             pane = find_zellij_pane(panes, pid)
             if pane and pane.get("tab_id") == tab_id and pane.get("is_fullscreen"):
                 action("toggle-fullscreen", "--pane-id", pid)
                 panes = self.load_zellij_panes(session)
-        if extras and (
-            assistant_id is not None or any(not p.get("is_floating") for _, p in extras)
+        if remaining and (
+            assistant_id is not None or any(not p.get("is_floating") for p in remaining)
         ):
             # Never rearrange other tiled panes if they could not be moved.
             return
@@ -2203,43 +2234,14 @@ class Zellij:
                 action("toggle-pane-embed-or-floating", "--pane-id", pid)
                 panes = self.load_zellij_panes(session)
         if assistant_id is None:
-            try:
-                if config is None:
-                    from .config import load_config
-
-                    config = load_config().require_valid()
-                command, workdir = _dashboard_assistant_command(
-                    config.code_agent_launch_command_tokens(config.conversational_agent),
-                    config.workdir,
-                )
-                if focus and extras:
-                    self._focus_dashboard(session, tui_id)
-                assistant_id = _launch_zellij_command(
-                    [
-                        *prefix,
-                        "new-pane",
-                        "--tab-id",
-                        str(tab_id),
-                        "--direction",
-                        "down",
-                        "--name",
-                        "workdash assistant",
-                        "--no-focus",
-                        "--cwd",
-                        workdir,
-                    ],
-                    command,
-                    context="Failed to restore dashboard assistant",
-                )
-                if assistant_id is None:
-                    raise RuntimeError("the pane never ran")
-            except (OSError, RuntimeError, ValueError) as error:
-                raise RuntimeError(f"cannot restore the dashboard assistant: {error}") from error
+            assistant_id = self._launch_dashboard_assistant(
+                session, prefix, tab_id, config, focus_pane=tui_id if focus and remaining else None
+            )
             panes = self.load_zellij_panes(session)
             if (pane := find_zellij_pane(panes, assistant_id)) and pane.get("is_held"):
                 return  # The assistant pane already shows its exit output.
 
-        if not self._has_dashboard_split(panes, tui_id, assistant_id) and not extras:
+        if not self._has_dashboard_split(panes, tui_id, assistant_id) and not remaining:
             try:
                 action("apply-tiled-swap-layout", "--tab-id", str(tab_id), _DASHBOARD_SPLIT_LAYOUT)
             except RuntimeError as error:
@@ -2256,6 +2258,49 @@ class Zellij:
                 panes = self.load_zellij_panes(session)
         if not self._has_dashboard_split(panes, tui_id, assistant_id):
             raise RuntimeError("Zellij could not put the TUI above the assistant")
+
+    def _launch_dashboard_assistant(
+        self,
+        session: str,
+        prefix: list[str],
+        tab_id: object,
+        config: WorkdashConfig | None,
+        *,
+        focus_pane: str | None,
+    ) -> str:
+        try:
+            if config is None:
+                from .config import load_config
+
+                config = load_config().require_valid()
+            command, workdir = _dashboard_assistant_command(
+                config.code_agent_launch_command_tokens(config.conversational_agent),
+                config.workdir,
+            )
+            if focus_pane is not None:
+                self._focus_dashboard(session, focus_pane)
+            assistant_id = _launch_zellij_command(
+                [
+                    *prefix,
+                    "new-pane",
+                    "--tab-id",
+                    str(tab_id),
+                    "--direction",
+                    "down",
+                    "--name",
+                    "workdash assistant",
+                    "--no-focus",
+                    "--cwd",
+                    workdir,
+                ],
+                command,
+                context="Failed to restore dashboard assistant",
+            )
+            if assistant_id is None:
+                raise RuntimeError("the pane never ran")
+            return assistant_id
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeError(f"cannot restore the dashboard assistant: {error}") from error
 
     @staticmethod
     def _has_dashboard_split(
