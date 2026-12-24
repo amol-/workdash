@@ -2137,7 +2137,8 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, side_by_side=Fa
                 "from workdash import launcher\n"
                 "startup = launcher._zellij_startup_layout\n"
                 "launcher._zellij_startup_layout = lambda *a, **k: startup(*a, **k)"
-                ".replace('pane split_direction=\"horizontal\"', 'pane split_direction=\"vertical\"', 1)\n"
+                ".replace('pane split_direction=\"horizontal\"', 'pane split_direction=\"vertical\"', 1)"
+                ".replace('Workdash assistant failed', 'Assistant launch failed')\n"
                 "raise SystemExit(cli.main())",
             )
         )
@@ -2678,7 +2679,9 @@ def test_reattach_restores_assistant_below_renamed_dashboard(tmp_path, attempt):
     with _private_socket_dir() as sockets:
         for lifecycle in dashboard_restart(tmp_path, sockets):
             tui, assistant = lifecycle["launch_dashboard"]()
-            assert " workdash-assistant " in lifecycle["panes"]()[assistant]["terminal_command"]
+            assert lifecycle["panes"]()[assistant]["terminal_command"].startswith(
+                "/bin/sh -c # workdash-assistant\n"
+            )
             lifecycle["approve_plugin"]()
             action = lifecycle["action"]
             lifecycle["wait_for"](
@@ -2719,7 +2722,9 @@ def test_reattach_restores_assistant_below_renamed_dashboard(tmp_path, attempt):
             lifecycle["start"]()
             repaired = lifecycle["wait_for_split"](tui, restored)
             assert repaired[restored]["title"] == "new conversation"
-            assert " workdash-assistant " in repaired[restored]["terminal_command"]
+            assert repaired[restored]["terminal_command"].startswith(
+                "/bin/sh -c # workdash-assistant\n"
+            )
 
 
 @pytest.mark.parametrize("attempt", range(2))
@@ -2946,6 +2951,8 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
             run["verify_dashboard_and_agent"]((tui, assistant))
             action, panes = run["action"], run["panes"]
             legacy_shell = None
+            if arrangement == "side-by-side":
+                assert "Assistant launch failed" in panes()[assistant]["terminal_command"]
             if arrangement == "legacy-side-by-side":
                 pane = panes()[assistant]
                 commands = " ".join(
@@ -2957,8 +2964,18 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
                 )
                 assert "[workdash-dashboard-assistant]" not in commands
                 legacy_shell = action(
-                    "new-pane", "--tab-id", str(pane["tab_id"]), "--no-focus"
+                    "new-pane",
+                    "--tab-id",
+                    str(pane["tab_id"]),
+                    "--no-focus",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "exec /bin/sh -i",
+                    "shell",
+                    "/bin/sh -c # workdash-assistant\nnot a wrapper",
                 ).strip()
+                assert "# workdash-assistant\n" in panes()[legacy_shell]["terminal_command"]
             action("rename-pane", "-p", assistant, "conversation")
             if arrangement == "floating":
                 action("toggle-pane-embed-or-floating", "--pane-id", tui)

@@ -84,11 +84,14 @@ _DASHBOARD_TAB_TEMPLATE = """\
 """
 _ZELLIJ_TAB_CHROME = {"zellij:bars", "zellij:tab-bar", "zellij:status-bar", "zellij:compact-bar"}
 _DASHBOARD_SPLIT_LAYOUT = "workdash-dashboard"
+_DASHBOARD_ASSISTANT_ROLE = "workdash-assistant"
+_DASHBOARD_ASSISTANT_ROLE_PREFIX = f"# {_DASHBOARD_ASSISTANT_ROLE}\n"
 _DASHBOARD_ASSISTANT_WRAPPER = (
     "/bin/sh",
     "-c",
-    '"$@" || { status=$?; printf \'\nWorkdash assistant failed (exit %s).\n\' "$status" >&2; exit "$status"; }',
-    "workdash-assistant",
+    _DASHBOARD_ASSISTANT_ROLE_PREFIX
+    + '"$@" || { status=$?; printf \'\nWorkdash assistant failed (exit %s).\n\' "$status" >&2; exit "$status"; }',
+    _DASHBOARD_ASSISTANT_ROLE,
 )
 _LEGACY_DASHBOARD_ASSISTANT_PROMPT = (
     "Help manage Workdash projects as the conversational interface to Workdash. "
@@ -675,9 +678,11 @@ def _dashboard_assistant_command(tokens: Sequence[str], workdir: str) -> tuple[l
     ], str(directory)
 
 
-def _has_dashboard_assistant_wrapper(pane: dict[str, object]) -> bool:
-    # Zellij retains the launch command after exec and pane renames.
-    return f" {' '.join(_DASHBOARD_ASSISTANT_WRAPPER)} " in f" {pane.get('terminal_command', '')}"
+def _has_dashboard_assistant_role(pane: dict[str, object]) -> bool:
+    # Zellij flattens argv; only the outer script prefix declares the role.
+    return str(pane.get("terminal_command", "")).startswith(
+        f"/bin/sh -c {_DASHBOARD_ASSISTANT_ROLE_PREFIX}"
+    )
 
 
 def _launch_zellij_pane(
@@ -757,7 +762,8 @@ def _launch_zellij_command(
             "--",
             "/bin/sh",
             "-c",
-            'claim="$ZELLIJ_PANE_ID"; '
+            (_DASHBOARD_ASSISTANT_ROLE_PREFIX if wrapper_name == _DASHBOARD_ASSISTANT_ROLE else "")
+            + 'claim="$ZELLIJ_PANE_ID"; '
             + preflight
             # Find ln even under a restricted PATH, without changing the command's PATH.
             + '[ -n "$ZELLIJ_PANE_ID" ] && command -p ln -s "$claim" "$1" 2>/dev/null '
@@ -2134,7 +2140,7 @@ class Zellij:
             (
                 p
                 for p in panes
-                if p is not tui and is_live_zellij_pane(p) and _has_dashboard_assistant_wrapper(p)
+                if p is not tui and is_live_zellij_pane(p) and _has_dashboard_assistant_role(p)
             ),
             None,
         )
@@ -2176,7 +2182,7 @@ class Zellij:
                 for p in _terminal_zellij_panes(panes)
                 if p.get("tab_id") == tui.get("tab_id")
                 and p.get("exited") is True
-                and _has_dashboard_assistant_wrapper(p)
+                and _has_dashboard_assistant_role(p)
             ),
             None,
         )
@@ -2452,6 +2458,7 @@ class Zellij:
                 ],
                 command,
                 context="Failed to restore dashboard assistant",
+                wrapper_name=_DASHBOARD_ASSISTANT_ROLE,
             )
             if assistant_id is None:
                 raise RuntimeError("the pane never ran")
