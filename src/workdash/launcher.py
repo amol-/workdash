@@ -1189,8 +1189,19 @@ def _read_zellij_panes(
     return [pane for pane in panes if isinstance(pane, dict)]
 
 
+def _workdash_plugin_paths() -> tuple[Path, Path]:
+    """Return the installed and Zellij-visible paths without accessing either."""
+    installed = Path(__file__).with_name("plugins") / "workdash.wasm"
+    if "#" not in str(installed):
+        return installed, installed
+    # Zellij saves the decoded path, so a literal '#' would become a URL fragment on restore.
+    # Keep Zellij's permission grants separate for each installed copy.
+    install_key = hashlib.sha256(os.fsencode(installed)).hexdigest()
+    return installed, CONFIG_PATH.parent / "plugins" / install_key / installed.name
+
+
 def _workdash_plugin_path(context: str) -> Path:
-    path = Path(__file__).with_name("plugins") / "workdash.wasm"
+    path, staged = _workdash_plugin_paths()
     if not path.is_file():
         raise RuntimeError(f"{context}: missing required Zellij workdash plugin {path}.")
     if "$" in str(path):
@@ -1198,13 +1209,8 @@ def _workdash_plugin_path(context: str) -> Path:
             f"{context}: Zellij expands '$' in plugin paths after URL decoding. "
             f"Cannot load {path}. Reinstall Workdash in a directory without '$' in its path."
         )
-    if "#" not in str(path):
+    if staged == path:
         return path
-
-    # Zellij saves the decoded path, so a literal '#' would become a URL fragment on restore.
-    # Keep Zellij's permission grants separate for each installed copy.
-    install_key = hashlib.sha256(os.fsencode(path)).hexdigest()
-    staged = CONFIG_PATH.parent / "plugins" / install_key / path.name
     if any(char in str(staged) for char in "#$"):
         raise RuntimeError(
             f"{context}: cannot save the Zellij plugin path {staged}; it contains '#' or '$'."
@@ -1223,7 +1229,11 @@ def _workdash_plugin_path(context: str) -> Path:
     return staged
 
 
-def _find_workdash_plugin(panes: list[dict[str, object]], path: Path) -> dict[str, object] | None:
+def _find_workdash_plugin(
+    panes: list[dict[str, object]], path: Path | None = None
+) -> dict[str, object] | None:
+    if path is None:
+        _, path = _workdash_plugin_paths()
     # Zellij lists local plugin locations as decoded paths with a file: prefix.
     location = f"file:{path}"
     return next(
@@ -2153,7 +2163,7 @@ class Zellij:
         tui = find_zellij_pane(panes, tui_id)
         if tui is None or not is_live_zellij_pane(tui):
             raise RuntimeError(f"TUI pane {tui_id} is not live")
-        plugin = _find_workdash_plugin(panes, _workdash_plugin_path("Dashboard cleanup"))
+        plugin = _find_workdash_plugin(panes)
         # The plugin identifies the dashboard tab even if its terminals have changed.
         in_original_tab = (
             plugin is not None
@@ -2286,7 +2296,7 @@ class Zellij:
         if tui is None or tui.get("tab_id") is None:
             raise RuntimeError(f"cannot find the tab for TUI pane {tui_id}")
         tab_id = tui["tab_id"]
-        plugin = _find_workdash_plugin(panes, _workdash_plugin_path("Dashboard cleanup"))
+        plugin = _find_workdash_plugin(panes)
         candidates = [
             (f"plugin_{p['id']}" if p["is_plugin"] else f"terminal_{p['id']}", p)
             for p in panes
@@ -2340,11 +2350,10 @@ class Zellij:
     def _wait_for_dashboard_plugin(
         self, session: str, require_sole_client: Callable[[], None]
     ) -> None:
-        path = _workdash_plugin_path("Dashboard cleanup")
         deadline = time.monotonic() + _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             require_sole_client()
-            plugin = _find_workdash_plugin(self.load_zellij_panes(session), path)
+            plugin = _find_workdash_plugin(self.load_zellij_panes(session))
             if plugin is not None and plugin.get("is_suppressed"):
                 return
             time.sleep(_ZELLIJ_PANE_POLL_SECONDS)

@@ -3006,6 +3006,26 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
 
 
 @pytest.mark.parametrize("attempt", range(2))
+def test_reattach_repairs_same_tab_without_plugin_installation(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            script = tmp_path / "workdash"
+            script.write_text(
+                script.read_text().replace(
+                    "raise SystemExit(cli.main())",
+                    f"cli.launcher.__file__ = {str(tmp_path / 'no-plugin' / 'launcher.py')!r}\n"
+                    "raise SystemExit(cli.main())",
+                )
+            )
+            tui, assistant = run["launch_legacy_dashboard"](with_plugin=False, with_assistant=True)
+            panes = run["panes"]()
+            assert not _vertical_split(panes[tui], panes[assistant])
+
+            run["start"]()
+            assert run["wait_for_split"](tui, assistant).keys() == {tui, assistant}
+
+
+@pytest.mark.parametrize("attempt", range(2))
 def test_reattach_returns_live_panes_to_dashboard_tab(tmp_path, attempt):
     with _private_socket_dir() as sockets:
         for run in dashboard_restart(tmp_path, sockets):
@@ -3262,8 +3282,19 @@ def test_reattach_does_not_move_another_clients_focused_shell(tmp_path, attempt)
 
 
 @pytest.mark.parametrize("attempt", range(2))
-@pytest.mark.parametrize("case", ["work-group", "dashboard-group", "missing-plugin"])
-def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, attempt, case):
+@pytest.mark.parametrize(
+    ("case", "item_view"),
+    [
+        ("work-group", None),
+        ("dashboard-group", "current"),
+        ("dashboard-group", "legacy"),
+        ("missing-plugin", None),
+    ],
+    ids=["work-group", "dashboard-group-current", "dashboard-group-legacy", "missing-plugin"],
+)
+def test_sole_reattach_cleans_dashboard_only_when_safe(
+    tmp_path, monkeypatch, attempt, case, item_view
+):
     from workdash import launcher
     from workdash.launcher import zellij as zellij_client
 
@@ -3317,7 +3348,7 @@ def test_sole_reattach_cleans_dashboard_only_when_safe(tmp_path, monkeypatch, at
                         document = tmp_path / "item.md"
                         document.write_text("# Protected item document\n")
                         executable = str(tmp_path / "workdash")
-                        if attempt == 0:
+                        if item_view == "current":
                             before_view = panes()
                             launcher.open_markdown(
                                 str(document),
