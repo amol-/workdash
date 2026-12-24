@@ -2729,15 +2729,17 @@ def test_attach_waits_for_the_returning_client_before_restoring_layout(
     zellij = launcher_module.Zellij()
     monkeypatch.setattr(
         zellij,
-        "restore_dashboard_layout",
-        lambda session, pane_id, *, config, focus, protected_panes: repaired.append(
+        "_restore_dashboard_split",
+        lambda session, pane_id, config, *, focus, protected_panes: repaired.append(
             (lookups, pane_id, focus, protected_panes)
         ),
     )
     with pytest.raises(SystemExit) as exited:
         zellij._attach_dashboard("zellij", "project", ["zellij", "attach", "project"], "3")
     assert exited.value.code == 0
-    assert repaired == [(9, "3", not existing_client, {"terminal_4"} if existing_client else set())]
+    assert repaired == [
+        (9, "terminal_3", not existing_client, {"terminal_4"} if existing_client else set())
+    ]
     client.terminate.assert_not_called()
 
 

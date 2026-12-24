@@ -1332,7 +1332,7 @@ class Zellij:
             address,
             _build_direct_workdash_command(["--persistent-pane", *argv]),
         )
-        self.restore_dashboard_layout(session, pane_id, config=config, focus=True)
+        self.restore_dashboard_layout(session, pane_id, config=config)
 
     def restore_dashboard_layout(
         self,
@@ -1340,29 +1340,9 @@ class Zellij:
         pane_id: str | None,
         *,
         config: WorkdashConfig | None = None,
-        focus: bool,
-        protected_panes: frozenset[str] | None = None,
     ) -> None:
         """Restore the visible dashboard without replacing either live pane."""
-        pane_id = _format_zellij_pane_id(pane_id)
-        try:
-            if pane_id is None:
-                raise RuntimeError("the running dashboard did not report its TUI pane ID")
-            if protected_panes is None:
-                # An in-session command cannot tell which client invoked it.
-                clients = self._dashboard_clients(_resolve_zellij_binary(), session)
-                focus = focus and len(clients) == 1
-                protected_panes = frozenset() if focus else frozenset(clients.values())
-            self._restore_dashboard_split(
-                session, pane_id, config, focus=focus, protected_panes=protected_panes
-            )
-        except (OSError, RuntimeError, ValueError) as error:
-            print(
-                f"Warning: Failed to restore dashboard layout: {error}", file=sys.stderr, flush=True
-            )
-        if focus and pane_id is not None and protected_panes is not None:
-            with suppress(RuntimeError):
-                self._focus_dashboard(session, pane_id)
+        self._repair_dashboard_layout(session, pane_id, config=config)
 
     @staticmethod
     def list_workdash_sessions() -> list[str]:
@@ -2035,6 +2015,35 @@ class Zellij:
                 "Its pane was left open; check it before retrying."
             )
 
+    def _repair_dashboard_layout(
+        self,
+        session: str,
+        pane_id: str | None,
+        *,
+        config: WorkdashConfig | None = None,
+        focus: bool | None = None,
+        protected_panes: frozenset[str] = frozenset(),
+    ) -> None:
+        pane_id = _format_zellij_pane_id(pane_id)
+        try:
+            if pane_id is None:
+                raise RuntimeError("the running dashboard did not report its TUI pane ID")
+            if focus is None:
+                # An in-session command cannot tell which client invoked it.
+                clients = self._dashboard_clients(_resolve_zellij_binary(), session)
+                focus = len(clients) == 1
+                protected_panes = frozenset() if focus else frozenset(clients.values())
+            self._restore_dashboard_split(
+                session, pane_id, config, focus=focus, protected_panes=protected_panes
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            print(
+                f"Warning: Failed to restore dashboard layout: {error}", file=sys.stderr, flush=True
+            )
+        if focus and pane_id is not None:
+            with suppress(RuntimeError):
+                self._focus_dashboard(session, pane_id)
+
     def _restore_dashboard_split(
         self,
         session: str,
@@ -2362,7 +2371,7 @@ class Zellij:
                         protected = frozenset(
                             attached[key] for key in attached.keys() & existing.keys()
                         )
-                        self.restore_dashboard_layout(
+                        self._repair_dashboard_layout(
                             session, pane_id, config=config, focus=focus, protected_panes=protected
                         )
                         if focus and (tui_id := _format_zellij_pane_id(pane_id)) is not None:

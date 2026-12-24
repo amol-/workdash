@@ -802,9 +802,7 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         ):
             print("Workdash is already running; new options are ignored.", flush=True)
             if not options.persistent_pane:
-                launcher.zellij.restore_dashboard_layout(
-                    session, dashboard.get("pane_id"), focus=True
-                )
+                launcher.zellij.restore_dashboard_layout(session, dashboard.get("pane_id"))
             return 0
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr, flush=True)
@@ -840,9 +838,7 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         ):
             print(f"Workdash is already running at {address}; use that dashboard.", flush=True)
             if not options.persistent_pane:
-                launcher.zellij.restore_dashboard_layout(
-                    session, dashboard.get("pane_id"), focus=True
-                )
+                launcher.zellij.restore_dashboard_layout(session, dashboard.get("pane_id"))
             return 0
         if not options.persistent_pane:
             launcher.zellij.start_dashboard_in_session(
