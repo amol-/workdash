@@ -2,7 +2,8 @@
 Feature: Start and reopen a persistent dashboard
 
   When reopening from another terminal, the user may need to select the
-  `dashboard` tab there. Workdash leaves the original terminal on its work tab.
+  `dashboard` tab there. Workdash leaves the original terminal on its focused pane,
+  even if cleanup must wait to move that pane.
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
   Scenario: Use the CLI in a new pane after reopening an exited session
@@ -81,11 +82,11 @@ Feature: Start and reopen a persistent dashboard
     And the `dashboard` tab contains the reopened dashboard above the conversational agent
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S027
-  Scenario: Restart the dashboard when its tab holds only the stale pane
+  Scenario: Recreate the dashboard after closing its tab and detaching
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
-    When the user opens another tab, closes the dashboard tab's agent pane, quits the dashboard, and runs `workdash --debug`
+    When the user quits the dashboard, closes its tab, detaches from Zellij, and runs `workdash --debug` from another terminal
     Then the `dashboard` tab contains the reopened dashboard above a new configured conversational agent
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S015

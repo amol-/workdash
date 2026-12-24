@@ -143,6 +143,9 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
     ):
         pass
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(
+        launcher.Zellij, "_attach_dashboard", lambda *args, restart, **kwargs: restart()
+    )
     monkeypatch.setattr(launcher, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
     monkeypatch.setattr(
         launcher,
@@ -193,6 +196,9 @@ def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):
         return subprocess.CompletedProcess(command, 0, output, "")
 
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(
+        launcher.Zellij, "_attach_dashboard", lambda *args, restart, **kwargs: restart()
+    )
     monkeypatch.setattr(launcher.subprocess, "run", run)
     monkeypatch.setattr(launcher, "_read_zellij_panes", list_panes)
     monkeypatch.setattr(

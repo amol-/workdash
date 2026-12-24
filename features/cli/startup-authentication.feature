@@ -11,3 +11,11 @@ Feature: Sign in to GitHub before opening the dashboard
     When the user signs in with `gh auth login`
     And the user runs `workdash` again
     Then the dashboard opens in the `dashboard` tab and shows "Fix the issue"
+
+  @id:F-STARTUP-PREFLIGHT-S004
+  Scenario: Open the dashboard using a one-command GitHub token
+    Given the system is running inside a Zellij session
+    And the GitHub CLI is not signed in, but the user has a GitHub token
+    And the user has a tracked issue titled "Fix the issue"
+    When the user supplies the token only for the `workdash` command
+    Then the dashboard opens in the `dashboard` tab and shows "Fix the issue"

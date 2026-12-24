@@ -29,7 +29,7 @@ from test_zellij_integration import (
     _workdash_plugin_panes,
     dashboard_address_recovery,
     dashboard_restart,
-    live_zellij_session,
+    private_live_zellij_session,
     running_dashboard_return,
 )
 from workdash import workdash as cli
@@ -127,6 +127,11 @@ def _gh_unauthenticated(scenario_state):
     scenario_state["gh_unauthenticated"] = True
 
 
+@given("the GitHub CLI is not signed in, but the user has a GitHub token")
+def _github_token(scenario_state):
+    _gh_unauthenticated(scenario_state)
+
+
 @given(
     parsers.parse(
         'the user is in a Zellij session with a Workdash address and has a tracked issue titled "{title}"'
@@ -158,7 +163,7 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
     gh.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        f'  "auth status") test -f {shlex.quote(str(signed_in))} ;;\n'
+        f'  "auth status") test "${{GH_TOKEN-}}" = workdash-test-token || test -f {shlex.quote(str(signed_in))} ;;\n'
         f'  "auth login") touch {shlex.quote(str(signed_in))} ;;\n'
         "  *) exit 1 ;;\nesac\n"
     )
@@ -190,7 +195,10 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     address = _free_dashboard_address()
     monkeypatch.setenv("WORKDASH_HOST", address)
-    with live_zellij_session(monkeypatch, name=_session_name_for_address(address)) as session:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    with private_live_zellij_session(
+        monkeypatch, name=_session_name_for_address(address)
+    ) as session:
         panes = json.loads(action("list-panes", "--json", "--all"))
         pane = next(p for p in panes if not p["is_plugin"])
         pane_id = f"terminal_{pane['id']}"
@@ -229,6 +237,12 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
 def _user_starts_interactive_dashboard(startup_pane):
     type_command, _ = startup_pane
     type_command("workdash")
+
+
+@when("the user supplies the token only for the `workdash` command")
+def _start_with_github_token(startup_pane):
+    type_command, _ = startup_pane
+    type_command("GH_TOKEN=workdash-test-token workdash")
 
 
 @then("Workdash tells the user to sign in with `gh auth login`")
@@ -448,7 +462,7 @@ def _reopened_split(dashboard_lifecycle, reopened_panes):
 
 
 @when(
-    "the user opens another tab, closes the dashboard tab's agent pane, quits the dashboard, and runs `workdash --debug`",
+    "the user quits the dashboard, closes its tab, detaches from Zellij, and runs `workdash --debug` from another terminal",
     target_fixture="reopened_alone_panes",
 )
 def _quit_and_reopen_alone_in_tab(dashboard_lifecycle, original_panes):

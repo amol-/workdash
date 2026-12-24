@@ -597,11 +597,14 @@ def live_zellij_session(monkeypatch, *, config=None, name=None):
 
 
 @contextmanager
-def private_live_zellij_session(monkeypatch, *, config=None, width=120):
+def private_live_zellij_session(monkeypatch, *, config=None, width=120, name=None):
     """A uniquely-named session on a private per-test Zellij server."""
     with _private_zellij_env(monkeypatch) as session_env:
-        with _start_live_zellij_session(session_env, config, width=width) as (name, _):
-            yield name
+        with _start_live_zellij_session(session_env, config, width=width, name=name) as (
+            session,
+            _,
+        ):
+            yield session
 
 
 @pytest.mark.private_zellij_server
@@ -2391,13 +2394,20 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, side_by_side=Fa
 
     def reopen_dashboard_alone_in_tab(panes):
         dashboard, assistant = panes
+        tab = current_panes()[dashboard]["tab_id"]
         action("new-tab", "--name", "work")
-        action("close-pane", "-p", assistant)
-        reopened, _ = reopen_dashboard((dashboard, assistant))
-        wait_for_split(reopened)
+        type_in(dashboard, "q")
+        wait_for(lambda: screen(dashboard), lambda text: "Ctrl+Q" in text, "dashboard did not quit")
+        action("close-tab-by-id", str(tab))
+        action("detach")
+        wait_for(focused_clients, lambda clients: not clients, "last client did not detach")
+        start("--debug")
+        reopened, _ = dashboard_pane("--debug")
+        reopened_id = f"terminal_{reopened['id']}"
+        wait_for_split(reopened_id)
         assert assistant not in current_panes()
-        filter_items(reopened)
-        return reopened
+        filter_items(reopened_id)
+        return reopened_id
 
     def verify_reopened_dashboard_and_agent(panes):
         dashboard, shell = panes
@@ -2817,6 +2827,11 @@ def test_reattach_returns_live_panes_to_dashboard_tab(tmp_path, attempt):
                 lambda text: "SHELL_READY" in text.splitlines(),
                 "destination shell did not accept input",
             )
+            action("go-to-tab-by-id", str(panes()[tui]["tab_id"]))
+            action("focus-pane-id", tui, check=False)
+            wait(
+                run["clients"], lambda clients: tui in clients.values(), "TUI did not regain focus"
+            )
 
             run["reattach"]((tui, assistant))
             restored = run["wait_for_split"](tui, assistant)
@@ -2828,6 +2843,86 @@ def test_reattach_returns_live_panes_to_dashboard_tab(tmp_path, attempt):
                 lambda: run["screen"](shell),
                 lambda text: "DRAFT:preserved" in text.splitlines(),
                 "destination shell lost its draft",
+            )
+
+
+@pytest.mark.parametrize("attempt", range(2))
+def test_reattach_does_not_move_another_clients_focused_shell(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, wait, panes = run["action"], run["wait_for"], run["panes"]
+            tab = str(panes()[tui]["tab_id"])
+            other = action("new-pane", "--tab-id", tab, "--no-focus").strip()
+            draft = action("new-pane", "--tab-id", tab).strip()
+            (original,) = run["clients"]()
+            action("focus-pane-id", draft, check=False)
+            wait(
+                run["clients"],
+                lambda clients: clients.get(original) == draft,
+                "draft shell not focused",
+            )
+            run["press_key"](b"draft=preserved; echo FOCUSED_READY\r")
+            wait(
+                lambda: run["screen"](draft),
+                lambda text: "FOCUSED_READY" in text.splitlines(),
+                "the original client could not type in the draft shell",
+            )
+            fd = run["start"]()
+            current = wait(
+                panes, lambda ps: ps[other]["tab_name"] == "user", "unfocused shell was not moved"
+            )
+            assert current[draft]["tab_name"] == "dashboard"
+            assert run["clients"]()[original] == draft
+            wait(
+                lambda: run["cli_output"][fd],
+                lambda out: b"Warning: Dashboard cleanup deferred" in out,
+                "cleanup deferral was not reported",
+            )
+
+
+@pytest.mark.parametrize("attempt", range(2))
+def test_reattach_moves_held_output_and_restores_assistant_despite_shell_title(tmp_path, attempt):
+    with _private_socket_dir() as sockets:
+        for run in dashboard_restart(tmp_path, sockets):
+            tui, assistant = run["launch_dashboard"]()
+            run["approve_plugin"]()
+            run["verify_dashboard_and_agent"]((tui, assistant))
+            action, wait, panes = run["action"], run["wait_for"], run["panes"]
+            tab = str(panes()[tui]["tab_id"])
+            action("close-pane", "-p", assistant)
+            shell = action(
+                "new-pane", "--tab-id", tab, "--no-focus", "--name", "workdash assistant"
+            ).strip()
+            held = action(
+                "new-pane",
+                "--tab-id",
+                tab,
+                "--no-focus",
+                "--name",
+                "results",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo PRESERVED_RESULT",
+            ).strip()
+            wait(panes, lambda ps: ps.get(held, {}).get("exited") is True, "command did not finish")
+
+            run["reattach"]((tui, assistant))
+            current = wait(
+                panes,
+                lambda ps: all(ps.get(pid, {}).get("tab_name") == "user" for pid in (shell, held)),
+                "ordinary panes were not moved",
+            )
+            assert current[held]["exited"]
+            assert "PRESERVED_RESULT" in run["screen"](held)
+            run["wait_for_split"](tui)
+            wait(
+                lambda: (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)),
+                lambda count: count == 2,
+                "the configured assistant did not run again",
             )
 
 
@@ -3281,7 +3376,7 @@ def test_restart_uses_current_host_in_existing_zellij_session(
         "import workdash.workdash as cli\n"
         "from workdash.config import WorkdashConfig\n"
         f"launcher._build_direct_workdash_command = lambda args: [{sys.executable!r}, {str(dashboard)!r}]\n"
-        "launcher.Zellij._attach_dashboard = lambda *args, **kwargs: None\n"
+        "launcher.Zellij._attach_dashboard = lambda *args, restart, **kwargs: restart()\n"
         "launcher.os.execvp = lambda *args: sys.exit(0)\n"
         "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.WorkdashCommands.preload_config = lambda self: WorkdashConfig()\n"
