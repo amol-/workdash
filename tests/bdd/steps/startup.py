@@ -1067,12 +1067,7 @@ def _assistant_failure_is_visible(dashboard_lifecycle, original_panes):
     output = lifecycle["screen"](failed)
     assert "Could not load agent settings" in output
     assert "Workdash assistant failed (exit 23)" in output
-    lifecycle["type_in"](tui, "/")
-    lifecycle["wait_for"](
-        lambda: lifecycle["screen"](tui),
-        lambda text: "Filter items by type" in text,
-        "original dashboard did not respond",
-    )
+    lifecycle["filter_items"](tui)
     assert len(lifecycle["clients"]()) == 2
 
 

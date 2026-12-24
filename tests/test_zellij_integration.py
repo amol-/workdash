@@ -2525,6 +2525,7 @@ def dashboard_restart(
             "clients": focused_clients,
             "type_in": type_in,
             "screen": screen,
+            "filter_items": filter_items,
             "wait_for_split": wait_for_split,
             "launch_legacy_dashboard": launch_legacy_dashboard,
             "verify_dashboard_and_shell": verify_dashboard_and_shell,
@@ -2848,8 +2849,9 @@ def test_reattach_repairs_split_without_restarting_panes(tmp_path, attempt, arra
                 action("move-pane", "down", "--pane-id", tui)
             assert not _vertical_split(panes()[tui], panes()[assistant])
             assert set(panes()) == {tui, assistant}
-            run["reattach"]((tui, assistant))
+            run["start"]()
             current = run["wait_for_split"](tui, assistant)
+            assert len(run["clients"]()) == 2
             assert current.keys() == {tui, assistant}
             assert current[assistant]["title"] == (
                 "workdash agent" if arrangement == "legacy-side-by-side" else "conversation"
