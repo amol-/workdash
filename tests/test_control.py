@@ -1810,20 +1810,23 @@ def test_code_does_not_launch_when_pane_listing_fails(monkeypatch, tmp_path) -> 
 
 @pytest.mark.parametrize("unusable_count", [1, 2], ids=["first-read", "first-two-reads"])
 def test_code_launches_after_unusable_pane_listings(monkeypatch, tmp_path, unusable_count):
-    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    gh = install_fake_github(monkeypatch)
+    gh.add_issue("owner/repo#1")
     panes = []
     session, _worktree, _ensure, launch = _coding_session(monkeypatch, tmp_path, panes)
     unusable = [
         subprocess.CompletedProcess([], 0, stdout="Session 'workdash-main' not found.\n")
     ] * unusable_count
 
-    def run(command, **_kwargs):
+    def run(command, **kwargs):
+        if command[0] != "zellij":
+            return gh.run(command, **kwargs)
         assert command[3:5] == ["action", "list-panes"]
         if unusable:
             return unusable.pop()
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(panes))
 
-    monkeypatch.setattr(launcher_module, "subprocess", SimpleNamespace(run=run))
+    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
     monkeypatch.setattr(launcher_module, "_ZELLIJ_PANE_READ_RETRY_SECONDS", 0)
     monkeypatch.setattr(
