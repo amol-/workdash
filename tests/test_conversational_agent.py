@@ -1,6 +1,8 @@
+import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -12,7 +14,7 @@ from workdash.config import (
     load_config,
     save_config,
 )
-from workdash.launcher import _write_zellij_startup_layout
+from workdash.launcher import _zellij_startup_layout
 
 
 def test_conversational_agent_round_trips_and_must_have_a_launch_command(tmp_path):
@@ -39,25 +41,41 @@ def test_conversational_agent_round_trips_and_must_have_a_launch_command(tmp_pat
 
 def test_new_session_layout_launches_agent_with_prompt_in_workdir(tmp_path, monkeypatch):
     monkeypatch.setenv("SHELL", "/bin/bash")
-    layout = Path(
-        _write_zellij_startup_layout(
-            ["workdash"],
-            session_name="workdash-1",
-            agent_command=["agent", "--flag"],
-            workdir=str(tmp_path),
-        )
+    layout = _zellij_startup_layout(
+        ["workdash"],
+        session_name="workdash-1",
+        agent_command=["agent", "--flag"],
+        workdir=str(tmp_path),
     )
-    try:
-        contents = layout.read_text()
-        assert 'name="workdash tui"' in contents
-        assert 'name="workdash agent"' in contents
-        assert str(tmp_path) in contents
-        assert "agent --flag" in contents
-        assert 'command="/bin/bash"' in contents
-        assert 'args "-ic"' in contents
-        assert str(tmp_path / ".agents/skills/workdash-control/SKILL.md") in contents
-    finally:
-        layout.unlink()
+    assert 'name="workdash tui"' in layout
+    assert 'name="workdash agent"' in layout
+    assert str(tmp_path) in layout
+    assert "agent --flag" in layout
+    assert 'command="/bin/bash"' in layout
+    assert 'args "-ic"' in layout
+    assert str(tmp_path / ".agents/skills/workdash-control/SKILL.md") in layout
+
+
+def test_zellij_layout_keeps_plugin_locations_separate_for_distinct_installs(tmp_path, monkeypatch):
+    from workdash import launcher
+
+    monkeypatch.setattr(launcher, "CONFIG_PATH", tmp_path / "config" / "config.json")
+    locations = {}
+    for directory in ("install #one", "install #two", "install three"):
+        package = tmp_path / directory / "workdash"
+        plugin = package / "plugins" / "workdash.wasm"
+        plugin.parent.mkdir(parents=True)
+        plugin.touch()
+        monkeypatch.setattr(launcher, "__file__", str(package / "launcher.py"))
+        layout = _zellij_startup_layout(
+            ["workdash"], session_name="workdash-1", agent_command=["agent"], workdir=str(tmp_path)
+        )
+        [url] = re.findall(r'plugin location="(file:[^"]+)"', layout)
+        locations[plugin] = Path(unquote(urlsplit(url).path))
+
+    assert len(set(locations.values())) == len(locations), locations
+    assert locations[plugin] == plugin
+    assert all(location.resolve() == source for source, location in locations.items())
 
 
 def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
@@ -73,28 +91,23 @@ def test_conversational_agent_launch_preserves_environment_and_prompt(tmp_path):
         f"open({str(output)!r}, 'w').write(json.dumps([os.environ['API_KEY'], sys.argv[1:]]))\n"
     )
     agent.chmod(0o755)
-    layout = Path(
-        _write_zellij_startup_layout(
-            ["workdash"],
-            session_name="workdash-1",
-            agent_command=shlex.split(f'API_KEY="hello world" {shlex.quote(str(agent))}'),
-            workdir=str(tmp_path / "it's $(false)"),
-        )
+    layout = _zellij_startup_layout(
+        ["workdash"],
+        session_name="workdash-1",
+        agent_command=shlex.split(f'API_KEY="hello world" {shlex.quote(str(agent))}'),
+        workdir=str(tmp_path / "it's $(false)"),
     )
-    try:
-        line = next(line for line in layout.read_text().splitlines() if 'args "-ic"' in line)
-        command = json.loads(line.split('args "-ic" ', 1)[1])
-        subprocess.run(["/bin/sh", "-c", command], check=True)
-        key, args = json.loads(output.read_text())
-        assert key == "hello world"
-        assert len(args) == 1
-        assert "conversational interface to Workdash" in args[0]
-        assert "it's $(false)" in args[0]
-    finally:
-        layout.unlink()
+    line = next(line for line in layout.splitlines() if 'args "-ic"' in line)
+    command = json.loads(line.split('args "-ic" ', 1)[1])
+    subprocess.run(["/bin/sh", "-c", command], check=True)
+    key, args = json.loads(output.read_text())
+    assert key == "hello world"
+    assert len(args) == 1
+    assert "conversational interface to Workdash" in args[0]
+    assert "it's $(false)" in args[0]
 
 
-def _build_and_install_distribution(tmp_path):
+def _build_and_install_distribution(tmp_path, install_dir="installed"):
     import subprocess
     import sys
 
@@ -103,7 +116,7 @@ def _build_and_install_distribution(tmp_path):
     source.mkdir()
     for name in ("pyproject.toml", "README.md", "LICENSE"):
         shutil.copy(root / name, source / name)
-    shutil.copytree(root / "src", source / "src")
+    shutil.copytree(root / "src", source / "src", ignore=shutil.ignore_patterns("target"))
     dist = tmp_path / "dist"
     subprocess.run(
         [
@@ -118,7 +131,7 @@ def _build_and_install_distribution(tmp_path):
         ],
         check=True,
     )
-    installed = tmp_path / "installed"
+    installed = tmp_path / install_dir
     subprocess.run(
         [
             sys.executable,
@@ -136,6 +149,7 @@ def _build_and_install_distribution(tmp_path):
 
 
 def test_installed_distribution_configures_skill_link(tmp_path):
+    import hashlib
     import os
     import subprocess
     import sys
@@ -161,32 +175,60 @@ configure(Path("config.json"), input_fn=lambda prompt: "" if prompt.startswith((
     assert (skill / "SKILL.md").resolve() == installed / "workdash/skills/workdash-control/SKILL.md"
     assert "workdash" in (skill / "SKILL.md").read_text().lower()
 
-    plugin = installed / "workdash/plugins/move_panes.wasm"
-    assert plugin.is_file()
-    assert plugin.stat().st_size > 0
-    assert (installed / "workdash/plugins/README.md").is_file()
-    assert (installed / "workdash/plugins/move_panes/Cargo.toml").is_file()
-    assert (installed / "workdash/plugins/move_panes/Cargo.lock").is_file()
-    assert (installed / "workdash/plugins/move_panes/src/main.rs").is_file()
+    plugin = installed / "workdash/plugins/workdash.wasm"
+    digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
+    assert digest in (plugin.parent / "README.md").read_text().splitlines()
+    assert not (plugin.parent / "move_panes.wasm").exists()
+    assert (installed / "workdash/plugins/workdash/README.md").is_file()
+    assert (installed / "workdash/plugins/workdash/rust-toolchain.toml").is_file()
+    assert (installed / "workdash/plugins/workdash/Cargo.toml").is_file()
+    assert (installed / "workdash/plugins/workdash/Cargo.lock").is_file()
+    assert (installed / "workdash/plugins/workdash/src/main.rs").is_file()
 
 
 @pytest.mark.private_zellij_server
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
-def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "install_dir", ["install workdash", "install #workdash"], ids=["space", "hash"]
+)
+def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(
+    tmp_path, monkeypatch, install_dir
+):
     import json
     import os
     import subprocess
     import sys
-    import time
 
-    from test_zellij_integration import private_live_zellij_session
+    from test_zellij_integration import (
+        _approve_workdash_plugin,
+        _private_zellij_env,
+        _start_live_zellij_session,
+    )
     from workdash.launcher import zellij as zellij_client
 
-    installed = _build_and_install_distribution(tmp_path)
+    installed = _build_and_install_distribution(tmp_path, install_dir)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    layout = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from workdash.launcher import _zellij_startup_layout; "
+            "print(_zellij_startup_layout(['/bin/sh', '-i'], session_name='workdash-layout', "
+            "agent_command=['sleep', '120'], workdir=sys.argv[1]))",
+            str(tmp_path),
+        ],
+        env={**os.environ, "PYTHONPATH": str(installed)},
+        text=True,
+    )
 
     zellij = shutil.which("zellij")
     assert zellij is not None
-    with private_live_zellij_session(monkeypatch) as name:
+    with (
+        _private_zellij_env(monkeypatch) as session_env,
+        _start_live_zellij_session(session_env, None, layout=layout) as (name, _),
+    ):
         stop = tmp_path / "stop"
         launch = zellij_client.launch_pane(
             str(tmp_path),
@@ -196,44 +238,32 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
             zellij_session=name,
             group=None,
         )
-        output = tmp_path / "move-result.json"
-        move = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                "import json,sys; from pathlib import Path; from workdash.launcher import zellij; "
-                "result=zellij.move_live_panes_to_group_tab(sys.argv[1],[sys.argv[2]],'project',context='test');"
-                "Path(sys.argv[3]).write_text(json.dumps(result))",
-                name,
-                launch.pane_id,
-                str(output),
-            ],
-            env={**os.environ, "PYTHONPATH": str(installed)},
-            text=True,
-        )
         try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                screen = subprocess.run(
-                    [zellij, "--session", name, "action", "dump-screen"],
+            _approve_workdash_plugin(
+                lambda *args: subprocess.run(
+                    [zellij, "--session", name, "action", *args],
                     capture_output=True,
                     text=True,
-                    check=False,
+                    check=True,
                     timeout=15,
-                ).stdout.lower()
-                if "permission" in screen and "plugin" in screen:
-                    subprocess.run(
-                        [zellij, "--session", name, "action", "write-chars", "y"],
-                        check=True,
-                        timeout=15,
-                    )
-                    break
-                time.sleep(0.1)
-            else:
-                pytest.fail("Zellij did not show the first-use plugin permission prompt")
+                )
+            )
 
-            assert move.wait(timeout=20) == 0
-            moved = json.loads(output.read_text())
+            output = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json,sys; from workdash.launcher import zellij; "
+                    "result=zellij.move_live_panes_to_group_tab(sys.argv[1],[sys.argv[2]],'project',context='test');"
+                    "print(json.dumps(result))",
+                    name,
+                    launch.pane_id,
+                ],
+                env={**os.environ, "PYTHONPATH": str(installed)},
+                text=True,
+                timeout=20,
+            )
+            moved = json.loads(output)
             assert moved["pane_ids"] == [launch.pane_id]
             assert moved["tab_name"] == "project"
 
@@ -245,9 +275,6 @@ def test_installed_distribution_plugin_moves_live_pane_in_real_zellij(tmp_path, 
             )
             assert pane["tab_name"] == "project"
         finally:
-            if move.poll() is None:
-                move.kill()
-            move.wait()
             stop.touch()
 
 
@@ -302,21 +329,20 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
             return run(args, **kwargs)
         if args[1:] == ["--version"]:
             return subprocess.CompletedProcess(args, 0, f"zellij {ZELLIJ_VERSION}\n", "")
-        if args[1] == "--layout":
-            layout = Path(args[2])
-            try:
-                lines = layout.read_text().splitlines()
-                pane = next(line for line in lines if 'pane name="workdash agent"' in line)
-                cwd = json.loads(pane.split("cwd=", 1)[1].split(" command=", 1)[0])
-                command = json.loads(
-                    next(line for line in lines if 'args "-ic"' in line).split('args "-ic" ', 1)[1]
-                )
-                run(["/bin/sh", "-c", command], cwd=cwd, check=True)
-            finally:
-                layout.unlink()
+        if args[1] == "--layout-string":
+            lines = args[2].splitlines()
+            pane = next(line for line in lines if 'pane name="workdash agent"' in line)
+            cwd = json.loads(pane.split("cwd=", 1)[1].split(" command=", 1)[0])
+            command = json.loads(
+                next(line for line in lines if 'args "-ic"' in line).split('args "-ic" ', 1)[1]
+            )
+            run(["/bin/sh", "-c", command], cwd=cwd, check=True)
             return subprocess.CompletedProcess(args, 0, "", "")
         if "list-panes" in args:
             return subprocess.CompletedProcess(args, 0, "[]", "")
+        if "pipe" in args:
+            # Session bootstrap warms up the workdash plugin with a ping.
+            return subprocess.CompletedProcess(args, 0, '{"ok": true}', "")
         assert args[1:] == ["list-sessions", "--no-formatting"]
         listing = "workdash-9432 [Created now]\n" if output.exists() else ""
         return subprocess.CompletedProcess(args, 0, listing, "")

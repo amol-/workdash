@@ -1,0 +1,12 @@
+[package]
+name = "workdash"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+zellij-tile = "=0.46.1"
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
