@@ -484,11 +484,11 @@ def _quit_and_reopen_dashboard(dashboard_lifecycle, original_panes):
 
 
 @when(
-    "the user quits the dashboard, selects the agent pane, and runs `workdash --debug` from another terminal",
+    "the user quits the dashboard, detaches, and runs `workdash --debug` from another terminal",
     target_fixture="reopened_panes",
 )
-def _quit_and_reopen_with_agent_focused(dashboard_lifecycle, original_panes):
-    return dashboard_lifecycle["reopen_dashboard"](original_panes, focus_agent=True)
+def _quit_detach_and_reopen_dashboard(dashboard_lifecycle, original_panes):
+    return dashboard_lifecycle["reopen_dashboard"](original_panes, detach_first=True)
 
 
 @then("the reopened dashboard is usable and the existing conversational agent pane remains open")
@@ -992,10 +992,10 @@ def _reopened_dashboard_preserves_shell_work(dashboard_lifecycle, reopened_panes
     dashboard_lifecycle["verify_reopened_dashboard_and_shell"](reopened_panes[:2])
 
 
-@when("the user opens Workdash again")
+@when("the user detaches and opens Workdash again")
 def _reattach(existing_session):
     lifecycle, panes = existing_session
-    lifecycle["reattach"](panes)
+    lifecycle["reattach"](panes, sole_client=True)
 
 
 @then(
@@ -1068,6 +1068,41 @@ def _assistant_failure_is_visible(dashboard_lifecycle, original_panes):
         "original dashboard did not respond",
     )
     assert len(lifecycle["clients"]()) == 2
+
+
+@when(
+    "the user opens Workdash from a second terminal without detaching the first",
+    target_fixture="second_terminal",
+)
+def _open_second_terminal(dashboard_lifecycle):
+    return dashboard_lifecycle["start"]()
+
+
+@then("Workdash warns that moving panes and restoring the assistant must wait")
+def _cleanup_deferred(dashboard_lifecycle, second_terminal):
+    dashboard_lifecycle["wait_for"](
+        lambda: dashboard_lifecycle["cli_output"][second_terminal],
+        lambda out: (
+            b"Warning: Dashboard cleanup deferred" in out
+            and b"cannot restore the dashboard assistant" in out
+        ),
+        "cleanup and assistant deferral were not reported",
+    )
+
+
+@then("the original dashboard and shell remain available")
+def _original_dashboard_and_shell_remain(dashboard_lifecycle, original_panes):
+    tui, shell = original_panes
+    lifecycle = dashboard_lifecycle
+    panes = lifecycle["panes"]()
+    assert panes[tui]["tab_name"] == panes[shell]["tab_name"] == "dashboard"
+    assert "(q)uit" in lifecycle["screen"](tui)
+    lifecycle["type_in"](shell, 'printf "DRAFT:%s\\n" "$draft"', enter=True)
+    lifecycle["wait_for"](
+        lambda: lifecycle["screen"](shell),
+        lambda text: "DRAFT:work-in-progress" in text.splitlines(),
+        "sibling shell lost its draft",
+    )
 
 
 @given(

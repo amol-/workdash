@@ -79,6 +79,7 @@ _DASHBOARD_TAB_TEMPLATE = """\
         }
     }
 """
+_ZELLIJ_TAB_CHROME = {"zellij:bars", "zellij:tab-bar", "zellij:status-bar", "zellij:compact-bar"}
 _DASHBOARD_SPLIT_LAYOUT = "workdash-dashboard"
 _DASHBOARD_ASSISTANT_MARKER = " [workdash-dashboard-assistant]"
 _LEGACY_DASHBOARD_ASSISTANT_PROMPT = (
@@ -2032,7 +2033,6 @@ class Zellij:
         *,
         config: WorkdashConfig | None = None,
         focus: bool | None = None,
-        protected_panes: frozenset[str] = frozenset(),
     ) -> None:
         pane_id = _format_zellij_pane_id(pane_id)
         try:
@@ -2042,10 +2042,7 @@ class Zellij:
                 # An in-session command cannot tell which client invoked it.
                 clients = self._dashboard_clients(_resolve_zellij_binary(), session)
                 focus = len(clients) == 1
-                protected_panes = frozenset() if focus else frozenset(clients.values())
-            self._restore_dashboard_split(
-                session, pane_id, config, focus=focus, protected_panes=protected_panes
-            )
+            self._restore_dashboard_split(session, pane_id, config, focus=focus)
         except (OSError, RuntimeError, ValueError) as error:
             print(
                 f"Warning: Failed to restore dashboard layout: {error}", file=sys.stderr, flush=True
@@ -2061,7 +2058,6 @@ class Zellij:
         config: WorkdashConfig | None,
         *,
         focus: bool,
-        protected_panes: frozenset[str],
     ) -> None:
         prefix = [_resolve_zellij_binary(), "--session", session, "action"]
 
@@ -2098,44 +2094,41 @@ class Zellij:
         assistant_id = _format_zellij_pane_id(assistant["id"]) if assistant else None
         for pane in _terminal_zellij_panes(panes):
             if (
-                pane.get("title") in {"workdash tui", "workdash assistant"}
+                pane.get("tab_name") == "dashboard"
+                and pane.get("title") in {"workdash tui", "workdash assistant"}
                 and pane.get("exited") is True
             ):
                 self.close_zellij_pane(session, f"terminal_{pane['id']}")
 
-        def can_move(pane_id: str) -> bool:
-            if pane_id not in protected_panes:
+        def can_relocate() -> bool:
+            if focus:
                 return True
+            # Another client could focus the pane while the move waits on the plugin.
             print(
-                f"Warning: Dashboard cleanup deferred for {pane_id}: focused in another terminal.",
+                "Warning: Dashboard cleanup deferred: reopen with only one terminal attached to move panes between tabs.",
                 file=sys.stderr,
                 flush=True,
             )
             return False
 
         if tui.get("tab_name") != "dashboard":
-            if (
-                tui.get("tab_id") is not None
-                and assistant is not None
-                and assistant.get("tab_id") == tui["tab_id"]
-                and not any(p.get("tab_name") == "dashboard" for p in panes)
-            ):
+            if self._can_rename_dashboard_tab(panes, tui, assistant):
                 _run_launch_command(
                     [*prefix, "rename-tab", "--tab-id", str(tui["tab_id"]), "dashboard"],
                     context="Zellij rename-tab",
                     timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
                 )
             else:
-                if not can_move(tui_id):
+                if not can_relocate():
                     return
                 self.move_live_panes_to_group_tab(
                     session, [tui_id], "dashboard", context="Failed to move the dashboard TUI"
                 )
-        tab_id, remaining = self._clean_dashboard_tab(session, tui_id, assistant_id, can_move)
+        tab_id, remaining = self._clean_dashboard_tab(session, tui_id, assistant_id, can_relocate)
 
         # Keep the source tab occupied during cleanup: closing it can shift the user tab's position.
         if not remaining and assistant_id and assistant and assistant.get("tab_id") != tab_id:
-            if not can_move(assistant_id):
+            if not can_relocate():
                 return
             self.move_live_panes_to_group_tab(
                 session,
@@ -2147,12 +2140,34 @@ class Zellij:
             session, prefix, tab_id, tui_id, assistant_id, remaining, config, focus=focus
         )
 
+    @staticmethod
+    def _can_rename_dashboard_tab(
+        panes: list[dict[str, object]],
+        tui: dict[str, object],
+        assistant: dict[str, object] | None,
+    ) -> bool:
+        tab_id = tui.get("tab_id")
+        if (
+            tab_id is None
+            or assistant is None
+            or assistant.get("tab_id") != tab_id
+            or any(p.get("tab_name") == "dashboard" for p in panes)
+        ):
+            return False
+        plugin = _find_workdash_plugin(panes, _workdash_plugin_path("Dashboard cleanup"))
+        # The two roles may have been moved into a project together.
+        return all(
+            p is tui or p is assistant or p is plugin or p.get("plugin_url") in _ZELLIJ_TAB_CHROME
+            for p in panes
+            if p.get("tab_id") == tab_id
+        )
+
     def _clean_dashboard_tab(
         self,
         session: str,
         tui_id: str,
         assistant_id: str | None,
-        can_move: Callable[[str], bool],
+        can_relocate: Callable[[], bool],
     ) -> tuple[object, list[dict[str, object]]]:
         panes = self.load_zellij_panes(session)
         tui = find_zellij_pane(panes, tui_id)
@@ -2171,31 +2186,23 @@ class Zellij:
                 or (
                     p["is_plugin"]
                     and p.get("is_selectable") is not False
-                    and p.get("plugin_url")
-                    not in {
-                        "zellij:bars",
-                        "zellij:tab-bar",
-                        "zellij:status-bar",
-                        "zellij:compact-bar",
-                    }
+                    and p.get("plugin_url") not in _ZELLIJ_TAB_CHROME
                 )
             )
         ]
         inventory = [(pid, p) for pid, p in candidates if pid not in {tui_id, assistant_id}]
-        try:
-            movable = [pid for pid, _ in inventory if can_move(pid)]
-            if movable:
+        if inventory and can_relocate():
+            try:
                 self.move_live_panes_to_group_tab(
                     session,
-                    movable,
+                    [pid for pid, _ in inventory],
                     "user",
                     context="Failed to move extra panes",
                     include_held=True,
                 )
-                moved = set(movable)
-                return tab_id, [p for pid, p in inventory if pid not in moved]
-        except RuntimeError as error:
-            print(f"Warning: Dashboard cleanup skipped: {error}", file=sys.stderr, flush=True)
+                return tab_id, []
+            except RuntimeError as error:
+                print(f"Warning: Dashboard cleanup skipped: {error}", file=sys.stderr, flush=True)
         return tab_id, [p for _, p in inventory]
 
     def _restore_dashboard_geometry(
@@ -2226,6 +2233,10 @@ class Zellij:
         if remaining and (
             assistant_id is not None or any(not p.get("is_floating") for p in remaining)
         ):
+            if assistant_id is None:
+                raise RuntimeError(
+                    "cannot restore the dashboard assistant while other tiled panes remain"
+                )
             # Never rearrange other tiled panes if they could not be moved.
             return
         for pid in (tui_id, assistant_id):
@@ -2433,12 +2444,7 @@ class Zellij:
                             pane_id = restart()
                             attached = self._dashboard_clients(zellij, session)
                         focus = not existing and len(attached) == 1
-                        protected = frozenset(
-                            attached[key] for key in attached.keys() & existing.keys()
-                        )
-                        self._repair_dashboard_layout(
-                            session, pane_id, config=config, focus=focus, protected_panes=protected
-                        )
+                        self._repair_dashboard_layout(session, pane_id, config=config, focus=focus)
                         if focus and (tui_id := _format_zellij_pane_id(pane_id)) is not None:
                             # Pane-ID focus can be ignored before the newly attached client types.
                             panes = self.load_zellij_panes(session)

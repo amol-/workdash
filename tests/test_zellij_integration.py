@@ -2389,7 +2389,7 @@ def dashboard_restart(
         wait_for_split(dashboard)
         assert current_panes()[shell]["tab_name"] == "user"
 
-    def reopen_dashboard(panes, *, focus_agent=False):
+    def reopen_dashboard(panes, *, detach_first=False):
         dashboard, shell = panes
         type_in(dashboard, "q")
         wait_for(
@@ -2397,12 +2397,8 @@ def dashboard_restart(
             lambda text: "Ctrl+Q" in text,
             "dashboard did not quit with session-exit guidance",
         )
-        if focus_agent:
-            (original,) = focused_clients()
-            action("focus-pane-id", shell, check=False)
-            wait_for(
-                focused_clients, lambda clients: clients.get(original) == shell, "agent not focused"
-            )
+        if detach_first:
+            detach()
         start("--debug")
         reopened, _ = dashboard_pane("--debug")
         return f"terminal_{reopened['id']}", shell
@@ -2468,17 +2464,23 @@ def dashboard_restart(
         assert "Introduce yourself in one or two short lines" in launches
         assert "saying you are available and what you do; stay quiet otherwise" in launches
 
-    def reattach(panes):
+    def detach():
+        os.write(clients[-1][1], b"\x0fd")  # Session mode, then detach.
+        wait_for(focused_clients, lambda clients: not clients, "last client did not detach")
+
+    def reattach(panes, *, sole_client=False):
         wait_for(
             lambda: screen(panes[0]),
             lambda text: "Loaded 0 item(s)." in text,
             "dashboard not ready",
         )
+        if sole_client:
+            detach()
         start()
         wait_for(
             lambda: action("list-clients", check=False),
-            lambda text: len(text.splitlines()[1:]) == 2,
-            "second client did not attach",
+            lambda text: len(text.splitlines()[1:]) == (1 if sole_client else 2),
+            "client did not attach",
         )
 
     def close_first_terminal(panes):
@@ -2502,6 +2504,7 @@ def dashboard_restart(
             "env": env,
             "wait_for": wait_for,
             "start": start,
+            "detach": detach,
             "cli_output": cli_output,
             "approve_plugin": lambda: answer_plugin_prompt("y"),
             "answer_plugin_prompt": answer_plugin_prompt,
@@ -2769,13 +2772,17 @@ def test_restart_does_not_take_the_original_clients_project_focus(tmp_path, atte
 
             reopened = wait(serving_pane, bool, "dashboard did not restart")
             assert reopened != tui
-            if not missing_tab:
+            if missing_tab:
+                current = run["wait_for_split"](reopened)
+            else:
                 wait(
-                    panes,
-                    lambda ps: ps[tui]["tab_name"] == "user" and not exited & ps.keys(),
-                    "dashboard cleanup did not preserve the old shell and close the exited panes",
+                    lambda: run["cli_output"][returning_fd],
+                    lambda out: b"Warning: Dashboard cleanup deferred" in out,
+                    "cleanup deferral was not reported",
                 )
-            current = run["wait_for_split"](reopened, None if missing_tab else assistant)
+                current = panes()
+                assert current[tui]["tab_name"] == "dashboard"
+                assert not exited & current.keys()
             if missing_tab and assistant in current:
                 pytest.fail("closed assistant was unexpectedly reused")
             assert {pid: tuple(current[pid][key] for key in geometry) for pid in before} == before
@@ -2867,7 +2874,7 @@ def test_reattach_returns_live_panes_to_dashboard_tab(tmp_path, attempt):
                 "work tab did not get focus",
             )
 
-            run["reattach"]((tui, assistant))
+            run["reattach"]((tui, assistant), sole_client=True)
             restored = run["wait_for_split"](tui, assistant)
             assert restored[tui]["tab_id"] == destination
             assert restored[tui]["title"] == "my dashboard"
@@ -2891,7 +2898,7 @@ def test_reattach_cleans_up_later_shell_after_renaming_dashboard(tmp_path, attem
             original_tab = panes()[tui]["tab_id"]
             action("rename-tab", "--tab-id", str(original_tab), "old dashboard")
             action("new-tab", "--name", "work")
-            run["reattach"]((tui, assistant))
+            run["reattach"]((tui, assistant), sole_client=True)
             restored = run["wait_for_split"](tui, assistant)
             shell = action(
                 "new-pane", "--tab-id", str(restored[tui]["tab_id"]), "--no-focus"
@@ -2903,6 +2910,7 @@ def test_reattach_cleans_up_later_shell_after_renaming_dashboard(tmp_path, attem
                 "shell not ready",
             )
 
+            run["detach"]()
             fd = run["start"]()
             wait(
                 lambda: (panes(), run["cli_output"][fd]),
@@ -2922,7 +2930,10 @@ def test_reattach_cleans_up_later_shell_after_renaming_dashboard(tmp_path, attem
             )
 
 
-def test_reattach_does_not_rename_the_project_tab_containing_only_the_tui(tmp_path, monkeypatch):
+@pytest.mark.parametrize("move_assistant", [False, True], ids=["tui-only", "both-roles"])
+def test_reattach_preserves_project_layout_when_dashboard_panes_are_moved_there(
+    tmp_path, monkeypatch, move_assistant
+):
     from workdash.launcher import zellij as zellij_client
 
     with _private_socket_dir() as sockets:
@@ -2931,30 +2942,60 @@ def test_reattach_does_not_rename_the_project_tab_containing_only_the_tui(tmp_pa
             run["approve_plugin"]()
             run["verify_dashboard_and_agent"]((tui, assistant))
             action, panes = run["action"], run["panes"]
-            action("rename-tab", "--tab-id", str(panes()[tui]["tab_id"]), "old dashboard")
+            old_tab = str(panes()[tui]["tab_id"])
+            action("rename-tab", "--tab-id", old_tab, "old dashboard")
+            if move_assistant:
+                # Keep the source tab open so moving both panes does not shift tab positions.
+                action("new-pane", "--tab-id", old_tab, "--no-focus")
             project = int(action("new-tab", "--name", "project").strip())
             (shell,) = [pid for pid, pane in panes().items() if pane["tab_id"] == project]
+            held = None
+            project_panes = [shell]
+            if move_assistant:
+                partner = action(
+                    "new-pane", "--tab-id", str(project), "--direction", "right"
+                ).strip()
+                held = action(
+                    "new-pane",
+                    "--tab-id",
+                    str(project),
+                    "--name",
+                    "workdash assistant",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "echo PROJECT_RESULT",
+                ).strip()
+                run["wait_for"](
+                    panes, lambda ps: ps.get(held, {}).get("exited"), "project output not held"
+                )
+                project_panes.extend([partner, held])
+            geometry = ("tab_id", "tab_name", "pane_x", "pane_y", "pane_columns", "pane_rows")
+            before = {pid: tuple(panes()[pid][key] for key in geometry) for pid in project_panes}
             with monkeypatch.context() as patch:
                 for key in ("ZELLIJ_SOCKET_DIR", "XDG_CACHE_HOME"):
                     patch.setenv(key, run["env"][key])
                 zellij_client.move_live_panes_to_group_tab(
                     _session_name_for_address(run["env"]["WORKDASH_HOST"]),
-                    [tui],
+                    [tui, assistant] if move_assistant else [tui],
                     "project",
                     context="move TUI for test",
                 )
-            assert panes()[assistant]["tab_name"] == "old dashboard"
+            assert panes()[assistant]["tab_name"] == (
+                "project" if move_assistant else "old dashboard"
+            )
             assert panes()[tui]["tab_id"] == project
             action("focus-pane-id", shell, check=False)
             run["wait_for"](
                 run["clients"], lambda clients: shell in clients.values(), "project not focused"
             )
 
-            run["reattach"]((tui, assistant))
+            run["reattach"]((tui, assistant), sole_client=True)
             restored = run["wait_for_split"](tui, assistant)
             assert restored[tui]["tab_id"] != project
-            assert restored[shell]["tab_id"] == project
-            assert restored[shell]["tab_name"] == "project"
+            assert {pid: tuple(restored[pid][key] for key in geometry) for pid in before} == before
+            if held is not None:
+                assert "PROJECT_RESULT" in run["screen"](held)
 
 
 @pytest.mark.parametrize("attempt", range(2))
@@ -2982,16 +3023,33 @@ def test_reattach_does_not_move_another_clients_focused_shell(tmp_path, attempt)
                 "the original client could not type in the draft shell",
             )
             fd = run["start"]()
-            current = wait(
-                panes, lambda ps: ps[other]["tab_name"] == "user", "unfocused shell was not moved"
-            )
-            assert current[draft]["tab_name"] == "dashboard"
-            assert run["clients"]()[original] == draft
             wait(
-                lambda: run["cli_output"][fd],
-                lambda out: b"Warning: Dashboard cleanup deferred" in out,
+                lambda: (panes(), run["cli_output"][fd]),
+                lambda result: (
+                    b"Warning: Dashboard cleanup deferred" in result[1]
+                    or result[0][other]["tab_name"] != "dashboard"
+                ),
                 "cleanup deferral was not reported",
             )
+            assert panes()[other]["tab_name"] == panes()[draft]["tab_name"] == "dashboard"
+            assert run["clients"]()[original] == draft
+
+            run["type_in"](draft, 'printf "DRAFT:%s\\n" "$draft"', enter=True)
+            wait(
+                lambda: run["screen"](draft),
+                lambda text: "DRAFT:preserved" in text.splitlines(),
+                "draft shell lost its input",
+            )
+
+            run["close_first_terminal"]((tui, assistant))
+            wait(
+                run["clients"],
+                lambda clients: len(clients) == 1,
+                "original terminal did not detach",
+            )
+            run["reattach"]((tui, assistant), sole_client=True)
+            restored = run["wait_for_split"](tui, assistant)
+            assert restored[other]["tab_name"] == restored[draft]["tab_name"] == "user"
 
 
 @pytest.mark.parametrize("attempt", range(2))
@@ -3030,7 +3088,7 @@ def test_reattach_moves_held_output_and_restores_assistant_despite_shell_title(t
             ).strip()
             wait(panes, lambda ps: ps.get(held, {}).get("exited") is True, "command did not finish")
 
-            run["reattach"]((tui, assistant))
+            run["reattach"]((tui, assistant), sole_client=True)
             current = wait(
                 panes,
                 lambda ps: all(
@@ -3145,8 +3203,8 @@ def test_attach_keeps_the_verified_dashboard_available_if_repair_fails(tmp_path,
                 lambda s: "Loaded 0 item(s)." in s,
                 "dashboard not ready",
             )
+            action("close-pane", "-p", assistant)
             if failure == "missing-config":
-                action("close-pane", "-p", assistant)
                 (Path(run["env"]["HOME"]) / ".config/workdash/config.json").unlink()
                 expected = b"cannot restore the dashboard assistant"
             else:
@@ -3164,7 +3222,8 @@ def test_attach_keeps_the_verified_dashboard_available_if_repair_fails(tmp_path,
                 assert any(
                     p["tab_id"] == user and p["tab_position"] != user for p in panes().values()
                 )
-                expected = b"Zellij tab ID differs from its position; panes were not moved."
+                run["detach"]()
+                expected = b"cannot restore the dashboard assistant"
             before = {pid: p["tab_id"] for pid, p in panes().items()}
             fd = run["start"]()
             wait(
@@ -3172,10 +3231,11 @@ def test_attach_keeps_the_verified_dashboard_available_if_repair_fails(tmp_path,
                 lambda out: expected in out and b"Warning:" in out,
                 "repair failure did not produce a warning",
             )
-            assert len(run["clients"]()) == 2
+            assert len(run["clients"]()) == (2 if failure == "missing-config" else 1)
             assert {pid: p["tab_id"] for pid, p in panes().items()} == before
             assert "(q)uit" in run["screen"](tui)
             if failure == "diverged-user-tab":
+                assert b"Zellij tab ID differs from its position" in run["cli_output"][fd]
                 run["type_in"](draft, 'printf "DRAFT:%s\\n" "$draft"', enter=True)
                 wait(
                     lambda: run["screen"](draft),
