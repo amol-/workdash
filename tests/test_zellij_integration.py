@@ -3111,7 +3111,17 @@ def test_reattach_moves_held_output_and_restores_assistant_despite_shell_title(t
                 "-c",
                 "echo PRESERVED_RESULT",
             ).strip()
-            wait(panes, lambda ps: ps.get(held, {}).get("exited") is True, "command did not finish")
+            stale = {
+                action(
+                    "new-pane", "--tab-id", tab, "--no-focus", "--name", title, "--", "/bin/false"
+                ).strip()
+                for title in ("workdash tui", "workdash assistant")
+            }
+            wait(
+                panes,
+                lambda ps: all(ps.get(pid, {}).get("exited") is True for pid in stale | {held}),
+                "commands did not finish",
+            )
 
             run["reattach"]((tui, assistant), sole_client=True)
             current = wait(
@@ -3121,10 +3131,13 @@ def test_reattach_moves_held_output_and_restores_assistant_despite_shell_title(t
                 ),
                 "ordinary panes were not moved",
             )
+            assert stale.isdisjoint(current)
+            assert all(not current[pid]["exited"] for pid in title_matches)
             assert current[held]["exited"]
             assert "PRESERVED_RESULT" in run["screen"](held)
             restored = run["wait_for_split"](tui)
             assert restored[lookalike]["tab_name"] == "project"
+            assert not restored[lookalike]["exited"]
             wait(
                 lambda: (tmp_path / "agent-launches").read_text().splitlines().count(str(tmp_path)),
                 lambda count: count == 2,

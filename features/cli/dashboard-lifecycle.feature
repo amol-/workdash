@@ -71,6 +71,7 @@ Feature: Start and reopen a persistent dashboard
   Scenario: Restart the dashboard while preserving the conversational agent pane
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
+    And approves Workdash's first Zellij permission prompt
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
     When the user quits the dashboard, detaches, and runs `workdash --debug` from another terminal
     Then the reopened dashboard is usable and the existing conversational agent pane remains open
@@ -91,6 +92,7 @@ Feature: Start and reopen a persistent dashboard
   Scenario: Recreate the dashboard after closing its tab and detaching
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
+    And approves Workdash's first Zellij permission prompt
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
     When the user quits the dashboard, closes its tab, detaches from Zellij, and runs `workdash --debug` from another terminal
     Then the `dashboard` tab contains the reopened dashboard above a new configured conversational agent
@@ -149,6 +151,7 @@ Feature: Start and reopen a persistent dashboard
   Scenario: Reopen after renaming the dashboard tab and its assistant pane
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
+    And approves Workdash's first Zellij permission prompt
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
     When the user renames the dashboard tab and its assistant pane and opens Workdash again
     Then the original tab is named `dashboard` again and the renamed assistant still holds the user's work below the original dashboard

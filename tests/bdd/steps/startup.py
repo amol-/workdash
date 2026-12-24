@@ -473,7 +473,6 @@ def _plugin_prompt_closes(dashboard_lifecycle):
 
 @then("the dashboard responds to `/` and the user types text in the conversational agent pane")
 def _dashboard_and_agent_are_usable(dashboard_lifecycle, original_panes):
-    dashboard_lifecycle["approve_plugin"]()
     dashboard_lifecycle["verify_dashboard_and_agent"](original_panes)
 
 
