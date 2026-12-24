@@ -5,6 +5,8 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -173,6 +175,41 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
             [], lambda: WorkdashConfig(), control_address=CONTROL_ADDRESS
         )
     assert any("new-pane" in command for command in calls)
+
+
+def test_dashboard_start_reports_pending_without_replacing_the_pane(monkeypatch):
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    monkeypatch.setattr(launcher, "_dashboard_session_at", Mock(return_value=None))
+    monkeypatch.setattr(
+        launcher,
+        "_read_zellij_panes",
+        lambda session: [{"id": 4, "tab_name": "dashboard", "tab_id": 0}],
+    )
+    launches = []
+
+    def launch(argv, **kwargs):
+        launches.append(argv)
+        Path(argv[argv.index("workdash-pane") + 1]).symlink_to("4")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(launcher, "_run_launch_command", launch)
+    elapsed = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert elapsed == 0, "startup kept polling after its deadline"
+        elapsed = 10_000
+
+    monkeypatch.setattr(launcher, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    zellij = launcher.Zellij()
+    repair, close = Mock(), Mock()
+    monkeypatch.setattr(zellij, "restore_dashboard_layout", repair)
+    monkeypatch.setattr(zellij, "close_zellij_pane", close)
+    with pytest.raises(RuntimeError, match="still be starting.*left open"):
+        zellij.start_dashboard_in_session(SESSION, ADDRESS, [], WorkdashConfig())
+    assert len(launches) == 1
+    repair.assert_not_called()
+    close.assert_not_called()
 
 
 def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):

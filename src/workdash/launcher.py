@@ -56,6 +56,8 @@ _ZELLIJ_PANE_LAUNCH_ATTEMPTS = 3
 _ZELLIJ_PANE_POLL_SECONDS = 0.2
 _ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS = 5.0
 _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS = 5.0
+# Initial GitHub loading precedes control API startup.
+_DASHBOARD_READY_TIMEOUT_SECONDS = 180.0
 _PANE_WRAPPER_NAME = "workdash-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 # Terminal control sequences in text captured from a pane or an error message.
@@ -629,14 +631,41 @@ def _launch_zellij_pane(
     cwd: str | None = None,
     name: str | None = None,
     tab_id: object = None,
-    new_tab_layout: str | None = None,
-    direction: str | None = None,
-    no_focus: bool = False,
     floating: bool = False,
     blocking: bool = False,
     pane_callback: Callable[[str | None], None] | None = None,
     checked_executable: str | None = None,
-    pass_github_auth: bool = False,
+) -> str | None:
+    """Launch a terminal pane and return its ID once the pane proves it started."""
+    action = [
+        _resolve_zellij_binary(),
+        *(["--session", zellij_session] if zellij_session is not None else []),
+        "action",
+        "new-pane",
+        *(["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"] if floating else []),
+        *(["--tab-id", str(tab_id)] if tab_id is not None else []),
+        *(["--name", name] if name is not None else []),
+        *(["--cwd", cwd] if cwd is not None else []),
+    ]
+    return _launch_zellij_command(
+        action,
+        command,
+        context=context,
+        blocking=blocking,
+        pane_callback=pane_callback,
+        checked_executable=checked_executable,
+    )
+
+
+def _launch_zellij_command(
+    action: list[str],
+    command: list[str],
+    *,
+    context: str,
+    blocking: bool = False,
+    pane_callback: Callable[[str | None], None] | None = None,
+    checked_executable: str | None = None,
+    attempts: int = _ZELLIJ_PANE_LAUNCH_ATTEMPTS,
 ) -> str | None:
     """Launch one Zellij pane and return its ID once the pane proves it started.
 
@@ -645,9 +674,6 @@ def _launch_zellij_pane(
     Workdash retries only while it has seen no marker, and returns ``None`` if
     no pane proved it started.
     """
-    auth_keys = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-    zellij = _resolve_zellij_binary()
-    session_args = ["--session", zellij_session] if zellij_session is not None else []
     with tempfile.TemporaryDirectory(prefix="workdash-pane-") as directory:
         claim_dir = Path(directory) / "launch"
         claim_dir.mkdir()
@@ -663,34 +689,14 @@ def _launch_zellij_pane(
                     '[ -f "$cmd" ] && [ -x "$cmd" ] && break; done; '
                 )
             preflight += '[ -f "$cmd" ] && [ -x "$cmd" ] || claim=missing; '
-        if new_tab_layout is not None:
-            action = ["new-tab", "--layout-string", new_tab_layout]
-        else:
-            action = [
-                "new-pane",
-                *(
-                    ["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"]
-                    if floating
-                    else []
-                ),
-                *(["--tab-id", str(tab_id)] if tab_id is not None else []),
-                *(["--direction", direction] if direction else []),
-                *(["--name", name] if name is not None else []),
-            ]
         argv = [
-            zellij,
-            *session_args,
-            "action",
             *action,
-            *(["--no-focus"] if no_focus else []),
-            *(["--cwd", cwd] if cwd is not None else []),
             "--close-on-exit",
             *(["--block-until-exit"] if blocking else []),
             "--",
             "/bin/sh",
             "-c",
-            ('. "$1.auth" && command -p rm -f "$1.auth" || exit 1; ' if pass_github_auth else "")
-            + 'claim="$ZELLIJ_PANE_ID"; '
+            'claim="$ZELLIJ_PANE_ID"; '
             + preflight
             # Find ln even under a restricted PATH, without changing the command's PATH.
             + '[ -n "$ZELLIJ_PANE_ID" ] && command -p ln -s "$claim" "$1" 2>/dev/null '
@@ -700,19 +706,8 @@ def _launch_zellij_pane(
         last_timeout = None
         prefix = f"{context}: " if context else ""
         try:
-            # Retrying new-tab could leave a second tab behind.
-            for attempt in range(1 if new_tab_layout else _ZELLIJ_PANE_LAUNCH_ATTEMPTS):
+            for attempt in range(attempts):
                 marker = claim_dir / f"pane-{attempt}"
-                if pass_github_auth:
-                    # Zellij saves pane commands; only the private file path may appear in argv.
-                    fd = os.open(
-                        marker.with_suffix(".auth"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-                    )
-                    with os.fdopen(fd, "w", encoding="utf-8") as auth:
-                        auth.write(f"unset {' '.join(auth_keys)}\n")
-                        for key in auth_keys:
-                            if key in os.environ:
-                                auth.write(f"export {key}={shlex.quote(os.environ[key])}\n")
                 launch_argv = [*argv, str(marker), checked_executable or "", *command]
                 error = None
                 stderr = ""
@@ -1961,32 +1956,60 @@ class Zellij:
         if _dashboard_session_at(address, session) is not None:
             raise RuntimeError(f"A Workdash dashboard started in {session!r}; retry.")
         tab = next((p["tab_id"] for p in panes if p.get("tab_name") == "dashboard"), None)
-        pane_id = _launch_zellij_pane(
-            ["env", f"WORKDASH_HOST={address}", *command],
-            context="Failed to start dashboard in Zellij",
-            zellij_session=session,
-            tab_id=tab,
-            new_tab_layout=_DASHBOARD_NEW_TAB_LAYOUT if tab is None else None,
-            name="workdash tui",
-            no_focus=True,
-            pass_github_auth=True,
-        )
-        if pane_id is None:
-            raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
-        # GitHub loading precedes HTTP startup, so a live pane has no fixed readiness deadline.
-        while True:
-            if dashboard := _dashboard_session_at(address, session):
-                if _format_zellij_pane_id(dashboard.get("pane_id")) != pane_id:
-                    raise RuntimeError(f"Another dashboard started in {session!r}; retry.")
-                require_session_address(session, address, dashboard["primary_address"])
-                return pane_id
-            pane = find_zellij_pane(_read_zellij_panes(session), pane_id)
-            if pane is None or not is_live_zellij_pane(pane):
-                raise RuntimeError(
-                    "The dashboard pane exited before serving. Check `gh auth status` in the "
-                    "launching terminal and retry."
-                )
-            time.sleep(0.5)
+        action = [_resolve_zellij_binary(), "--session", session, "action"]
+        if tab is None:
+            action.extend(["new-tab", "--layout-string", _DASHBOARD_NEW_TAB_LAYOUT])
+        else:
+            action.extend(["new-pane", "--tab-id", str(tab), "--name", "workdash tui"])
+        action.append("--no-focus")
+
+        # Zellij saves pane commands; only the private auth file path may appear in argv.
+        auth_keys = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+        with tempfile.TemporaryDirectory(prefix="workdash-auth-") as directory:
+            auth_path = Path(directory) / "github"
+            fd = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as auth:
+                auth.write(f"unset {' '.join(auth_keys)}\n")
+                for key in auth_keys:
+                    if key in os.environ:
+                        auth.write(f"export {key}={shlex.quote(os.environ[key])}\n")
+            pane_id = _launch_zellij_command(
+                action,
+                [
+                    "/bin/sh",
+                    "-c",
+                    '. "$1" && command -p rm -f "$1" || exit 1; shift; exec "$@"',
+                    "workdash-dashboard",
+                    str(auth_path),
+                    "env",
+                    f"WORKDASH_HOST={address}",
+                    *command,
+                ],
+                context="Failed to start dashboard in Zellij",
+                # Retrying new-tab could leave a second tab behind.
+                attempts=1 if tab is None else _ZELLIJ_PANE_LAUNCH_ATTEMPTS,
+            )
+            if pane_id is None:
+                raise RuntimeError("Failed to start dashboard in Zellij: the pane never ran")
+
+            deadline = time.monotonic() + _DASHBOARD_READY_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if dashboard := _dashboard_session_at(address, session):
+                    if _format_zellij_pane_id(dashboard.get("pane_id")) != pane_id:
+                        raise RuntimeError(f"Another dashboard started in {session!r}; retry.")
+                    require_session_address(session, address, dashboard["primary_address"])
+                    return pane_id
+                pane = find_zellij_pane(_read_zellij_panes(session), pane_id)
+                if pane is None or not is_live_zellij_pane(pane):
+                    raise RuntimeError(
+                        "The dashboard pane exited before serving. Check `gh auth status` in the "
+                        "launching terminal and retry."
+                    )
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+            raise RuntimeError(
+                f"The dashboard at {address} may still be starting. "
+                "Its pane was left open; check it before retrying."
+            )
 
     def _restore_dashboard_split(
         self,
@@ -2124,15 +2147,22 @@ class Zellij:
                 )
                 if focus and extras:
                     self._focus_dashboard(session, tui_id)
-                assistant_id = _launch_zellij_pane(
+                assistant_id = _launch_zellij_command(
+                    [
+                        *prefix,
+                        "new-pane",
+                        "--tab-id",
+                        str(tab_id),
+                        "--direction",
+                        "down",
+                        "--name",
+                        "workdash assistant",
+                        "--no-focus",
+                        "--cwd",
+                        workdir,
+                    ],
                     command,
                     context="Failed to restore dashboard assistant",
-                    zellij_session=session,
-                    cwd=workdir,
-                    tab_id=tab_id,
-                    direction="down",
-                    name="workdash assistant",
-                    no_focus=True,
                 )
                 if assistant_id is None:
                     raise RuntimeError("the pane never ran")

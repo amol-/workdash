@@ -3,7 +3,8 @@ Feature: Start and reopen a persistent dashboard
 
   When reopening from another terminal, the user may need to select the
   `dashboard` tab there. Workdash leaves the original terminal on its focused pane,
-  even if cleanup must wait to move that pane.
+  even if cleanup must wait to move that pane. If startup takes too long to
+  confirm, Workdash leaves the pane open so it can finish.
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
   Scenario: Use the CLI in a new pane after reopening an exited session
