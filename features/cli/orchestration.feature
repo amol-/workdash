@@ -190,6 +190,25 @@ Feature: CLI orchestration commands
     Then the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`
     And the terminal opens in tab `epic`
 
+  @id:F-CLI-ORCHESTRATION-S051 @private_zellij_server
+  Scenario: Keep work for the dashboard group separate from the dashboard
+    Given the user tracks issues from `owner/repo` and `owner/dashboard`
+    And the user has configured a conversational agent
+    When the user starts a new Workdash session
+    And approves Workdash's first Zellij permission prompt
+    And opens one work terminal with `--group dashboard` and another for the `dashboard` project without `--group`
+    Then both work terminals share a `group: dashboard` work tab separate from the dashboard
+    When the user opens a terminal with `--group 'group: dashboard'`
+    Then that terminal opens in a separate work tab named `group: dashboard`
+    When the user leaves unfinished work in all three terminals
+    And the user quits the dashboard, detaches, and runs `workdash --debug` from another terminal
+    Then the `dashboard` tab contains the reopened dashboard above the conversational agent
+    And all three work terminals are still open in their original tabs with their work intact
+    When the user opens a terminal with `--group dashboard`
+    Then the new terminal joins the original work tab for the `dashboard` group
+    When the user opens a terminal with `--group 'group: dashboard'`
+    Then the new terminal joins the original literal group tab
+
   @id:F-CLI-ORCHESTRATION-S046
   Scenario: Start a pull request review
     Given an open pull request is available for review

@@ -6,11 +6,13 @@ import contextlib
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 from urllib.parse import quote
 
 from .config import CONFIG_PATH
@@ -36,7 +38,6 @@ class DashboardRecords:
     """
 
     def __init__(self, *, environ: Mapping[str, str] | None = None) -> None:
-        self._directory = SESSIONS_DIR
         environ = os.environ if environ is None else environ
         socket_dir = environ.get("ZELLIJ_SOCKET_DIR")
         socket_base: str | Path | None = socket_dir
@@ -51,16 +52,15 @@ class DashboardRecords:
             )
         elif socket_dir is None and (temp_dir := environ.get("TMPDIR")):
             socket_base = Path(temp_dir) / f"zellij-{os.getuid()}"
-        socket_path = Path(socket_base).resolve() if socket_base is not None else None
+        self._socket_path = Path(socket_base).resolve() if socket_base is not None else None
         self.socket_namespace = hashlib.sha256(
-            os.fsencode(socket_path) if socket_path is not None else b""
+            os.fsencode(self._socket_path) if self._socket_path is not None else b""
         ).hexdigest()
         scoped = socket_dir is not None
         if sys.platform == "linux":
             # A login must not change which records belong to the temp socket.
-            scoped = socket_path != Path(f"/run/user/{os.getuid()}/zellij")
-        if scoped:
-            self._directory /= self.socket_namespace
+            scoped = self._socket_path != Path(f"/run/user/{os.getuid()}/zellij")
+        self._directory = SESSIONS_DIR / self.socket_namespace if scoped else SESSIONS_DIR
 
     @contextlib.contextmanager
     def dashboard_registration(
@@ -114,34 +114,24 @@ class DashboardRecords:
 
     def _save(self, record: DashboardRecord, *, previous: DashboardRecord | None) -> None:
         """Publish the dashboard record if the earlier observation still holds."""
-        self._directory.mkdir(parents=True, exist_ok=True)
-        path = self._path(record.session)
-        file_descriptor, temporary_path = tempfile.mkstemp(
-            prefix=f"{path.name}.",
-            suffix=".tmp",
-            dir=self._directory,
-        )
-        try:
-            with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
-                json.dump(
-                    {
-                        "schema_version": _SCHEMA_VERSION,
-                        "session": record.session,
-                        "dashboard": {
-                            "pid": record.pid,
-                            "address": record.address,
-                        },
+        with _atomic_record_write(
+            self._path(record.session),
+            encoding="utf-8",
+            before_replace=lambda: self.require_unchanged(record.session, previous),
+        ) as handle:
+            json.dump(
+                {
+                    "schema_version": _SCHEMA_VERSION,
+                    "session": record.session,
+                    "dashboard": {
+                        "pid": record.pid,
+                        "address": record.address,
                     },
-                    handle,
-                    ensure_ascii=True,
-                    indent=2,
-                )
-            self.require_unchanged(record.session, previous)
-            os.replace(temporary_path, path)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.unlink(temporary_path)
-            raise
+                },
+                handle,
+                ensure_ascii=True,
+                indent=2,
+            )
 
     def _clear(self, record: DashboardRecord) -> None:
         """Clear the exiting dashboard's identity but keep its address."""
@@ -150,3 +140,75 @@ class DashboardRecords:
 
     def _path(self, session: str) -> Path:
         return self._directory / f"{quote(session, safe='')}.json"
+
+
+def dashboard_group_record(session: str, *, context: str) -> _DashboardGroupRecord:
+    """Open the dashboard work group's record for the current live Zellij server."""
+    session_id = os.getenv("ZELLIJ_SESSION_ID")
+    if not session_id or os.getenv("ZELLIJ_SESSION_NAME") != session:
+        raise RuntimeError(f"{context}: the dashboard group requires the current Zellij session.")
+    records = DashboardRecords()
+    # The implicit macOS default has an unscoped address namespace.
+    socket_base = records._socket_path or Path(tempfile.gettempdir()) / f"zellij-{os.getuid()}"
+    socket = socket_base / "contract_version_1" / session_id
+    try:
+        live = socket.stat()
+    except OSError as error:
+        raise RuntimeError(
+            f"{context}: cannot identify the live Zellij instance: {error}"
+        ) from error
+    if not stat.S_ISSOCK(live.st_mode):
+        raise RuntimeError(f"{context}: no live Zellij socket at {socket}.")
+    # Zellij reuses the session ID on resurrection, but tab IDs belong to one live server.
+    generation = f"{live.st_dev}:{live.st_ino}:{live.st_ctime_ns}"
+    path = SESSIONS_DIR / records.socket_namespace / f"{quote(session, safe='')}.workdash-group"
+    return _DashboardGroupRecord(path, generation, context)
+
+
+class _DashboardGroupRecord:
+    def __init__(self, path: Path, generation: str, context: str) -> None:
+        self._path = path
+        self._generation = generation
+        self._context = context
+
+    def load(self) -> tuple[str, set[str]] | None:
+        try:
+            saved = self._path.read_text(encoding="ascii", errors="replace").split()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise RuntimeError(
+                f"{self._context}: cannot read the dashboard group tab: {error}"
+            ) from error
+        if len(saved) >= 3 and saved[0] == self._generation:
+            return saved[1], set(saved[2:])
+        return None
+
+    def save(self, tab_id: str, pane_ids: set[str]) -> None:
+        try:
+            with _atomic_record_write(self._path, encoding="ascii") as handle:
+                handle.write(" ".join((self._generation, tab_id, *sorted(pane_ids))))
+        except OSError as error:
+            raise RuntimeError(
+                f"{self._context}: cannot save the dashboard group tab: {error}"
+            ) from error
+
+
+@contextlib.contextmanager
+def _atomic_record_write(
+    path: Path, *, encoding: str, before_replace: Callable[[], None] | None = None
+) -> Iterator[TextIO]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file_descriptor, temporary_path = tempfile.mkstemp(
+        prefix=f"{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(file_descriptor, "w", encoding=encoding) as handle:
+            yield handle
+        if before_replace is not None:
+            before_replace()
+        os.replace(temporary_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary_path)
+        raise

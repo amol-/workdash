@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from workdash import dashboard_record, launcher
+from workdash import workdash as cli
 from workdash.config import ZELLIJ_VERSION, WorkdashConfig
 from workdash.control import client as control_client
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
@@ -148,7 +149,7 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
     monkeypatch.setattr(
         launcher.Zellij,
         "_attach_dashboard",
-        lambda *args, restart, **kwargs: restart(lambda: False),
+        lambda *args, restart, **kwargs: restart(),
     )
     monkeypatch.setattr(launcher, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
     monkeypatch.setattr(
@@ -177,6 +178,56 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
             [], lambda: WorkdashConfig(), control_address=CONTROL_ADDRESS
         )
     assert any("new-pane" in command for command in calls)
+
+
+def test_restart_leaves_failed_pane_when_dump_screen_is_unavailable(monkeypatch, tmp_path, capsys):
+    with DashboardRecords().dashboard_registration(
+        DashboardRecord(SESSION, os.getpid(), ADDRESS), previous=None
+    ):
+        pass
+    config = tmp_path / "config.json"
+    config.touch()
+    monkeypatch.setattr(cli, "CONFIG_PATH", config)
+    monkeypatch.setattr(cli.WorkdashCommands, "_preflight_dashboard", lambda self: WorkdashConfig())
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
+    attach = Mock()
+    monkeypatch.setattr(launcher.subprocess, "Popen", attach)
+    pane = None
+    actions = []
+
+    def run(command, **kwargs):
+        nonlocal pane
+        if command[1:] == ["--version"]:
+            output = f"zellij {ZELLIJ_VERSION}\n"
+        elif command[1:] == ["list-sessions", "--no-formatting"]:
+            output = f"{SESSION} [Created now]\n"
+        else:
+            assert command[:4] == ["/zellij", "--session", SESSION, "action"]
+            action = command[4]
+            actions.append(command[4:])
+            output = ""
+            if action == "list-clients":
+                output = "CLIENT_ID PANE_ID\n1 terminal_3\n" if attach.called else ""
+            elif action == "list-panes":
+                output = json.dumps([pane] if pane else [])
+            elif action == "new-tab":
+                mark_pane_started(command, "4")
+                pane = {"id": 4, "tab_name": "dashboard", "tab_id": 0, "exited": True}
+            elif action == "dump-screen":
+                raise subprocess.CalledProcessError(1, command, stderr="screen unavailable")
+            else:
+                assert action == "close-pane", command
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+
+    assert cli.main(["--host", ADDRESS]) == 1
+    error = capsys.readouterr().err
+    assert "The dashboard pane exited before serving" in error
+    assert f"Inspect Zellij pane terminal_4 in session {SESSION!r}" in error
+    assert ["dump-screen", "--full", "--pane-id", "terminal_4"] in actions
+    assert not any(action[0] == "close-pane" for action in actions)
 
 
 def test_dashboard_start_reports_pending_without_replacing_the_pane(monkeypatch):
@@ -238,7 +289,7 @@ def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):
     monkeypatch.setattr(
         launcher.Zellij,
         "_attach_dashboard",
-        lambda *args, restart, **kwargs: restart(lambda: False),
+        lambda *args, restart, **kwargs: restart(),
     )
     monkeypatch.setattr(launcher.subprocess, "run", run)
     monkeypatch.setattr(launcher, "_read_zellij_panes", list_panes)

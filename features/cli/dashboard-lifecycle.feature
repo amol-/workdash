@@ -160,6 +160,28 @@ Feature: Start and reopen a persistent dashboard
     And the user closes the assistant and reopens Workdash but the assistant fails to start
     Then the original dashboard is still usable and the assistant pane shows its startup failure
 
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S042 @private_zellij_server
+  Scenario: Find out why a stopped dashboard cannot reopen
+    Given the user has configured a conversational agent
+    And the dashboard is configured with a secondary listener
+    When the user starts a new Workdash session
+    And approves Workdash's first Zellij permission prompt
+    And quits the dashboard and detaches
+    And another program takes the dashboard's secondary listener address
+    When the user runs `workdash` to reopen the session
+    Then the command fails and names the occupied address
+    And the conversational agent is still running
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S043 @private_zellij_server
+  Scenario: Restore the dashboard after moving it beside a work shell
+    Given the user has configured a conversational agent
+    When the user starts a new Workdash session
+    And approves Workdash's first Zellij permission prompt
+    And closes the assistant and moves the dashboard pane beside a work shell
+    When the user detaches and opens Workdash again
+    Then the original dashboard remains above a new configured conversational agent in the `dashboard` tab
+    And the user's work shell stays in its own tab with its work intact
+
   @id:F-CLI-DASHBOARD-LIFECYCLE-S041 @private_zellij_server
   Scenario: Defer dashboard cleanup while another terminal is attached
     Given the user is outside Zellij and has configured a conversational agent

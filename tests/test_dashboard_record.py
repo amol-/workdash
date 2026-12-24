@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -9,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from workdash import dashboard_record
-from workdash.dashboard_record import DashboardRecord, DashboardRecords
+from workdash.dashboard_record import DashboardRecord, DashboardRecords, dashboard_group_record
 
 
 @pytest.fixture(autouse=True)
@@ -145,6 +146,49 @@ def test_session_names_that_differ_only_in_separators_keep_their_own_records() -
         assert records.load("foo-") == DashboardRecord(
             session="foo-", pid=os.getpid(), address="a:2"
         )
+
+
+def test_failed_group_record_replacement_keeps_the_previous_identity(
+    monkeypatch, shared_zellij_server
+):
+    monkeypatch.setenv("ZELLIJ_SOCKET_DIR", shared_zellij_server)
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "record-test")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
+    socket_path = Path(shared_zellij_server) / "contract_version_1" / "record-test"
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(socket_path))
+        record = dashboard_group_record("project", context="test")
+        record.save("1", {"10"})
+
+        monkeypatch.setattr(os, "replace", Mock(side_effect=PermissionError("denied")))
+        with pytest.raises(RuntimeError, match="test: cannot save the dashboard group tab: denied"):
+            record.save("2", {"20"})
+
+        assert dashboard_group_record("project", context="test").load() == ("1", {"10"})
+        assert not list(dashboard_record.SESSIONS_DIR.rglob("*.tmp"))
+
+
+def test_replacing_the_live_socket_at_the_same_path_invalidates_the_group_record(
+    monkeypatch, shared_zellij_server
+):
+    monkeypatch.setenv("ZELLIJ_SOCKET_DIR", shared_zellij_server)
+    monkeypatch.setenv("ZELLIJ_SESSION_ID", "record-generation")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
+    socket_path = Path(shared_zellij_server) / "contract_version_1" / "record-generation"
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    with socket.socket(socket.AF_UNIX) as original, socket.socket(socket.AF_UNIX) as replacement:
+        original.bind(str(socket_path))
+        original.listen()
+        dashboard_group_record("project", context="test").save("1", {"10"})
+        assert dashboard_group_record("project", context="test").load() == ("1", {"10"})
+
+        new_path = socket_path.with_name("new-record-generation")
+        replacement.bind(str(new_path))
+        replacement.listen()
+        new_path.replace(socket_path)
+
+        assert dashboard_group_record("project", context="test").load() is None
 
 
 def test_legacy_record_with_a_pane_id_still_supplies_the_address():

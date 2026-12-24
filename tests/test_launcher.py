@@ -2413,6 +2413,44 @@ def test_launch_pane_and_wait_reuses_an_existing_group_tab(
     assert commands[-1][4:9] == ["new-pane", "--tab-id", "2", "--name", "review_owner_repo_52"]
 
 
+def test_launch_pane_and_wait_ignores_a_recycled_dashboard_work_tab_id(
+    monkeypatch, fake_blocking_zellij
+):
+    record = MagicMock()
+    record.load.return_value = ("2", {"10"})
+    monkeypatch.setattr(launcher_module, "dashboard_group_record", MagicMock(return_value=record))
+    panes = [{**_pane(20, 2), "tab_name": "group: dashboard"}]
+    commands = []
+
+    def fake_run(command, **kwargs):
+        action = command[4]
+        if action == "list-panes":
+            output = json.dumps(panes)
+        elif action == "new-tab":
+            panes.append({**_pane(21, 4), "tab_name": "group: dashboard"})
+            output = "4\n"
+        else:
+            assert action == "new-pane"
+            commands.append(command)
+            mark_pane_started(command, "22")
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    launcher_module.Zellij().launch_pane_and_wait(
+        "/tmp/owner_repo_52",
+        ["/bin/bash", "-ic", "review"],
+        context="Failed to generate analysis",
+        work_action="review",
+        zellij_session="workdash-main",
+        group="dashboard",
+    )
+
+    (launch,) = commands
+    assert launch[4:7] == ["new-pane", "--tab-id", "4"]
+
+
 def _pane(idx, tab_id):
     return {"id": idx, "is_plugin": False, "tab_id": tab_id, "exited": False}
 
