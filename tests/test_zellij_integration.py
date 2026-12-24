@@ -3616,22 +3616,22 @@ def test_reattach_recognizes_a_relocated_legacy_assistant(tmp_path, attempt, amb
                 "assistant did not move",
             )
             original = displaced[assistant]["tab_id"]
-            if ambiguous:
-                duplicate = action(
-                    "new-pane",
-                    "--tab-id",
-                    str(original),
-                    "--no-focus",
-                    "--name",
-                    "workdash agent",
-                    "--",
-                    *displaced[assistant]["terminal_command"].split(maxsplit=2),
-                ).strip()
-                wait(
-                    lambda: run["screen"](duplicate),
-                    lambda text: _SHELL_READY.rstrip() in text,
-                    "second legacy assistant did not start",
-                )
+            other = action(
+                "new-pane",
+                "--tab-id",
+                str(original),
+                "--no-focus",
+                "--name",
+                "workdash agent" if ambiguous else "separate conversation",
+                "--",
+                *displaced[assistant]["terminal_command"].split(maxsplit=2),
+            ).strip()
+            wait(
+                lambda: run["screen"](other),
+                lambda text: _SHELL_READY.rstrip() in text,
+                "second legacy command did not start",
+            )
+            assert panes()[other]["terminal_command"] == displaced[assistant]["terminal_command"]
 
             run["detach"]()
             fd = run["start"]()
@@ -3646,10 +3646,13 @@ def test_reattach_recognizes_a_relocated_legacy_assistant(tmp_path, attempt, amb
             )
             assert not any(p["title"] == "workdash assistant" for p in current.values())
             if ambiguous:
-                assert current[assistant]["tab_id"] == current[duplicate]["tab_id"] == original
+                assert current[assistant]["tab_id"] == original
                 assert "(q)uit" in run["screen"](tui)
             else:
-                run["wait_for_split"](tui, assistant)
+                current = run["wait_for_split"](tui, assistant)
+                assert current[other]["title"] == "separate conversation"
+            assert current[other]["tab_id"] == original
+            assert not current[other]["exited"]
             assert "work-in-progress" in run["screen"](assistant)
 
 
