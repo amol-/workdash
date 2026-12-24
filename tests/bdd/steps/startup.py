@@ -893,8 +893,11 @@ def _select_dashboard_tab_after_restoring_session(exited_dashboard):
     return terminal
 
 
-@then("Zellij opens the Workdash permission pane in that tab")
-def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard, reopened_dashboard_terminal):
+@when(
+    "the user shows floating panes and selects the Workdash permission pane",
+    target_fixture="reopened_dashboard_plugin",
+)
+def _select_reopened_dashboard_plugin(exited_dashboard):
     session = exited_dashboard
     action = ("--session", session.name, "action")
     deadline = time.monotonic() + 10
@@ -904,7 +907,6 @@ def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard, reopened_dashboard
             plugins = _workdash_plugin_panes(json.loads(panes.stdout))
             if plugins:
                 [plugin] = plugins
-                assert plugin["tab_name"] == "dashboard"
                 break
         assert time.monotonic() < deadline, "Workdash permission pane did not open"
         time.sleep(0.1)
@@ -916,6 +918,12 @@ def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard, reopened_dashboard
         focused.returncode == 2
         and focused.stderr.strip() == f"Pane Plugin({plugin['id']}) is already focused"
     ), focused
+    return plugin
+
+
+@then("Zellij opens the Workdash permission pane in that tab")
+def _plugin_opens_in_reopened_dashboard_tab(reopened_dashboard_plugin, reopened_dashboard_terminal):
+    assert reopened_dashboard_plugin["tab_name"] == "dashboard"
     # The native permission overlay is rendered to the client, not stored in the plugin pane.
     output = _wait_for_initial_pty_output(
         reopened_dashboard_terminal, b"asks permission", timeout=10

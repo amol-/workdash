@@ -30,6 +30,7 @@ Feature: Start and reopen a persistent dashboard
     When the user starts Workdash from the restored work tab and runs `workdash info` in a new pane without specifying an address
     Then `workdash info` reports the reopened session
     When the user attaches to Zellij, selects the tab containing the reopened dashboard, and presses Space there
+    And the user shows floating panes and selects the Workdash permission pane
     Then Zellij opens the Workdash permission pane in that tab
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S038 @private_zellij_server
