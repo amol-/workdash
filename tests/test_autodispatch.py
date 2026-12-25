@@ -340,7 +340,9 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
             workdir=str(tmp_path),
             agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
         ),
-        backend=MagicMock(github_client=github_client),
+        backend=MagicMock(
+            github_client=github_client, analysis_cache=MagicMock(root=tmp_path / "cache")
+        ),
         work_items=items,
         suggestion_markers={},
         zellij_session="workdash",
@@ -457,7 +459,9 @@ def test_autodispatch_briefs_the_launched_agent_to_decompose_the_dispatched_issu
             workdir=str(tmp_path),
             agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
         ),
-        backend=MagicMock(github_client=GitHubClient()),
+        backend=MagicMock(
+            github_client=GitHubClient(), analysis_cache=MagicMock(root=tmp_path / "cache")
+        ),
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash",
@@ -594,7 +598,7 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
             workdir=str(tmp_path),
             agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
         ),
-        backend=MagicMock(github_client=client),
+        backend=MagicMock(github_client=client, analysis_cache=MagicMock(root=tmp_path / "cache")),
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
@@ -2378,6 +2382,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
     monkeypatch.setattr("workdash.agent_execution.executor", agent)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
     backend = MagicMock(github_client=github)
+    backend.analysis_cache.root = tmp_path / "cache"
     backend.resolve_analyze_command_tokens.return_value = ["fake", "-p"]
     backend.analysis_cache.load_analysis.return_value = None
     backend.analysis_cache.load_analysis_date.return_value = None
@@ -3574,7 +3579,7 @@ def test_automerge_redispatches_real_ready_work(monkeypatch, tmp_path, problem):
             workdir=str(tmp_path),
             agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
         ),
-        backend=MagicMock(github_client=client),
+        backend=MagicMock(github_client=client, analysis_cache=MagicMock(root=tmp_path / "cache")),
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
@@ -3672,7 +3677,7 @@ def test_review_feedback_redispatches_real_ready_work(monkeypatch, tmp_path):
             workdir=str(tmp_path),
             agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
         ),
-        backend=MagicMock(github_client=client),
+        backend=MagicMock(github_client=client, analysis_cache=MagicMock(root=tmp_path / "cache")),
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",

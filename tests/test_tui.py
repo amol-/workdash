@@ -2378,6 +2378,7 @@ def test_code_selection_handles_launch_failures_and_late_claims(
 ):
     item = _search_work_items()[0]
     session = _dashboard_session()
+    session.backend.analysis_cache.root = tmp_path / "cache"
     session.work_items = [item]
     session.config = replace(session.config, workdir=str(tmp_path))
     worktree = tmp_path / "wt"

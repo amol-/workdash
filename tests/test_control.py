@@ -7933,7 +7933,7 @@ def test_zellij_replacement_tracks_terminal_and_coding_lifecycle(monkeypatch, tm
     item = _work_item(number=1, title="Task")
     session = WorkdashSession(
         config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi --model 'a b'")}),
-        backend=MagicMock(),
+        backend=MagicMock(analysis_cache=MagicMock(root=tmp_path / "cache")),
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-test",
