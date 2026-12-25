@@ -20,10 +20,11 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
-from .git import is_todo_target
+from . import git
 from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemKind, WorkItemType
 from .work_state import (
@@ -170,7 +171,7 @@ def todo_target_from_body(body: object) -> str | None:
     if not isinstance(metadata, dict):
         return None
     target = metadata.get("target")
-    if isinstance(target, str) and is_todo_target(target):
+    if isinstance(target, str) and git.is_todo_target(target):
         return target
     return None
 
@@ -1970,13 +1971,26 @@ class GitHubClient:
                 f"Failed to create linked branch {branch} for {repo}#{number}."
             ) from exc
 
-    def clone_repository(self, repo: str, target: Path) -> None:
+    def clone_repository(
+        self,
+        repo: str,
+        target: Path,
+        *,
+        unattended: Event | None = None,
+        config: str | None = None,
+    ) -> None:
         try:
-            subprocess.run(
-                ["gh", "repo", "clone", repo, str(target)],
-                check=True,
-                capture_output=True,
-                text=True,
+            git.run_repository_clone(
+                [
+                    "gh",
+                    "repo",
+                    "clone",
+                    repo,
+                    str(target),
+                    *(["--", "--config", config] if config else []),
+                ],
+                repository=repo,
+                unattended=unattended,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(

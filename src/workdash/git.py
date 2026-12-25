@@ -1,12 +1,23 @@
 """Git command helpers for Workdash-owned repositories."""
 
+from __future__ import annotations
+
 import os
 import re
+import signal
 import subprocess
+import time
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from urllib.parse import urlsplit
 
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
+
+_CLONE_TIMEOUT_SECONDS = 120
+_PUBLIC_FORGES = {"github.com", "gitlab.com", "codeberg.org"}
+_SSH_TRANSPORTS = {"ssh", "scp"}
 
 
 class BinaryFileError(ValueError):
@@ -14,6 +25,45 @@ class BinaryFileError(ValueError):
 
     def __init__(self, filepath: str) -> None:
         super().__init__(f"{filepath} is a binary file")
+
+
+@dataclass(frozen=True)
+class RepositoryTarget:
+    """Repository coordinates, with exact remote identity and local checkout compatibility."""
+
+    reference: str
+    host: str
+    path: str
+    remote_identity: str
+    checkout_host: str
+    transport: str
+    shorthand: bool
+    has_embedded_credentials: bool
+    login: str | None
+    todo_path: str
+
+    @property
+    def clone_reference(self) -> str:
+        return f"{self.host}/{self.path}" if self.shorthand else self.reference
+
+    @property
+    def repository_url(self) -> str:
+        return f"https://{self.clone_reference}" if self.shorthand else self.reference
+
+    def _matches_named_todo(self, target: RepositoryTarget) -> bool:
+        """Keep existing Todo work across standard origin edits, not fresh clones."""
+        if self.remote_identity == target.remote_identity:
+            return True
+        if self.host != target.host or self.todo_path != target.todo_path:
+            return False
+        transports = {self.transport, target.transport}
+        if transports == {"https"}:
+            return urlsplit(self.reference).path == urlsplit(target.reference).path
+        if "https" not in transports or not transports & _SSH_TRANSPORTS:
+            return False
+        # An HTTPS username authenticates the request; an SSH login can select a namespace.
+        ssh = target if self.transport == "https" else self
+        return ssh.login == "git"
 
 
 class GitHelper:
@@ -375,13 +425,15 @@ class GitHelper:
         self, candidate: Path, item: WorkItem, *, directory: Path | None = None
     ) -> bool:
         if item.todo_target is not None:
-            # A targeted todo works on the target's code, so its worktree is a
-            # clone of the target under a name of its own.
-            if not self.repository_matches(candidate, item.todo_target, directory=directory):
+            checkout = directory or candidate
+            if not self.is_worktree_root(checkout):
+                return False
+            target = self.resolve_repository(item.todo_target)
+            origin = self.resolve_repository(self.remote_url(checkout, "origin") or "")
+            if target is None or origin is None or not origin._matches_named_todo(target):
                 return False
             name = self.worktree_name(item.todo_target, item.number, todo=True)
-            identity = self.repository_identity(item.todo_target)
-            if identity is not None and identity[0] == "github.com":
+            if target.checkout_host == "github.com":
                 return candidate.name.lower() == name.lower()
             return candidate.name == name
         if not self.is_worktree_root(directory or candidate):
@@ -395,7 +447,7 @@ class GitHelper:
         }
         if origin_repo.lower() == item.repo.lower():
             return candidate.name.lower() in accepted_names
-        if item.item_type == WorkItemType.PR:
+        if item.item_type == WorkItemType.PR and ((directory or candidate) / ".git").is_file():
             upstream_repo = self.remote_repo(directory or candidate, "upstream")
             if upstream_repo is None or upstream_repo.lower() != item.repo.lower():
                 return False
@@ -422,10 +474,10 @@ class GitHelper:
 
     def remote_repo(self, candidate: Path, remote_name: str) -> str | None:
         remote_url = self.remote_url(candidate, remote_name)
-        identity = self.repository_identity(remote_url or "")
-        if identity is None or identity[0] != "github.com":
+        target = self.resolve_repository(remote_url or "")
+        if target is None or target.checkout_host != "github.com":
             return None
-        return identity[1]
+        return target.path
 
     def worktree_name(self, repo: str, number: int, *, todo: bool = False) -> str:
         """Return the Workdash-owned worktree directory name for a work item.
@@ -494,11 +546,6 @@ class GitHelper:
             )
         except (OSError, ValueError):
             return False
-        actual = self.repository_identity(self.remote_url(candidate, remote) or "")
-        expected = self.repository_identity(repo)
-        if actual and expected and actual[0] == expected[0] == "github.com":
-            actual = (actual[0], actual[1].lower())
-            expected = (expected[0], expected[1].lower())
         return (
             result.returncode == 0
             and upstream.returncode == 0
@@ -507,37 +554,40 @@ class GitHelper:
             and merge.stdout.splitlines() == [ref]
             and configured_remote.returncode == 0
             and configured_remote.stdout.splitlines() == [remote]
-            and expected is not None
-            and actual == expected
+            and self._remote_has_identity(candidate, remote, repo)
         )
 
-    def repository_matches(
-        self, candidate: Path, target: str, *, directory: Path | None = None
-    ) -> bool:
-        """Prove repository identity using the origin host and full repository path."""
-        if not self.is_worktree_root(directory or candidate):
-            return False
-        origin = self.remote_url(directory or candidate, "origin")
-        identity = self.repository_identity(target)
-        origin_identity = self.repository_identity(origin or "")
-        if identity is None or origin_identity is None or identity[0] != origin_identity[0]:
-            return False
-        if identity[0] == "github.com":
-            return identity[1].lower() == origin_identity[1].lower()
-        return identity[1] == origin_identity[1]
+    def repository_matches(self, candidate: Path, target: str | RepositoryTarget) -> bool:
+        """Check origin's exact identity, including transport and login on unknown hosts."""
+        return self.is_worktree_root(candidate) and self._remote_has_identity(
+            candidate, "origin", target
+        )
 
-    @staticmethod
-    def repository_identity(target: str) -> tuple[str, str] | None:
-        """Normalize supported remote syntaxes without conflating hosts or nested paths."""
-        if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", target):
-            return "github.com", target
+    @classmethod
+    def resolve_repository(cls, target: str) -> RepositoryTarget | None:
+        """Resolve repository coordinates and exact remote identity."""
+        if _REPOSITORY_RE.fullmatch(target):
+            return RepositoryTarget(
+                target,
+                "github.com",
+                target,
+                f"github.com/{target.lower()}",
+                checkout_host="github.com",
+                transport="github",
+                shorthand=True,
+                has_embedded_credentials=False,
+                login=None,
+                todo_path=target.lower(),
+            )
         if not target or any(char.isspace() for char in target):
             return None
         if "://" not in target:
-            match = re.fullmatch(r"[^/@:]+@([^/:]+):(.+)", target)
+            match = re.fullmatch(r"([^/@:]+)@([^/:]+):(.+)", target)
             if match is None:
                 return None
-            host, path = match.groups()
+            login, host, server_path = match.groups()
+            transport = "scp"
+            has_embedded_credentials = False
         else:
             try:
                 url = urlsplit(target)
@@ -545,26 +595,79 @@ class GitHelper:
                     return None
                 if url.query or url.fragment:
                     return None
-                host, path = url.netloc.rsplit("@", 1)[-1], url.path.lstrip("/")
+                host, server_path = url.netloc.rsplit("@", 1)[-1], url.path
+                transport, login = url.scheme, url.username
+                has_embedded_credentials = login is not None and (
+                    transport != "ssh" or url.password is not None
+                )
             except ValueError:
                 return None
-        path = path.rstrip("/").removesuffix(".git")
+        host = host.lower()
+        todo_path = server_path if transport == "scp" else server_path.removeprefix("/")
+        todo_path = todo_path.rstrip("/").removesuffix(".git")
+        path = todo_path if transport == "scp" else todo_path.lstrip("/")
         parts = path.split("/")
         if len(parts) < 2 or any(part in {"", ".", ".."} for part in parts):
             return None
-        return host.lower(), path
+        checkout_host = host
+        if (
+            host == "ssh.github.com:443"
+            and transport == "ssh"
+            and login == "git"
+            and not has_embedded_credentials
+            and _REPOSITORY_RE.fullmatch(todo_path)
+        ):
+            checkout_host = "github.com"
+        if checkout_host in _PUBLIC_FORGES:
+            identity = f"{checkout_host}/{path.lower() if checkout_host == 'github.com' else path}"
+        elif transport == "scp":
+            identity = f"{login}@{host}:{server_path}"
+        else:
+            # Other servers may serve distinct repositories by login, transport, or literal path.
+            authority = f"{login}@{host}" if login is not None else host
+            identity = f"{transport}://{authority}{server_path}"
+        return RepositoryTarget(
+            target,
+            host,
+            path,
+            identity,
+            checkout_host=checkout_host,
+            transport=transport,
+            shorthand=False,
+            has_embedded_credentials=has_embedded_credentials,
+            login=login,
+            todo_path=todo_path.lower() if host == "github.com" else todo_path,
+        )
+
+    @classmethod
+    def repository_identity(cls, target: str) -> tuple[str, str] | None:
+        """Normalize supported remote syntaxes without conflating hosts or nested paths."""
+        resolved = cls.resolve_repository(target)
+        return (resolved.host, resolved.path) if resolved is not None else None
 
     def clone_github_repository(self, repo: str, target: Path, *, github_client) -> None:
         github_client.clone_repository(repo, target)
 
-    def clone_repository(self, url: str, destination: Path) -> None:
+    def clone_repository(
+        self,
+        url: str,
+        destination: Path,
+        *,
+        unattended: Event | None = None,
+        config: str | None = None,
+        branch: str | None = None,
+    ) -> None:
         """Clone a URL target with Git rather than a hosting-service CLI."""
+        command = ["git", "clone"]
+        if config is not None:
+            command.extend(["--config", config])
+        if branch is not None:
+            command.extend(["--branch", branch])
         try:
-            subprocess.run(
-                ["git", "clone", url, str(destination)],
-                check=True,
-                capture_output=True,
-                text=True,
+            run_repository_clone(
+                [*command, url, str(destination)],
+                repository=url,
+                unattended=unattended,
             )
         except FileNotFoundError as error:
             raise RuntimeError(
@@ -651,13 +754,16 @@ class GitHelper:
             ) from exc
         return True
 
-    def resolve_origin_head(self, main_path: Path) -> str:
+    def resolve_origin_head(self, main_path: Path, *, refresh: bool = True) -> str:
+        """Resolve origin/HEAD, returning an empty string if missing and refresh is disabled."""
         command = ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]
         try:
             return subprocess.run(
                 command, cwd=main_path, check=True, capture_output=True, text=True
             ).stdout.strip()
         except subprocess.CalledProcessError:
+            if not refresh:
+                return ""
             subprocess.run(
                 ["git", "remote", "set-head", "origin", "--auto"],
                 cwd=main_path,
@@ -670,11 +776,7 @@ class GitHelper:
             ).stdout.strip()
 
     def fast_forward_default_branch(self, main_path: Path) -> None:
-        """Switch the root clone to its default branch and fast-forward it.
-
-        The root clone is exclusively managed by Workdash and must always stay
-        on the default branch; item branches live in dedicated worktrees.
-        """
+        """Switch the root clone to its default branch and fast-forward it."""
         try:
             default_branch = self.resolve_origin_head(main_path).partition("/")[2]
             subprocess.run(
@@ -808,7 +910,7 @@ class GitHelper:
         )
 
     def find_worktree_for_branch(self, main_path: Path, branch: str) -> Path | None:
-        """Find an existing worktree checked out on the given branch via git."""
+        """Find a worktree on the branch, excluding the shared checkout itself."""
         if not main_path.is_dir():
             return None
         result = subprocess.run(
@@ -827,7 +929,7 @@ class GitHelper:
                 wt_branch = line[len("branch refs/heads/") :]
                 if wt_branch == branch and current_path is not None:
                     wt = Path(current_path)
-                    if wt.is_dir():
+                    if wt.is_dir() and wt.resolve() != main_path.resolve():
                         return wt
         return None
 
@@ -865,6 +967,17 @@ class GitHelper:
             return ""
         return f"{parts[-2]}/{parts[-1]}"
 
+    def _remote_has_identity(
+        self, candidate: Path, remote: str, target: str | RepositoryTarget
+    ) -> bool:
+        origin = self.resolve_repository(self.remote_url(candidate, remote) or "")
+        expected = self.resolve_repository(target) if isinstance(target, str) else target
+        return (
+            origin is not None
+            and expected is not None
+            and origin.remote_identity == expected.remote_identity
+        )
+
 
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
@@ -878,3 +991,54 @@ def is_repository_name(value: str) -> bool:
 def is_todo_target(value: str) -> bool:
     """Accept GitHub repository names and supported Git remote URLs for todos."""
     return is_repository_name(value) or GitHelper.repository_identity(value) is not None
+
+
+def run_repository_clone(
+    command: list[str],
+    *,
+    repository: str,
+    unattended: Event | None = None,
+) -> None:
+    """Run an ordinary clone, or an unattended clone with a dashboard stop signal."""
+    if unattended is None:
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        return
+    if unattended.is_set():
+        raise RuntimeError("The Workdash server is stopping.")
+
+    env = {
+        **os.environ,
+        "GH_PROMPT_DISABLED": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "SSH_ASKPASS_REQUIRE": "never",
+        "GCM_INTERACTIVE": "false",
+    }
+    env.pop("SSH_ASKPASS", None)
+    with subprocess.Popen(
+        command,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        deadline = time.monotonic() + _CLONE_TIMEOUT_SECONDS
+        try:
+            while not unattended.is_set():
+                try:
+                    _, stderr = process.communicate(timeout=min(0.1, deadline - time.monotonic()))
+                    break
+                except subprocess.TimeoutExpired as error:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"Timed out cloning {repository} on the dashboard."
+                        ) from error
+            else:
+                raise RuntimeError("The Workdash server is stopping.")
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command, stderr=stderr)

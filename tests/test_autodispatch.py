@@ -6,6 +6,7 @@ import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
@@ -23,6 +24,7 @@ from bdd.steps.autodispatch import blocked_session, wait_for
 from bdd.steps.common import wait_for_ui
 from conftest import stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA, check_run, comment, install_fake_github, thread, todo_body
+from test_repo_worktree import clone_seed as clone_seed
 from workdash.autodispatch import AutodispatchCompletion
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.client import WorkdashControlClient
@@ -1745,6 +1747,335 @@ def test_autodispatch_reviews_in_its_group(monkeypatch):
     assert entry.status == "finished"
     # The pull request review and the retry on the issue both stay in the group.
     assert reviews == [("owner/repo#PR-2", "epic"), ("owner/repo#ISSUE-1", "epic")]
+
+
+@pytest.mark.parametrize(
+    "scope,resume_pr",
+    [("owner/repo", False), ("any", False), ("any", True)],
+    ids=["repository", "any", "any-resume-pr"],
+)
+def test_autodispatch_handles_checkout_clone_contention(
+    monkeypatch, tmp_path, clone_seed, scope, resume_pr
+):
+    from dataclasses import replace
+
+    from bdd.steps.common import ensure_api_session, install_zellij_agent_fakes
+
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1", created="2026-01-01T00:00:00Z")
+    origin = "https://github.com/owner/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+
+    state = {}
+    session = ensure_api_session(
+        state, [_issue_item(1)], tmp_path, primary_address=("127.0.0.1", 0)
+    )
+    install_zellij_agent_fakes(state, monkeypatch)
+    panes = state["panes"]
+    workdir = Path(session.config.workdir)
+    if scope == "any":
+        github.add_issue("other/repo#2", created="2026-01-02T00:00:00Z")
+        session.config = replace(session.config, repositories=("owner/repo", "other/repo"))
+        other_origin = "https://github.com/other/repo.git"
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+        monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{clone_seed}.insteadOf")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_1", other_origin)
+        subprocess.run(["git", "-C", str(clone_seed), "branch", "issue-2"], check=True)
+        workdir.mkdir()
+        session.git.clone_repository(other_origin, workdir / "other_repo")
+        assert [item["issue_id"] for item in session.ready(scope=scope)["items"]] == [
+            "owner/repo#ISSUE-1",
+            "other/repo#ISSUE-2",
+        ]
+    if resume_pr:
+        # The PR is awaiting review when selected, then has a conflict on the resume check.
+        github.add_pull_request(
+            "owner/repo#51",
+            closes=("owner/repo#1",),
+            mergeable=["MERGEABLE", "MERGEABLE", "CONFLICTING"],
+        )
+        monkeypatch.setattr(
+            session.backend.github_client,
+            "fetch_worktree_head",
+            lambda _: ("issue-1", "owner/repo"),
+        )
+
+    clone_paused, release_clone = threading.Event(), threading.Event()
+
+    def clone(_repo, destination, **kwargs):
+        session.git.clone_repository(origin, destination, **kwargs)
+        clone_paused.set()
+        assert release_clone.wait(10)
+
+    clone_call = MagicMock(side_effect=clone)
+    monkeypatch.setattr(session.backend.github_client, "clone_repository", clone_call)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.1)
+
+    entry = None
+    try:
+        chat = session.start_chat(project="owner/repo")
+        assert clone_paused.wait(5)
+        started = session.start_autodispatch(scope=scope, automerge=resume_pr)
+        entry = session._autodispatch[started["id"]]
+        if scope == "any":
+            wait_for(
+                lambda: entry.current_item == "other/repo#ISSUE-2" or entry.status == "failed",
+                timeout=5,
+            )
+            assert entry.status == "running", entry.error
+            assert entry.iteration == 1
+            worktree = workdir / "other_repo_2"
+            assert [pane["pane_cwd"] for pane in panes] == [str(worktree)]
+        else:
+            # With no alternative, retry before the clone is released.
+            wait_for(lambda: entry.iteration >= 2 or entry.status == "failed", timeout=5)
+            assert entry.status == "running", entry.error
+            assert session._lock.acquire(timeout=1), "checkout contention held the launch lock"
+            session._lock.release()
+            assert not panes
+            worktree = workdir / "owner_repo_1"
+
+        release_clone.set()
+        wait_for(lambda: "cwd" in session.poll_chat(chat["job_id"]), timeout=5)
+        if scope != "any":
+            wait_for(
+                lambda: entry.current_item == "owner/repo#ISSUE-1" or entry.status == "failed",
+                timeout=5,
+            )
+            assert entry.status == "running", entry.error
+        checkout = clone_call.call_args.args[1]
+        assert {pane["pane_cwd"] for pane in panes} == {str(checkout), str(worktree)}
+        assert session.git.remote_url(checkout, "origin") == origin
+        expected = ("issue-2", "other/repo") if scope == "any" else ("issue-1", "owner/repo")
+        assert session.git.branch_tracks_repository(worktree, *expected)
+        assert (worktree / ".git").is_file()
+        clone_call.assert_called_once()
+    finally:
+        session.stop_autodispatch_sessions()
+        release_clone.set()
+        session.stop_chat_jobs()
+        if entry is not None:
+            entry.thread.join(timeout=5)
+            assert not entry.thread.is_alive()
+
+
+def test_quit_cancels_chat_waiting_behind_an_unrelated_autodispatch_fetch(
+    monkeypatch, tmp_path, clone_seed
+):
+    from bdd.steps.common import ensure_api_session, install_zellij_agent_fakes
+
+    coding_origin = "https://github.com/owner/repo.git"
+    chat_origin = "https://github.com/owner/chat.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", coding_origin)
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{clone_seed}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", chat_origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    state = {}
+    session = ensure_api_session(
+        state, [_issue_item(1)], tmp_path, primary_address=("127.0.0.1", 0)
+    )
+    install_zellij_agent_fakes(state, monkeypatch)
+    workdir = Path(session.config.workdir)
+    workdir.mkdir()
+    session.git.clone_repository(coding_origin, workdir / "owner_repo")
+    session.git.clone_repository(chat_origin, workdir / "owner_chat")
+
+    fetching, release_fetch, waiting_for_launch = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    fetch_remote = session.git.fetch_remote
+
+    def fetch(path, remote):
+        if path == workdir / "owner_repo" and remote == "origin":
+            fetching.set()
+            assert release_fetch.wait(10)
+        fetch_remote(path, remote)
+
+    monkeypatch.setattr(session.git, "fetch_remote", fetch)
+    lock = session._lock
+    observed_lock = MagicMock(wraps=lock)
+
+    def acquire(*args, **kwargs):
+        if lock.acquire(blocking=False):
+            return True
+        waiting_for_launch.set()
+        return lock.acquire(*args, **kwargs)
+
+    observed_lock.acquire.side_effect = acquire
+    observed_lock.__enter__.side_effect = lock.__enter__
+    observed_lock.__exit__.side_effect = lock.__exit__
+    monkeypatch.setattr(session, "_lock", observed_lock)
+    app = WorkdashApp(session=session)
+
+    async def quit_dashboard():
+        async with app.run_test() as pilot:
+            started = session.start_autodispatch(scope="owner/repo")
+            worker = session._autodispatch[started["id"]].thread
+            try:
+                assert await asyncio.to_thread(fetching.wait, 5), (
+                    "autodispatch did not reach Git fetch"
+                )
+                job = session.start_chat(project="owner/chat")
+                assert await asyncio.to_thread(waiting_for_launch.wait, 5), (
+                    "chat did not wait for launch"
+                )
+                await asyncio.wait_for(pilot.press("q"), 2)
+                await wait_for_ui(lambda: not app.is_running)
+                with pytest.raises(WorkdashControlError) as error:
+                    await wait_for_ui(lambda: "job_id" not in session.poll_chat(job["job_id"]))
+                assert error.value.code == "server_stopping"
+                assert worker.is_alive()
+                assert not state.get("agent_launches")
+            finally:
+                session.stop_autodispatch_sessions()
+                release_fetch.set()
+                await asyncio.to_thread(worker.join, 5)
+                assert not worker.is_alive()
+
+    try:
+        asyncio.run(quit_dashboard())
+    finally:
+        session.stop_chat_jobs()
+
+
+def test_autodispatch_waits_for_a_fork_checkout_before_review(monkeypatch, tmp_path, clone_seed):
+    from bdd.steps.common import ensure_api_session, install_zellij_agent_fakes
+    from workdash.repo_worktree import ensure_project_checkout
+
+    origin = "https://github.com/fork/repo.git"
+    upstream = "https://github.com/owner/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{clone_seed}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", upstream)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    github = install_fake_github(monkeypatch)
+    issue = github.add_issue("owner/repo#1")
+    state = {}
+    session = ensure_api_session(state, [_issue_item(1)], tmp_path)
+    install_zellij_agent_fakes(state, monkeypatch)
+    monkeypatch.setattr(
+        session.backend, "resolve_analyze_command_tokens", lambda _: ["codex"], raising=False
+    )
+    client = session.backend.github_client
+    head_lookup = MagicMock(return_value=("issue-1", "fork/repo"))
+    monkeypatch.setattr(client, "fetch_worktree_head", head_lookup)
+    workdir = Path(session.config.workdir)
+    workdir.mkdir()
+    session.git.clone_repository(upstream, workdir / "owner_repo")
+    head = subprocess.check_output(
+        ["git", "-C", str(clone_seed), "rev-parse", "HEAD"], text=True
+    ).strip()
+    paused, release, stop = threading.Event(), threading.Event(), threading.Event()
+
+    def clone(_repo, destination, **kwargs):
+        session.git.clone_repository(origin, destination, **kwargs)
+        paused.set()
+        assert release.wait(10)
+
+    clone_call = MagicMock(side_effect=clone)
+    monkeypatch.setattr(client, "clone_repository", clone_call)
+    reviewed_heads = []
+
+    def review_pane(**kwargs):
+        reviewed_heads.append(
+            subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=kwargs["cwd"], text=True
+            ).strip()
+        )
+        Path(re.search(r"completion document at (\S+)", kwargs["prompt"]).group(1)).write_text(
+            "Review outcome: success\nInline comments: none"
+        )
+        pr["state"] = issue["state"] = "CLOSED"
+        return ""
+
+    monkeypatch.setattr("workdash.agent_execution.executor.run_in_pane", review_pane)
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.05)
+    target = session.git.resolve_repository("fork/repo")
+    assert target is not None
+    session_id = session.start_autodispatch(scope="owner/repo")["id"]
+    entry = session._autodispatch[session_id]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            wait_for(lambda: entry.stage == "developing" or entry.status == "failed", timeout=5)
+            assert entry.status == "running", entry.error
+            chat = pool.submit(
+                ensure_project_checkout,
+                str(workdir),
+                target,
+                git=session.git,
+                github_client=client,
+                unattended=stop,
+            )
+            assert paused.wait(5)
+            pr = github.add_pull_request("owner/repo#51", closes=("owner/repo#1",), head=head)
+            # Development has finished and its clean checkout is no longer available for review.
+            subprocess.run(
+                ["git", "worktree", "remove", state["agent_launches"][0][0]],
+                cwd=workdir / "owner_repo",
+                check=True,
+            )
+            state["panes"].clear()
+
+            wait_for(lambda: head_lookup.call_count >= 2 or entry.status != "running", timeout=5)
+            assert entry.status == "running", entry.error
+            assert (entry.stage, entry.iteration) == ("reviewing", 1)
+            assert session._lock.acquire(timeout=1), "checkout contention held the launch lock"
+            session._lock.release()
+            assert not reviewed_heads
+
+            release.set()
+            checkout = chat.result(timeout=5)
+            assert session.git.remote_url(checkout, "origin") == origin
+            entry.thread.join(timeout=5)
+            assert not entry.thread.is_alive()
+            assert entry.status == "finished", entry.error
+        finally:
+            session.stop_autodispatch_sessions()
+            stop.set()
+            release.set()
+            entry.thread.join(timeout=5)
+            assert not entry.thread.is_alive()
+    assert reviewed_heads == [head]
+    assert [Path(launch[0]).name for launch in state["agent_launches"]] == ["owner_repo_1"]
+    clone_call.assert_called_once()
+
+
+def test_autodispatch_retries_resumed_review_when_claim_checkout_is_cloning(monkeypatch, tmp_path):
+    from bdd.steps.common import ensure_api_session
+    from workdash.repo_worktree import CheckoutCloneInProgress
+
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/repo#1")
+    github.add_pull_request("owner/repo#51", closes=("owner/repo#1",))
+    session = ensure_api_session({}, [_issue_item(1)], tmp_path)
+    monkeypatch.setattr(
+        session.backend.github_client, "fetch_worktree_head", lambda _: ("issue-1", "fork/repo")
+    )
+    monkeypatch.setattr(session, "_live_panes", lambda: [])
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+    claim = MagicMock(side_effect=[CheckoutCloneInProgress("fork checkout is cloning"), None])
+    review = MagicMock(return_value={"status": "nothing_to_review"})
+    monkeypatch.setattr(session, "_resumed_work_claim", claim)
+    monkeypatch.setattr(session, "_review", review)
+
+    session_id = session.start_autodispatch(scope="owner/repo#1", automerge=True)["id"]
+    entry = session._autodispatch[session_id]
+    try:
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        assert claim.call_count == 2
+        review.assert_called_once()
+        assert review.call_args.kwargs["target"].pr.number == 51
+    finally:
+        session.stop_autodispatch(session_id)
+        entry.thread.join(5)
 
 
 def test_stopping_during_dispatch_queues_launched_item_for_refresh(monkeypatch):
@@ -4141,6 +4472,79 @@ def test_automerge_waits_for_readiness(monkeypatch, merge_session, pending, outc
         assert owner.review.call_count == (2 if outcome == "head" else 1)
     else:
         github.merge_pull_request.assert_not_called()
+
+
+def test_automerge_waits_for_a_chat_to_clone_the_fork(monkeypatch, tmp_path, clone_seed):
+    from bdd.steps.common import ensure_api_session, install_zellij_agent_fakes
+
+    origin = "https://github.com/fork/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", origin)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=clone_seed, text=True).strip()
+    fake = install_fake_github(monkeypatch)
+    issue = fake.add_issue("owner/repo#1")
+    pr = fake.add_pull_request(
+        "owner/repo#2",
+        closes=("owner/repo#1",),
+        review_decision="APPROVED",
+        head=head,
+        checks={head: [check_run("tests")]},
+    )
+    state = {}
+    session = ensure_api_session(state, [_issue_item(1)], tmp_path)
+    install_zellij_agent_fakes(state, monkeypatch)
+    github = session.backend.github_client
+    monkeypatch.setattr(github, "fetch_worktree_head", lambda item: ("issue-1", "fork/repo"))
+    monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
+
+    ready_to_merge, cloning, release_clone = (threading.Event() for _ in range(3))
+    read_pr = github.work_pull_request
+
+    def read_pr_for_merge(*args, **kwargs):
+        pr_state = read_pr(*args, **kwargs)
+        # Start chat after the initial checkout check but before merge authorization.
+        ready_to_merge.set()
+        assert cloning.wait(5), "chat did not reach the clone"
+        return pr_state
+
+    def clone(repo, destination, **kwargs):
+        assert repo == "github.com/fork/repo"
+        cloning.set()
+        assert release_clone.wait(10)
+        session.git.clone_repository(origin, destination, **kwargs)
+
+    def merge(repo, number, sha):
+        pr["state"] = "MERGED"
+        issue["state"] = "CLOSED"
+
+    merge_pull_request = MagicMock(side_effect=merge)
+    monkeypatch.setattr(github, "work_pull_request", read_pr_for_merge)
+    monkeypatch.setattr(github, "clone_repository", clone)
+    monkeypatch.setattr(github, "merge_pull_request", merge_pull_request)
+    session_id = session.start_autodispatch(scope="owner/repo#1", agent="codex", automerge=True)[
+        "id"
+    ]
+    entry = session._autodispatch[session_id]
+    try:
+        assert ready_to_merge.wait(5), entry.error
+        chat = session.start_chat(project="fork/repo", agent="codex")
+        wait_for(lambda: entry.stage == "waiting" or entry.status != "running", timeout=5)
+        assert cloning.is_set()
+        assert entry.status == "running", entry.error
+        merge_pull_request.assert_not_called()
+
+        release_clone.set()
+        wait_for(lambda: "job_id" not in session.poll_chat(chat["job_id"]), timeout=5)
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
+        assert entry.status == "finished", entry.error
+        merge_pull_request.assert_called_once_with("owner/repo", 2, head)
+    finally:
+        release_clone.set()
+        session.stop_autodispatch(session_id)
+        session.stop_chat_jobs()
+        entry.thread.join(5)
+        assert not entry.thread.is_alive()
 
 
 @pytest.mark.parametrize("disable_before_lookup", [False, True])

@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -19,6 +19,7 @@ from http import HTTPStatus
 from importlib.metadata import version
 from ipaddress import IPv4Address
 from pathlib import Path
+from shlex import quote
 from typing import cast
 from uuid import uuid4
 
@@ -52,8 +53,10 @@ from ..models import (
 from ..prompt_templates import render_prompt
 from ..repo_resolver import dashboard_items, validate_repository_selectors
 from ..repo_worktree import (
+    CheckoutCloneInProgress,
     PullRequestCheckout,
     analysis_worktree,
+    ensure_project_checkout,
     ensure_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
@@ -94,6 +97,7 @@ _LAUNCH_VISIBILITY_INTERVAL_SECONDS = 0.5
 # An unconfirmed launch may still have started an agent, so the worktree refuses
 # new launches for this long unless its pane shows up first.
 _UNCONFIRMED_LAUNCH_TTL_SECONDS = 60.0
+_CHAT_JOB_TTL_SECONDS = 10 * 60
 # The merge-state read behind the review round count is optional, so it gets one
 # shared monotonic deadline that disables retry: a rate-limited dispatch skips
 # the count instead of stalling the launch.
@@ -244,6 +248,10 @@ class WorkdashSession:
             git=self._git,
             github_client=getattr(backend, "github_client", None),
         )
+        self._chat_jobs_lock = threading.Lock()
+        self._chat_jobs: dict[str, tuple[Future[dict[str, object]], float | None]] = {}
+        self._chat_stop = threading.Event()
+        self._chat_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="workdash-chat")
         self._review_lock = threading.Lock()
         self._active_reviews: dict[
             tuple[str, int], tuple[dict[str, object], Future[dict[str, object]]]
@@ -1570,27 +1578,12 @@ class WorkdashSession:
             zellij_session=self.zellij_session,
             group=group or _default_group(item),
         )
-        for check in range(_LAUNCH_VISIBILITY_CHECKS):
-            if check:
-                time.sleep(_LAUNCH_VISIBILITY_INTERVAL_SECONDS)
-            listed = self._live_panes()
-            pane = launcher.find_zellij_pane(listed, launch.pane_id)
-            if pane is not None and pane.get("title") == launch.pane_title:
-                if launcher.is_live_zellij_pane(pane):
-                    break
+        try:
+            pane = self._confirm_agent_pane(launch, f"coding agent for {item_id}")
+        except WorkdashControlError as error:
+            if error.code == "agent_exited":
                 del self._unconfirmed_launches[launch_key]
-                raise WorkdashControlError(
-                    "agent_exited",
-                    f"The coding agent for {item_id} exited right after launch in pane "
-                    f"{launch.pane_id}; check the agent command.",
-                )
-        else:
-            raise WorkdashControlError(
-                "launch_unconfirmed",
-                f"Launched a coding agent for {item_id}, but its pane did not appear in "
-                "Zellij; check `workdash info` before retrying.",
-                status=HTTPStatus.CONFLICT,
-            )
+            raise
         del self._unconfirmed_launches[launch_key]
         pane_id = launcher._format_zellij_pane_id(pane["id"])
         launched = {
@@ -1621,6 +1614,32 @@ class WorkdashSession:
             # dispatch respects it instead of closing it as an orphaned pane.
             self._manual_panes.add(pane_id)
         return launched
+
+    def _confirm_agent_pane(
+        self,
+        launch: launcher.ZellijPaneLaunch,
+        agent_description: str,
+        *,
+        info_command: str = "workdash info",
+    ) -> dict[str, object]:
+        for check in range(_LAUNCH_VISIBILITY_CHECKS):
+            if check:
+                time.sleep(_LAUNCH_VISIBILITY_INTERVAL_SECONDS)
+            pane = launcher.find_zellij_pane(self._live_panes(), launch.pane_id)
+            if pane is not None and pane.get("title") == launch.pane_title:
+                if launcher.is_live_zellij_pane(pane):
+                    return pane
+                raise WorkdashControlError(
+                    "agent_exited",
+                    f"The {agent_description} exited right after launch in pane "
+                    f"{launch.pane_id}; check the agent command.",
+                )
+        raise WorkdashControlError(
+            "launch_unconfirmed",
+            f"Launched a {agent_description}, but its pane did not appear in "
+            f"Zellij; check `{info_command}` before retrying.",
+            status=HTTPStatus.CONFLICT,
+        )
 
     def _linked_issue_for_pr(self, item: WorkItem, target: str) -> WorkItem | None:
         """The linked issue of an authored pull request, resolved from GitHub."""
@@ -1767,6 +1786,139 @@ class WorkdashSession:
                 "pane_title": launch.pane_title,
                 "pane_id": launch.pane_id,
             }
+
+    def start_chat(
+        self, *, project: str, agent: str | None = None, group: str | None = None
+    ) -> dict[str, object]:
+        """Open a chat without blocking the dashboard listener."""
+        job_id = uuid4().hex
+        with self._chat_jobs_lock:
+            self._require_chat_running()
+            now = time.monotonic()
+            for key, (_, expires_at) in list(self._chat_jobs.items()):
+                if expires_at is not None and expires_at <= now:
+                    del self._chat_jobs[key]
+            future = self._chat_executor.submit(
+                self._open_chat, project=project, agent=agent, group=group
+            )
+            self._chat_jobs[job_id] = (future, None)
+
+        def mark_completed(completed):
+            with self._chat_jobs_lock:
+                if job_id in self._chat_jobs:
+                    self._chat_jobs[job_id] = (completed, time.monotonic() + _CHAT_JOB_TTL_SECONDS)
+
+        # A completed future can invoke the callback immediately.
+        future.add_done_callback(mark_completed)
+        return {"job_id": job_id}
+
+    def poll_chat(self, job_id: str) -> dict[str, object]:
+        """Return the pending handle or collect the outcome once."""
+        with self._chat_jobs_lock:
+            job = self._chat_jobs.get(job_id)
+            if job is None:
+                raise WorkdashControlError("not_found", "Chat job not found.", status=404)
+            future, _ = job
+            if not future.done():
+                return {"job_id": job_id}
+            del self._chat_jobs[job_id]
+        return future.result()
+
+    def cancel_chat_jobs(self) -> None:
+        """Signal chat cancellation without waiting for the worker."""
+        self._chat_stop.set()
+
+    def stop_chat_jobs(self) -> None:
+        """Cancel active clones, drain chat work, and discard outstanding handles."""
+        with self._chat_jobs_lock:
+            self.cancel_chat_jobs()
+        self._chat_executor.shutdown(cancel_futures=True)
+        with self._chat_jobs_lock:
+            self._chat_jobs.clear()
+
+    def _open_chat(
+        self, *, project: str, agent: str | None, group: str | None
+    ) -> dict[str, object]:
+        _validate_group(group)
+        project = project.strip()
+        target = self.git.resolve_repository(project)
+        if parse_item_target(project) is not None or (
+            target is not None and _is_forge_item_path(target.host, target.path)
+        ):
+            raise WorkdashControlError(
+                "bad_request",
+                "Chat requires a project, not an issue or pull request.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        if target is None:
+            raise WorkdashControlError(
+                "bad_request",
+                "Chat project must be a GitHub owner/repo or a supported Git URL.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        if target.has_embedded_credentials:
+            raise WorkdashControlError(
+                "bad_request",
+                "Chat does not accept embedded credentials in project URLs; "
+                "configure Git credentials on the dashboard.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        selected_agent = self.config.conversational_agent if agent is None else agent
+        if selected_agent not in self.config.configured_code_agents():
+            raise self._unusable_agent_error(selected_agent, "chat", "launch")
+        command = self.config.code_agent_launch_command_tokens(selected_agent)
+
+        skill = Path(self.config.workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md"
+        prompt = render_prompt(
+            "project_chat.txt",
+            assistant_prompt=render_prompt("conversational_agent.txt", skill_path=skill).strip(),
+            repository_url=target.repository_url,
+            backend=target.checkout_host,
+            todo_target=quote(project),
+        )
+        try:
+            checkout = ensure_project_checkout(
+                self.config.workdir,
+                target,
+                git=self.git,
+                github_client=self.backend.github_client,
+                unattended=self._chat_stop,
+            )
+        except CheckoutCloneInProgress as error:
+            raise WorkdashControlError(
+                "project_busy", str(error), status=HTTPStatus.CONFLICT
+            ) from error
+        self._require_chat_running()
+        while not self._lock.acquire(timeout=0.1):
+            self._require_chat_running()
+        try:
+            self._require_chat_running()
+            launch = agent_execution.executor.launch(
+                str(checkout),
+                prompt,
+                command,
+                work_action="chat",
+                zellij_session=self.zellij_session,
+                group=group or target.path.rsplit("/", 1)[-1],
+            )
+            self._confirm_agent_pane(
+                launch, f"chat agent for {project}", info_command="workdash info --all"
+            )
+        finally:
+            self._lock.release()
+        return {
+            "project": project,
+            "backend": target.host,
+            "cwd": launch.cwd,
+            "pane_title": launch.pane_title,
+            "pane_id": launch.pane_id,
+        }
+
+    def _require_chat_running(self) -> None:
+        if self._chat_stop.is_set():
+            raise WorkdashControlError(
+                "server_stopping", "The Workdash server is stopping.", status=503
+            )
 
     def ready(self, *, scope: str, fail_unconfirmed: bool = False) -> dict[str, object]:
         """Report the ready work of a scope, ready pull requests first.
@@ -2278,6 +2430,7 @@ class WorkdashSession:
             and not (readiness.scope_issue and readiness.scope_issue.blocked)
         ):
             on_ready()
+        checkout_conflict = None
         for candidate in candidates:
             candidate_id = format_work_item_id(candidate.item)
             had_pull_request = candidate.pull_request is not None
@@ -2289,7 +2442,11 @@ class WorkdashSession:
             if candidate is None or (had_pull_request and candidate.pull_request is None):
                 continue
             if resume_pull_request and candidate.pull_request and not candidate.pull_request.ready:
-                result = resume_pull_request(candidate)
+                try:
+                    result = resume_pull_request(candidate)
+                except CheckoutCloneInProgress as error:
+                    checkout_conflict = error
+                    continue
                 if result is not None:
                     return result
                 continue
@@ -2318,6 +2475,9 @@ class WorkdashSession:
                         {"before_launch": notify_before_launch} if before_launch or on_ready else {}
                     ),
                 )
+            except CheckoutCloneInProgress as error:
+                checkout_conflict = error
+                continue
             except WorkdashControlError as error:
                 # The candidate's pull request can still stop needing work after the ready check.
                 if error.code != "nothing_to_do":
@@ -2326,6 +2486,8 @@ class WorkdashSession:
             if launch["status"] == "already_running":
                 continue
             return {**_ready_work_payload(candidate), **launch, "group": selected_group}
+        if checkout_conflict is not None:
+            raise checkout_conflict
         result = {"status": "no_ready_task", "scope": scope}
         if (
             readiness.scope_issue
@@ -2756,6 +2918,16 @@ def _validate_group(group: str | None) -> None:
         raise WorkdashControlError(
             "bad_request", "Group must be a non-empty string.", status=HTTPStatus.BAD_REQUEST
         )
+
+
+def _is_forge_item_path(backend: str, path: str) -> bool:
+    """Reject forge item pages without treating nested GitLab namespaces as items."""
+    return bool(
+        re.search(r"/-/(?:issues|merge_requests)/\d+(?:/|$)", path)
+        or (
+            backend == "codeberg.org" and re.match(r"[^/]+/[^/]+/(?:issues|pulls)/\d+(?:/|$)", path)
+        )
+    )
 
 
 def _default_group(item: WorkItem) -> str:

@@ -3,6 +3,10 @@ Feature: CLI orchestration commands
 
   Use the command line to check work, start or find an agent, and manage panes
   and todos in a running Workdash session, locally or on a remote dashboard.
+  Existing Todo worktrees remain usable when their origin switches between HTTPS and SSH
+  for the same repository or drops an HTTPS username in favor of a credential helper.
+  On GitHub.com, GitLab.com, and Codeberg.org, adding or removing a `.git` suffix
+  also preserves the checkout.
 
   @id:F-CLI-ORCHESTRATION-S003
   Scenario: Find the agent and terminal for an issue
@@ -43,6 +47,124 @@ Feature: CLI orchestration commands
     And the current Workdash items include an assigned issue
     When the user runs `workdash terminal owner/repo#ISSUE-1`
     Then the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`
+
+  @id:F-CLI-ORCHESTRATION-S051
+  Scenario: Open a GitHub.com project chat when the dashboard defaults to GitHub Enterprise
+    Given a server-backed Workdash session is ready to answer
+    And the dashboard defaults to a GitHub Enterprise host
+    When the user runs `workdash chat owner/repo`
+    Then the command identifies the new chat pane and shared checkout for `owner/repo`
+    And the checkout is for `https://github.com/owner/repo`
+    When the user runs `workdash chat OWNER/Repo`
+    Then the command reuses the same checkout
+
+  @id:F-CLI-ORCHESTRATION-S061
+  Scenario: Open a project chat with the dashboard's private Git credentials
+    Given a server-backed Workdash session is ready to answer
+    And the dashboard's Git config supplies an askpass script for `https://git.example/owner/private.git`
+    When the user runs `workdash chat https://git.example/owner/private.git`
+    Then the chat opens with the private project's files without asking the user to sign in
+
+  @id:F-CLI-ORCHESTRATION-S062
+  Scenario: Plan a GitHub change in a project chat over SSH port 443
+    Given a server-backed Workdash session is ready to answer
+    And `ssh://git@ssh.github.com:443/OWNER/REPO.git` is available
+    When the user runs `workdash chat ssh://git@ssh.github.com:443/OWNER/REPO.git`
+    Then the chat briefing explains how to hand off a change to a coding agent that opens a pull request
+    When the user runs `workdash chat https://github.com/OWNER/REPO.git`
+    Then the HTTPS chat reuses the SSH checkout without changing its remote
+
+  @id:F-CLI-ORCHESTRATION-S056
+  Scenario: Code a pull request from a fork's default branch without disturbing its local clone
+    Given a server-backed Workdash session is ready to answer
+    And authored pull request `owner/repo#50` uses the `main` branch already open in the fork's local clone
+    When the user runs `workdash code https://github.com/owner/repo/pull/50`
+    Then coding opens on the fork's `main` in a separate checkout and leaves the local clone unchanged
+
+  @id:F-CLI-ORCHESTRATION-S052
+  Scenario: Inspect the dashboard while opening a project chat
+    Given a server-backed Workdash session is ready to answer
+    When the user runs `workdash info` while `workdash chat owner/repo` is downloading the project
+    Then the listing reports the Workdash session before the download finishes
+    And the chat command identifies the new pane once the project is ready
+
+  @id:F-CLI-ORCHESTRATION-S057
+  Scenario: Retry a project chat after another dashboard finishes preparing it
+    Given a server-backed Workdash session is ready to answer
+    And the user has opened a chat about `owner/docs`
+    When another dashboard starts downloading `owner/repo`
+    And the user runs `workdash chat owner/repo`
+    Then the command says the project is busy and asks the user to retry
+    When the user runs `workdash chat owner/docs`
+    Then the chat reopens in the same shared checkout without downloading it again
+    When the other dashboard finishes downloading the project
+    And the user runs `workdash chat owner/repo`
+    Then the chat command identifies the new pane once the project is ready
+
+  @id:F-CLI-ORCHESTRATION-S053
+  Scenario: Start GitHub work after chatting about a mirror
+    Given a server-backed Workdash session is ready to answer
+    And GitHub repository `owner/repo` has open issue #1
+    And the mirror and its GitHub counterpart are available
+    And todo #110 targets the mirror
+    When the user opens a chat about `https://codeberg.org/owner/repo.git`
+    And the user runs `workdash code owner/repo#ISSUE-1 --agent pi`
+    Then the command reports that pi launched in a pane for `owner/repo#ISSUE-1`
+    And the issue opens in its GitHub worktree
+    When the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the todo opens a worktree from the mirror checkout
+    When the user opens a chat about `https://codeberg.org/owner/repo.git`
+    Then the chat reopens in the same mirror checkout
+
+  @id:F-CLI-ORCHESTRATION-S055
+  Scenario: Start GitHub work after coding a mirror Todo
+    Given a server-backed Workdash session is ready to answer
+    And GitHub repository `owner/repo` has open issue #1
+    And the mirror and its GitHub counterpart are available
+    And todo #110 targets the mirror
+    When the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the command reports that pi launched in a pane for `owner/repo#ISSUE-WT110`
+    When the user runs `workdash code owner/repo#ISSUE-1 --agent pi`
+    Then the issue opens in its GitHub worktree
+
+  @id:F-CLI-ORCHESTRATION-S059
+  Scenario: Code a mirror Todo without disturbing local notes
+    Given a server-backed Workdash session is ready to answer
+    And the mirror and its GitHub counterpart are available
+    And todo #110 targets the mirror
+    And local notes occupy the mirror's usual checkout path
+    And Git is configured to access the mirror only for checkouts under `.workdash-chat/`
+    When the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the coding agent opens in a worktree for the mirror and the notes are unchanged
+
+  @id:F-CLI-ORCHESTRATION-S058
+  Scenario: Resume a mirror Todo after switching its origin to SSH
+    Given a server-backed Workdash session is ready to answer
+    And `https://git.example/group/owner/repo.git` and its GitHub counterpart are available
+    And todo #110 targets the mirror
+    When the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the command reports that pi launched in a pane for `owner/repo#ISSUE-WT110`
+    When the user saves a draft, closes the coding pane, and switches the Todo checkout's origin to SSH
+    And the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the coding agent opens in the original Todo checkout with the draft intact
+
+  @id:F-CLI-ORCHESTRATION-S060
+  Scenario: Resume a mirror Todo after moving HTTPS login to a credential helper
+    Given a server-backed Workdash session is ready to answer
+    And `https://oauth2@gitlab.example/owner/repo.git` and its GitHub counterpart are available
+    And todo #110 targets the mirror
+    When the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the command reports that pi launched in a pane for `owner/repo#ISSUE-WT110`
+    When the user saves a draft, closes the coding pane, and switches the Todo checkout's origin to `https://gitlab.example/owner/repo.git`
+    And the user runs `workdash code owner/repo#ISSUE-WT110 --agent pi`
+    Then the coding agent opens in the original Todo checkout with the draft intact
+
+  @id:F-CLI-ORCHESTRATION-S054
+  Scenario: Open a project chat from an existing checkout while its host is offline
+    Given a server-backed Workdash session is ready to answer
+    And `https://codeberg.org/owner/repo.git` is already checked out locally but its host is offline
+    When the user opens a chat about `https://codeberg.org/owner/repo.git`
+    Then the chat opens in the existing local checkout
 
   @id:F-CLI-ORCHESTRATION-S019
   Scenario: Check the output of a work terminal
@@ -106,6 +228,13 @@ Feature: CLI orchestration commands
     When the user runs `workdash code owner/repo#ISSUE-1 --agent pi`
     Then the command shows that pane `terminal_7` is already running for `owner/repo#ISSUE-1`
     And no coding agent is launched
+
+  @id:F-CLI-ORCHESTRATION-S063
+  Scenario: Start coding with Git settings scoped to the project's usual checkout
+    Given a server-backed Workdash session is ready to answer
+    And the first checkout for `Acme/Project#ISSUE-42` needs Git settings scoped to `Acme_Project/`
+    When the user runs `workdash code Acme/Project#ISSUE-42 --agent pi`
+    Then the coding agent opens in an issue worktree backed by the `Acme_Project` checkout
 
   @id:F-CLI-ORCHESTRATION-S040
   Scenario: Code launches a plan-first coding session by default

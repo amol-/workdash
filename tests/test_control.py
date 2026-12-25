@@ -1,13 +1,17 @@
 import base64
 import json
+import os
 import shlex
+import shutil
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from importlib.metadata import version
 from pathlib import Path
 from textwrap import dedent
@@ -15,12 +19,14 @@ from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
+import psutil
 import pytest
 from webob import Request
 
 import workdash.control.client as client_module
 import workdash.control.httpserver.app as app_module
 import workdash.control.session as control_module
+import workdash.git as git_module
 import workdash.launcher as launcher_module
 import workdash.repo_worktree as repo_worktree
 from conftest import stub_session_dispatch
@@ -39,6 +45,8 @@ from gh_work_state_fake import (
     todo_body,
 )
 from pane_launch_fake import install_pane_launch
+from test_zellij_integration import private_live_zellij_session
+from workdash.agent_execution import executor
 from workdash.analysis_cache import AnalysisCache
 from workdash.backend import IncludeResult, WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig
@@ -2094,11 +2102,14 @@ def test_code_retry_does_not_repeat_an_unconfirmed_launch(monkeypatch, tmp_path)
         pane_id="terminal_30", pane_title=f"code_{worktree.name}"
     )
 
-    for _ in range(2):
-        response = _post_item_action(session, "code", "owner/repo#ISSUE-1", agent="pi")
-        assert response.status_int == 409
-        assert response.json["error"]["code"] == "launch_unconfirmed"
+    response = _post_item_action(session, "code", "owner/repo#ISSUE-1", agent="pi")
+    assert response.status_int == 409
+    assert response.json["error"]["code"] == "launch_unconfirmed"
+    assert "check `workdash info`" in response.json["error"]["message"]
 
+    retry = _post_item_action(session, "code", "owner/repo#ISSUE-1", agent="pi")
+    assert retry.status_int == 409
+    assert retry.json["error"]["code"] == "launch_unconfirmed"
     launch_agent.assert_called_once()
 
 
@@ -3774,6 +3785,895 @@ def test_terminal_api_forwards_group_and_rejects_invalid_group():
     session.terminal.assert_called_once_with(target="owner/repo#1", group="epic")
 
 
+@pytest.fixture
+def chat_session(tmp_path):
+    session = _ready_session(tmp_path)
+    session.config = replace(
+        session.config,
+        agents={
+            "pi": AgentConfig(launch="pi"),
+            "codex": AgentConfig(launch="'PROFILE=chat mode' codex"),
+            "analyze-only": AgentConfig(analyze="codex exec"),
+        },
+        conversational_agent="codex",
+    )
+    yield session
+    session.stop_chat_jobs()
+
+
+def _post_chat(session, payload, *, wait=True):
+    app = make_control_app(session)
+    deadline = time.monotonic() + 20
+    while True:
+        response = _local_control_request(
+            "/api/v0/chat",
+            method="POST",
+            content_type="application/json",
+            body=json.dumps(payload).encode(),
+        ).get_response(app)
+        if not wait or response.status_int != 200 or "job_id" not in response.json["result"]:
+            return response
+        payload = {"job_id": response.json["result"]["job_id"]}
+        assert time.monotonic() < deadline, "chat job did not finish"
+        time.sleep(0.01)
+
+
+def _init_chat_checkout(checkout, project):
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", f"https://github.com/{project}"],
+        cwd=checkout,
+        check=True,
+    )
+    return checkout
+
+
+def test_chat_api_reports_a_launch_failure_once(monkeypatch, chat_session):
+    session = chat_session
+    entered, release = Event(), Event()
+
+    def checkout(workdir, project, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return _init_chat_checkout(Path(workdir) / "owner_repo", project.reference)
+
+    attempted = Event()
+
+    def fail_launch(*args, **kwargs):
+        attempted.set()
+        raise WorkdashControlError("launch_unconfirmed", "The agent did not open.", status=409)
+
+    launch = MagicMock(side_effect=fail_launch)
+    monkeypatch.setattr(control_module, "ensure_project_checkout", checkout)
+    monkeypatch.setattr(executor, "launch", launch)
+    try:
+        start = _post_chat(session, {"project": "owner/repo"}, wait=False)
+        assert start.status_int == 200, start.json
+        assert entered.wait(5)
+        poll = {"job_id": start.json["result"]["job_id"]}
+        assert _post_chat(session, poll, wait=False).json["result"] == poll
+    finally:
+        release.set()
+
+    assert attempted.wait(5), "starting chat did not launch without another poll"
+    failed = _post_chat(session, poll)
+    assert failed.status_int == 409, failed.json
+    assert failed.json["error"] == {
+        "code": "launch_unconfirmed",
+        "message": "The agent did not open.",
+    }
+    assert _post_chat(session, poll, wait=False).status_int == 404
+    launch.assert_called_once()
+
+
+def test_new_chat_prunes_only_old_unclaimed_results(monkeypatch, request):
+    def submit_completed(fn, *args, **kwargs):
+        future = Future()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+    pool = MagicMock(spec=ThreadPoolExecutor)
+    pool.submit.side_effect = submit_completed
+    monkeypatch.setattr(control_module, "ThreadPoolExecutor", lambda **kwargs: pool)
+    chat_session = request.getfixturevalue("chat_session")
+    now = 100.0
+    monkeypatch.setattr(control_module, "time", SimpleNamespace(monotonic=lambda: now))
+    workdir = Path(chat_session.config.workdir)
+    for name in ("old", "recent", "new"):
+        _init_chat_checkout(workdir / f"owner_{name}", f"owner/{name}")
+    launch = _stub_chat_pane(monkeypatch, chat_session)
+
+    def start_unclaimed(name):
+        response = _post_chat(chat_session, {"project": f"owner/{name}"}, wait=False)
+        assert response.status_int == 200, response.json
+        return response.json["result"]
+
+    old = start_unclaimed("old")
+    now += 550
+    recent = start_unclaimed("recent")
+    now += 120
+    assert _post_chat(chat_session, {"project": "owner/new"}, wait=False).status_int == 200
+    assert _post_chat(chat_session, old, wait=False).status_int == 404
+    assert launch.call_count == 3
+    assert _post_chat(chat_session, recent).json["result"]["project"] == "owner/recent"
+    assert launch.call_count == 3
+
+
+def test_new_chat_does_not_prune_an_inflight_preparation(monkeypatch, chat_session):
+    now = 100.0
+    entered, release = Event(), Event()
+    ensure_project_checkout = control_module.ensure_project_checkout
+    workdir = Path(chat_session.config.workdir)
+    for name in ("pending", "new"):
+        _init_chat_checkout(workdir / f"owner_{name}", f"owner/{name}")
+
+    def checkout(workdir, project, **kwargs):
+        if project.reference == "owner/pending":
+            entered.set()
+            assert release.wait(5)
+        return ensure_project_checkout(workdir, project, **kwargs)
+
+    monkeypatch.setattr(control_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(control_module, "ensure_project_checkout", checkout)
+    launch = _stub_chat_pane(monkeypatch, chat_session)
+    try:
+        initial = _post_chat(chat_session, {"project": "owner/pending"}, wait=False)
+        assert initial.status_int == 200, initial.json
+        pending = initial.json["result"]
+        assert entered.wait(5)
+        now += 620
+        assert _post_chat(chat_session, {"project": "owner/new"}, wait=False).status_int == 200
+        assert _post_chat(chat_session, pending, wait=False).json["result"] == pending
+        launch.assert_not_called()
+    finally:
+        release.set()
+    assert _post_chat(chat_session, pending).json["result"]["project"] == "owner/pending"
+
+
+def test_stopping_the_dashboard_reaps_a_chat_clone_and_its_child(
+    monkeypatch, tmp_path, chat_session
+):
+    session = chat_session
+    session.primary_address = ("127.0.0.1", 0)
+    marker = tmp_path / "clone-pids"
+    gh = tmp_path / "gh"
+    gh.write_text(
+        '#!/bin/sh\nset -e\nmkdir -p "$4"\nsleep 20 >/dev/null 2>&1 &\n'
+        f'printf "%s\\n" "$$" "$!" "$4" > {shlex.quote(str(marker))}\nwait\n'
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setattr(git_module, "_CLONE_TIMEOUT_SECONDS", 15)
+    launch = MagicMock()
+    monkeypatch.setattr(executor, "launch", launch)
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    host, port = server._httpds[0].server_address
+    client = client_module.WorkdashControlClient(f"{host}:{port}")
+    owned = []
+    stopped = False
+    try:
+        handle = client.request("chat", {"project": "owner/repo"}, timeout=5)
+        assert handle["job_id"]
+        deadline = time.monotonic() + 5
+        while len(clone := marker.read_text().splitlines() if marker.exists() else []) != 3:
+            assert time.monotonic() < deadline, "chat clone did not start its child"
+            time.sleep(0.01)
+        owned = [psutil.Process(int(pid)) for pid in clone[:2]]
+        leader, child = owned
+        destination = Path(clone[2])
+        assert destination.is_dir()
+
+        stopped_at = time.monotonic()
+        server.stop()
+        stopped = True
+        assert time.monotonic() - stopped_at < 5
+        assert not destination.exists()
+        assert not leader.is_running()
+        _, live = psutil.wait_procs([child], timeout=1)
+        with suppress(psutil.NoSuchProcess):
+            assert not live or child.status() == psutil.STATUS_ZOMBIE
+        launch.assert_not_called()
+    finally:
+        for process in owned:
+            with suppress(psutil.NoSuchProcess):
+                process.kill()
+        if not stopped:
+            server.stop()
+        psutil.wait_procs(owned, timeout=1)
+        session.autoclose._worker.join(timeout=5)
+        assert not session.autoclose._worker.is_alive()
+
+
+@pytest.mark.parametrize("release_during_listener_stop", [False, True])
+def test_stopping_the_dashboard_cancels_chat_waiting_for_the_session_lock(
+    monkeypatch, tmp_path, chat_session, release_during_listener_stop
+):
+    session = chat_session
+    session.primary_address = ("127.0.0.1", 0)
+    _init_chat_checkout(tmp_path / "owner_repo", "owner/repo")
+    lock = session._lock
+    contended = Event()
+
+    def acquire(*args, **kwargs):
+        if lock.acquire(blocking=False):
+            return True
+        contended.set()
+        return lock.acquire(*args, **kwargs)
+
+    observed_lock = MagicMock(wraps=lock)
+    observed_lock.acquire.side_effect = acquire
+    observed_lock.__enter__.side_effect = acquire
+    observed_lock.__exit__.side_effect = lambda *_: lock.release()
+    monkeypatch.setattr(session, "_lock", observed_lock)
+    monkeypatch.setattr(app_module, "SERVER_LOG_PATH", tmp_path / "dashboard.log")
+    launch = _stub_chat_pane(monkeypatch, session)
+
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    listener_stopping, release_listener = Event(), Event()
+    if release_during_listener_stop:
+        httpd = server._httpds[0]
+        shutdown = httpd.shutdown
+
+        def pause_shutdown():
+            listener_stopping.set()
+            assert release_listener.wait(5)
+            shutdown()
+
+        monkeypatch.setattr(httpd, "shutdown", pause_shutdown)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with lock:
+                    response = _post_chat(session, {"project": "owner/repo"}, wait=False)
+                    assert response.status_int == 200, response.json
+                    assert contended.wait(5), "chat did not contend for the session lock"
+                    stopped = pool.submit(server.stop)
+                    if not release_during_listener_stop:
+                        stopped.result(timeout=2)
+                        launch.assert_not_called()
+                        return
+                    assert listener_stopping.wait(2)
+                result = _post_chat(session, response.json["result"])
+                assert result.status_int == 503, result.json
+                assert result.json["error"]["code"] == "server_stopping"
+                launch.assert_not_called()
+            finally:
+                release_listener.set()
+            stopped.result(timeout=2)
+    finally:
+        if server._httpds:
+            server.stop()
+        session.autoclose._worker.join(timeout=5)
+        assert not session.autoclose._worker.is_alive()
+
+
+def _stub_chat_pane(monkeypatch, session):
+    launch = MagicMock(
+        side_effect=lambda cwd, *args, **kwargs: launcher_module.ZellijPaneLaunch(
+            session.zellij_session, "terminal_23", "chat_test", cwd
+        )
+    )
+    monkeypatch.setattr(executor, "launch", launch)
+    monkeypatch.setattr(
+        launcher_module.zellij,
+        "list_workdash_panes",
+        lambda _: (
+            [{"id": 23, "title": "chat_test", "pane_cwd": launch.call_args.args[0]}]
+            if launch.called
+            else []
+        ),
+    )
+    return launch
+
+
+@pytest.mark.parametrize(
+    "project,backend,clone_argv",
+    [
+        ("Owner/Repo", "github.com", ["gh", "repo", "clone"]),
+        ("https://ssh.github.com:443/owner/repo.git", "ssh.github.com:443", ["git", "clone"]),
+        ("https://gitlab.com/group/owner/repo.git", "gitlab.com", ["git", "clone"]),
+        ("git@codeberg.org:team/docs.git", "codeberg.org", ["git", "clone"]),
+        ("ssh://git@codeberg.org/owner/repo.git", "codeberg.org", ["git", "clone"]),
+    ],
+)
+def test_chat_api_clones_the_project_and_briefs_the_agent(
+    monkeypatch, tmp_path, chat_session, project, backend, clone_argv
+):
+    session = chat_session
+    monkeypatch.setenv("GH_HOST", "enterprise.example")
+    commands = []
+
+    def clone(args, *, repository, unattended):
+        assert unattended is not None
+        commands.append(args)
+        assert args[: len(clone_argv)] == clone_argv
+        ref, destination = args[3:5] if backend == "github.com" else args[-2:]
+        assert ref == repository
+        subprocess.run(["git", "init", "-q", destination], check=True)
+        if backend == "github.com":
+            qualified = ref if ref.count("/") == 2 else f"{os.environ['GH_HOST']}/{ref}"
+            origin = f"https://{qualified.lower()}.git"
+        else:
+            assert repository == project
+            origin = project
+        subprocess.run(["git", "-C", destination, "remote", "add", "origin", origin], check=True)
+
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    launch = _stub_chat_pane(monkeypatch, session)
+
+    response = _post_chat(session, {"project": project})
+
+    assert response.status_int == 200, response.json
+    checkout = Path(response.json["result"]["cwd"])
+    assert GitHelper().repository_matches(checkout, project)
+    assert not list(tmp_path.rglob(".workdash-clone-*"))
+    assert checkout.is_relative_to(tmp_path / ".workdash-chat")
+    if backend == "github.com":
+        retry = _post_chat(session, {"project": project})
+        assert retry.status_int == 200, retry.json
+        assert retry.json["result"]["cwd"] == str(checkout)
+    assert {
+        "project": project,
+        "backend": backend,
+        "cwd": str(checkout),
+        "pane_id": "terminal_23",
+    }.items() <= response.json["result"].items()
+    assert len(commands) == 1
+    assert launch.call_count == (2 if backend == "github.com" else 1)
+    cwd, prompt, *_ = launch.call_args.args
+    assert cwd == str(checkout)
+    skill = tmp_path / ".agents/skills/workdash-control/SKILL.md"
+    assert render_prompt("conversational_agent.txt", skill_path=skill).strip() in prompt
+    repository_url = f"https://github.com/{project}" if backend == "github.com" else project
+    for text in (
+        f"Repository URL: {repository_url}",
+        f"Backend host: {backend}",
+        "only this project",
+        "READ-ONLY",
+        "edit files",
+        "create files",
+        "commit",
+        "branches",
+        "checkouts",
+        f'Run `workdash todo "<task title>" --target {project} --json`',
+    ):
+        assert text in prompt
+    if backend == "github.com":
+        assert "item_id" in prompt
+        assert "workdash code <TODO_ID> --autostart --json" in prompt
+        assert "never reference the private todo in the pull request" in prompt
+    else:
+        assert "Autostart publishing is GitHub-only" in prompt
+        assert "workdash code <TODO_ID> --autostart" not in prompt
+
+
+def test_overlapping_cold_chats_share_a_verified_checkout(monkeypatch, chat_session):
+    entered, finish = Event(), Event()
+    origin = "https://github.com/owner/repo"
+
+    def clone(args, **kwargs):
+        entered.set()
+        assert finish.wait(5)
+        destination = args[4]
+        subprocess.run(["git", "init", "-q", destination], check=True)
+        subprocess.run(["git", "-C", destination, "remote", "add", "origin", origin], check=True)
+
+    clone_calls = MagicMock(side_effect=clone)
+    monkeypatch.setattr(git_module, "run_repository_clone", clone_calls)
+    launch = _stub_chat_pane(monkeypatch, chat_session)
+    try:
+        first = _post_chat(chat_session, {"project": "owner/repo"}, wait=False)
+        assert first.status_int == 200, first.json
+        assert entered.wait(5)
+        second = _post_chat(chat_session, {"project": "owner/repo"}, wait=False)
+        assert second.status_int == 200, second.json
+    finally:
+        finish.set()
+    results = [_post_chat(chat_session, start.json["result"]) for start in (first, second)]
+    assert all(result.status_int == 200 for result in results)
+    checkout = results[0].json["result"]["cwd"]
+    assert results[1].json["result"]["cwd"] == checkout
+    assert GitHelper().remote_url(Path(checkout), "origin") == origin
+    clone_calls.assert_called_once()
+    assert launch.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "projects, checkout_count",
+    [
+        pytest.param(
+            (
+                "https://gitlab.com/group-a/owner/repo.git",
+                "https://gitlab.com/group-b/owner/repo.git",
+            ),
+            2,
+            id="different-parent-groups",
+        ),
+        pytest.param(
+            ("https://codeberg.org/owner/repo.git", "https://gitlab.com/owner/repo.git"),
+            2,
+            id="different-hosts",
+        ),
+        pytest.param(
+            ("alice@git.example:team/repo.git", "bob@git.example:team/repo.git"),
+            2,
+            id="different-ssh-logins",
+        ),
+        pytest.param(
+            (
+                "ssh://git@ssh.github.com:443/owner/repo.git",
+                "ssh://alice@ssh.github.com:443/owner/repo.git",
+            ),
+            2,
+            id="different-github-ssh-443-logins",
+        ),
+        pytest.param(
+            ("alice@git.example:team/repo.git", "ssh://alice@git.example/team/repo.git"),
+            2,
+            id="relative-and-absolute-ssh-paths",
+        ),
+        pytest.param(
+            ("ssh://alice@git.example/team/repo.git", "ssh://alice@git.example/team/repo"),
+            2,
+            id="literal-ssh-git-suffix",
+        ),
+        pytest.param(
+            ("https://git.example/team/repo.git", "https://git.example/team/repo"),
+            2,
+            id="literal-https-git-suffix",
+        ),
+        pytest.param(
+            ("https://git.example/team/repo.git", "git://git.example/team/repo.git"),
+            2,
+            id="different-transports",
+        ),
+        pytest.param(
+            ("https://codeberg.org/owner/repo.git", "git@codeberg.org:owner/repo"),
+            1,
+            id="equivalent-codeberg-refs",
+        ),
+        pytest.param(
+            ("ssh://git@gitlab.com/group/owner/repo", "git://gitlab.com/group/owner/repo.git"),
+            1,
+            id="equivalent-gitlab-refs",
+        ),
+    ],
+)
+def test_chat_reuses_checkouts_by_full_repository_identity(
+    monkeypatch, chat_session, projects, checkout_count
+):
+    session = chat_session
+    launch = _stub_chat_pane(monkeypatch, session)
+    clones = []
+
+    def clone(args, *, repository, unattended):
+        clones.append(repository)
+        destination = args[4] if args[0] == "gh" else args[-1]
+        subprocess.run(["git", "init", "-q", destination], check=True)
+        subprocess.run(
+            ["git", "-C", destination, "remote", "add", "origin", repository], check=True
+        )
+
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    checkouts = {}
+    for project in projects:
+        response = _post_chat(session, {"project": project})
+        assert response.status_int == 200, response.json
+        checkouts[project] = Path(response.json["result"]["cwd"])
+        assert launch.call_args.args[0] == str(checkouts[project])
+
+    assert launch.call_count == 2
+    assert len(clones) == len(set(checkouts.values())) == checkout_count
+    git = GitHelper()
+    for project, checkout in checkouts.items():
+        expected_origin = projects[0] if checkout_count == 1 else project
+        assert git.remote_url(checkout, "origin") == expected_origin
+        for other, expected_checkout in checkouts.items():
+            assert git.repository_matches(checkout, other) == (checkout == expected_checkout)
+
+
+@pytest.mark.parametrize(
+    "project",
+    [
+        "https://user:synthetic-chat-token@codeberg.org/owner/repo.git",
+        "https://synthetic-chat-token@codeberg.org/owner/repo.git",
+        "ssh://git:synthetic-chat-token@codeberg.org/owner/repo.git",
+    ],
+)
+def test_chat_api_rejects_embedded_credentials_without_echoing_them(
+    monkeypatch, chat_session, project
+):
+    clone = MagicMock(side_effect=RuntimeError("unexpected clone"))
+    launch = MagicMock()
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    monkeypatch.setattr(launcher_module.zellij, "launch_pane", launch)
+
+    response = _post_chat(chat_session, {"project": project})
+
+    assert response.status_int == 400
+    assert "configure Git credentials on the dashboard" in response.json["error"]["message"]
+    assert "synthetic-chat-token" not in response.text
+    clone.assert_not_called()
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    [
+        ({}, "required string field"),
+        ({"project": "owner/repo#ISSUE-42"}, "not an issue or pull request"),
+        ({"project": "https://github.com/owner/repo/pull/42"}, "not an issue or pull request"),
+        (
+            {"project": "https://gitlab.com/group/owner/repo/-/issues/42"},
+            "not an issue or pull request",
+        ),
+        ({"project": "https://codeberg.org/owner/repo/pulls/42"}, "not an issue or pull request"),
+        ({"project": "hg://example.org/owner/repo"}, "supported Git URL"),
+        ({"project": "owner/repo", "group": "  "}, "Group must be a non-empty string"),
+        ({"project": "owner/repo", "agent": "analyze-only"}, "has no launch command"),
+    ],
+)
+def test_chat_api_rejects_bad_requests_before_cloning(monkeypatch, chat_session, payload, expected):
+    clone = MagicMock(side_effect=RuntimeError("unexpected clone"))
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+
+    response = _post_chat(chat_session, payload)
+
+    assert response.status_int == 400
+    assert expected in response.json["error"]["message"]
+    clone.assert_not_called()
+
+
+def test_chat_api_does_not_launch_on_origin_collision(monkeypatch, chat_session):
+    def clone(args, **kwargs):
+        _init_chat_checkout(Path(args[4]), "owner/repo")
+
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    launch = _stub_chat_pane(monkeypatch, chat_session)
+    ready = _post_chat(chat_session, {"project": "owner/repo"})
+    assert ready.status_int == 200, ready.json
+    checkout = Path(ready.json["result"]["cwd"])
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", "https://other.invalid/owner/repo"],
+        cwd=checkout,
+        check=True,
+    )
+    (checkout / "local.md").write_text("local work")
+
+    response = _post_chat(chat_session, {"project": "owner/repo"})
+
+    assert response.status_int == 500
+    assert "belongs to a different repository" in response.json["error"]["message"]
+    assert (checkout / "local.md").read_text() == "local work"
+    assert chat_session.git.remote_url(checkout, "origin") == "https://other.invalid/owner/repo"
+    launch.assert_called_once()
+
+
+def test_chat_origin_verification_does_not_block_info(monkeypatch, tmp_path, chat_session):
+    final_path = _init_chat_checkout(Path(chat_session.config.workdir) / "owner_repo", "owner/repo")
+    chat_session.primary_address = ("127.0.0.1", 0)
+    entered, release = Event(), Event()
+    remote_url = chat_session.git.remote_url
+
+    def pause_origin_read(checkout, remote):
+        if checkout == final_path and remote == "origin":
+            entered.set()
+            assert release.wait(5)
+        return remote_url(checkout, remote)
+
+    monkeypatch.setattr(chat_session.git, "remote_url", pause_origin_read)
+    monkeypatch.setattr(app_module, "SERVER_LOG_PATH", tmp_path / "dashboard.log")
+    launch = _stub_chat_pane(monkeypatch, chat_session)
+    server = app_module.WorkdashControlServer(chat_session)
+    server.start()
+    try:
+        host, port = server._httpds[0].server_address
+        client = client_module.WorkdashControlClient(f"{host}:{port}")
+        handle = client.request("chat", {"project": "owner/repo"}, timeout=2)
+        assert entered.wait(5), "starting chat did not reach origin verification"
+        assert client.request("info", timeout=2)["session"] == chat_session.zellij_session
+        assert client.request("chat", handle, timeout=2) == handle
+        launch.assert_not_called()
+        release.set()
+        result = _post_chat(chat_session, handle)
+        assert result.status_int == 200, result.json
+        launch.assert_called_once()
+    finally:
+        release.set()
+        server.stop()
+        chat_session.autoclose._worker.join(timeout=5)
+        assert not chat_session.autoclose._worker.is_alive()
+
+
+def test_chat_api_cleans_up_without_launching_a_fresh_clone_with_the_wrong_origin(
+    monkeypatch, chat_session
+):
+    destinations = []
+
+    def clone(args, **kwargs):
+        destination = Path(args[4])
+        subprocess.run(["git", "init", "-q", destination], check=True)
+        key, value = args[-1].split("=", 1)
+        subprocess.run(["git", "-C", destination, "config", "--local", key, value], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                destination,
+                "remote",
+                "add",
+                "origin",
+                "https://other.invalid/owner/repo",
+            ],
+            check=True,
+        )
+        destinations.append(destination)
+
+    launch = MagicMock(side_effect=RuntimeError("unexpected pane launch"))
+    monkeypatch.setattr(git_module, "run_repository_clone", clone)
+    monkeypatch.setattr(executor, "launch", launch)
+
+    response = _post_chat(chat_session, {"project": "owner/repo"})
+
+    assert response.status_int == 500, response.json
+    assert "different repository" in response.json["error"]["message"]
+    (destination,) = destinations
+    assert not destination.exists()
+    launch.assert_not_called()
+
+
+def test_chat_clone_times_out_and_cleans_up_before_retry(monkeypatch, tmp_path, chat_session):
+    marker = tmp_path / "clone-pids"
+    completed = tmp_path / "clone-completed"
+    gh = tmp_path / "gh"
+    gh.write_text(
+        '#!/bin/sh\nset -e\ngit init -q "$4"\n'
+        'git -C "$4" config --local workdash.cloneAttempt "${7#*=}"\n'
+        'git -C "$4" remote add origin https://github.com/owner/repo\n'
+        f"if [ -f {shlex.quote(str(marker))} ]; then\n"
+        '  printf "project files" > "$4/README.md"\n  exit 0\nfi\n'
+        f'sleep 10 &\nprintf "%s\\n" "$$" "$!" "$4" > {shlex.quote(str(marker))}\n'
+        f"wait && touch {shlex.quote(str(completed))}\n"
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setattr(git_module, "_CLONE_TIMEOUT_SECONDS", 0.5)
+    session = chat_session
+    launch = _stub_chat_pane(monkeypatch, session)
+
+    surviving = []
+    try:
+        response = _post_chat(session, {"project": "owner/repo"})
+    finally:
+        clone = marker.read_text().splitlines() if marker.exists() else []
+        processes = []
+        for pid in clone[:2]:
+            with suppress(psutil.NoSuchProcess):
+                process = psutil.Process(int(pid))
+                if process.create_time() <= marker.stat().st_mtime:
+                    processes.append(process)
+        _, pending = psutil.wait_procs(processes, timeout=1)
+        for process in pending:
+            with suppress(psutil.NoSuchProcess):
+                # An orphan can already be dead even if it has not been reaped yet.
+                if process.status() != psutil.STATUS_ZOMBIE:
+                    surviving.append(process.pid)
+                    process.kill()
+
+    assert len(clone) == 3 and clone[2], (
+        "the clone fixture did not report both processes and its destination"
+    )
+    assert not surviving, f"clone processes survived the timeout: {surviving}"
+    assert not completed.exists(), "the clone fixture exited naturally instead of being terminated"
+    launch.assert_not_called()
+    assert response.status_int == 500, response.json
+    assert "Timed out cloning github.com/owner/repo" in response.json["error"]["message"]
+    assert "configure Git credentials on the dashboard" in response.json["error"]["message"]
+    assert not Path(clone[2]).exists()
+
+    retry = _post_chat(session, {"project": "owner/repo"})
+
+    assert retry.status_int == 200, retry.json
+    checkout = Path(clone[2])
+    assert retry.json["result"]["cwd"] == str(checkout)
+    assert (checkout / "README.md").read_text() == "project files"
+    assert launch.call_args.args[0] == str(checkout)
+
+
+def test_chat_unconfirmed_launch_points_to_the_full_pane_list(monkeypatch, tmp_path, chat_session):
+    session = chat_session
+    checkout = _init_chat_checkout(tmp_path / "owner_repo", "owner/repo")
+    monkeypatch.setattr(
+        executor,
+        "launch",
+        MagicMock(
+            return_value=launcher_module.ZellijPaneLaunch(
+                session.zellij_session, "terminal_23", "chat_test", str(checkout)
+            )
+        ),
+    )
+    panes = []
+    monkeypatch.setattr(launcher_module.zellij, "load_zellij_panes", lambda _: panes)
+    monkeypatch.setattr(control_module, "_LAUNCH_VISIBILITY_INTERVAL_SECONDS", 0)
+
+    response = _post_chat(session, {"project": "owner/repo"})
+
+    assert response.status_int == 409, response.json
+    assert response.json["error"]["code"] == "launch_unconfirmed"
+    assert "check `workdash info --all`" in response.json["error"]["message"]
+
+    panes.append({"id": 23, "title": "chat_test", "pane_cwd": str(checkout)})
+    app = make_control_app(session)
+    for payload, expected_ids in (({}, []), ({"panes": "all"}, ["terminal_23"])):
+        info = _local_control_request(
+            "/api/v0/info",
+            method="POST",
+            content_type="application/json",
+            body=json.dumps(payload).encode(),
+        ).get_response(app)
+        assert info.status_int == 200, info.json
+        assert [pane["pane_id"] for pane in info.json["result"]["panes"]] == expected_ids
+
+
+@pytest.mark.parametrize("project", ["owner/repo", "https://example.invalid/owner/repo.git"])
+def test_chat_clone_stays_unattended_when_git_askpass_helper_fails(
+    monkeypatch, tmp_path, chat_session, project
+):
+    requested = Event()
+
+    class PrivateRepository(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requested.set()
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="private repository"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    if project == "owner/repo":
+        gh = tmp_path / "gh"
+        gh.write_text(
+            '#!/bin/sh\n[ "$GH_PROMPT_DISABLED" = 1 ] || exit 1\n'
+            'exec git clone "$6" "$7" "https://example.invalid/$3.git" "$4"\n'
+        )
+        gh.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    helper_used = tmp_path / "helper-used"
+    askpass = tmp_path / "askpass"
+    invoked = tmp_path / "askpass-invoked"
+    askpass.write_text(
+        f'#!/bin/sh\n[ "$GIT_TERMINAL_PROMPT" = 0 ] || exit 1\n'
+        f"touch {shlex.quote(str(invoked))}\nexit 1\n"
+    )
+    askpass.chmod(0o755)
+    monkeypatch.delenv("GIT_ASKPASS", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    launch = MagicMock()
+    monkeypatch.setattr(executor, "launch", launch)
+
+    with HTTPServer(("127.0.0.1", 0), PrivateRepository) as server:
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
+        monkeypatch.setenv(
+            "GIT_CONFIG_KEY_0", f"url.http://127.0.0.1:{server.server_port}/.insteadOf"
+        )
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://example.invalid/")
+        monkeypatch.setenv("GIT_CONFIG_KEY_1", "credential.helper")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_1", f"!touch {shlex.quote(str(helper_used))}; :")
+        monkeypatch.setenv("GIT_CONFIG_KEY_2", "core.askPass")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_2", str(askpass))
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            response = _post_chat(chat_session, {"project": project})
+        finally:
+            server.shutdown()
+            worker.join()
+
+    assert requested.is_set()
+    assert helper_used.exists()
+    assert invoked.exists()
+    assert response.status_int == 500
+    clone_target = f"github.com/{project}" if project == "owner/repo" else project
+    assert f"Failed to clone {clone_target}" in response.json["error"]["message"]
+    assert "configure Git credentials on the dashboard" in response.json["error"]["message"]
+    launch.assert_not_called()
+
+
+@pytest.mark.private_zellij_server
+@pytest.mark.parametrize(
+    "agent_kind,options,tab",
+    [
+        ("missing", {}, "repo"),
+        ("exits", {}, "repo"),
+        ("alias", {}, "repo"),
+        ("function", {"agent": "pi", "group": "planning"}, "planning"),
+    ],
+)
+def test_chat_api_confirms_the_configured_agent_in_zellij(
+    monkeypatch, tmp_path, chat_session, agent_kind, options, tab
+):
+    checkout = tmp_path / "owner_repo"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(
+        ["git", "-C", str(checkout), "remote", "add", "origin", "https://github.com/owner/repo"],
+        check=True,
+    )
+    agent = tmp_path / "workdash-chat-test-agent"
+    if agent_kind == "exits":
+        agent.write_text("#!/bin/sh\nprintf failed > agent-exited\nexit 2\n")
+        agent.chmod(0o755)
+    if agent_kind in {"alias", "function"}:
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash is not installed")
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        name = "workdash-chat-test-command"
+        if agent_kind == "alias":
+            shell_setup = f"alias {name}={shlex.quote(str(agent))}"
+        else:
+            shell_setup = f'{name}() {{ {shlex.quote(str(agent))} "$@"; }}'
+        (home / ".bashrc").write_text(f"{shell_setup}\n")
+        agent.write_text(
+            '#!/bin/sh\nbrief="brief-$ZELLIJ_PANE_ID"\n'
+            'printf "%s\\n" "$PWD" "$PROFILE" "$1" > "$brief.tmp"\n'
+            'command -p mv "$brief.tmp" "$brief"\nread -r line\n'
+        )
+        agent.chmod(0o755)
+    else:
+        name = agent.name
+    session = chat_session
+    session.config = replace(
+        session.config,
+        agents={
+            **session.config.agents,
+            options.get("agent", "codex"): AgentConfig(
+                launch=f"PATH={tmp_path} 'PROFILE=chat mode' {name}"
+            ),
+        },
+    )
+
+    with private_live_zellij_session(monkeypatch) as name:
+        session.zellij_session = name
+        if agent_kind in {"alias", "function"}:
+            monkeypatch.setenv("SHELL", bash)
+        response = _post_chat(session, {"project": "owner/repo", **options})
+        if agent_kind in {"missing", "exits"}:
+            if agent_kind == "exits":
+                assert (checkout / "agent-exited").read_text() == "failed"
+            assert response.status_int in {409, 500}, response.json
+            assert "chat agent" in response.json["error"]["message"]
+        else:
+            second = _post_chat(session, {"project": "owner/repo", **options})
+            results = []
+            for chat in (response, second):
+                assert chat.status_int == 200, chat.json
+                result = chat.json["result"]
+                assert result["cwd"] == str(checkout)
+                pane_id = result["pane_id"].removeprefix("terminal_")
+                brief = checkout / f"brief-{pane_id}"
+                deadline = time.monotonic() + 5
+                while not brief.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                cwd, profile, prompt = brief.read_text().split("\n", 2)
+                assert (cwd, profile) == (str(checkout), "chat mode")
+                assert "READ-ONLY" in prompt
+                results.append(result)
+
+            assert results[0]["pane_id"] != results[1]["pane_id"]
+            panes = launcher_module.zellij.list_workdash_panes(name)
+            for result in results:
+                pane = launcher_module.find_zellij_pane(panes, result["pane_id"])
+                assert pane is not None and launcher_module.is_live_zellij_pane(pane)
+                assert pane["tab_name"] == tab
+                assert pane["title"] == result["pane_title"] == "chat_owner_repo"
+
+
 def test_terminal_resolves_an_unlisted_targeted_todo_not_the_targets_issue(monkeypatch, tmp_path):
     github = install_fake_github(monkeypatch)
     github.add_issue("testuser/todos#42", body=todo_body("owner/repo"))
@@ -3811,24 +4711,18 @@ def test_terminal_resolves_an_unlisted_targeted_todo_not_the_targets_issue(monke
 
 def test_terminal_does_not_launch_when_todo_checkout_conflicts(monkeypatch, tmp_path):
     session = _ready_session(tmp_path)
-    todo = _github_issue("testuser/todos", 1, todo_target="https://codeberg.org/owner/repo.git")
+    target = "https://codeberg.org/owner/repo.git"
+    todo = _github_issue("testuser/todos", 1, todo_target=target)
     session.work_items.append(todo)
-    clone = tmp_path / "owner_repo"
-    clone.mkdir()
-    marker = clone / "work.txt"
+    worktree = tmp_path / "owner_repo_todo_1"
+    worktree.mkdir()
+    marker = worktree / "work.txt"
     marker.write_text("local changes")
 
-    def run(cmd, *, cwd, **kwargs):
-        assert cwd == clone
-        match cmd:
-            case ["git", "rev-parse", "--show-toplevel"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{clone}\n")
-            case ["git", "config", "--local", "--get", "remote.origin.url"]:
-                return subprocess.CompletedProcess(
-                    cmd, 0, stdout="https://github.com/owner/repo.git\n"
-                )
-            case _:
-                pytest.fail(f"Unexpected command against the unrelated clone: {cmd}")
+    def run(cmd, *, cwd=None, **kwargs):
+        assert cwd == worktree
+        assert cmd == ["git", "rev-parse", "--show-toplevel"]
+        return subprocess.CompletedProcess(cmd, 128, stdout="")
 
     monkeypatch.setattr(subprocess, "run", run)
     launch = MagicMock()
@@ -4185,6 +5079,49 @@ def test_starting_the_server_starts_autoclose_and_stopping_it_ends_its_worker() 
     server.stop()
     worker.join(timeout=5)
     assert not worker.is_alive()
+
+
+def test_listener_serializes_non_chat_commands(monkeypatch, tmp_path):
+    from http.client import HTTPConnection
+
+    session = _ready_session(tmp_path)
+    session.primary_address = ("127.0.0.1", 0)
+    listing, release, inspecting = Event(), Event(), Event()
+
+    def list_items(**kwargs):
+        listing.set()
+        assert release.wait(5)
+        return {"items": []}
+
+    def info(**kwargs):
+        inspecting.set()
+        return {"session": session.zellij_session}
+
+    monkeypatch.setattr(session, "list_items", list_items)
+    monkeypatch.setattr(session, "info", info)
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    try:
+        host, port = server._httpds[0].server_address
+        client = client_module.WorkdashControlClient(f"{host}:{port}")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(client.request, "list", timeout=5)
+            second = HTTPConnection(host, port, timeout=5)
+            try:
+                assert listing.wait(5)
+                second.request("POST", "/api/v0/info", headers={"X-Workdash": session.version})
+                assert not inspecting.wait(0.5), "info ran before the list command finished"
+                release.set()
+                assert first.result(timeout=5) == {"items": []}
+                with second.getresponse() as response:
+                    assert json.load(response)["result"] == {"session": session.zellij_session}
+            finally:
+                release.set()
+                second.close()
+    finally:
+        server.stop()
+        session.autoclose._worker.join(timeout=5)
+        assert not session.autoclose._worker.is_alive()
 
 
 def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
@@ -6912,7 +7849,9 @@ def test_dispatch_uses_newly_actionable_pr_before_launch(monkeypatch, tmp_path):
     launch.side_effect = start
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
-    monkeypatch.setattr(repo_worktree, "GitHelper", lambda: git)
+    monkeypatch.setattr(
+        repo_worktree, "GitHelper", MagicMock(wraps=repo_worktree.GitHelper, return_value=git)
+    )
     session.git = git
     monkeypatch.setattr(repo_worktree, "existing_worktree_path", lambda *_, **kwargs: None)
     github_helper = MagicMock()
@@ -7165,7 +8104,9 @@ def test_dispatch_checks_out_pull_request_head_branch(monkeypatch, tmp_path):
     launch.side_effect = start
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
-    monkeypatch.setattr(repo_worktree, "GitHelper", lambda: git)
+    monkeypatch.setattr(
+        repo_worktree, "GitHelper", MagicMock(wraps=repo_worktree.GitHelper, return_value=git)
+    )
     session.git = git
     monkeypatch.setattr(repo_worktree, "existing_worktree_path", lambda *_, **kwargs: None)
     github_helper = MagicMock()
@@ -8392,6 +9333,10 @@ def test_terminal_lookup_finds_worktree_reused_by_branch(tmp_path, monkeypatch, 
     worktree = tmp_path / "custom-checkout"
     worktree.mkdir()
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *args, **kwargs: None)
+    repo, branch = (
+        ("fork_repo", "pr-branch") if item_type == WorkItemType.PR else ("owner_repo", "issue-7")
+    )
+    (tmp_path / repo).mkdir()
     session.git = MagicMock()
     session.git.find_worktree_for_branch.return_value = worktree
     session.git.repository_matches.return_value = True
@@ -8405,9 +9350,6 @@ def test_terminal_lookup_finds_worktree_reused_by_branch(tmp_path, monkeypatch, 
         ],
     )
     assert session.get_terminal_panes_for_item(item)[0]["pane_id"] == "terminal_5"
-    repo, branch = (
-        ("fork_repo", "pr-branch") if item_type == WorkItemType.PR else ("owner_repo", "issue-7")
-    )
     session.git.find_worktree_for_branch.assert_called_once_with(tmp_path / repo, branch)
 
 
@@ -9167,7 +10109,8 @@ def test_targeted_todo_analysis_uses_target_default_branch(tmp_path, monkeypatch
     [temporary_checkout] = paths
     assert temporary_checkout.name == "owner_target_todo_1"
     assert not temporary_checkout.exists()
-    main = tmp_path / "work" / "owner_target"
+    workdir = tmp_path / "work"
+    main = workdir / "owner_target"
     assert len(git(main, "worktree", "list", "--porcelain").split("worktree ")) == 2
     assert "wt-1" not in git(main, "branch", "--list")
     if target_url:

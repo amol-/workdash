@@ -1,6 +1,9 @@
 @feature:F-CLI-AUTODISPATCH
 Feature: Run and monitor autodispatch from the command line
 
+  If `workdash chat` is still downloading a pull request's fork, automerge waits
+  and checks again when the checkout is available, without requiring a restart.
+
   @id:F-AUTODISPATCH-S001
   Scenario: An autodispatch session continues until no work is ready
     Given an autodispatch server with two ready issues

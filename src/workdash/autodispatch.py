@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from . import launcher
 from .github_client import MergeConflictError, MergeHeadChangedError
 from .log_diagnostics import safe_error
+from .repo_worktree import CheckoutCloneInProgress
 from .work_state import CIConfirmation, effective_ci_status, select_actionable_pull_request
 
 if TYPE_CHECKING:
@@ -325,69 +326,75 @@ class _AutodispatchSession:
                     self.pane = None
                     self.launch_reason = None
                 self._diagnostic_stage = "dispatch"
-                if pending_pr is None:
-                    resumed = (
-                        self._resume_issue(issue, selected, check_limit)
-                        if issue is not None and not issue.has_open_descendants
-                        else None
-                    )
-                elif completed_pr:
-                    resumed = None
-                else:
-                    pending_pr, resumed = resume_parent(pending_pr)
-                issue = None
-                if resumed is None:
-
-                    def resume_candidate(
-                        candidate, completed_pr=completed_pr, pending_pr=pending_pr
-                    ):
-                        nonlocal resumed
-                        if completed_pr and candidate.pull_request.item == pending_pr:
-                            return None
-                        candidate_issue = github.resolve_issue_scope(
-                            candidate.item.repo,
-                            candidate.item.number,
-                            todo_repository=self.owner.config.todo_repository,
-                        )[0]
-                        resumed = self._resume_issue(
-                            candidate_issue,
-                            selected,
-                            check_limit,
-                            pending_pr=candidate.pull_request.item,
+                try:
+                    if pending_pr is None:
+                        resumed = (
+                            self._resume_issue(issue, selected, check_limit)
+                            if issue is not None and not issue.has_open_descendants
+                            else None
                         )
-                        if resumed and resumed.result["status"] != "no_ready_task":
-                            return resumed.result
+                    elif completed_pr:
                         resumed = None
-                        return None
-
-                    result = self.owner._dispatch_once(
-                        scope=self.scope,
-                        group=self.group,
-                        agent=selected,
-                        before_launch=check_limit,
-                        on_ready=self.initial_check.set,
-                        decompose=True,
-                        take_over=True,
-                        automerge=self._automerge_enabled(),
-                        exclude_item_id=(
-                            format_work_item_id(scope_issue)
-                            if scope_issue is not None
-                            and (pending_pr is not None or self.selected_pr)
-                            else deferred_issue
-                        ),
-                        resume_pull_request=resume_candidate,
-                    )
-                    # The last child can close between the parent check and ordinary dispatch.
-                    if (
-                        result["status"] == "no_ready_task"
-                        and pending_pr is not None
-                        and not completed_pr
-                        and not self.stop_event.is_set()
-                    ):
+                    else:
                         pending_pr, resumed = resume_parent(pending_pr)
-                        if pending_pr is None:
-                            # Readiness may have excluded the now-dispatchable parent.
-                            continue
+                    issue = None
+                    if resumed is None:
+
+                        def resume_candidate(
+                            candidate, completed_pr=completed_pr, pending_pr=pending_pr
+                        ):
+                            nonlocal resumed
+                            if completed_pr and candidate.pull_request.item == pending_pr:
+                                return None
+                            candidate_issue = github.resolve_issue_scope(
+                                candidate.item.repo,
+                                candidate.item.number,
+                                todo_repository=self.owner.config.todo_repository,
+                            )[0]
+                            resumed = self._resume_issue(
+                                candidate_issue,
+                                selected,
+                                check_limit,
+                                pending_pr=candidate.pull_request.item,
+                            )
+                            if resumed and resumed.result["status"] != "no_ready_task":
+                                return resumed.result
+                            resumed = None
+                            return None
+
+                        result = self.owner._dispatch_once(
+                            scope=self.scope,
+                            group=self.group,
+                            agent=selected,
+                            before_launch=check_limit,
+                            on_ready=self.initial_check.set,
+                            decompose=True,
+                            take_over=True,
+                            automerge=self._automerge_enabled(),
+                            exclude_item_id=(
+                                format_work_item_id(scope_issue)
+                                if scope_issue is not None
+                                and (pending_pr is not None or self.selected_pr)
+                                else deferred_issue
+                            ),
+                            resume_pull_request=resume_candidate,
+                        )
+                        # The last child can close between the parent check and ordinary dispatch.
+                        if (
+                            result["status"] == "no_ready_task"
+                            and pending_pr is not None
+                            and not completed_pr
+                            and not self.stop_event.is_set()
+                        ):
+                            pending_pr, resumed = resume_parent(pending_pr)
+                            if pending_pr is None:
+                                # Readiness may have excluded the now-dispatchable parent.
+                                continue
+                except CheckoutCloneInProgress:
+                    self.initial_check.set()
+                    if self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS):
+                        return
+                    continue
                 if resumed is not None:
                     # Keep this PR pinned across deferral and skipped launches.
                     if scope_issue is not None:
@@ -629,15 +636,6 @@ class _AutodispatchSession:
             if self.stop_event.is_set():
                 return False
             self._diagnostic_stage = "review"
-            if (
-                not approved
-                and resumed
-                and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target))
-            ):
-                return True
-            with self.lock:
-                require_fresh = self.automerge
-
             if approved:
                 item, head = approved.item, approved.head_sha
             else:
@@ -654,26 +652,37 @@ class _AutodispatchSession:
                 }
                 review_target = resumed.target if resumed else target
                 run_review = self.owner._review if resumed else self.owner.review
-                review = run_review(
-                    target=review_target,
-                    agent=selected,
-                    group=self.group,
-                    require_fresh=require_fresh,
-                    **review_options,
-                )
-                if (
-                    resumed is None
-                    and "pr_id" in result
-                    and review["status"] == "nothing_to_review"
-                ):
-                    target = str(result["item_id"])
-                    review = self.owner.review(
-                        target=target,
-                        agent=selected,
-                        group=self.group,
-                        require_fresh=require_fresh,
-                        **review_options,
-                    )
+                while not self.stop_event.is_set():
+                    try:
+                        if resumed and self._wait_for_claim(
+                            self.owner._resumed_work_claim(resumed.target)
+                        ):
+                            return True
+                        if self.stop_event.is_set():
+                            return False
+                        with self.lock:
+                            require_fresh = self.automerge
+                        review = run_review(
+                            target=review_target,
+                            agent=selected,
+                            group=self.group,
+                            require_fresh=require_fresh,
+                            **review_options,
+                        )
+                    except CheckoutCloneInProgress:
+                        self.stop_event.wait(_AUTODISPATCH_POLL_SECONDS)
+                        continue
+                    if (
+                        resumed is None
+                        and "pr_id" in result
+                        and review_target != result["item_id"]
+                        and review["status"] == "nothing_to_review"
+                    ):
+                        target = review_target = str(result["item_id"])
+                        continue
+                    break
+                else:
+                    return False
                 with self.lock:
                     merge = self.automerge and not self.stop_event.is_set()
                 if review.get("status") != "reviewed" or self.stop_event.is_set():
@@ -698,9 +707,12 @@ class _AutodispatchSession:
             self._diagnostic_stage = "merge"
             try:
                 while self._automerge_enabled():
-                    outcome = self._attempt_merge(
-                        item, head, resumed, require_approval=bool(approved)
-                    )
+                    try:
+                        outcome = self._attempt_merge(
+                            item, head, resumed, require_approval=bool(approved)
+                        )
+                    except CheckoutCloneInProgress:
+                        outcome = "waiting"
                     if outcome in {"merged", "merged_unclosed"}:
                         self._merged_pr = item
                         return False

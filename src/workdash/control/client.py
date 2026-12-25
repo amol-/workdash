@@ -42,6 +42,19 @@ class WorkdashControlClient:
         session, _ = self._dashboard_info(timeout=timeout)
         return session
 
+    def open_chat(
+        self, project: str, *, agent: str | None = None, group: str | None = None
+    ) -> dict[str, object]:
+        """Prepare a project checkout and return the launched chat pane."""
+        payload: dict[str, object] = {"project": project, "agent": agent}
+        if group is not None:
+            payload["group"] = group
+        result = self.request("chat", payload)
+        while "job_id" in result:
+            time.sleep(0.1)
+            result = self.request("chat", {"job_id": result["job_id"]})
+        return result
+
     def start_autodispatch(
         self,
         scope: str,

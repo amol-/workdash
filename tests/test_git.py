@@ -1,9 +1,10 @@
 import subprocess
 from pathlib import Path
+from threading import Event
 
 import pytest
 
-from workdash.git import BinaryFileError, GitHelper
+from workdash.git import BinaryFileError, GitHelper, run_repository_clone
 
 
 def commit_everything(tmp_path: Path, message: str = "initial") -> str:
@@ -21,6 +22,26 @@ def commit_everything(tmp_path: Path, message: str = "initial") -> str:
         ["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True, check=True
     )
     return head.stdout.strip()
+
+
+def test_unattended_clone_ignores_ssh_askpass_but_honors_git_askpass(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    askpass = tmp_path / "askpass"
+    askpass.write_text("#!/bin/sh\necho test\n")
+    askpass.chmod(0o755)
+    monkeypatch.setenv("SSH_ASKPASS", str(askpass))
+    monkeypatch.delenv("GIT_ASKPASS", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    command = [
+        "sh",
+        "-c",
+        "printf 'url=https://git.example/owner/repo.git\\n\\n' | git -c credential.helper= credential fill",
+    ]
+    with pytest.raises(subprocess.CalledProcessError, match="returned non-zero exit status"):
+        run_repository_clone(command, repository="owner/repo", unattended=Event())
+    monkeypatch.setenv("GIT_ASKPASS", str(askpass))
+    run_repository_clone(command, repository="owner/repo", unattended=Event())
 
 
 def test_unpublished_work_is_absent_when_the_worktree_is_what_github_has(tmp_path: Path) -> None:
@@ -168,6 +189,7 @@ def test_fast_forward_default_branch_reports_git_failure(
         ("https://github.com/Owner/Repo.git", "owner/repo", True),
         ("https://github.com/Owner/Other.git", "owner/repo", False),
         ("https://example.com/Owner/Repo.git", "https://example.com/owner/repo", False),
+        ("alice@git.example:owner/repo.git", "bob@git.example:owner/repo.git", False),
     ],
 )
 def test_branch_tracking_verifies_repository_identity(tmp_path, remote_url, head_repo, matches):

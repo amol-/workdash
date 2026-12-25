@@ -606,13 +606,12 @@ def _origin_repo(*, github_only: bool = False) -> str:
         root = git_helper.get_repo_root()
     except RuntimeError as error:
         raise RuntimeError(f"Failed to resolve the current repository: {error}") from error
-    if github_only:
-        # The same check worktree reuse makes, so a resolved item is one a launch can reuse.
-        repo = git_helper.remote_repo(root, "origin")
-        if not repo:
-            raise RuntimeError("The origin remote is not a GitHub repository.")
-        return repo
     remote_url = git_helper.remote_url(root, "origin")
+    if github_only:
+        identity = git_helper.repository_identity(remote_url or "")
+        if identity is None or identity[0] != "github.com":
+            raise RuntimeError("The origin remote is not a GitHub repository.")
+        return identity[1]
     repo = git_helper.repo_from_remote_url(remote_url) if remote_url else ""
     if not repo:
         raise RuntimeError("Could not determine owner/repo from the origin remote.")
