@@ -253,7 +253,7 @@ def test_ensure_worktree_fork_pr_clones_from_fork_and_fetches_upstream(
     assert ["git", "branch", "feature-branch", "origin/feature-branch"] in calls
     assert wt_add[3:] == [str(expected), "feature-branch"]
     assert ["git", "remote", "add", "upstream", "https://github.com/owner/repo.git"] in calls
-    assert ["git", "fetch", "--prune", "upstream"] in calls
+    assert ["git", "fetch", "--prune", "--no-write-fetch-head", "upstream"] in calls
 
 
 @pytest.mark.parametrize("can_link", [True, False], ids=["linked", "local-fallback"])
@@ -1007,7 +1007,7 @@ def test_ensure_worktree_does_not_pull_unrelated_direct_worktree(
     with pytest.raises(RuntimeError, match="belongs to a different repository"):
         ensure_worktree(str(tmp_path), make_pr())
 
-    assert ["git", "pull", "--ff-only"] not in calls
+    assert ["git", "fetch"] not in calls
     assert not any(c[0] == "git" and c[1] == "worktree" and c[2] == "add" for c in calls)
 
 
@@ -1061,7 +1061,7 @@ def test_ensure_worktree_does_not_pull_unrelated_number_suffix_dir(
     result = ensure_worktree(str(tmp_path), make_pr())
 
     assert result == str(tmp_path / "owner_repo_42")
-    assert ["git", "pull", "--ff-only"] not in calls
+    assert ["git", "fetch"] not in calls
 
 
 def test_ensure_worktree_pulls_existing_worktree(
@@ -3371,6 +3371,186 @@ def test_explicit_pr_selection_waits_for_issue_checkout(
     assert git(prepared, "branch", "--show-current") == "issue-43"
 
 
+@pytest.mark.parametrize("tracking_remote", ["origin", "upstream"])
+def test_other_checkout_creation_finishes_during_post_merge_hook(
+    tmp_path, monkeypatch, checkout_clone, tracking_remote
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic, sleep
+
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    github = MagicMock()
+    github.fetch_worktree_head.return_value = ("issue-43", "owner/repo")
+    contender = make_issue(43)
+    if tracking_remote == "upstream":
+        for owner in ("previous", "base"):
+            url = f"https://github.com/{owner}/repo.git"
+            git(main, "config", "--add", f"url.{remote}.insteadOf", url)
+        git(main, "remote", "add", "upstream", "https://github.com/previous/repo.git")
+        git(main, "fetch", "upstream")
+        git(main, "branch", "--set-upstream-to=upstream/issue-42", "issue-42")
+        contender = make_pr(43, repo="base/repo")
+    existing = tmp_path / "owner_repo_42"
+    git(main, "worktree", "add", str(existing), "issue-42")
+    old = git(existing, "rev-parse", "HEAD")
+    new = git(
+        remote,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        f"{old}^{{tree}}",
+        "-p",
+        old,
+        "-m",
+        "advance issue-42",
+    )
+    git(remote, "update-ref", "refs/heads/issue-42", new)
+    git(main, "branch", "-D", "issue-43")
+    hook = main / ".git/hooks/post-merge"
+    merged, release = tmp_path / "merged", tmp_path / "release"
+    hook.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$PWD" = "{existing}" ]; then\n'
+        f'  touch "{merged}"\n'
+        f'  while [ ! -f "{release}" ]; do sleep 0.02; done\n'
+        "fi\n"
+    )
+    hook.chmod(0o755)
+    git(main, "config", "--local", "core.hooksPath", str(hook.parent))
+    helper = GitHelper()
+    fetch_waiting = Event()
+    fetch_head_lock = helper.checkout_refresh_lock
+
+    def observe_fetch_head(path):
+        if path == existing and merged.exists():
+            fetch_waiting.set()
+        return fetch_head_lock(path)
+
+    def refresh():
+        ensure_worktree(str(tmp_path), make_issue(42), git=helper)
+
+    monkeypatch.setattr(helper, "checkout_refresh_lock", observe_fetch_head)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        refreshing = pool.submit(refresh)
+        try:
+            deadline = monotonic() + 5
+            while not merged.exists() and monotonic() < deadline:
+                sleep(0.02)
+            assert merged.exists(), "refresh did not reach the post-merge hook"
+            assert git(existing, "rev-parse", "HEAD") == new
+            waiting = pool.submit(refresh)
+            assert fetch_waiting.wait(5)
+            creating = pool.submit(ensure_worktree, str(tmp_path), contender, github_client=github)
+            checkout = Path(creating.result(3))
+            assert git(checkout, "rev-parse", "HEAD") == git(remote, "rev-parse", "issue-43")
+            assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-43"
+            assert not refreshing.done()
+        finally:
+            release.touch()
+        refreshing.result(5)
+        waiting.result(5)
+
+
+def test_failed_tracking_config_leaves_issue_checkout_retryable(tmp_path, checkout_clone):
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    git(main, "branch", "-D", "issue-42")
+    checkout = tmp_path / "owner_repo_42"
+    lock = main / ".git/config.lock"
+    lock.touch()
+    try:
+        with pytest.raises(
+            RuntimeError, match=r"Failed to create worktree for branch issue-42:.*config"
+        ):
+            ensure_worktree(str(tmp_path), make_issue(42))
+        assert not GitHelper().local_branch_exists(main, "issue-42")
+        assert not checkout.exists()
+        assert (
+            f"worktree {checkout}" not in git(main, "worktree", "list", "--porcelain").splitlines()
+        )
+    finally:
+        lock.unlink()
+    new = git(
+        remote,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        "issue-42^{tree}",
+        "-p",
+        "issue-42",
+        "-m",
+        "advance before retry",
+    )
+    git(remote, "update-ref", "refs/heads/issue-42", new)
+    assert ensure_worktree(str(tmp_path), make_issue(42)) == str(checkout)
+    assert git(checkout, "rev-parse", "HEAD") == new
+    assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-42"
+
+
+@pytest.mark.parametrize("configuration", ["matching_remote", "matching_merge", "wrong_fetch_url"])
+def test_new_pr_checkout_uses_effective_upstream_with_matching_global_remote(
+    tmp_path, monkeypatch, checkout_clone, configuration
+):
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(main, "branch", "feature")
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "branch", "-D", "feature")
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    git(main, "config", "--global", "branch.feature.remote", "origin")
+    if configuration == "matching_merge":
+        git(main, "config", "--global", "branch.feature.merge", "refs/heads/feature")
+    elif configuration == "wrong_fetch_url":
+        other = tmp_path / "other.git"
+        git(tmp_path, "clone", "--bare", str(remote), str(other))
+        wrong_tip = git(
+            other,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit-tree",
+            "feature^{tree}",
+            "-p",
+            "feature",
+            "-m",
+            "different repository's feature",
+        )
+        git(other, "update-ref", "refs/heads/feature", wrong_tip)
+        other_url = "https://github.com/other/repo.git"
+        git(main, "config", f"url.{other}.insteadOf", other_url)
+        git(main, "config", "--global", "remote.origin.url", other_url)
+    github = MagicMock()
+    github.fetch_worktree_head.return_value = ("feature", "owner/repo")
+
+    if configuration == "wrong_fetch_url":
+        with pytest.raises(RuntimeError, match="Cannot verify worktree.*owner/repo.*feature"):
+            ensure_worktree(str(tmp_path), make_pr(42), github_client=github)
+        assert git(main, "rev-parse", "origin/feature") == wrong_tip
+        assert existing_worktree_path(str(tmp_path), make_pr(42)) is None
+        return
+
+    checkout = Path(ensure_worktree(str(tmp_path), make_pr(42), github_client=github))
+
+    assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/feature"
+    assert git(checkout, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature")
+    assert git(checkout, "config", "--get-all", "branch.feature.remote").splitlines() == [
+        "origin",
+        "origin",
+    ]
+
+
 @pytest.mark.parametrize("tracking_remote", ["alternate", "origin"])
 def test_pr_creation_coordinates_pull_from_same_remote(tmp_path, checkout_clone, tracking_remote):
     from concurrent.futures import ThreadPoolExecutor
@@ -3545,7 +3725,7 @@ def test_fork_pr_keeps_its_upstream_until_publication(tmp_path, monkeypatch, che
     run = subprocess.run
 
     def run_git(command, **kwargs):
-        if command == ["git", "pull", "--ff-only"]:
+        if command == ["git", "fetch"]:
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         if command[:4] == ["git", "remote", "set-url", "upstream"]:
             published_before_retarget.append(existing_worktree_path(str(tmp_path), first_pr))
@@ -3602,7 +3782,7 @@ def test_pr_uses_configured_upstream_before_it_is_retargeted(
     git(main, "remote", "add", "upstream", "git@github.com:base/repo.git")
     checkout = tmp_path / "owner_repo_42"
     git(main, "worktree", "add", str(checkout), "issue-42")
-    fetch = ["git", "fetch", "--prune", "upstream"]
+    fetch = ["git", "fetch", "--prune", "--no-write-fetch-head", "upstream"]
     if action == "review":
         git(
             main,
@@ -3810,11 +3990,13 @@ def test_case_distinct_forge_checkouts_do_not_wait_or_share_failure(
     assert not (workdir / "owner_Project_todo_110").exists()
 
 
-def test_resumed_pr_refresh_checks_identity_before_upstream_can_be_retargeted(
-    tmp_path, monkeypatch, checkout_clone
+@pytest.mark.parametrize("phase", ["before_fetch", "post_merge"])
+def test_resumed_pr_refresh_checks_identity_when_upstream_can_be_retargeted(
+    tmp_path, monkeypatch, checkout_clone, phase
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
+    from time import monotonic, sleep
 
     from workdash.repo_worktree import select_pull_request_checkout
 
@@ -3869,19 +4051,44 @@ def test_resumed_pr_refresh_checks_identity_before_upstream_can_be_retargeted(
         retargeting.set()
         GitHelper().fetch_upstream(main, "other/repo")
 
-    monkeypatch.setattr(helper, "branch_tracks_repository", pause_after_verification)
+    merged, release_hook = tmp_path / "merged", tmp_path / "release-hook"
+    if phase == "before_fetch":
+        monkeypatch.setattr(helper, "branch_tracks_repository", pause_after_verification)
+    else:
+        hook = main / ".git/hooks/post-merge"
+        hook.write_text(
+            f'#!/bin/sh\ntouch "{merged}"\nwhile [ ! -f "{release_hook}" ]; do sleep 0.02; done\n'
+        )
+        hook.chmod(0o755)
+        git(main, "config", "--local", "core.hooksPath", str(hook.parent))
     with ThreadPoolExecutor(max_workers=2) as pool:
         refreshing = pool.submit(checkout.refresh)
         try:
-            assert verified.wait(5)
+            if phase == "before_fetch":
+                assert verified.wait(5)
+            else:
+                deadline = monotonic() + 5
+                while not merged.exists() and monotonic() < deadline:
+                    sleep(0.02)
+                assert merged.exists(), "refresh did not reach post-merge"
+                assert git(path, "rev-parse", "HEAD") == expected
             changing = pool.submit(retarget)
             assert retargeting.wait(5)
-            with pytest.raises(TimeoutError):
-                changing.result(0.5)
+            if phase == "before_fetch":
+                with pytest.raises(TimeoutError):
+                    changing.result(0.5)
+            else:
+                changing.result(3)
+                assert not refreshing.done()
         finally:
             release.set()
-        refreshing.result(5)
+            release_hook.touch()
         changing.result(5)
+        error = refreshing.exception(5)
+        # After fetch, either the final check or the retarget can win the URL lock.
+        if phase == "post_merge" or error is not None:
+            assert isinstance(error, RuntimeError)
+            assert "Cannot verify worktree" in str(error)
 
     assert git(path, "rev-parse", "HEAD") == expected
     git(path, "reset", "--hard", "main")

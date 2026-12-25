@@ -1431,30 +1431,35 @@ class WorkdashSession:
     def _protect_resumed_checkout(
         self, target: _ResumedPullRequestTarget, head_sha: str
     ) -> Iterator[tuple[Literal["authorized", "defer", "unpublished"], dict[str, object] | None]]:
-        """Keep pane launches out through merge without reserving checkout creation."""
+        """Keep conflicting checkout creation and coding launches out through merge."""
         checkout = self._select_resumed_checkout(target, wait_for_creation=False)
         if checkout is None:
             yield "defer", None
             return
         linked_path = self._linked_claim_path(target.pr)
-        coding = self._coding_checkout_lock(checkout.path)
-        if not coding.acquire(blocking=False):
-            yield "defer", None
-            return
-        try:
-            with self._lock:
-                if claim := self._settle_resumed_work_claim(
-                    target, checkout.claim_paths, linked_path
-                ):
-                    yield "defer", claim
-                    return
+        paths = (*checkout.claim_paths, checkout.path)
+        if linked_path is not None:
+            paths += (linked_path,)
+        claim = None
 
-            verdict = checkout.inspect_for_merge(head_sha)
+        def is_unclaimed() -> bool:
+            nonlocal claim
             with self._lock:
                 claim = self._settle_resumed_work_claim(target, checkout.claim_paths, linked_path)
-                yield ("defer" if claim else verdict.status()), claim
-        finally:
-            coding.release()
+            return claim is None
+
+        coding_locks = dict.fromkeys(self._coding_checkout_lock(path) for path in paths)
+        with ExitStack() as coding:
+            for lock in coding_locks:
+                if not lock.acquire(blocking=False):
+                    yield "defer", None
+                    return
+                coding.callback(lock.release)
+            if not is_unclaimed():
+                yield "defer", claim
+                return
+            with checkout.protect_merge(head_sha, is_unclaimed=is_unclaimed) as status:
+                yield status, claim
 
     def _resumed_work_claim(self, target: _ResumedPullRequestTarget) -> dict[str, object] | None:
         checkout = self._select_resumed_checkout(target, wait_for_creation=False)

@@ -7,6 +7,7 @@ import logging
 from contextlib import suppress
 from functools import partial
 from ipaddress import ip_address, ip_network
+from threading import Lock
 
 from tg import config as tg_config
 from tg import request
@@ -26,6 +27,7 @@ class WebDAVRoute:
     def __init__(self, workdash_session: WorkdashSession) -> None:
         self._session = workdash_session
         self._sync_state = {}
+        self._sync_lock = Lock()
 
     @staticmethod
     def matches(environ):
@@ -37,13 +39,14 @@ class WebDAVRoute:
 
         from .webdav import serve_webdav
 
-        return request.get_response(
-            partial(
-                serve_webdav,
-                cache_root=self._session.webdav_cache_root,
-                sync_state=self._sync_state,
+        with self._sync_lock:
+            return request.get_response(
+                partial(
+                    serve_webdav,
+                    cache_root=self._session.webdav_cache_root,
+                    sync_state=self._sync_state,
+                )
             )
-        )
 
 
 class RequestGuardWrapper(ApplicationWrapper):

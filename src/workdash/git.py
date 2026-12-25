@@ -9,7 +9,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
-from threading import Condition, Lock
+from threading import Condition, Lock, RLock
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
@@ -17,7 +17,7 @@ from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 
 _repository_locks_guard = Lock()
-_repository_locks: WeakValueDictionary[Path | tuple[Path, str], Lock] = WeakValueDictionary()
+_repository_locks: WeakValueDictionary[Path | tuple[Path, str], RLock] = WeakValueDictionary()
 _tracking_refs_changed = Condition()
 _tracking_refs_in_use: dict[Path, set[str | None]] = {}
 
@@ -187,7 +187,7 @@ class GitHelper:
             remote = "origin"
             if (self.remote_repo(Path(worktree), remote) or "").lower() != published_repo.lower():
                 remote = f"https://github.com/{published_repo}.git"
-            with self._fetch_head_lock(Path(worktree)):
+            with self.checkout_refresh_lock(Path(worktree)):
                 git(
                     "fetch",
                     "--no-tags",
@@ -508,15 +508,16 @@ class GitHelper:
                 capture_output=True,
                 text=True,
             )
-            configured_remote = subprocess.run(
-                ["git", "config", "--get-all", f"branch.{local_branch}.remote"],
+            urls = subprocess.run(
+                ["git", "config", "--null", "--get-all", f"remote.{remote}.url"],
                 cwd=candidate,
                 capture_output=True,
                 text=True,
             )
         except (OSError, ValueError):
             return False
-        actual = self.repository_identity(self.remote_url(candidate, remote) or "")
+        # Fetch uses the first configured URL; rewrites can change its transport.
+        actual = self.repository_identity(urls.stdout.partition("\0")[0])
         expected = self.repository_identity(repo)
         if actual and expected and actual[0] == expected[0] == "github.com":
             actual = (actual[0], actual[1].lower())
@@ -526,9 +527,8 @@ class GitHelper:
             and upstream.returncode == 0
             and ref == f"refs/heads/{branch}"
             and merge.returncode == 0
-            and merge.stdout.splitlines() == [ref]
-            and configured_remote.returncode == 0
-            and configured_remote.stdout.splitlines() == [remote]
+            and set(merge.stdout.splitlines()) == {ref}
+            and urls.returncode == 0
             and expected is not None
             and actual == expected
         )
@@ -597,35 +597,85 @@ class GitHelper:
                 f"Failed to clone {url}: {(error.stderr or '').strip() or f'exit code {error.returncode}'}"
             ) from error
 
+    def checkout_refresh_lock(self, worktree: Path) -> RLock:
+        """Exclude refresh and keep FETCH_HEAD stable throughout a checkout operation."""
+        return _git_write_lock((worktree.resolve(), "FETCH_HEAD"))
+
     def pull_ff_only(self, worktree: Path, *, expected_head: tuple[str, str] | None = None) -> None:
         """Fast-forward, treating the pull as best-effort when verifying a PR head."""
-        remote = self._tracking_remote(worktree)
-        with self._upstream_remote_lock(worktree) if remote == "upstream" else nullcontext():
-            verify_pr_checkout(worktree, expected_head, git=self)
-            pull_errors = (
-                suppress(subprocess.CalledProcessError, OSError)
-                if expected_head is not None
-                else nullcontext()
+        pull_errors = (
+            suppress(subprocess.CalledProcessError, OSError)
+            if expected_head is not None
+            else nullcontext()
+        )
+        with self.checkout_refresh_lock(worktree):
+            remote = self._tracking_remote(worktree)
+            upstream = (
+                self._upstream_remote_lock(worktree) if remote == "upstream" else nullcontext()
             )
-            with pull_errors, self._tracking_fetch(worktree, remote):
-                subprocess.run(
-                    ["git", "pull", "--ff-only"], cwd=worktree, capture_output=True, text=True
-                )
-            verify_pr_checkout(worktree, expected_head, git=self)
+            with pull_errors:
+                with upstream:
+                    verify_pr_checkout(worktree, expected_head, git=self)
+                    # With no arguments Git marks the configured merge targets in FETCH_HEAD.
+                    with self._shared_fetch_locks(worktree, remote):
+                        fetched = subprocess.run(
+                            ["git", "fetch"], cwd=worktree, capture_output=True, text=True
+                        )
+                if fetched.returncode != 0:
+                    logging.getLogger(__name__).warning(
+                        "Could not fetch updates for %s (git exit %s).",
+                        worktree,
+                        fetched.returncode,
+                    )
+                else:
+                    merge_heads = [
+                        fields[0].decode("ascii")
+                        for line in self.get_git_path("FETCH_HEAD", worktree)
+                        .read_bytes()
+                        .splitlines()
+                        if len(fields := line.split(b"\t", 2)) == 3 and not fields[1]
+                    ]
+                    if len(merge_heads) == 1:
+                        # Let pull honor Git's checkout settings without fetching shared refs again.
+                        subprocess.run(
+                            [
+                                "git",
+                                "-c",
+                                "fetch.pruneTags=false",
+                                "pull",
+                                "--ff-only",
+                                "--no-tags",
+                                "--no-prune",
+                                "--refmap=",
+                                "--",
+                                ".",
+                                merge_heads[0],
+                            ],
+                            cwd=worktree,
+                            capture_output=True,
+                            text=True,
+                        )
+            if expected_head is not None:
+                # Another checkout may have retargeted upstream during the local pull.
+                with upstream:
+                    verify_pr_checkout(worktree, expected_head, git=self)
 
     def refresh_pr_head(self, worktree: Path, head: tuple[str, str]) -> None:
         """Best-effort fast-forward only after verifying the PR's tracking branch."""
         self.pull_ff_only(worktree, expected_head=head)
 
     def fetch_remote(self, main_path: Path, remote: str) -> None:
+        command = ["git", "fetch", "--prune"]
+        if remote == "upstream":
+            # Callers pin the shared URL and only consume refs; don't wait on FETCH_HEAD.
+            command.append("--no-write-fetch-head")
+            locks = self._shared_fetch_locks(main_path, remote)
+        else:
+            locks = self._tracking_fetch(main_path, remote)
         try:
-            with self._tracking_fetch(main_path, remote):
+            with locks:
                 subprocess.run(
-                    ["git", "fetch", "--prune", remote],
-                    cwd=main_path,
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                    [*command, remote], cwd=main_path, check=True, capture_output=True, text=True
                 )
         except FileNotFoundError as exc:
             raise RuntimeError(
@@ -716,7 +766,7 @@ class GitHelper:
             if remote != "upstream":
                 fetch(remote)
                 return
-            with self._upstream_remote_lock(checkout):
+            with self.checkout_refresh_lock(checkout), self._upstream_remote_lock(checkout):
                 if (self.remote_repo(checkout, remote) or "").lower() == repo.lower():
                     fetch(remote)
                     return
@@ -903,14 +953,22 @@ class GitHelper:
                 if start_ref is not None:
                     # Branch creation can write shared tracking config; checkout need not wait on it.
                     with self._repository_write_lock(main_path):
-                        subprocess.run(
-                            ["git", "branch", branch, start_ref],
-                            cwd=main_path,
-                            check=True,
-                            capture_output=True,
-                            text=True,
-                        )
-                        created_branch = branch
+                        existed = self.local_branch_exists(main_path, branch)
+                        try:
+                            subprocess.run(
+                                ["git", "branch", branch, start_ref],
+                                cwd=main_path,
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            )
+                        except subprocess.CalledProcessError:
+                            # Git can write the ref before it fails to configure tracking.
+                            if not existed and self.local_branch_exists(main_path, branch):
+                                created_branch = branch
+                            raise
+                        else:
+                            created_branch = branch
                 subprocess.run(
                     ["git", "worktree", "add", str(wt_path), branch],
                     cwd=main_path,
@@ -1148,7 +1206,12 @@ class GitHelper:
 
     @contextmanager
     def _tracking_fetch(self, checkout: Path, remote: str) -> Iterator[None]:
-        """Coordinate a fetch's remote refs, shared tags, and checkout-local FETCH_HEAD."""
+        with self.checkout_refresh_lock(checkout), self._shared_fetch_locks(checkout, remote):
+            yield
+
+    @contextmanager
+    def _shared_fetch_locks(self, checkout: Path, remote: str) -> Iterator[None]:
+        """Coordinate shared refs and tags without reserving FETCH_HEAD."""
 
         def config(*args: str) -> str:
             return subprocess.run(
@@ -1179,12 +1242,8 @@ class GitHelper:
                     dest.startswith("refs/tags/") for dest in destinations
                 )
             tag_lock = _git_write_lock((git_dir, "tags")) if writes_tags else nullcontext()
-            with tag_lock, self._fetch_head_lock(checkout):
+            with tag_lock:
                 yield
-
-    def _fetch_head_lock(self, worktree: Path) -> Lock:
-        """Keep FETCH_HEAD stable while pull consumes it in the same checkout."""
-        return _git_write_lock((worktree.resolve(), "FETCH_HEAD"))
 
     def _repository_write_lock(self, repo_path: Path) -> Lock:
         """Protect shared writes to the same repository's admin directory."""
@@ -1244,9 +1303,9 @@ def _lock_tracking_refs(git_dir: Path, namespace: str | None) -> Iterator[None]:
             _tracking_refs_changed.notify_all()
 
 
-def _git_write_lock(key: Path | tuple[Path, str]) -> Lock:
+def _git_write_lock(key: Path | tuple[Path, str]) -> RLock:
     with _repository_locks_guard:
         lock = _repository_locks.get(key)
         if lock is None:
-            _repository_locks[key] = lock = Lock()
+            _repository_locks[key] = lock = RLock()
         return lock

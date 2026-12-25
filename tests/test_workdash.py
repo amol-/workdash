@@ -3491,7 +3491,7 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
 
 
 def test_startup_reports_an_occupied_server_address_before_running_tui(monkeypatch, capsys):
-    def bind_occupied(host, port, app):
+    def bind_occupied(host, port, app, **kwargs):
         assert (host, port) == ("127.0.0.1", 18765)
         raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
 

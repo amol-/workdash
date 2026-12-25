@@ -111,7 +111,7 @@ def test_fetch_remote_runs_git_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     GitHelper().fetch_remote(tmp_path, "upstream")
 
     assert calls[-1] == (
-        ["git", "fetch", "--prune", "upstream"],
+        ["git", "fetch", "--prune", "--no-write-fetch-head", "upstream"],
         {"cwd": tmp_path, "check": True, "capture_output": True, "text": True},
     )
 
@@ -299,7 +299,7 @@ def test_fork_upstream_fetches_each_requested_base(tmp_path, monkeypatch, overla
     fetched = {}
 
     def observe_fetch(command, **kwargs):
-        if command == ["git", "fetch", "--prune", "upstream"]:
+        if command == ["git", "fetch", "--prune", "--no-write-fetch-head", "upstream"]:
             base = "first" if kwargs["cwd"] == fork else "second"
             if base == "first" and overlap:
                 first_fetch.set()
@@ -373,7 +373,7 @@ def test_pull_keeps_its_tracking_remote_stable_during_upstream_retarget(
     pulling, release, retargeting, retargeted = Event(), Event(), Event(), Event()
 
     def pause_pull(command, **kwargs):
-        if command == ["git", "pull", "--ff-only"]:
+        if command == ["git", "fetch"]:
             pulling.set()
             assert release.wait(5)
         result = run(command, **kwargs)
@@ -403,6 +403,113 @@ def test_pull_keeps_its_tracking_remote_stable_during_upstream_retarget(
 
     assert git(linked, "rev-parse", "HEAD") == expected
     assert git(fork, "rev-parse", "upstream/main") == other
+
+
+def test_pull_fast_forwards_dirty_checkout_with_global_rebase_autostash(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    git(tmp_path, "config", "--global", "pull.rebase", "true")
+    git(tmp_path, "config", "--global", "rebase.autostash", "true")
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    middle = "unchanged context\n" * 10
+    (origin / "notes").write_text(f"local before\n{middle}remote before\n")
+    commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(checkout))
+    (checkout / "notes").write_text(f"local edit\n{middle}remote before\n")
+    (origin / "notes").write_text(f"local before\n{middle}remote edit\n")
+    published = commit_everything(origin, "remote edit")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == published
+    assert (checkout / "notes").read_text() == f"local edit\n{middle}remote edit\n"
+    assert git(checkout, "status", "--porcelain") == "M notes"
+
+
+def test_pull_reports_fetch_refusal_without_moving_checked_out_branch(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    old = commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(checkout, "config", "--global", "remote.origin.fetch", "refs/heads/main:refs/heads/main")
+    (origin / "published").touch()
+    commit_everything(origin, "remote advance")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == old
+    assert git(checkout, "status", "--porcelain") == ""
+    assert f"Could not fetch updates for {checkout} (git exit " in caplog.text
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_pull_requires_one_merge_candidate(tmp_path, monkeypatch, multiple):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    old = commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(checkout))
+    published = commit_everything(origin, "remote advance")
+    if multiple:
+        git(origin, "branch", "also-main")
+        git(checkout, "config", "--add", "branch.main.merge", "refs/heads/also-main")
+    else:
+        git(checkout, "config", "--unset-all", "branch.main.merge")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "origin/main") == published
+    assert git(checkout, "rev-parse", "HEAD") == old
+
+
+@pytest.mark.parametrize("recurse", [True, False])
+def test_pull_honors_recursive_submodule_checkout(tmp_path, monkeypatch, recurse):
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    lib, parent, checkout = (tmp_path / name for name in ("lib", "parent", "checkout"))
+    lib.mkdir()
+    parent.mkdir()
+    old_submodule = commit_everything(lib)
+    commit_everything(parent)
+    git(parent, "submodule", "add", str(lib), "lib")
+    commit_everything(parent, "record submodule")
+    git(tmp_path, "clone", "--recurse-submodules", str(parent), str(checkout))
+    git(checkout, "config", "submodule.recurse", str(recurse).lower())
+    new_submodule = commit_everything(lib, "advance submodule")
+    git(parent / "lib", "fetch", "origin")
+    git(parent / "lib", "checkout", new_submodule)
+    new_parent = commit_everything(parent, "update gitlink")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == new_parent
+    assert git(checkout / "lib", "rev-parse", "HEAD") == (
+        new_submodule if recurse else old_submodule
+    )
+    assert git(checkout, "status", "--porcelain") == ("" if recurse else "M lib")
 
 
 @pytest.mark.parametrize("tag_mode", ["auto", "prune", "disabled"])

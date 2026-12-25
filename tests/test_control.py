@@ -4282,6 +4282,7 @@ def test_starting_the_server_starts_autoclose_and_stopping_it_ends_its_worker() 
 
 
 def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
+    import errno
     import socket
     import threading
 
@@ -4310,6 +4311,23 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
         assert dispatch_release.wait(5)
         return {"status": "no_ready_task"}
 
+    def bind_error():
+        with socket.socket() as replacement:
+            replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                replacement.bind(("127.0.0.1", port))
+            except OSError as error:
+                return error.errno
+        return None
+
+    teardown_bind_errors = []
+    stop_autodispatch = session.stop_autodispatch_sessions
+
+    def check_address_during_teardown():
+        teardown_bind_errors.append(bind_error())
+        stop_autodispatch()
+
+    monkeypatch.setattr(session, "stop_autodispatch_sessions", check_address_during_teardown)
     monkeypatch.setattr(session, "start_autodispatch", delayed_start)
     monkeypatch.setattr(session, "dispatch_once", dispatch)
     stub_session_dispatch(monkeypatch, session)
@@ -4324,18 +4342,24 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
         )
     )
     request.start()
+    stop = threading.Thread(target=server.stop)
     try:
         assert entered.wait(5)
-        stop = threading.Thread(target=server.stop)
         stop.start()
         stop.join(1)
         assert stop.is_alive(), "shutdown returned before the request completed"
+        assert bind_error() == errno.EADDRINUSE
     finally:
         release.set()
         request.join(5)
-        stop.join(5)
+        if stop.ident is not None:
+            stop.join(5)
+        else:
+            server.stop()
         dispatch_release.set()
     assert not request.is_alive() and not stop.is_alive()
+    assert teardown_bind_errors == [errno.EADDRINUSE]
+    assert bind_error() is None
     assert results[0]["id"] == session.autodispatch_sessions()[0]["id"]
     assert session.autodispatch_sessions()[0]["status"] == "stopped"
 
@@ -5721,7 +5745,9 @@ def _resumed_target(monkeypatch, session, worktree):
         path=worktree,
         exists=worktree.exists,
         claimable_paths=lambda: (worktree,),
-        inspect_for_merge=lambda _head: SimpleNamespace(status=lambda: "unpublished"),
+        protect_merge=lambda _head, *, is_unclaimed: nullcontext(
+            "unpublished" if is_unclaimed() else "defer"
+        ),
         resolve=lambda **kwargs: repo_worktree.PreparedWorktree(worktree, session.git),
         verify=lambda: None,
         refresh=lambda: None,
@@ -7216,7 +7242,7 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
     pulls = []
 
     def run_git(command, **kwargs):
-        if command == ["git", "pull", "--ff-only"]:
+        if command == ["git", "fetch"]:
             pulls.append(kwargs["cwd"])
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         return git_run(command, **kwargs)
@@ -7894,7 +7920,7 @@ def test_dispatch_rejects_unverified_branch_worktree_before_pull(monkeypatch, tm
     git_run = subprocess.run
 
     def run_git(command, **kwargs):
-        if command == ["git", "pull", "--ff-only"]:
+        if command == ["git", "fetch"]:
             pytest.fail("pulled an unverified PR head")
         return git_run(command, **kwargs)
 
@@ -10562,15 +10588,21 @@ def test_block_api_surfaces_github_failures_without_retrying_the_edit(
     assert target["blocked_by"] == ()
 
 
-def test_checkout_waiter_leaves_session_available(monkeypatch, tmp_path, local_checkout_git):
-    install_fake_github(monkeypatch).add_issue("owner/repo#1")
-    session, worktree, _, _ = _coding_session(monkeypatch, tmp_path, [])
-    worktree.rmdir()
-    session.work_items.append(_work_item(number=2, title="Other issue"))
+def test_checkout_waiter_leaves_http_listener_available(monkeypatch, tmp_path, local_checkout_git):
+    install_fake_github(monkeypatch).add_issue("owner/repo#42")
+    session, placeholder, _, _ = _coding_session(
+        monkeypatch, tmp_path, [], primary_address=("127.0.0.1", 0)
+    )
+    placeholder.rmdir()
+    session.work_items = [
+        replace(session.work_items[0], number=42),
+        replace(session.work_items[0], number=43),
+    ]
+    worktree = tmp_path / "owner_repo_42"
     main = tmp_path / "owner_repo"
-    other_worktree = tmp_path / "owner_repo_2"
-    local_checkout_git(main, "branch", "issue-1")
-    local_checkout_git(main, "branch", "issue-2")
+    other_worktree = tmp_path / "owner_repo_43"
+    local_checkout_git(main, "branch", "issue-42")
+    local_checkout_git(main, "branch", "issue-43")
     monkeypatch.setattr(control_module, "prepare_worktree", repo_worktree.prepare_worktree)
     monkeypatch.setattr(
         control_module, "existing_worktree_path", repo_worktree.existing_worktree_path
@@ -10597,30 +10629,39 @@ def test_checkout_waiter_leaves_session_available(monkeypatch, tmp_path, local_c
     monkeypatch.setattr(session.git, "pull_ff_only", pull)
 
     def open_terminal(cwd, **_):
-        branch = "issue-1" if Path(cwd) == worktree else "issue-2"
+        branch = "issue-42" if Path(cwd) == worktree else "issue-43"
         assert local_checkout_git(cwd, "branch", "--show-current") == branch
         return SimpleNamespace(cwd=cwd, session=None, pane_title="terminal", pane_id="terminal_31")
 
     monkeypatch.setattr(control_module, "launch_terminal_context", open_terminal)
-    target = "owner/repo#ISSUE-1"
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        creator = pool.submit(session.code, target=target, agent="pi")
-        try:
-            assert preparing.wait(5)
-            monkeypatch.setattr(GitHelper, "repository_identity", staticmethod(lookup))
-            follower = pool.submit(session.terminal, target=target)
-            assert looked_up.wait(5), "same-item terminal did not reach checkout lookup"
-            with pytest.raises(TimeoutError):
-                follower.result(0.1)
-            assert not other_worktree.exists()
-            other = pool.submit(session.terminal, target="owner/repo#ISSUE-2")
-            assert other.result(2)["cwd"] == str(other_worktree)
-            assert not creator.done() and not follower.done()
-        finally:
-            release.set()
-        launched = creator.result(5)
-        assert launched["status"] == "launched"
-        assert launched["cwd"] == follower.result(5)["cwd"] == str(worktree)
+    target = "owner/repo#ISSUE-42"
+    monkeypatch.setattr(app_module, "SERVER_LOG_PATH", tmp_path / "server.log")
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    client = client_module.WorkdashControlClient(f"127.0.0.1:{server._httpds[0].server_port}")
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            creator = pool.submit(session.code, target=target, agent="pi")
+            try:
+                assert preparing.wait(5)
+                monkeypatch.setattr(GitHelper, "repository_identity", staticmethod(lookup))
+                follower = pool.submit(client.request, "terminal", {"target": target}, timeout=5)
+                assert looked_up.wait(5), "same-item terminal did not reach checkout lookup"
+                with pytest.raises(TimeoutError):
+                    follower.result(0.1)
+                assert not other_worktree.exists()
+                other = pool.submit(
+                    client.request, "terminal", {"target": "owner/repo#ISSUE-43"}, timeout=5
+                )
+                assert other.result(2)["cwd"] == str(other_worktree)
+                assert not creator.done() and not follower.done()
+            finally:
+                release.set()
+            launched = creator.result(5)
+            assert launched["status"] == "launched"
+            assert launched["cwd"] == follower.result(5)["cwd"] == str(worktree)
+    finally:
+        server.stop()
     assert [call.args[1] for call in create.call_args_list] == [worktree, other_worktree]
     assert [call.args[0] for call in pull.call_args_list] == [worktree, other_worktree]
 
@@ -10994,25 +11035,42 @@ def test_merge_guard_rechecks_panes_without_blocking_list_items(
     github.merge_pull_request.assert_not_called()
 
 
-def test_merge_authorization_does_not_reserve_checkout_creation(
-    monkeypatch, tmp_path, local_checkout_git
+@pytest.mark.parametrize(
+    ("conflict", "merge_fails"), [("destination", False), ("branch", False), ("branch", True)]
+)
+def test_checkout_creation_waits_for_sha_guarded_merge(
+    monkeypatch, tmp_path, local_checkout_git, conflict, merge_fails
 ):
-    from workdash.autodispatch import _ResumedPullRequestTarget
+    from workdash.autodispatch import _AutodispatchSession, _ResumedPullRequestTarget
 
     session, worktree, _, _ = _coding_session(monkeypatch, tmp_path, [])
     worktree.rmdir()
-    main = tmp_path / "owner_repo"
-    local_checkout_git(main, "branch", "issue-1")
-    head = local_checkout_git(main, "rev-parse", "HEAD")
+    main, origin = tmp_path / "owner_repo", tmp_path / "origin"
+    git = local_checkout_git
+    git(main, "branch", "issue-1")
+    git(main, "branch", "issue-43")
+    git(origin, "branch", "feature")
+    head = git(origin, "rev-parse", "feature")
     github = session.backend.github_client = MagicMock(spec=GitHubClient)
-    github.fetch_worktree_head.return_value = ("issue-1", "owner/repo")
+    github.fetch_worktree_head.return_value = ("feature", "owner/repo")
     github.fetch_linked_issues_for_pull_request.return_value = ()
+    github.work_pull_request.return_value = SimpleNamespace(state="OPEN", head_sha=head)
     issue = session.work_items[0]
     target = _ResumedPullRequestTarget(
         issue, _work_item(number=2, title="PR", item_type=WorkItemType.PR), explicit=True
     )
+    contender = issue if conflict == "destination" else target.pr
+    destination = worktree if conflict == "destination" else tmp_path / "owner_repo_2"
+    hook = main / ".git/hooks/post-checkout"
+    hook.write_text(f'#!/bin/sh\nif [ "$PWD" = "{destination}" ]; then touch unpublished; fi\n')
+    hook.chmod(0o755)
+    git(main, "config", "--local", "core.hooksPath", str(hook.parent))
 
-    looking, release, authorized, merge_finished = Event(), Event(), Event(), Event()
+    dispatch = _AutodispatchSession(session, "owner/repo#1", None, None, automerge=True)
+    monkeypatch.setattr(dispatch, "_merge_readiness", lambda *a, **k: "ready")
+    monkeypatch.setattr(dispatch, "_merge_revealed_dependencies", lambda resumed: False)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda _target: None)
+    looking, release, authorized, merge_finished, creating = (Event() for _ in range(5))
     find = session.git.find_worktree_for_branch
 
     def pause_selection(*args):
@@ -11021,27 +11079,182 @@ def test_merge_authorization_does_not_reserve_checkout_creation(
             assert release.wait(5)
         return find(*args)
 
+    def merge(*args):
+        authorized.set()
+        assert merge_finished.wait(5)
+        if merge_fails:
+            raise RuntimeError("GitHub merge failed")
+
+    def create():
+        creating.set()
+        return repo_worktree.ensure_worktree(
+            str(tmp_path), contender, git=session.git, github_client=github
+        )
+
+    def poll(*args, deadline=None):
+        if deadline is not None:
+            assert checkout.result(3) == str(destination)
+        return ()
+
     monkeypatch.setattr(session.git, "find_worktree_for_branch", pause_selection)
-
-    def authorize():
-        with session._protect_resumed_checkout(target, head) as authorization:
-            assert authorization == ("authorized", None)
-            authorized.set()
-            assert merge_finished.wait(5)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        merging = pool.submit(authorize)
+    github.merge_pull_request.side_effect = merge
+    github.fetch_linked_issues_for_pull_request.side_effect = poll
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        merging = pool.submit(
+            dispatch._attempt_merge,
+            target.pr,
+            head,
+            SimpleNamespace(target=target),
+            require_approval=True,
+        )
         try:
             assert looking.wait(5)
             assert pool.submit(session.list_items).result(2)["items"]
             release.set()
             assert authorized.wait(5)
-            checkout = pool.submit(
-                repo_worktree.ensure_worktree, str(tmp_path), issue, git=session.git
+            checkout = pool.submit(create)
+            assert creating.wait(5)
+            unrelated = pool.submit(
+                repo_worktree.ensure_worktree,
+                str(tmp_path),
+                replace(issue, number=43),
+                git=session.git,
             )
-            assert checkout.result(2) == str(worktree)
-            assert local_checkout_git(worktree, "branch", "--show-current") == "issue-1"
+            assert unrelated.result(2) == str(tmp_path / "owner_repo_43")
+            with pytest.raises(TimeoutError):
+                checkout.result(0.1)
+            assert not (destination / "unpublished").exists()
         finally:
             release.set()
             merge_finished.set()
-        merging.result(5)
+        if merge_fails:
+            with pytest.raises(RuntimeError, match="GitHub merge failed"):
+                merging.result(5)
+        else:
+            assert merging.result(5) == "merged"
+        assert checkout.result(5) == str(destination)
+    github.merge_pull_request.assert_called_once_with(target.pr.repo, target.pr.number, head)
+    assert git(destination, "status", "--porcelain") == "?? unpublished"
+
+
+def test_published_checkout_refresh_waits_for_sha_guarded_merge(
+    monkeypatch, tmp_path, local_checkout_git
+):
+    from workdash.autodispatch import _AutodispatchSession, _ResumedPullRequestTarget
+
+    session, worktree, _, _ = _coding_session(monkeypatch, tmp_path, [])
+    worktree.rmdir()
+    git = local_checkout_git
+    main, origin = tmp_path / "owner_repo", tmp_path / "origin"
+    git(origin, "switch", "-c", "issue-1")
+    git(main, "fetch", "origin")
+    git(main, "worktree", "add", "--track", "-b", "issue-1", str(worktree), "origin/issue-1")
+    old = git(worktree, "rev-parse", "HEAD")
+    git(origin, "commit", "--allow-empty", "-qm", "published work")
+    head = git(origin, "rev-parse", "HEAD")
+    hook = main / ".git/hooks/post-merge"
+    hook.write_text("#!/bin/sh\ntouch unpublished\n")
+    hook.chmod(0o755)
+    git(main, "config", "--local", "core.hooksPath", str(hook.parent))
+
+    github = session.backend.github_client = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("issue-1", "owner/repo")
+    github.fetch_linked_issues_for_pull_request.return_value = ()
+    github.work_pull_request.return_value = SimpleNamespace(state="OPEN", head_sha=head)
+    issue = session.work_items[0]
+    target = _ResumedPullRequestTarget(
+        issue, _work_item(number=2, title="PR", item_type=WorkItemType.PR), explicit=True
+    )
+    dispatch = _AutodispatchSession(session, "owner/repo#1", None, None, automerge=True)
+    monkeypatch.setattr(dispatch, "_merge_readiness", lambda *a, **k: "ready")
+    monkeypatch.setattr(dispatch, "_merge_revealed_dependencies", lambda resumed: False)
+    monkeypatch.setattr(session, "_resumed_work_claim", lambda _target: None)
+    monkeypatch.setattr(control_module, "ensure_worktree", repo_worktree.ensure_worktree)
+    launch = MagicMock(
+        return_value=SimpleNamespace(
+            session=None, cwd=str(worktree), pane_title="terminal", pane_id="terminal_31"
+        )
+    )
+    monkeypatch.setattr(control_module, "launch_terminal_context", launch)
+    merging, release, refreshing = Event(), Event(), Event()
+    pull = session.git.pull_ff_only
+
+    def refresh(path):
+        refreshing.set()
+        pull(path)
+
+    def merge(*args):
+        merging.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(session.git, "pull_ff_only", refresh)
+    github.merge_pull_request.side_effect = merge
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempt = pool.submit(
+            dispatch._attempt_merge,
+            target.pr,
+            head,
+            SimpleNamespace(target=target),
+            require_approval=True,
+        )
+        try:
+            assert merging.wait(5)
+            terminal = pool.submit(session.terminal, target="owner/repo#1")
+            assert refreshing.wait(5)
+            with pytest.raises(TimeoutError):
+                terminal.result(0.2)
+            assert git(worktree, "rev-parse", "HEAD") == old
+            assert not (worktree / "unpublished").exists()
+            launch.assert_not_called()
+        finally:
+            release.set()
+        assert attempt.result(5) == "merged"
+        assert terminal.result(5)["cwd"] == str(worktree)
+    github.merge_pull_request.assert_called_once_with(target.pr.repo, target.pr.number, head)
+    assert git(worktree, "rev-parse", "HEAD") == head
+    assert git(worktree, "status", "--porcelain") == "?? unpublished"
+
+
+@pytest.mark.parametrize("claim_path", ["canonical", "alternate", "linked"])
+def test_coding_pane_for_merge_claim_path_waits_for_merge(monkeypatch, tmp_path, claim_path):
+    install_fake_github(monkeypatch).add_issue("owner/repo#1")
+    session, canonical, prepare, launch = _coding_session(monkeypatch, tmp_path, [])
+    target = _resumed_target(monkeypatch, session, canonical)
+    alternate = tmp_path / "owner_repo_25"
+    linked = tmp_path / "owner_repo_2"
+    selection = session._select_resumed_checkout(target)
+    selection.path = alternate
+    selection.claim_paths = (canonical, alternate)
+    selection.protect_merge = lambda _head, *, is_unclaimed: nullcontext(
+        "authorized" if is_unclaimed() else "defer"
+    )
+    monkeypatch.setattr(session, "_linked_claim_path", lambda _pr: linked)
+    preparing, release, merging = Event(), Event(), Event()
+    checkout = {"canonical": canonical, "alternate": alternate, "linked": linked}[claim_path]
+
+    def prepare_checkout(*args, **kwargs):
+        preparing.set()
+        return str(checkout)
+
+    prepare.side_effect = prepare_checkout
+
+    def authorize():
+        with session._protect_resumed_checkout(target, "head") as authorization:
+            assert authorization == ("authorized", None)
+            merging.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        merge = pool.submit(authorize)
+        try:
+            assert merging.wait(5)
+            coding = pool.submit(session.code, target="owner/repo#1", agent="pi")
+            assert pool.submit(session.list_items).result(2)["items"]
+            assert preparing.wait(2)
+            with pytest.raises(TimeoutError):
+                coding.result(0.1)
+            launch.assert_not_called()
+        finally:
+            release.set()
+        merge.result(5)
+        assert coding.result(5)["cwd"] == str(checkout)

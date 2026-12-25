@@ -2366,10 +2366,12 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda cmd, **kwargs: SimpleNamespace(
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd,
+            0,
             stdout=("fixed-head" if github.resolved else "original-head")
             if cmd[1] == "rev-parse"
-            else ""
+            else "",
         ),
     )
     zellij = FakeZellij()

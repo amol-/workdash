@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -223,6 +224,7 @@ class PullRequestCheckout:
     _issue: WorkItem
     _explicit: bool
     _selection_changes: tuple[Event, ...]
+    _selection_keys: tuple[_CreationKey, ...]
     _destination_keys: tuple[_CreationKey, ...]
     _joined: frozenset[_CheckoutPublication]
 
@@ -249,14 +251,33 @@ class PullRequestCheckout:
                 return self.claim_paths
         return None
 
-    def inspect_for_merge(self, head_sha: str) -> "_CheckoutMergeVerdict":
-        """Inspect local work without waiting for or reserving checkout creation."""
-        exists = self.exists()
-        unpublished = False
-        if exists and self.claimable_paths() is not None:
-            self.verify()
-            unpublished = self.has_unpublished_work(head_sha, allow_behind=True)
-        return _CheckoutMergeVerdict(unpublished, self._selection_changes)
+    @contextlib.contextmanager
+    def protect_merge(
+        self, head_sha: str, *, is_unclaimed: Callable[[], bool]
+    ) -> Iterator[Literal["authorized", "defer", "unpublished"]]:
+        """Keep the merge decision current without waiting on refresh or creation."""
+        refresh = self._git.checkout_refresh_lock(self.path)
+        if not refresh.acquire(blocking=False):
+            yield "defer"
+            return
+        try:
+            unpublished = False
+            if self.exists() and self.claimable_paths() is not None:
+                self.verify()
+                unpublished = self.has_unpublished_work(head_sha, allow_behind=True)
+            if not is_unclaimed():
+                yield "defer"
+                return
+            # Creation stays optimistic through the final pane check.
+            with _reserve_creation(
+                self._selection_keys, unless_changed=self._selection_changes, for_merge=True
+            ) as reserved:
+                if not reserved:
+                    yield "defer"
+                else:
+                    yield "unpublished" if unpublished else "authorized"
+        finally:
+            refresh.release()
 
     def verify(self) -> None:
         verify_pr_checkout(self.path, self._head, git=self._git)
@@ -269,21 +290,6 @@ class PullRequestCheckout:
         return self._git.has_unpublished_work(
             self.path, head_sha, published_repo=self._head[1] if allow_behind else None
         )
-
-
-@dataclass(frozen=True)
-class _CheckoutMergeVerdict:
-    """Local work observed for one merge decision, without blocking creation."""
-
-    _unpublished: bool
-    _selection_changes: tuple[Event, ...]
-
-    def status(self) -> Literal["authorized", "defer", "unpublished"]:
-        """Defer if the selection changed before use, without consulting disk or Git."""
-        with _creation_lock:
-            if any(change.is_set() for change in self._selection_changes):
-                return "defer"
-        return "unpublished" if self._unpublished else "authorized"
 
 
 def select_pull_request_checkout(
@@ -320,8 +326,7 @@ def select_pull_request_checkout(
         ready = occupied and published
         # A published canonical checkout still informs selection but is not being created.
         selection_keys = creation_keys if path == canonical else (*canonical_keys, *creation_keys)
-        if not occupied:
-            selection_keys = (*selection_keys, *branch_keys)
+        selection_keys = (*selection_keys, *branch_keys)
         active = next(
             (watched[key][0] for key in selection_keys if watched[key][0] is not None), None
         )
@@ -347,6 +352,7 @@ def select_pull_request_checkout(
             issue,
             explicit,
             changes,
+            (*selection_keys, *_checkout_keys(path, head_repo)),
             () if ready else creation_keys,
             frozenset(joined),
         )
@@ -599,6 +605,7 @@ def _reserve_creation(
     *,
     creation: _CheckoutCreation | None = None,
     unless_changed: tuple[Event, ...] = (),
+    for_merge: bool = False,
 ):
     keys = tuple(dict.fromkeys(keys))
     while True:
@@ -612,7 +619,7 @@ def _reserve_creation(
                     if change := _selection_changes.pop(key, None):
                         change.set()
                 break
-        if changed:
+        if changed or for_merge:
             yield False
             return
         published = active.result()
@@ -621,7 +628,8 @@ def _reserve_creation(
     try:
         yield True
     except BaseException as exc:
-        done.set_exception(exc)
+        if not for_merge:
+            done.set_exception(exc)
         raise
     finally:
         with _creation_lock:
