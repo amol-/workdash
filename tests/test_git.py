@@ -678,7 +678,8 @@ def test_fetches_coordinate_shared_tags_only_when_enabled(tmp_path, tag_mode):
 
 
 @pytest.mark.parametrize(
-    "mapping", ["shared", "disjoint", "ambiguous", "explicit-origin", "mapped-pull"]
+    "mapping",
+    ["shared", "disjoint", "ambiguous", "explicit-origin", "mapped-pull", "mapped-pull-shared"],
 )
 def test_fetches_coordinate_tracking_namespaces(tmp_path, mapping):
     from time import monotonic, sleep
@@ -696,6 +697,7 @@ def test_fetches_coordinate_tracking_namespaces(tmp_path, mapping):
     git(repo, "remote", "add", "alternate", str(alternate))
     for remote in ("origin", "alternate"):
         git(repo, "config", f"remote.{remote}.tagOpt", "--no-tags")
+    mapped_pull = mapping in ("mapped-pull", "mapped-pull-shared")
     destination = "alternate" if mapping in ("disjoint", "mapped-pull") else "origin"
     origin_tip = commit_everything(origin, "advance origin")
     alternate_tip = commit_everything(alternate, "advance alternate")
@@ -706,8 +708,11 @@ def test_fetches_coordinate_tracking_namespaces(tmp_path, mapping):
         git(repo, "config", "remote.alternate.fetch", f"+refs/heads/*:refs/remotes/{destination}/*")
     if mapping == "explicit-origin":
         git(repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/mapped/*")
-    elif mapping == "mapped-pull":
+    elif mapped_pull:
         git(repo, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main")
+    if mapping == "mapped-pull-shared":
+        # Git's ref lock retry must not hide a missing Workdash lock.
+        git(repo, "config", "core.filesRefLockTimeout", "0")
 
     fetching, release = tmp_path / "fetching", tmp_path / "release"
     hook = repo / ".git/hooks/reference-transaction"
@@ -723,7 +728,7 @@ def test_fetches_coordinate_tracking_namespaces(tmp_path, mapping):
     with ThreadPoolExecutor(max_workers=2) as pool:
         if mapping == "explicit-origin":
             first = pool.submit(helper.fetch_origin_branch, repo, "main")
-        elif mapping == "mapped-pull":
+        elif mapped_pull:
             first = pool.submit(helper.pull_ff_only, repo)
         else:
             first = pool.submit(helper.fetch_remote, repo, "origin")
@@ -746,6 +751,6 @@ def test_fetches_coordinate_tracking_namespaces(tmp_path, mapping):
 
     if destination == "alternate":
         assert git(repo, "rev-parse", "refs/remotes/origin/main") == origin_tip
-    if mapping == "mapped-pull":
+    if mapped_pull:
         assert git(repo, "rev-parse", "HEAD") == origin_tip
     assert git(repo, "rev-parse", f"refs/remotes/{destination}/main") == alternate_tip
