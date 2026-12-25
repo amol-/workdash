@@ -616,8 +616,7 @@ class GitHelper:
             with pull_errors:
                 with upstream:
                     verify_pr_checkout(worktree, expected_head, git=self)
-                    with self._shared_fetch_locks(worktree, remote) as refspecs:
-                        fetched = self._fetch_for_pull(worktree, branch, remote, refspecs)
+                    fetched = self._fetch_for_pull(worktree, branch, remote)
                 if fetched.returncode != 0:
                     logging.getLogger(__name__).warning(
                         "Could not fetch updates for %s (git exit %s). Checkout left unchanged. "
@@ -1206,9 +1205,19 @@ class GitHelper:
                 )
 
     def _fetch_for_pull(
-        self, worktree: Path, branch: str, remote: str, refspecs: list[str]
+        self, worktree: Path, branch: str, remote: str
     ) -> subprocess.CompletedProcess[str]:
         """Fetch merge candidates without updating checked-out branches."""
+        refspecs = (
+            subprocess.run(
+                ["git", "config", "--get-all", f"remote.{remote}.fetch"],
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+            )
+            .stdout.strip()
+            .splitlines()
+        )
         command = ["git", "fetch"]
         branch_ref = f"refs/heads/{branch}"
         identity_map = f"{branch_ref}:{branch_ref}"
@@ -1225,15 +1234,16 @@ class GitHelper:
             ).stdout.splitlines()
             if set(merge_refs) == {branch_ref}:
                 # Fetch the upstream without moving local branches before the fast-forward check.
-                refmaps = [
-                    f"--refmap={spec}"
+                refspecs = [
+                    spec
                     for spec in refspecs
                     if (dest := spec.partition(":")[2]).startswith(("refs/", "tags/", "remotes/"))
                     and not dest.startswith("refs/heads/")
                 ]
-                command.extend(refmaps or ["--refmap="])
+                command.extend(f"--refmap={spec}" for spec in (refspecs or [""]))
                 command.extend(("--", remote, branch_ref))
-        return subprocess.run(command, cwd=worktree, capture_output=True, text=True)
+        with self._shared_fetch_locks(worktree, remote, refspecs=refspecs):
+            return subprocess.run(command, cwd=worktree, capture_output=True, text=True)
 
     def _tracking_branch_and_remote(self, worktree: Path) -> tuple[str, str]:
         branch = (
@@ -1259,8 +1269,10 @@ class GitHelper:
         return branch, remote or "origin"
 
     @contextmanager
-    def _shared_fetch_locks(self, checkout: Path, remote: str) -> Iterator[list[str]]:
-        """Coordinate shared refs and tags and yield the configured fetch refspecs."""
+    def _shared_fetch_locks(
+        self, checkout: Path, remote: str, *, refspecs: list[str] | None = None
+    ) -> Iterator[None]:
+        """Coordinate writes to shared refs and tags during a fetch."""
 
         def config(*args: str) -> str:
             return subprocess.run(
@@ -1268,7 +1280,8 @@ class GitHelper:
             ).stdout.strip()
 
         git_dir = self.get_git_path("config", checkout).parent.resolve()
-        refspecs = config("--get-all", f"remote.{remote}.fetch").splitlines()
+        if refspecs is None:
+            refspecs = config("--get-all", f"remote.{remote}.fetch").splitlines()
         destinations = [spec.partition(":")[2] for spec in refspecs]
         namespaces = {
             match[1] if (match := re.fullmatch(r"refs/remotes/([^/*]+)/.+", dest)) else None
@@ -1290,7 +1303,7 @@ class GitHelper:
                 )
             tag_lock = _git_write_lock((git_dir, "tags")) if writes_tags else nullcontext()
             with tag_lock:
-                yield refspecs
+                yield
 
     def _repository_write_lock(self, repo_path: Path) -> Lock:
         """Protect shared writes to the same repository's admin directory."""
