@@ -446,9 +446,19 @@ def test_pull_reports_fetch_refusal_without_moving_checked_out_branch(tmp_path, 
     origin.mkdir()
     old = commit_everything(origin)
     git(tmp_path, "clone", str(origin), str(checkout))
-    git(checkout, "config", "--global", "remote.origin.fetch", "refs/heads/main:refs/heads/main")
+    stderr_marker = "synthetic-stderr-marker"
+    git(checkout, "branch", "-m", stderr_marker)
+    git(
+        checkout,
+        "config",
+        "--global",
+        "remote.origin.fetch",
+        f"refs/heads/main:refs/heads/{stderr_marker}",
+    )
     (origin / "published").touch()
     commit_everything(origin, "remote advance")
+    refused = subprocess.run(["git", "fetch"], cwd=checkout, capture_output=True, text=True)
+    assert refused.returncode != 0 and stderr_marker in refused.stderr
 
     session = MagicMock(primary_address=("127.0.0.1", 0), listeners=())
     server = app_module.WorkdashControlServer(session)
@@ -464,6 +474,7 @@ def test_pull_reports_fetch_refusal_without_moving_checked_out_branch(tmp_path, 
     assert f"Could not fetch updates for {checkout} (git exit " in log
     assert "Checkout left unchanged" in log
     assert "Check remote access and ensure fetch refspecs target remote-tracking refs" in log
+    assert stderr_marker not in log
 
 
 @pytest.mark.parametrize("multiple", [False, True])
