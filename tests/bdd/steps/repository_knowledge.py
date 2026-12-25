@@ -10,9 +10,13 @@ from wsgiref.simple_server import make_server
 import pytest
 from pytest_bdd import given, then, when
 
+from gh_work_state_fake import install_fake_github
+from pane_launch_fake import coding_session
 from workdash.control.httpserver.app import make_control_app
+from workdash.control.session import format_work_item_id
 from workdash.launcher import build_launch_agent_prompt
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.repository_knowledge import repository_notes_path
 
 from .common import make_work_item
 
@@ -43,13 +47,24 @@ def empty_repository():
 
 
 @given(
-    "the dashboard shows only a todo targeting a different repository",
+    "the dashboard shows only a todo targeting a different repository with a mixed-case name",
     target_fixture="knowledge_items",
 )
 def targeted_todo():
     item = make_work_item(repo="owner/todos")
-    item.todo_target = "git@github.com:owner/repo.git"
+    item.todo_target = "git@github.com:Owner/Repo.git"
     return [item]
+
+
+@given(
+    "the dashboard shows a GitHub issue and a todo targeting the same repository with different capitalization",
+    target_fixture="knowledge_items",
+)
+def differently_capitalized_items():
+    issue = make_work_item(repo="Team/Project")
+    todo = make_work_item(repo="owner/todos", number=2)
+    todo.todo_target = "https://github.com/team/project.git"
+    return [issue, todo]
 
 
 @given(
@@ -139,9 +154,21 @@ def both_repositories(knowledge):
 @then("Joplin offers a notes notebook for the target but not the todo repository")
 def todo_notebook(knowledge):
     children = notebook_children(knowledge)
-    repos = children[children[""]["Workdash"]]
+    repos = {title.casefold(): repo for title, repo in children[children[""]["Workdash"]].items()}
     assert "notes" in children[repos["owner__repo"]]
     assert "owner__todos" not in repos
+
+
+@then("Joplin shows one repository notebook with a notes notebook", target_fixture="shared_notes")
+def shared_repository_notebook(knowledge):
+    folders = joplin_folders(knowledge)
+    (root,) = [row for row in folders if row["parent_id"] == "" and row["title"] == "Workdash"]
+    (repo,) = [row for row in folders if row["parent_id"] == root["id"]]
+    assert repo["title"].casefold() == "team__project"
+    (notes,) = [
+        row for row in folders if row["parent_id"] == repo["id"] and row["title"] == "notes"
+    ]
+    return notes["id"]
 
 
 @then("the repository memory is not yet visible in Joplin")
@@ -159,15 +186,24 @@ def memory_available(knowledge):
 @when("I add a note to the repository notes notebook and sync")
 @when("I add a note to the original repository notes notebook and sync")
 def add_note(knowledge):
+    write_note(knowledge, repository_notebooks(knowledge)["notes"])
+
+
+@when("I add a note to the shared notes notebook and sync")
+def add_shared_note(knowledge, shared_notes):
+    write_note(knowledge, shared_notes)
+
+
+def write_note(knowledge, notebook):
     joplin = knowledge["joplin"]
-    joplin("use", repository_notebooks(knowledge)["notes"])
+    joplin("use", notebook)
     joplin("mknote", "My note")
     joplin("set", "My note", "body", "Useful context")
     sync(knowledge)
 
 
 @then("a coding agent can find the note in the repository notes directory")
-def notes_available(knowledge):
+def notes_available(knowledge, knowledge_items):
     now = datetime.now(UTC)
     item = WorkItem(
         kind=WorkItemKind.ASSIGNED_ISSUE,
@@ -179,7 +215,12 @@ def notes_available(knowledge):
         updated_at=now,
         url="https://github.com/owner/repo/issues/1",
     )
-    prompt = build_launch_agent_prompt(item=item, github_context={}, repo_path="/checkout")
+    prompt = build_launch_agent_prompt(
+        item=item,
+        github_context={},
+        repo_path="/checkout",
+        notes_path=repository_notes_path(knowledge["root"] / "cache", item, knowledge_items),
+    )
     notes_line = next(
         line for line in prompt.splitlines() if line.startswith("- repository notes: ")
     )
@@ -190,9 +231,43 @@ def notes_available(knowledge):
     assert "Useful context" not in prompt
 
 
+@then("coding agents launched from the issue and the todo can both read the note")
+def both_launches_read_note(knowledge_root, knowledge_items, monkeypatch):
+    github = install_fake_github(monkeypatch)
+    for item in knowledge_items:
+        github.add_issue(f"{item.repo}#{item.number}")
+    panes = []
+    session, _, _, launch = coding_session(
+        monkeypatch, knowledge_root, panes, knowledge_items, todo_repository="owner/todos"
+    )
+    directories = []
+    for item in knowledge_items:
+        launch.reset_mock()
+        result = session.code(target=format_work_item_id(item), agent="pi")
+        assert result["status"] == "launched"
+        launch.assert_called_once()
+        prompt = launch.call_args.args[1]
+        assert f"- url: {item.url}" in prompt.splitlines()
+        (directory,) = [
+            line.removeprefix("- repository notes: ")
+            for line in prompt.splitlines()
+            if line.startswith("- repository notes: ")
+        ]
+        directories.append(Path(directory).resolve())
+        (note,) = directories[-1].glob("*.md")
+        assert "Useful context" in note.read_text(), item.url
+        panes.clear()
+    issue_notes, todo_notes = directories
+    assert issue_notes == todo_notes
+
+
+def joplin_folders(knowledge):
+    return json.loads(knowledge["joplin"]("ls", "/", "--format", "json"))
+
+
 def notebook_children(knowledge):
     children = {}
-    for notebook in json.loads(knowledge["joplin"]("ls", "/", "--format", "json")):
+    for notebook in joplin_folders(knowledge):
         children.setdefault(notebook["parent_id"], {})[notebook["title"]] = notebook["id"]
     return children
 

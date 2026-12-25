@@ -35,14 +35,13 @@ class WebDAVRoute:
         if request.headers.get("Origin"):
             require_client_version()
 
-        from ...models import display_repo
         from .webdav import serve_webdav
 
         return request.get_response(
             partial(
                 serve_webdav,
                 cache_root=self._session.webdav_cache_root,
-                dashboard_repos={display_repo(item) for item in self._session.work_items},
+                dashboard_items=tuple(self._session.work_items),
                 sync_state=self._sync_state,
             )
         )

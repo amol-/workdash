@@ -216,6 +216,8 @@ Example with customized values:
 
 Workdash's unauthenticated WebDAV endpoint is plain HTTP: run it only on localhost or a trusted LAN. Use a dedicated Joplin profile with WebDAV target `http://<host>:8765/webdav/`; Disable note history in that profile before syncing; history, encryption, attachments, to-dos, trash, and other Joplin sync features are not supported. Never use an existing profile, as its data and settings may be affected.
 
+Using the same `owner/repo` spelling on different hosts is unsupported.
+
 ## Contributing
 
 `workdash` is developed BDD-first: the scenarios in [`features/`](features/) are

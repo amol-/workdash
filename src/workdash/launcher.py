@@ -842,6 +842,7 @@ def build_launch_agent_prompt(
     item: WorkItem,
     github_context: dict[str, Any],
     repo_path: str,
+    notes_path: Path | None,
     analysis_path: str | None = None,
     merge_base: str | None = None,
     linked_pr_context: dict[str, Any] | None = None,
@@ -905,7 +906,7 @@ def build_launch_agent_prompt(
         # The checkout holds the code being worked on, which for a targeted todo
         # is the target and not the repository the todo issue itself lives in.
         "code_repo": display_repo(item),
-        "notes_path": Path.home() / ".config" / "workdash" / "notes" / display_repo(item),
+        "notes_path": notes_path,
         "number": item.number,
         "title": item.title,
         "url": item.url,
@@ -933,6 +934,7 @@ def prepare_launch_agent_prompt(
     merge_base: str | None = None,
     github_client=None,
     *,
+    notes_path: Path | None,
     linked_pr_context: dict[str, Any] | None = None,
     github_context: dict[str, Any] | None = None,
     work_action: str | None = None,
@@ -969,6 +971,7 @@ def prepare_launch_agent_prompt(
         decompose=decompose,
         item_id=item_id,
         review_round=review_round,
+        notes_path=notes_path,
     )
 
 

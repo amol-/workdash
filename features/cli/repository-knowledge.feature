@@ -32,7 +32,7 @@ Feature: Share repository knowledge with Joplin
 
   @id:F-CLI-REPOSITORY-KNOWLEDGE-S004
   Scenario: Find the notes notebook for the project a todo targets
-    Given the dashboard shows only a todo targeting a different repository
+    Given the dashboard shows only a todo targeting a different repository with a mixed-case name
     When I sync Joplin with the running Workdash dashboard
     Then Joplin offers a notes notebook for the target but not the todo repository
 
@@ -44,3 +44,11 @@ Feature: Share repository knowledge with Joplin
     When I restart Workdash
     And I add a note to the repository notes notebook and sync
     Then I can read the original memory in the repository memory notebook
+
+  @id:F-CLI-REPOSITORY-KNOWLEDGE-S006
+  Scenario: Find one notes notebook for a GitHub issue and a todo targeting the same repository
+    Given the dashboard shows a GitHub issue and a todo targeting the same repository with different capitalization
+    When I sync Joplin with the running Workdash dashboard
+    Then Joplin shows one repository notebook with a notes notebook
+    When I add a note to the shared notes notebook and sync
+    Then coding agents launched from the issue and the todo can both read the note

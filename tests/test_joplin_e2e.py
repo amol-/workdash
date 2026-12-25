@@ -162,3 +162,66 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_joplin_syncs_newly_visible_memory_after_analysis_is_removed(tmp_path):
+    cli = os.environ.get("JOPLIN_CLI")
+    if not cli:
+        pytest.skip("set JOPLIN_CLI to run the real Joplin sync test")
+    cache = tmp_path / "cache"
+    analyses = cache / "analyses"
+    analyses.mkdir(parents=True)
+    (analyses / "Team_Project_ISSUE1.json").write_text(
+        json.dumps({"work_item": {"repo": "Team/Project", "number": 1, "item_type": "issue"}})
+    )
+    analysis = analyses / "Team_Project_ISSUE-1.md"
+    analysis.write_text("Original analysis")
+    todo = SimpleNamespace(repo="owner/todos", todo_target="https://github.com/team/project.git")
+    session = SimpleNamespace(webdav_cache_root=cache, work_items=[todo])
+    server = make_server("127.0.0.1", 0, make_control_app(session))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    profile = tmp_path / "profile"
+
+    def joplin(*args):
+        return subprocess.run(
+            [cli, "--profile", str(profile), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=90,
+        ).stdout
+
+    try:
+        joplin("config", "revisionService.enabled", "false")
+        joplin("config", "sync.target", "5")
+        joplin("config", "sync.5.path", f"http://127.0.0.1:{server.server_port}/webdav/")
+        joplin("sync")
+        with sqlite3.connect(profile / "database.sqlite") as db:
+            repo_id = db.execute("SELECT id FROM folders WHERE title = 'Team__Project'").fetchone()[
+                0
+            ]
+            notes_id = db.execute(
+                "SELECT id FROM folders WHERE title = 'notes' AND parent_id = ?", (repo_id,)
+            ).fetchone()[0]
+
+        analysis.unlink()
+        memory = tmp_path / "memory/Team/Project"
+        memory.mkdir(parents=True)
+        (memory / "guide.md").write_text("# Guide\n\nOriginal memory body")
+        session.work_items.append(SimpleNamespace(repo="owner/another", todo_target=None))
+        joplin("sync")
+        with sqlite3.connect(profile / "database.sqlite") as db:
+            assert db.execute("SELECT 1 FROM folders WHERE title = 'owner__another'").fetchone()
+            assert not db.execute("SELECT 1 FROM folders WHERE title = 'memory'").fetchone()
+
+        joplin("use", notes_id)
+        joplin("mknote", "First note")
+        joplin("sync")
+        assert list((tmp_path / "notes/Team/Project").glob("*.md"))
+        joplin("use", "memory")
+        assert "Original memory body" in joplin("cat", "Guide")
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
