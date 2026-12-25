@@ -63,6 +63,7 @@ from ..repo_worktree import (
     worktree_branch,
     worktree_path,
 )
+from ..repository_knowledge import repository_notes_path
 from ..review import review_pull_request
 from ..work_instruction import NOTHING_TO_DO, autostart_briefing
 from ..work_state import (
@@ -1069,17 +1070,25 @@ class WorkdashSession:
             and (claimed := existing_claim(item, item_id)) is not None
         ):
             return claimed
-        analysis_item = (
-            item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
-        )
         if item.kind == WorkItemKind.AUTHORED_PR:
             linked_item = self._linked_issue_for_pr(item, target_label)
             if linked_item is not None:
                 item = linked_item
-                analysis_item = item
-                item_id = format_work_item_id(item)
             elif item.closing_issue_numbers:
                 item = replace(item, closing_issue_numbers=())
+        dashboard_item = item
+        with self._lock:
+            # A refresh can retarget a todo while we look up its notes.
+            if (
+                item.todo_target is not None
+                or item.repo.lower() == self.config.todo_repository.lower()
+            ):
+                item = replace(item)
+            item_id = format_work_item_id(item)
+        launch_item = item
+        analysis_item = (
+            item if item.item_type == WorkItemType.ISSUE or item.kind in REVIEW_KINDS else None
+        )
         if (
             not autostart
             and (item.item_type == WorkItemType.ISSUE or item.kind == WorkItemKind.AUTHORED_PR)
@@ -1162,6 +1171,12 @@ class WorkdashSession:
         # A resumed target arrives only from autodispatch's resumed launch, which always
         # takes over orphaned panes; an explicit target takes them over when asked.
         take_over_orphans = take_over or resumed is not None
+        # Resolve against the launch snapshot without publishing; notes may not exist yet.
+        notes_path = repository_notes_path(
+            self.webdav_cache_root,
+            item,
+            (launch_item if row is dashboard_item else row for row in tuple(self.work_items)),
+        )
         with self._lock:
             panes = self._live_panes()
             # Paths whose claims this launch settles; orphaned panes on them are
@@ -1255,6 +1270,7 @@ class WorkdashSession:
                 ),
                 item_id=item_id,
                 review_round=review_round,
+                notes_path=notes_path,
             )
             # Settle orphaned claims immediately before the launch: every fallible step
             # above ran while the existing pane was still alive, and an active pane that

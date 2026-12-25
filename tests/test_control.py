@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import shlex
 import subprocess
@@ -14,6 +15,7 @@ from textwrap import dedent
 from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
+from xml.etree import ElementTree
 
 import pytest
 from webob import Request
@@ -38,7 +40,7 @@ from gh_work_state_fake import (
     thread,
     todo_body,
 )
-from pane_launch_fake import install_pane_launch
+from pane_launch_fake import coding_session, install_pane_launch
 from workdash.analysis_cache import AnalysisCache
 from workdash.backend import IncludeResult, WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig
@@ -1614,40 +1616,17 @@ def _coding_session(
     zellij_session="workdash-main",
     primary_address=("127.0.0.1", 18765),
 ) -> tuple[WorkdashSession, Path, MagicMock, MagicMock]:
-    """A session whose item worktree exists, with Zellij reporting ``panes``."""
-
-    worktree = tmp_path / "owner_repo_1"
-    worktree.mkdir(exist_ok=True)
-    ensure_worktree = MagicMock(return_value=str(worktree))
-
-    def launch(repo, *_args, **_kwargs):
-        title = f"code_{Path(repo).name}"
-        panes.append({"id": 30, "title": title, "pane_cwd": repo})
-        return SimpleNamespace(session=None, pane_id="terminal_30", pane_title=title, cwd=repo)
-
-    launch_agent = MagicMock(side_effect=launch)
-    monkeypatch.setattr(
-        control_module.launcher.zellij, "load_zellij_panes", lambda _session: list(panes)
-    )
-    monkeypatch.setattr(
-        control_module, "existing_worktree_path", lambda _wd, _item, **kwargs: worktree
-    )
-    monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
-    monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
     monkeypatch.setattr(
         control_module, "prepare_launch_agent_prompt", MagicMock(return_value="PROMPT")
     )
-    monkeypatch.setattr(control_module.agent_execution.executor, "launch", launch_agent)
-    monkeypatch.setattr(control_module, "_LAUNCH_VISIBILITY_INTERVAL_SECONDS", 0)
-    session = WorkdashSession(
-        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi")}, workdir=str(tmp_path)),
-        backend=MagicMock(github_client=GitHubClient()),
-        work_items=[_work_item(number=1, title="Issue")],
-        suggestion_markers={},
+    return coding_session(
+        monkeypatch,
+        tmp_path,
+        panes,
+        [_work_item(number=1, title="Issue")],
         zellij_session=zellij_session,
         primary_address=primary_address,
     )
-    return session, worktree, ensure_worktree, launch_agent
 
 
 def test_code_fetches_launch_context_without_session_lock(monkeypatch, tmp_path) -> None:
@@ -1674,6 +1653,49 @@ def test_code_fetches_launch_context_without_session_lock(monkeypatch, tmp_path)
 
     monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", fetch)
     assert session.code(target="owner/repo#ISSUE-1", agent="pi")["status"] == "launched"
+
+
+def test_coding_checkout_and_notes_use_the_same_todo_when_refreshed_during_lookup(
+    monkeypatch, tmp_path
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("owner/todos#1", body=todo_body("new/repo"))
+    todo = _github_issue("owner/todos", 1, todo_target="Old/Repo")
+    competing_issue = _github_issue("old/repo", 2)
+    session, _, ensure, agent = coding_session(
+        monkeypatch, tmp_path, [], [todo, competing_issue], todo_repository="owner/todos"
+    )
+    # Memory favors the original spelling only while that spelling is tracked.
+    (tmp_path / "memory/Old/Repo").mkdir(parents=True)
+    ensure.side_effect = lambda workdir, item, **kwargs: str(Path(workdir) / item.todo_target)
+    entered, release = Event(), Event()
+    resolve = control_module.repository_notes_path
+
+    def slow_lookup(*args):
+        entered.set()
+        assert release.wait(5)
+        return resolve(*args)
+
+    monkeypatch.setattr(control_module, "repository_notes_path", slow_lookup)
+    target = format_work_item_id(todo)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        launch = pool.submit(session.code, target=target, agent="pi")
+        try:
+            assert entered.wait(5)
+            _, error = pool.submit(session.refresh_autodispatch_item, target).result(timeout=2)
+            assert error is None
+            assert todo.todo_target == "new/repo"
+        finally:
+            release.set()
+        result = launch.result(timeout=5)
+
+    assert result["status"] == "launched"
+    assert result["cwd"] == str(tmp_path / "Old/Repo")
+    prompt = _launched_prompt(agent)
+    assert "confirm this checkout corresponds to Old/Repo" in prompt
+    assert [line for line in prompt.splitlines() if line.startswith("- repository notes:")] == [
+        f"- repository notes: {tmp_path / 'notes/Old/Repo'}"
+    ]
 
 
 def test_concurrent_code_requests_launch_one_agent(monkeypatch, tmp_path) -> None:
@@ -3122,7 +3144,7 @@ def test_coding_a_todo_protects_its_identity(monkeypatch, tmp_path, autostart, t
 
     session.code(target=format_work_item_id(todo), agent="pi", autostart=autostart)
 
-    assert prepare.call_args.args[0] is todo
+    assert prepare.call_args.args[0] == todo
     launched = _prompt_arguments()
     assert launched["todo"] is True
     assert "Fixes testuser/todos#7" not in _action_paragraphs()
@@ -7909,7 +7931,7 @@ def test_zellij_replacement_tracks_terminal_and_coding_lifecycle(monkeypatch, tm
     item = _work_item(number=1, title="Task")
     session = WorkdashSession(
         config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi --model 'a b'")}),
-        backend=MagicMock(),
+        backend=MagicMock(analysis_cache=MagicMock(root=tmp_path / "cache")),
         work_items=[item],
         suggestion_markers={},
         zellij_session="workdash-test",
@@ -8091,8 +8113,9 @@ def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, t
     assert zellij_args[zellij_args.index("--cwd") + 1] == worktree
 
 
+@pytest.mark.parametrize("unsafe_notes", [False, True])
 def test_session_analyzes_and_launches_coding_agent_with_real_executor(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, unsafe_notes
 ) -> None:
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
     worktree = tmp_path / "owner_repo_1"
@@ -8168,6 +8191,13 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
     assert f"-ic '{agent} " in shell_command
     assert "Implement the issue" in shell_command
 
+    notes = tmp_path / "notes/owner/repo"
+    if unsafe_notes:
+        outside = tmp_path / "outside"
+        (outside / "repo").mkdir(parents=True)
+        notes.parent.parent.mkdir()
+        notes.parent.symlink_to(outside, target_is_directory=True)
+
     coding = session.code(target="owner/repo#ISSUE-1", agent="pi", group="team")
     assert coding["status"] == "launched"
     assert coding["pane_id"] == "terminal_30"
@@ -8191,6 +8221,11 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
     assert str(backend.analysis_cache.build_analysis_path(item)) not in prompt
     assert item.url in prompt
     assert "Keep existing shortcuts" in prompt
+    assert not (tmp_path / ".joplin-notebooks").exists()
+    if unsafe_notes:
+        assert "- repository notes:" not in prompt
+    else:
+        assert f"- repository notes: {notes}" in prompt
     assert "Propose a concrete implementation plan and clarifying questions." in prompt
     assert "Do not start implementing code yet." in prompt
     assert "Discuss review findings" not in prompt
@@ -8199,6 +8234,135 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
         "development practices, skills, and coordination workflows you have been configured"
         not in prompt
     )
+
+
+@pytest.mark.parametrize(
+    "first_source,shared_repo,other_repos",
+    [
+        pytest.param("dashboard", "team/project", (), id="both-dashboard-items"),
+        pytest.param("todo", "team/project", ("Team/Project",), id="todo-before-analysis"),
+        pytest.param("analysis", "Team/Project", (), id="analysis-before-dashboard"),
+    ],
+)
+def test_code_finds_the_first_webdav_note_for_both_repository_spellings(
+    monkeypatch, tmp_path, first_source, shared_repo, other_repos
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("Team/Project#1")
+    github.add_issue("owner/todos#2")
+    panes = []
+    issue = _github_issue("Team/Project", 1)
+    todo = _github_issue("owner/todos", 2, todo_target="https://github.com/team/project.git")
+    session, _, _, launch = coding_session(
+        monkeypatch, tmp_path, panes, [], todo_repository="owner/todos"
+    )
+    app = make_control_app(session)
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    cache = AnalysisCache(session.webdav_cache_root)
+    match first_source:
+        case "todo":
+            session.work_items = [todo]
+            assert request("/webdav/", "PROPFIND").status_int == 207
+            cache.save(issue, "Fresh analysis")
+        case "analysis":
+            cache.save(issue, "Fresh analysis")
+            assert request("/webdav/", "PROPFIND").status_int == 207
+    session.work_items = [issue, todo]
+
+    parent = hashlib.md5(f"notes:{shared_repo}".encode(), usedforsecurity=False).hexdigest()
+    listing = request("/webdav/", "PROPFIND")
+    assert listing.status_int == 207
+    hrefs = {node.text for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")}
+    assert f"/webdav/{parent}.md" in hrefs
+    assert {href for href in hrefs if "__" in href} == {
+        f"/webdav/{repo.replace('/', '__')}/" for repo in (shared_repo, *other_repos)
+    }
+
+    note_id = "a" * 32
+    body = f"Shared note\n\nProject context\n\nid: {note_id}\nparent_id: {parent}\ntype_: 1"
+    assert request(f"/webdav/{note_id}.md", "PUT", body.encode()).status_int == 201
+
+    for item in (issue, todo):
+        result = session.code(target=format_work_item_id(item), agent="pi")
+        assert result["status"] == "launched"
+        launch.assert_called_once()
+        prompt = launch.call_args.args[1]
+        (directory,) = [
+            line.removeprefix("- repository notes: ")
+            for line in prompt.splitlines()
+            if line.startswith("- repository notes: ")
+        ]
+        assert Path(directory) == tmp_path / "notes" / shared_repo
+        (note,) = Path(directory).glob("*.md")
+        assert "Project context" in note.read_text()
+        assert "Project context" not in prompt
+        launch.reset_mock()
+        panes.clear()
+
+
+def test_untracked_agent_finds_note_written_after_an_identity_loses_its_analysis(
+    monkeypatch, tmp_path
+):
+    github = install_fake_github(monkeypatch)
+    github.add_issue("Team/Project#1")
+    removed = _github_issue("Team/Project", 1)
+    remaining = _github_issue("team/project", 2)
+    session, _, _, _ = coding_session(monkeypatch, tmp_path, [], [removed, remaining])
+    cache = AnalysisCache(session.webdav_cache_root)
+    cache.save(removed, "Analysis to remove")
+    cache.save(remaining, "Analysis to keep")
+    app = make_control_app(session)
+
+    def request(path, method, body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    def listing():
+        response = request("/webdav/", "PROPFIND")
+        assert response.status_int == 207
+        return {node.text for node in ElementTree.fromstring(response.body).iter("{DAV:}href")}
+
+    notes_id = hashlib.md5(b"notes:Team/Project", usedforsecurity=False).hexdigest()
+    other_notes_id = hashlib.md5(b"notes:team/project", usedforsecurity=False).hexdigest()
+    notebooks = {
+        f"/webdav/{notes_id}.md",
+        f"/webdav/{other_notes_id}.md",
+        "/webdav/Team__Project/",
+        "/webdav/team__project/",
+    }
+    assert notebooks <= listing()
+    marker = tmp_path / ".joplin-notebooks/Team/Project/notes"
+    original_marker = marker.read_bytes()
+    original_mtime_ns = marker.stat().st_mtime_ns
+    assert notebooks <= listing()
+    assert marker.read_bytes() == original_marker
+    assert marker.stat().st_mtime_ns == original_mtime_ns
+    cache.build_analysis_path(removed).unlink()
+    cache.build_cache_path(removed).unlink()
+
+    session, _, _, launch = coding_session(monkeypatch, tmp_path, [], [])
+    app = make_control_app(session)
+    note_id = "a" * 32
+    body = f"Synced note\n\nJoplin context\n\nid: {note_id}\nparent_id: {notes_id}\ntype_: 1"
+    assert request(f"/webdav/{note_id}.md", "PUT", body.encode()).status_int == 201
+    assert notebooks <= listing()
+    saved = request("/webdav/Team__Project/notes/context.md", "PUT", b"Project context")
+    assert saved.status_int == 201
+    assert session.code(target=format_work_item_id(removed), agent="pi")["status"] == "launched"
+    prompt = launch.call_args.args[1]
+    directory = tmp_path / "notes/Team/Project"
+    assert [line for line in prompt.splitlines() if line.startswith("- repository notes: ")] == [
+        f"- repository notes: {directory}"
+    ]
+    assert (directory / "context.md").read_bytes() == b"Project context"
+    (synced_note,) = (note for note in directory.glob("*.md") if note.name != "context.md")
+    assert "Joplin context" in synced_note.read_text()
 
 
 def test_shared_agent_execution_can_simulate_analysis_and_coding(monkeypatch, tmp_path) -> None:

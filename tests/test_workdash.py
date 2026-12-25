@@ -3052,7 +3052,7 @@ def test_main_runs_first_time_setup_when_it_cannot_attach(
     ],
 )
 def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
-    monkeypatch: pytest.MonkeyPatch, tool: str, expected_tokens: list[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str, expected_tokens: list[str]
 ) -> None:
     captured_callback: dict[str, object] = {}
     agent_calls: list[tuple[str, str, list[str] | None, str | None]] = []
@@ -3075,9 +3075,9 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
             from workdash.github_client import GitHubClient
 
             self.github_client = GitHubClient()
-            self.analysis_cache = type(
-                "_C", (), {"build_analysis_path": staticmethod(lambda _i: "/x")}
-            )()
+            self.analysis_cache = SimpleNamespace(
+                root=tmp_path / "cache", build_analysis_path=lambda _i: "/x"
+            )
 
         def load_items(self, progress_callback=None):
             return [item], {}

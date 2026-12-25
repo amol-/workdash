@@ -25,7 +25,9 @@ WORK ITEM:
 LOCAL REPOSITORY:
 - expected local checkout path: ${repo_path}
 - confirm this checkout corresponds to ${code_repo} before any code changes.
+%if notes_path
 - repository notes: ${notes_path}
+%end
 %if merge_base
 {%include "section_merge_base.txt"%}
 %end

@@ -119,7 +119,9 @@ class Supervision:
                 workdir=str(tmp_path),
                 todo_repository="testuser/todos",
             ),
-            backend=MagicMock(github_client=GitHubClient()),
+            backend=MagicMock(
+                github_client=GitHubClient(), analysis_cache=MagicMock(root=tmp_path / "cache")
+            ),
             work_items=[
                 _item(WorkItemKind.ASSIGNED_ISSUE, WorkItemType.ISSUE, 42),
                 _item(WorkItemKind.TRACKED_PR, WorkItemType.PR, 52),

@@ -18,7 +18,7 @@ import pytest
 from workdash.analyzer import Analyzer
 from workdash.control.session import format_work_item_id
 from workdash.launcher import build_launch_agent_prompt
-from workdash.models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType
+from workdash.models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from workdash.review import build_review_prompt
 from workdash.work_instruction import autostart_briefing, render_autonomous_work_instruction
 from workdash.work_state import PullRequestWorkState, ReviewFeedback
@@ -332,6 +332,7 @@ def launch(
         item=item,
         github_context=LAUNCH_CONTEXTS[item.url],
         repo_path=CHECKOUT,
+        notes_path=FIXTURE_ROOT / ".config/workdash/notes" / display_repo(item),
         analysis_path=analysis_path,
         merge_base=MERGE_BASE,
         linked_pr_context=linked_pr_context,
@@ -372,6 +373,7 @@ def autostart(
         item=item,
         github_context=LAUNCH_CONTEXTS[item.url],
         repo_path=CHECKOUT,
+        notes_path=FIXTURE_ROOT / ".config/workdash/notes" / display_repo(item),
         analysis_path=analysis_path,
         merge_base=MERGE_BASE,
         work_action=action,

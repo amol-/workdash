@@ -41,6 +41,7 @@ class WebDAVRoute:
             partial(
                 serve_webdav,
                 cache_root=self._session.webdav_cache_root,
+                dashboard_items=tuple(self._session.work_items),
                 sync_state=self._sync_state,
             )
         )

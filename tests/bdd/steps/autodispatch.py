@@ -570,7 +570,9 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
             workdir=tmp_path,
             agents={"pi": AgentConfig(launch="pi", analyze="pi -p")},
         ),
-        backend=MagicMock(github_client=GitHubClient()),
+        backend=MagicMock(
+            github_client=GitHubClient(), analysis_cache=MagicMock(root=tmp_path / "cache")
+        ),
         work_items=[],
         suggestion_markers={},
         zellij_session="workdash",
