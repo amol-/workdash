@@ -1177,9 +1177,9 @@ class WorkdashSession:
             # closed immediately before the launch, not during the checks below.
             checked_paths: list[Path] = []
             # Reuse a live agent before updating its checkout.
-            selection = None
             if resumed:
-                selection = self._select_resumed_checkout(resumed)
+                selected_head = self.backend.github_client.fetch_worktree_head(resumed.pr)
+                selection = self._select_resumed_checkout(resumed, head=selected_head)
                 for path in selection.claim_paths:
                     checked_paths.append(path)
                     if claimed := self._active_claim(
@@ -1214,18 +1214,13 @@ class WorkdashSession:
             ):
                 return claimed
             if (
-                (selection is not None or selected_head is not None)
+                selected_head is not None
                 and isinstance(work, PullRequestWorkState)
-                and work.ready
+                and (work.ready or (work.head_writable and launch_reason == WorkAction.AWAITING_CI))
                 and work.head_sha
                 and remaining_queue_time() is not None
             ):
-                if selection is not None:
-                    selection.advance_clean_head(work.head_sha)
-                elif selected_head is not None:
-                    git.fast_forward_clean_pr_checkout(
-                        Path(repo_path), work.head_sha, selected_head[1]
-                    )
+                git.fast_forward_clean_pr_checkout(Path(repo_path), work.head_sha, selected_head[1])
             if before_launch is not None:
                 before_launch()
             from_todo = (
@@ -1517,9 +1512,12 @@ class WorkdashSession:
                 claim = self._close_orphaned_claims(item_id, paths, autoclose=True)
             yield checkout, claim
 
-    def _select_resumed_checkout(self, target: _ResumedPullRequestTarget) -> PullRequestCheckout:
+    def _select_resumed_checkout(
+        self, target: _ResumedPullRequestTarget, *, head: tuple[str, str] | None = None
+    ) -> PullRequestCheckout:
         """Rediscover the exact PR's checkout while holding the launch lock."""
-        head = self.backend.github_client.fetch_worktree_head(target.pr)
+        if head is None:
+            head = self.backend.github_client.fetch_worktree_head(target.pr)
         return select_pull_request_checkout(
             self.config.workdir,
             target.issue,

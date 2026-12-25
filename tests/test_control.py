@@ -5629,13 +5629,14 @@ def _resumed_target(monkeypatch, session, worktree):
     selection = SimpleNamespace(
         claim_paths=(worktree,),
         path=worktree,
-        head_repo=pr.repo,
         prepare=lambda *, github_client: str(worktree),
         verify=lambda: None,
         has_unpublished_work=lambda *args, **kwargs: True,
         has_unpublished_work_after_refresh=lambda _head_sha: True,
     )
-    monkeypatch.setattr(session, "_select_resumed_checkout", lambda _target: selection)
+    monkeypatch.setattr(
+        session, "_select_resumed_checkout", lambda _target, *, head=None: selection
+    )
     return _ResumedPullRequestTarget(issue, pr, explicit=False)
 
 

@@ -800,63 +800,6 @@ class GitHelper:
             ) from error
         remaining_queue_time()
 
-    def _check_pr_checkout_update(self, worktree: Path, head_sha: str) -> None:
-        """Refuse fast-forwards that need external helpers or update nested checkouts."""
-
-        def config(*args: str) -> str:
-            result = run_queue_read(["git", "config", *args], cwd=worktree, check=False)
-            if result.returncode not in (0, 1):
-                raise RuntimeError(
-                    f"Cannot inspect Git config in {worktree}: {result.stderr.strip()}"
-                )
-            return result.stdout.removesuffix("\n")
-
-        def refuse(reason: str) -> None:
-            raise RuntimeError(
-                f"Cannot fast-forward {worktree} to {head_sha} within the queue deadline: "
-                f"{reason}. Update the checkout manually and retry."
-            )
-
-        branch = self.get_current_branch(worktree)
-        if config("--get", f"branch.{branch}.mergeOptions"):
-            refuse("Git branch-specific merge options are unsupported")
-        if config("--type=bool", "--get", "merge.verifySignatures") == "true":
-            refuse("Git merge signature verification is enabled")
-        recurse = config("--type=bool", "--get", "submodule.recurse") == "true"
-        drivers = {
-            key.removeprefix("filter.").rpartition(".")[0]
-            for key in config(
-                "--null",
-                "--name-only",
-                "--get-regexp",
-                r"^filter\..*\.(clean|smudge|process|required)$",
-            ).split("\0")
-            if key
-        }
-        if not (drivers or recurse):
-            return
-
-        # Git's quoted path format can be fed directly to check-attr --stdin.
-        git = ["git", "-c", "core.quotePath=true"]
-        paths = set()
-        for tree in ("HEAD", head_sha):
-            entries = run_queue_read([*git, "ls-tree", "-r", tree], cwd=worktree).stdout
-            for entry in entries.splitlines():
-                mode, _, path = entry.partition("\t")
-                if recurse and mode.startswith("160000 "):
-                    refuse("Git recursive submodule updates are enabled")
-                paths.add(path)
-        if drivers and paths:
-            paths_input = "\n".join(paths) + "\n"
-            for source in ([], ["--cached"], ["--source", head_sha]):
-                attrs = run_queue_read(
-                    [*git, "check-attr", "--stdin", *source, "filter"],
-                    cwd=worktree,
-                    input=paths_input,
-                ).stdout
-                if any(line.rpartition(": filter: ")[2] in drivers for line in attrs.splitlines()):
-                    refuse("Git checkout filters apply to tracked paths")
-
     def fast_forward_branch_before_checkout(self, main_path: Path, branch: str) -> None:
         """Fast-forward a branch before checkout, retaining commits ahead of origin."""
         local_ref = f"refs/heads/{branch}"
@@ -965,6 +908,88 @@ class GitHelper:
             cwd=main_path,
             check=queued,
         )
+
+    def _check_pr_checkout_update(self, worktree: Path, head_sha: str) -> None:
+        """Refuse fast-forwards that need external helpers or update nested checkouts."""
+
+        def config(*args: str) -> str:
+            result = run_queue_read(["git", "config", *args], cwd=worktree, check=False)
+            if result.returncode not in (0, 1):
+                raise RuntimeError(
+                    f"Cannot inspect Git config in {worktree}: {result.stderr.strip()}"
+                )
+            return result.stdout.removesuffix("\n")
+
+        def refuse(reason: str) -> None:
+            raise RuntimeError(
+                f"Cannot fast-forward {worktree} to {head_sha} within the queue deadline: "
+                f"{reason}. Update the checkout manually and retry."
+            )
+
+        branch = self.get_current_branch(worktree)
+        if config("--get", f"branch.{branch}.mergeOptions"):
+            refuse("Git branch-specific merge options are unsupported")
+        if config("--type=bool", "--get", "merge.verifySignatures") == "true":
+            refuse("Git merge signature verification is enabled")
+        recurse = config("--type=bool", "--get", "submodule.recurse") == "true"
+        drivers = set()
+        refresh_drivers = set()
+        for key in config(
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process|required)$",
+        ).split("\0"):
+            if key:
+                driver, _, setting = key.removeprefix("filter.").rpartition(".")
+                drivers.add(driver)
+                if setting in {"clean", "process"}:
+                    refresh_drivers.add(driver)
+        if not (drivers or recurse):
+            return
+
+        # Git's quoted path format can be fed directly to check-attr --stdin.
+        git = ["git", "-c", "core.quotePath=true"]
+
+        def check_filters(paths: str, drivers: set[str], *source: str) -> None:
+            attrs = run_queue_read(
+                [*git, "check-attr", "--stdin", *source, "filter"], cwd=worktree, input=paths
+            ).stdout
+            if any(line.rpartition(": filter: ")[2] in drivers for line in attrs.splitlines()):
+                refuse("Git checkout filters apply to tracked paths")
+
+        changes = run_queue_read(
+            [
+                *git,
+                "diff-tree",
+                "--raw",
+                "-r",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "HEAD",
+                head_sha,
+                "--",
+            ],
+            cwd=worktree,
+        ).stdout
+        paths = []
+        for entry in changes.splitlines():
+            modes, _, path = entry.partition("\t")
+            if recurse and "160000" in modes[1:].split(" ", 2)[:2]:
+                refuse("Git recursive submodule updates are enabled")
+            paths.append(path)
+        if drivers and paths:
+            changed_paths = "\n".join(paths) + "\n"
+            check_filters(changed_paths, drivers)
+            check_filters(changed_paths, drivers, "--cached")
+            if any(path.strip('"').rsplit("/", 1)[-1] == ".gitattributes" for path in paths):
+                check_filters(changed_paths, drivers, "--source", head_sha)
+        if refresh_drivers:
+            # Merge refreshes index entries with changed stat metadata before checkout,
+            # so clean/process filters can run even on paths the PR does not change.
+            tracked_paths = run_queue_read([*git, "ls-files", "--cached"], cwd=worktree).stdout
+            check_filters(tracked_paths, refresh_drivers)
+            check_filters(tracked_paths, refresh_drivers, "--cached")
 
 
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")

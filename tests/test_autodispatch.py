@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
@@ -6485,7 +6486,7 @@ def queued_pr_checkout(monkeypatch, tmp_path, queued_autodispatch):
     launch = MagicMock(return_value={"status": "launched"})
     monkeypatch.setattr(session, "_launch_coding_pane", launch)
 
-    def resume(head, *, passing=False):
+    def resume(head, *, passing=False, rebrief_with_pending_ci=False):
         pr = PullRequestWorkState(
             item=make_work_item(item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9),
             state="OPEN",
@@ -6502,6 +6503,11 @@ def queued_pr_checkout(monkeypatch, tmp_path, queued_autodispatch):
             feedback=(),
         )
         github.work_pull_request.return_value = pr
+        if rebrief_with_pending_ci:
+            github.work_pull_request.side_effect = [
+                pr,
+                replace(pr, ci_status="pending", failing_checks=()),
+            ]
         github.confirm_ready_ci.return_value = pr
         token = set_queue_deadline(10)
         try:
@@ -6580,6 +6586,67 @@ def test_queued_resume_advances_checkout_with_unused_lfs(queued_pr_checkout):
     assert resumed.result["status"] == "launched"
     assert resumed.reconciliation is None
     pr.launch.assert_called_once()
+
+
+def test_queued_resume_advances_checkout_when_launch_briefing_switches_to_pending_ci(
+    queued_pr_checkout,
+):
+    pr = queued_pr_checkout
+    head = pr.publish()
+
+    resumed = pr.resume(head, rebrief_with_pending_ci=True)
+
+    assert resumed.result["status"] == "launched"
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == head
+    assert "wait for its checks to finish" in pr.launch.call_args.args[3]
+    assert pr.launch.call_args.kwargs["launch_reason"] == "awaiting_ci"
+
+
+@pytest.mark.parametrize("unchanged", ["smudge-filter", "submodule"])
+def test_queued_resume_advances_checkout_past_unchanged_paths(queued_pr_checkout, unchanged):
+    pr = queued_pr_checkout
+    if unchanged == "smudge-filter":
+        (pr.origin / ".gitattributes").write_text("asset.bin filter=example\n")
+        (pr.origin / "asset.bin").write_bytes(b"asset")
+        pr.git(pr.origin, "add", ".gitattributes", "asset.bin")
+    else:
+        pr.git(pr.origin, "update-index", "--add", "--cacheinfo", f"160000,{pr.old_head},module")
+    pr.git(pr.origin, "commit", "-qm", "add unchanged path")
+    pr.git(pr.checkout, "pull", "--ff-only")
+    if unchanged == "smudge-filter":
+        pr.git(pr.checkout, "config", "filter.example.smudge", "touch .git/smudge-ran; cat")
+    else:
+        pr.git(pr.checkout, "config", "submodule.recurse", "true")
+    head = pr.publish()
+
+    resumed = pr.resume(head)
+
+    assert resumed.result["status"] == "launched"
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == head
+    assert (pr.checkout / "local.txt").read_text() == "published"
+    assert not (pr.checkout / ".git/smudge-ran").exists()
+
+
+def test_queued_resume_refuses_clean_filter_that_merge_can_run_on_an_unchanged_path(
+    queued_pr_checkout,
+):
+    pr = queued_pr_checkout
+    (pr.origin / ".gitattributes").write_text("asset.bin filter=example\n")
+    (pr.origin / "asset.bin").write_bytes(b"asset")
+    pr.git(pr.origin, "add", ".gitattributes", "asset.bin")
+    pr.git(pr.origin, "commit", "-qm", "add unchanged path")
+    pr.git(pr.checkout, "pull", "--ff-only")
+    base = pr.git(pr.checkout, "rev-parse", "HEAD")
+    pr.git(pr.checkout, "config", "filter.example.clean", "cat")
+    os.utime(pr.checkout / "asset.bin", (1, 1))
+    head = pr.publish()
+
+    with pytest.raises(RuntimeError, match="Git checkout filters"):
+        pr.resume(head)
+
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == base
+    assert (pr.checkout / "asset.bin").read_bytes() == b"asset"
+    pr.launch.assert_not_called()
 
 
 @pytest.mark.parametrize(
