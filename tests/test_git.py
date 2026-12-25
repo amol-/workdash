@@ -409,12 +409,133 @@ def test_pull_fast_forwards_dirty_checkout_with_global_rebase_autostash(tmp_path
     assert git(checkout, "status", "--porcelain") == "M notes"
 
 
-def test_pull_reports_fetch_refusal_without_moving_checked_out_branch(tmp_path, monkeypatch):
-    from unittest.mock import MagicMock
-
-    from workdash.control.httpserver import app as app_module
-
+def test_pull_fast_forwards_with_a_global_fetch_mapping_into_the_checkout(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(checkout, "config", "--global", "remote.origin.fetch", "+refs/heads/main:refs/heads/main")
+    git(checkout, "config", "--global", "branch.main.merge", "refs/heads/main")
+    (origin / "published").write_text("remote update\n")
+    published = commit_everything(origin, "remote advance")
+    refused = subprocess.run(["git", "fetch"], cwd=checkout, capture_output=True, text=True)
+    assert refused.returncode != 0
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == published
+    assert git(checkout, "rev-parse", "origin/main") == published
+    assert (checkout / "published").read_text() == "remote update\n"
+    assert git(checkout, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("exclude_side", [False, True])
+def test_pull_honors_head_upstream_with_an_unrelated_local_mapping(
+    tmp_path, monkeypatch, exclude_side
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(checkout, "config", "branch.main.merge", "HEAD")
+    git(checkout, "config", "remote.origin.fetch", "HEAD:refs/remotes/origin/main")
+    destination = "main" if exclude_side else "local-side"
+    git(
+        checkout,
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        f"+refs/heads/side:refs/heads/{destination}",
+    )
+    if exclude_side:
+        git(checkout, "config", "--add", "remote.origin.fetch", "^refs/heads/side")
+    (origin / "published").write_text("remote update\n")
+    published = commit_everything(origin, "remote advance")
+    git(origin, "branch", "side")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == published
+    assert git(checkout, "rev-parse", "@{upstream}") == published
+    assert (checkout / "published").read_text() == "remote update\n"
+
+
+@pytest.mark.parametrize("local_mapping", [False, True])
+def test_pull_updates_a_custom_upstream_ref(tmp_path, monkeypatch, local_mapping):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    base = commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(checkout, "config", "remote.origin.fetch", "+refs/heads/main:refs/custom/main")
+    if local_mapping:
+        git(checkout, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main")
+    git(checkout, "update-ref", "refs/custom/main", base)
+    assert git(checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == "refs/custom/main"
+    published = commit_everything(origin, "remote advance")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == published
+    assert git(checkout, "rev-parse", "@{upstream}") == published
+
+
+def test_pull_with_local_fetch_mappings_preserves_divergent_and_linked_checkouts(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout, linked = (tmp_path / name for name in ("origin", "checkout", "linked"))
+    origin.mkdir()
+    base = commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(checkout, "worktree", "add", "-b", "issue-42", str(linked))
+    (checkout / "unpublished").write_text("local work\n")
+    local = commit_everything(checkout, "local work")
+    for branch in ("main", "issue-42"):
+        git(
+            checkout,
+            "config",
+            "--global",
+            "--add",
+            "remote.origin.fetch",
+            f"+refs/heads/{branch}:refs/heads/{branch}",
+        )
+    (origin / "published").write_text("remote update\n")
+    published = commit_everything(origin, "remote advance")
+    git(origin, "branch", "issue-42", published)
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "origin/main") == published
+    assert (git(checkout, "rev-parse", "HEAD"), git(linked, "rev-parse", "HEAD")) == (local, base)
+    assert (checkout / "unpublished").read_text() == "local work\n"
+    assert git(linked, "status", "--porcelain") == ""
+
+
+def test_pull_logs_fetch_failure_without_raw_git_output(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     def git(cwd, *args):
@@ -425,34 +546,16 @@ def test_pull_reports_fetch_refusal_without_moving_checked_out_branch(tmp_path, 
     old = commit_everything(origin)
     git(tmp_path, "clone", str(origin), str(checkout))
     stderr_marker = "synthetic-stderr-marker"
-    git(checkout, "branch", "-m", stderr_marker)
-    git(
-        checkout,
-        "config",
-        "--global",
-        "remote.origin.fetch",
-        f"refs/heads/main:refs/heads/{stderr_marker}",
-    )
-    (origin / "published").touch()
-    commit_everything(origin, "remote advance")
+    git(checkout, "remote", "set-url", "origin", str(tmp_path / stderr_marker))
     refused = subprocess.run(["git", "fetch"], cwd=checkout, capture_output=True, text=True)
     assert refused.returncode != 0 and stderr_marker in refused.stderr
 
-    session = MagicMock(primary_address=("127.0.0.1", 0), listeners=())
-    server = app_module.WorkdashControlServer(session)
-    server.start()
-    try:
-        GitHelper().pull_ff_only(checkout)
-    finally:
-        server.stop()
+    GitHelper().pull_ff_only(checkout)
 
     assert git(checkout, "rev-parse", "HEAD") == old
-    assert git(checkout, "status", "--porcelain") == ""
-    log = app_module.SERVER_LOG_PATH.read_text()
-    assert f"Could not fetch updates for {checkout} (git exit " in log
-    assert "Checkout left unchanged" in log
-    assert "Check remote access and ensure fetch refspecs target remote-tracking refs" in log
-    assert stderr_marker not in log
+    assert f"Could not fetch updates for {checkout} (git exit " in caplog.text
+    assert "Checkout left unchanged" in caplog.text
+    assert stderr_marker not in caplog.text
 
 
 @pytest.mark.parametrize("multiple", [False, True])

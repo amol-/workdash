@@ -1841,6 +1841,13 @@ def test_same_repo_pr_head_casing_does_not_configure_fork_upstream(
         ["git", "remote", "add", "origin", "git@github.com:owner/repo.git"], cwd=main, check=True
     )
     branch_worktree = tmp_path / "other-worktree"
+    if existing_branch:
+        subprocess.run(["git", "init", str(branch_worktree)], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "git@github.com:owner/repo.git"],
+            cwd=branch_worktree,
+            check=True,
+        )
     monkeypatch.setattr(
         GitHubClient, "fetch_worktree_head", lambda self, item: ("feature", "owner/repo")
     )
@@ -2739,6 +2746,60 @@ def test_analysis_uses_disposable_checkout_while_issue_checkout_is_unpublished(
     github.create_issue_branch.assert_not_called()
 
 
+def test_analysis_uses_disposable_checkout_when_discovered_worktree_rolls_back(
+    tmp_path, monkeypatch, checkout_clone
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    from workdash.repo_worktree import analysis_worktree
+
+    main, git = checkout_clone
+    git(main, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    hook = main / ".git/hooks/post-checkout"
+    started, release = hook.with_suffix(".started"), hook.with_suffix(".release")
+    expected = tmp_path / "owner_repo_42"
+    hook.write_text(
+        f'#!/bin/sh\n[ "$PWD" = "{expected}" ] || exit 0\n'
+        'touch "$0.started"\n'
+        'while [ ! -f "$0.release" ]; do sleep 0.02; done\n'
+        "exit 1\n"
+    )
+    hook.chmod(0o755)
+    git(main, "config", "core.hooksPath", str(hook.parent))
+    helper = GitHelper()
+    issue, github = make_issue(), MagicMock()
+    find = helper.find_worktree_for_branch
+    monkeypatch.setattr(helper, "refresh_origin_head", MagicMock())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        creator = pool.submit(
+            ensure_worktree, str(tmp_path), issue, git=helper, github_client=github
+        )
+
+        def find_then_rollback(repo, branch):
+            path = find(repo, branch)
+            assert path == expected
+            release.touch()
+            with pytest.raises(RuntimeError, match="Failed to create worktree for branch issue-42"):
+                creator.result(5)
+            return path
+
+        try:
+            deadline = monotonic() + 5
+            while not started.exists() and monotonic() < deadline:
+                sleep(0.02)
+            assert started.exists(), "the issue checkout hook did not start"
+            monkeypatch.setattr(helper, "find_worktree_for_branch", find_then_rollback)
+            with analysis_worktree(str(tmp_path), issue, git=helper, github_client=github) as path:
+                assert Path(path) != expected
+                assert git(path, "branch", "--show-current") == ""
+                assert git(path, "rev-parse", "HEAD") == git(main, "rev-parse", "main")
+        finally:
+            release.touch()
+
+
 @pytest.mark.parametrize("resumed", [False, True], ids=["branch-reuse", "resumed-pr"])
 def test_refresh_of_published_worktree_does_not_hold_creation_reservation(
     tmp_path, monkeypatch, checkout_clone, resumed
@@ -3497,6 +3558,85 @@ def test_fork_pr_on_default_branch(tmp_path, monkeypatch, checkout_clone, warm):
         assert existing_worktree_path(workdir, pr) is None
     assert GitHelper().branch_tracks_repository(clone, "main", "fork/repo")
     assert git(clone, "rev-parse", "HEAD") == git(fork, "rev-parse", "HEAD")
+
+
+def test_merge_defers_while_fork_default_checkout_is_being_cloned(
+    tmp_path, monkeypatch, checkout_clone
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    from workdash.repo_worktree import analysis_worktree, select_pull_request_checkout
+
+    main, git = checkout_clone
+    origin = tmp_path / "fork.git"
+    git(tmp_path, "clone", "--bare", str(main), str(origin))
+    clone = tmp_path / "fork_repo"
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "post-checkout"
+    started, release = hook.with_suffix(".started"), hook.with_suffix(".release")
+    hook.write_text(
+        f'#!/bin/sh\n[ "$PWD" = "{clone}" ] || exit 0\n'
+        'touch unpublished "$0.started"\n'
+        'while [ ! -f "$0.release" ]; do sleep 0.02; done\n'
+    )
+    hook.chmod(0o755)
+    url = "https://github.com/fork/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "core.hooksPath")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", str(hooks))
+    helper = GitHelper()
+    github = MagicMock()
+    github.clone_repository.side_effect = lambda repo, path: git(
+        tmp_path, "clone", f"https://github.com/{repo}.git", str(path)
+    )
+    issue, pr = make_issue(), make_pr(99)
+    sha = git(origin, "rev-parse", "main")
+
+    def select():
+        return select_pull_request_checkout(
+            str(tmp_path),
+            issue,
+            pr,
+            ("main", "fork/repo"),
+            explicit=True,
+            git=helper,
+            wait_for_creation=False,
+        )
+
+    def merge_status(checkout):
+        if checkout is None:
+            return "defer"
+        with checkout.protect_merge(sha, is_unclaimed=lambda: True) as status:
+            return status
+
+    def analyze():
+        with analysis_worktree(
+            str(tmp_path), make_issue(43, "fork/repo"), git=helper, github_client=github
+        ) as path:
+            assert git(path, "rev-parse", "HEAD") == sha
+
+    before_clone = select()
+    assert before_clone is not None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        analysis = pool.submit(analyze)
+        try:
+            deadline = monotonic() + 5
+            while not started.exists() and monotonic() < deadline:
+                sleep(0.02)
+            assert started.exists(), "the clone checkout hook did not start"
+            assert merge_status(select()) == "defer"
+        finally:
+            release.touch()
+        analysis.result(5)
+
+    assert merge_status(before_clone) == "defer"
+    checkout = select()
+    assert checkout is not None and checkout.path == clone
+    assert merge_status(checkout) == "unpublished"
 
 
 def test_fork_default_checkout_cannot_fast_forward_during_merge(

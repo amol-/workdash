@@ -130,7 +130,12 @@ def existing_worktree_for_branch(
     if not _is_published(main):
         return None
     worktree = git.find_worktree_for_branch(main, branch)
-    if worktree is None or not _is_published(main) or not _is_published(worktree):
+    if (
+        worktree is None
+        or not _is_published(main)
+        or not _is_published(worktree)
+        or not worktree.is_dir()
+    ):
         return None
     _require_repository_paths(repo, worktree, git=git)
     return worktree
@@ -315,9 +320,16 @@ def select_pull_request_checkout(
         # Observe before consulting Git; only the keys used by the policy can invalidate it.
         with _creation_lock:
             branch_keys = _watched_branch_keys(main, branch)
+            clone_keys = ()
+            if not wait_for_creation:
+                # Merge must watch a cold clone; preparation already waits in _ensure_clone.
+                clone_exists = main.is_dir()
+                clone_keys = tuple(
+                    key for key, _ in branch_keys if not clone_exists or key in _unpublished
+                )
             watched = {
                 key: (_creating.get(key), _selection_changes.setdefault(key, Event()))
-                for key in (*canonical_keys, *alternate_keys, *branch_keys)
+                for key in (*canonical_keys, *alternate_keys, *branch_keys, *clone_keys)
             }
         path = _select_pull_request_path(canonical, alternate, repo, head, git=git)
         creation_keys = canonical_keys if path == canonical else alternate_keys
@@ -327,6 +339,8 @@ def select_pull_request_checkout(
         # A published canonical checkout still informs selection but is not being created.
         selection_keys = creation_keys if path == canonical else (*canonical_keys, *creation_keys)
         selection_keys = (*selection_keys, *branch_keys)
+        if not occupied and published:
+            selection_keys += clone_keys
         active = next(
             (watched[key][0] for key in selection_keys if watched[key][0] is not None), None
         )
