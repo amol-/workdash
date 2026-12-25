@@ -42,6 +42,27 @@ def empty_repository():
     return [make_work_item(repo="owner/repo")]
 
 
+@given(
+    "the dashboard shows only a todo targeting a different repository",
+    target_fixture="knowledge_items",
+)
+def targeted_todo():
+    item = make_work_item(repo="owner/todos")
+    item.todo_target = "git@github.com:owner/repo.git"
+    return [item]
+
+
+@given(
+    "the dashboard shows a repository with memory but no notes or analyses",
+    target_fixture="knowledge_items",
+)
+def repository_with_memory(knowledge_root):
+    memory = knowledge_root / "memory/owner/repo"
+    memory.mkdir(parents=True)
+    (memory / "guide.md").write_text("# Guide\n\nOriginal memory body")
+    return [make_work_item(repo="owner/repo")]
+
+
 @pytest.fixture
 def knowledge(tmp_path, knowledge_root, knowledge_items):
     cli = os.environ.get("JOPLIN_CLI")
@@ -68,7 +89,7 @@ def knowledge(tmp_path, knowledge_root, knowledge_items):
         joplin("config", "revisionService.enabled", "false")
         joplin("config", "sync.target", "5")
         joplin("config", "sync.5.path", f"http://127.0.0.1:{server.server_port}/webdav/")
-        yield {"root": knowledge_root, "joplin": joplin}
+        yield {"root": knowledge_root, "joplin": joplin, "server": server}
     finally:
         server.shutdown()
         thread.join()
@@ -77,31 +98,72 @@ def knowledge(tmp_path, knowledge_root, knowledge_items):
 
 @when("I sync Joplin with the running Workdash dashboard")
 def sync(knowledge):
-    knowledge["joplin"]("sync")
+    assert "fail-safe" not in knowledge["joplin"]("sync").lower()
 
 
 @then("I can read the analysis in the repository analyses notebook")
 def read_analysis(knowledge):
     joplin = knowledge["joplin"]
-    joplin("use", "analyses")
+    joplin("use", repository_notebooks(knowledge)["analyses"])
     assert "Analysis for the coding agent" in joplin("cat", "ISSUE-1")
 
 
 @then("the repository has an empty notes notebook in Joplin")
 def empty_notes(knowledge):
     joplin = knowledge["joplin"]
-    assert "owner__repo" in joplin("ls", "/")
-    joplin("use", "notes")
+    joplin("use", repository_notebooks(knowledge)["notes"])
     assert not joplin("ls").strip()
 
 
+@when("a dashboard refresh replaces that repository with another")
+def refresh_dashboard(knowledge_items):
+    knowledge_items[:] = [make_work_item(repo="owner/new-repo")]
+
+
+@when("I restart Workdash")
+@when("I restart Workdash with only the replacement repository on the dashboard")
+def restart(knowledge, knowledge_items):
+    session = SimpleNamespace(
+        webdav_cache_root=knowledge["root"] / "cache", work_items=knowledge_items
+    )
+    knowledge["server"].set_app(make_control_app(session, server_version="test"))
+
+
+@then("both repositories have notes notebooks in Joplin")
+def both_repositories(knowledge):
+    children = notebook_children(knowledge)
+    repos = children[children[""]["Workdash"]]
+    assert all("notes" in children[repos[repo]] for repo in ("owner__repo", "owner__new-repo"))
+
+
+@then("Joplin offers a notes notebook for the target but not the todo repository")
+def todo_notebook(knowledge):
+    children = notebook_children(knowledge)
+    repos = children[children[""]["Workdash"]]
+    assert "notes" in children[repos["owner__repo"]]
+    assert "owner__todos" not in repos
+
+
+@then("the repository memory is not yet visible in Joplin")
+def memory_hidden(knowledge):
+    assert "memory" not in repository_notebooks(knowledge)
+
+
+@then("I can read the original memory in the repository memory notebook")
+def memory_available(knowledge):
+    joplin = knowledge["joplin"]
+    joplin("use", repository_notebooks(knowledge)["memory"])
+    assert "Original memory body" in joplin("cat", "Guide")
+
+
 @when("I add a note to the repository notes notebook and sync")
+@when("I add a note to the original repository notes notebook and sync")
 def add_note(knowledge):
     joplin = knowledge["joplin"]
-    joplin("use", "notes")
+    joplin("use", repository_notebooks(knowledge)["notes"])
     joplin("mknote", "My note")
     joplin("set", "My note", "body", "Useful context")
-    joplin("sync")
+    sync(knowledge)
 
 
 @then("a coding agent can find the note in the repository notes directory")
@@ -126,3 +188,15 @@ def notes_available(knowledge):
     (note,) = notes.glob("*.md")
     assert "Useful context" in note.read_text()
     assert "Useful context" not in prompt
+
+
+def notebook_children(knowledge):
+    children = {}
+    for notebook in json.loads(knowledge["joplin"]("ls", "/", "--format", "json")):
+        children.setdefault(notebook["parent_id"], {})[notebook["title"]] = notebook["id"]
+    return children
+
+
+def repository_notebooks(knowledge):
+    children = notebook_children(knowledge)
+    return children[children[children[""]["Workdash"]]["owner__repo"]]

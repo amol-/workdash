@@ -147,7 +147,7 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
         assert "Second same-second version" in joplin("cat", "Same-second note")
         assert "Second same-second version" in other("cat", "Same-second note")
 
-        session.work_items = [SimpleNamespace(repo="owner/new-repo")]
+        session.work_items = [SimpleNamespace(repo="owner/new-repo", todo_target=None)]
         joplin("sync")
         assert "owner__new-repo" in joplin("ls", "-l", "/")
         downloaded.clear()
