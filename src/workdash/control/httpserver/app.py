@@ -27,11 +27,12 @@ from .middleware import (
 
 # Every successful server start appends to this diagnostic log.
 SERVER_LOG_PATH = Path.home() / ".config" / "workdash" / "workdash.log"
-# These loggers explain background supervision, so the server records them at INFO.
+# The dashboard log records operational diagnostics at INFO and above.
 _LOGGED_LOGGERS = (
     "workdash.autodispatch",
     "workdash.control",
     "workdash.autoclose",
+    "workdash.git",
     "workdash.github_client",
     "workdash.launcher",
     "workdash.review",

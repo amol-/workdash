@@ -623,7 +623,8 @@ class GitHelper:
                         )
                 if fetched.returncode != 0:
                     logging.getLogger(__name__).warning(
-                        "Could not fetch updates for %s (git exit %s).",
+                        "Could not fetch updates for %s (git exit %s). Checkout left unchanged. "
+                        "Check remote access and ensure fetch refspecs target remote-tracking refs.",
                         worktree,
                         fetched.returncode,
                     )

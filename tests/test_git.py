@@ -431,9 +431,11 @@ def test_pull_fast_forwards_dirty_checkout_with_global_rebase_autostash(tmp_path
     assert git(checkout, "status", "--porcelain") == "M notes"
 
 
-def test_pull_reports_fetch_refusal_without_moving_checked_out_branch(
-    tmp_path, monkeypatch, caplog
-):
+def test_pull_reports_fetch_refusal_without_moving_checked_out_branch(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from workdash.control.httpserver import app as app_module
+
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
@@ -448,11 +450,20 @@ def test_pull_reports_fetch_refusal_without_moving_checked_out_branch(
     (origin / "published").touch()
     commit_everything(origin, "remote advance")
 
-    GitHelper().pull_ff_only(checkout)
+    session = MagicMock(primary_address=("127.0.0.1", 0), listeners=())
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    try:
+        GitHelper().pull_ff_only(checkout)
+    finally:
+        server.stop()
 
     assert git(checkout, "rev-parse", "HEAD") == old
     assert git(checkout, "status", "--porcelain") == ""
-    assert f"Could not fetch updates for {checkout} (git exit " in caplog.text
+    log = app_module.SERVER_LOG_PATH.read_text()
+    assert f"Could not fetch updates for {checkout} (git exit " in log
+    assert "Checkout left unchanged" in log
+    assert "Check remote access and ensure fetch refspecs target remote-tracking refs" in log
 
 
 @pytest.mark.parametrize("multiple", [False, True])
