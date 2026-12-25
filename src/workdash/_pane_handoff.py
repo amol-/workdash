@@ -9,7 +9,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -21,7 +20,6 @@ if TYPE_CHECKING:
 _FRAME_END = b"\n"
 _OK = b"1"
 _FAILED = b"0"
-_TIMED_OUT = b"T"
 
 
 def handoff(
@@ -31,7 +29,7 @@ def handoff(
     authorize_closes: Callable[[ZellijPaneLaunch], list[list[str]]],
     context: str,
     startup_timeout: float,
-    close_timeout: float,
+    ack_timeout: float,
 ) -> ZellijPaneLaunch:
     """Stage a replacement and commit only after it is ready and authorized."""
     with (
@@ -46,13 +44,7 @@ def handoff(
         )
         with _wait_for_ready(listener, context=context, timeout=startup_timeout) as conn:
             closes = authorize_closes(launch)
-            _commit(
-                conn,
-                closes,
-                context=context,
-                close_deadline=time.monotonic() + close_timeout,
-                ack_timeout=close_timeout,
-            )
+            _commit(conn, closes, context=context, ack_timeout=ack_timeout)
         return launch
 
 
@@ -91,13 +83,12 @@ def _commit(
     closes: list[list[str]],
     *,
     context: str,
-    close_deadline: float,
     ack_timeout: float,
 ) -> None:
     """Authorize takeover within the queue budget, then wait for its outcome."""
     from ._queue_budget import remaining_queue_time
 
-    frame = json.dumps([close_deadline, closes]).encode() + _FRAME_END
+    frame = json.dumps(closes).encode() + _FRAME_END
     # A complete frame commits the handoff even if the dashboard disconnects.
     conn.settimeout(remaining_queue_time())
     try:
@@ -114,8 +105,6 @@ def _commit(
         raise RuntimeError(timed_out) from error
     except OSError as error:
         raise RuntimeError(failure) from error
-    if result == _TIMED_OUT:
-        raise RuntimeError(timed_out)
     if result != _OK:
         raise RuntimeError(failure)
 
@@ -133,19 +122,11 @@ def _run(address: str, shell_argv: list[str]) -> int:
             return 1
         if not frame.endswith(_FRAME_END):
             return 1
-        deadline, closes = json.loads(frame)
-        result = _FAILED
-        try:
-            for close in closes:
-                timeout = deadline - time.monotonic()
-                if timeout <= 0:
-                    raise TimeoutError
-                if subprocess.run(close, timeout=timeout).returncode != 0:
-                    break
-            else:
-                result = _OK
-        except (TimeoutError, subprocess.TimeoutExpired):
-            result = _TIMED_OUT
+        result = _OK
+        for close in json.loads(frame):
+            if subprocess.run(close).returncode != 0:
+                result = _FAILED
+                break
         with suppress(OSError):
             conn.sendall(result)
     if result != _OK:

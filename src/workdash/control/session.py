@@ -1417,7 +1417,7 @@ class WorkdashSession:
                 selection.verify()
                 if not allow_behind:
                     with suppress(subprocess.CalledProcessError, OSError):
-                        self.git.pull_ff_only(checkout)
+                        self.git.refresh_worktree(checkout)
                 if not selection.has_unpublished_work(pr.head_sha, allow_behind=allow_behind):
                     return no_launch, None
                 _validate_group(group)
@@ -1425,7 +1425,7 @@ class WorkdashSession:
                 if allow_behind:
                     # Local edits may obstruct the fast-forward that reconciliation would unblock.
                     with suppress(subprocess.CalledProcessError, OSError):
-                        self.git.pull_ff_only(checkout)
+                        self.git.refresh_worktree(checkout)
                 before_launch()
                 prompt = render_prompt(
                     "reconcile_unpublished_work.txt", url=pr.item.url, head_sha=pr.head_sha

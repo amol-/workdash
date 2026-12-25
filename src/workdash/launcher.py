@@ -470,14 +470,14 @@ def _quote_kdl_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def build_agent_command_line(command_tokens: Sequence[str]) -> str:
+def build_agent_command_line(command_tokens: Sequence[str], prompt: str) -> str:
     """Shell line running an agent; leading NAME=value tokens become environment assignments."""
     assignments: list[str] = []
     rest = list(command_tokens)
     while rest and re.match(r"[A-Za-z_]\w*=", rest[0]):
         name, value = rest.pop(0).split("=", 1)
         assignments.append(f"{name}={shlex.quote(value)}")
-    return " ".join([*assignments, shlex.join(rest)])
+    return " ".join([*assignments, shlex.join([*rest, prompt])])
 
 
 def _require_unreserved_zellij_config() -> None:
@@ -565,7 +565,7 @@ def _zellij_startup_layout(
         "conversational_agent.txt",
         skill_path=Path(workdir).expanduser() / ".agents/skills/workdash-control/SKILL.md",
     ).strip()
-    agent = build_agent_command_line([*agent_command, prompt])
+    agent = build_agent_command_line(agent_command, prompt)
     plugin = _quote_kdl_string(_workdash_plugin_path("Failed to start Workdash").as_uri())
     return (
         f"session_name {_quote_kdl_string(session_name)}\n"
@@ -1500,7 +1500,7 @@ class Zellij:
             authorize_closes=authorize_closes,
             context=context,
             startup_timeout=_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS,
-            close_timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            ack_timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
         )
 
     def launch_pane_and_wait(

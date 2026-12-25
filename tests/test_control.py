@@ -3881,7 +3881,7 @@ def test_terminal_reuses_matching_todo_worktree_when_main_clone_is_unrelated(tmp
     (main / "work.txt").write_text("other repository work")
     (worktree / "work.txt").write_text("uncommitted todo work")
     pulls = []
-    monkeypatch.setattr(GitHelper, "pull_ff_only", lambda self, path: pulls.append(path))
+    monkeypatch.setattr(GitHelper, "refresh_worktree", lambda self, path: pulls.append(path))
 
     session = _ready_session(workdir)
     session.work_items.append(
@@ -7115,7 +7115,7 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
     )
     session.git = repo_worktree.GitHelper()
     pull = MagicMock()
-    monkeypatch.setattr(repo_worktree.GitHelper, "pull_ff_only", pull)
+    monkeypatch.setattr(repo_worktree.GitHelper, "refresh_worktree", pull)
 
     def run():
         if mode == "dispatch":
@@ -7289,7 +7289,7 @@ def test_dispatch_resumes_existing_pr_and_passes_its_reasons_to_the_agent(
         control_module, "existing_worktree_path", repo_worktree.existing_worktree_path
     )
     monkeypatch.setattr(control_module, "ensure_worktree", repo_worktree.ensure_worktree)
-    monkeypatch.setattr(GitHelper, "pull_ff_only", lambda *_: None)
+    monkeypatch.setattr(GitHelper, "refresh_worktree", lambda *_: None)
     session.git = GitHelper()
     session.backend.github_client.fetch_worktree_head.side_effect = lambda item: (
         f"fix-ci-{item.number}",
@@ -7771,7 +7771,7 @@ def test_dispatch_rejects_unverified_branch_worktree_before_pull(monkeypatch, tm
     )
     monkeypatch.setattr(control_module, "ensure_worktree", repo_worktree.ensure_worktree)
     pull = MagicMock()
-    monkeypatch.setattr(repo_worktree.GitHelper, "pull_ff_only", pull)
+    monkeypatch.setattr(repo_worktree.GitHelper, "refresh_worktree", pull)
 
     with pytest.raises(RuntimeError, match="configure its upstream"):
         session.dispatch_once(scope="owner/repo#1", agent="pi")

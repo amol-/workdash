@@ -138,7 +138,7 @@ def _existing_terminal_focused(scenario_state):
     scenario_state["terminal_focus"].assert_called_once_with("workdash-main", "terminal_5")
     assert scenario_state["terminal_status"] == "Focused pane terminal_5."
     assert scenario_state["terminal_launches"] == []
-    scenario_state["terminal_git"].pull_ff_only.assert_not_called()
+    scenario_state["terminal_git"].refresh_worktree.assert_not_called()
     scenario_state["terminal_git"].create_worktree.assert_not_called()
 
 

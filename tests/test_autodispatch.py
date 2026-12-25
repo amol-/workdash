@@ -2281,7 +2281,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         def worktree_proves_item(self, path, item):
             return True
 
-        def pull_ff_only(self, path):
+        def refresh_worktree(self, path):
             pass
 
         def repository_matches(self, path, repo):
@@ -5411,7 +5411,7 @@ def test_observed_ci_wait_reconciles_real_checkout_before_review(monkeypatch, tm
     )
     monkeypatch.setattr(github, "fetch_worktree_head", lambda item: ("feature", "owner/repo"))
     monkeypatch.setattr(session, "_live_panes", lambda: [])
-    monkeypatch.setattr(session.git, "pull_ff_only", lambda path: None)
+    monkeypatch.setattr(session.git, "refresh_worktree", lambda path: None)
     launch = MagicMock(
         return_value={
             "status": "launched",
@@ -6517,7 +6517,7 @@ def test_queued_pr_cannot_resume_after_deadline(
         return [pane]
 
     monkeypatch.setattr(session, "_live_panes", list_panes)
-    monkeypatch.setattr(session.git, "pull_ff_only", MagicMock())
+    monkeypatch.setattr(session.git, "refresh_worktree", MagicMock())
 
     run = MagicMock(side_effect=AssertionError("unexpected untimed command"))
     launch = MagicMock()
@@ -6766,25 +6766,22 @@ def test_queued_checkout_respects_remaining_budget(monkeypatch, tmp_path, queued
     pane = {"id": 7, "title": f"code_{checkout.name}", "pane_cwd": str(checkout)}
     monkeypatch.setattr(session, "_live_panes", lambda: [pane])
     monkeypatch.setattr(session, "_code_checkout_path", lambda *args: checkout)
-    pull = ["git", "pull", "--ff-only", "--no-autostash"]
+    fetch = ["git", "fetch"]
     timeouts = []
 
-    def wait_for_pull(*, timeout):
+    def wait_for_fetch(*, timeout):
         if not timeouts:
             timeouts.append(timeout)
             clock.now += timeout
-            raise subprocess.TimeoutExpired(pull, timeout)
+            raise subprocess.TimeoutExpired(fetch, timeout)
         return "", ""
 
     def popen(command, **kwargs):
         assert command[0] == "git" and kwargs["cwd"] == checkout
         child = MagicMock(pid=321, returncode=0)
         child.__enter__.return_value = child
-        if command == pull:
-            child.communicate.side_effect = wait_for_pull
-        elif command[:3] == ["git", "config", "--get-regexp"]:
-            child.returncode = 1
-            child.communicate.return_value = ("", "")
+        if command == fetch:
+            child.communicate.side_effect = wait_for_fetch
         else:
             stdout = {
                 ("rev-parse", "--show-toplevel"): str(checkout),

@@ -1208,7 +1208,7 @@ def test_launch_agent_context_requires_active_zellij_session(
         executor.launch("/tmp/repo", "review this change", agent_command_tokens=["codex"])
 
 
-def test_launch_agent_sets_leading_assignments_in_the_environment(
+def test_launch_agent_uses_the_same_shell_command_for_both_routes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     output = tmp_path / "output.json"
@@ -1219,22 +1219,29 @@ def test_launch_agent_sets_leading_assignments_in_the_environment(
         f"open({str(output)!r}, 'w').write(json.dumps([os.environ['API_KEY'], sys.argv[1:]]))\n"
     )
     agent.chmod(0o755)
-    zellij = MagicMock(spec=["launch_pane"])
+    zellij = MagicMock(spec=launcher_module.Zellij)
     monkeypatch.setattr(launcher_module, "zellij", zellij)
     monkeypatch.setenv("SHELL", "/bin/sh")
+    command_tokens = ["API_KEY=hello world", str(agent)]
+    prompt = "TASK=don't expand $HOME"
+    shell_line = launcher_module.build_agent_command_line(command_tokens, prompt)
 
+    executor.launch(str(tmp_path), prompt, agent_command_tokens=command_tokens)
     executor.launch(
         str(tmp_path),
-        "do it",
-        agent_command_tokens=["API_KEY=hello world", str(agent)],
+        prompt,
+        agent_command_tokens=command_tokens,
+        zellij_session="test",
+        authorize_replacement=MagicMock(),
     )
 
     zellij.launch_pane.assert_called_once()
-    _, command = zellij.launch_pane.call_args.args
-    subprocess.run(["/bin/sh", "-c", command[2]], check=True)
-    key, args = json.loads(output.read_text())
-    assert key == "hello world"
-    assert args == ["do it"]
+    zellij.launch_replacement_pane.assert_called_once()
+    expected = (str(tmp_path), ["/bin/sh", "-ic", shell_line])
+    assert zellij.launch_pane.call_args.args == expected
+    assert zellij.launch_replacement_pane.call_args.args == expected
+    subprocess.run(["/bin/sh", "-c", shell_line], check=True)
+    assert json.loads(output.read_text()) == ["hello world", [prompt]]
 
 
 @pytest.fixture
@@ -2502,12 +2509,18 @@ def test_replacement_wrapper_starts_only_after_predecessors_close(monkeypatch, t
                     worker.kill()
 
 
-def test_committed_replacement_stops_stalled_close_without_closing_next_pane(monkeypatch, tmp_path):
+def test_committed_replacement_starts_after_late_close_acknowledgment(monkeypatch, tmp_path):
     zellij = launcher_module.Zellij()
     binary = tmp_path / "fake-zellij"
     events = tmp_path / "closes"
     binary.write_text(
-        '#!/bin/sh\nprintf "%s %s\\n" "$$" "$*" >> "$CLOSE_EVENTS"\nread -r ignored\n'
+        f"#!{sys.executable}\n"
+        "import os, select, sys\n"
+        "with open(os.environ['CLOSE_EVENTS'], 'a') as events:\n"
+        "    print(sys.argv[6], file=events)\n"
+        "if sys.argv[6] == 'terminal_7':\n"
+        "    if not select.select([sys.stdin], [], [], 5)[0] or not sys.stdin.readline():\n"
+        "        sys.exit(1)\n"
     )
     binary.chmod(0o755)
     worker = None
@@ -2535,18 +2548,16 @@ def test_committed_replacement_stops_stalled_close_without_closing_next_pane(mon
         with pytest.raises(RuntimeError, match="timed out during the committed handoff"):
             zellij.launch_replacement_pane(
                 str(tmp_path),
-                ["/bin/sh", "-c", "true"],
+                ["/bin/sh", "-c", 'echo agent >> "$CLOSE_EVENTS"'],
                 zellij_session="test",
                 authorize=lambda _: ["terminal_7", "terminal_8"],
             )
         assert worker is not None
-        # Keep the pipe open: the close command cannot finish on its own.
-        assert worker.wait(timeout=3) == 1
-        [close] = events.read_text().splitlines()
-        pid, command = close.split(" ", 1)
-        assert command == "--session test action close-pane -p terminal_7"
-        with pytest.raises(ProcessLookupError):
-            os.kill(int(pid), 0)
+        # The close was applied, but its acknowledgment arrives after the dashboard returns.
+        worker.stdin.write(b"closed\n")
+        worker.stdin.flush()
+        assert worker.wait(timeout=3) == 0
+        assert events.read_text().splitlines() == ["terminal_7", "terminal_8", "agent"]
     finally:
         if worker is not None:
             with worker:
@@ -2591,7 +2602,7 @@ def test_committed_replacement_times_out_waiting_for_silent_peer(monkeypatch, tm
             with peer.makefile("rb") as request:
                 frame = request.readline()
             assert frame.endswith(b"\n")
-            _, closes = json.loads(frame)
+            closes = json.loads(frame)
             assert closes == [
                 ["fake-zellij", "--session", "test", "action", "close-pane", "-p", "terminal_7"]
             ]

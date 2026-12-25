@@ -8,7 +8,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from ._queue_budget import run_queue_process
+from ._queue_budget import remaining_queue_time, run_queue_process
 from .git import GitHelper
 from .github_client import GitHubClient
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers, worktree_item_number
@@ -144,7 +144,7 @@ def ensure_worktree(
     git_existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
     if git_existing is not None:
         with contextlib.suppress(subprocess.CalledProcessError, OSError):
-            git.pull_ff_only(git_existing)
+            git.refresh_worktree(git_existing)
         if item.item_type == WorkItemType.PR and repo.lower() != item.repo.lower():
             git.ensure_upstream_remote(main, item.repo)
             git.fetch_remote(main, "upstream")
@@ -166,7 +166,7 @@ def ensure_worktree(
     ):
         git.create_worktree(main, wt, branch, "origin/HEAD")
         with contextlib.suppress(subprocess.CalledProcessError, OSError):
-            git.pull_ff_only(wt)
+            git.refresh_worktree(wt)
         return str(wt)
     if item.item_type != WorkItemType.PR:
         try:
@@ -355,7 +355,7 @@ def issue_branch_number(branch: str) -> int | None:
 def _update_existing_worktree(existing: Path, item: WorkItem, *, git: GitHelper) -> str:
     # Local divergence or missing upstream shouldn't block the user.
     with contextlib.suppress(subprocess.CalledProcessError, OSError):
-        git.pull_ff_only(existing)
+        git.refresh_worktree(existing)
     # A fork's base branches are only reachable through the upstream remote.
     if item.item_type == WorkItemType.PR and not git.repository_matches(existing, item.repo):
         with contextlib.suppress(RuntimeError):
@@ -377,8 +377,17 @@ def _create_pull_request_worktree(
         git.ensure_upstream_remote(main, item.repo)
         git.fetch_remote(main, "upstream")
     local_branch = git.local_branch_exists(main, branch)
+    queued = remaining_queue_time() is not None
+    if local_branch and queued:
+        try:
+            git.fast_forward_branch_before_checkout(main, branch)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise RuntimeError(
+                f"Failed to update {branch} from origin/{branch} before checkout; "
+                "reconcile the local branch with the pull request head before retrying."
+            ) from exc
     git.create_worktree(main, wt, branch, f"origin/{branch}", track_existing=True)
-    if local_branch:
+    if local_branch and not queued:
         try:
             git.fast_forward_branch(wt, f"origin/{branch}")
         except (subprocess.CalledProcessError, OSError) as exc:
@@ -434,6 +443,7 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
                     "+refs/heads/*:refs/remotes/origin/*",
                 ],
                 cwd=main,
+                check=True,
             )
     run_queue_process(
         ["git", "fetch", "origin", fetch_spec],

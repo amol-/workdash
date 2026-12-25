@@ -88,7 +88,7 @@ class AgentExecution:
         shell_argv = [
             os.environ.get("SHELL", "/bin/sh"),
             "-ic",
-            launcher.build_agent_command_line([*agent_command_tokens, prompt]),
+            launcher.build_agent_command_line(agent_command_tokens, prompt),
         ]
         if authorize_replacement is not None:
             return launcher.zellij.launch_replacement_pane(
@@ -171,7 +171,7 @@ class AgentExecution:
             # file records the pane's session leader, so an orphaned pane can be
             # killed when its Zellij client exits early.
             agent_command = shlex.join(
-                [user_shell, "-ic", launcher.build_agent_command_line([*command_tokens, prompt])]
+                [user_shell, "-ic", launcher.build_agent_command_line(command_tokens, prompt)]
             )
             shell_command = (
                 f"echo $$ > {shlex.quote(str(pid_path))}; "

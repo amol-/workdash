@@ -576,14 +576,11 @@ class GitHelper:
                 f"Failed to clone {url}: {(error.stderr or '').strip() or f'exit code {error.returncode}'}"
             ) from error
 
-    def pull_ff_only(self, worktree: Path) -> None:
-        # A best-effort refresh can wait until Git can run filters without a cutoff.
-        if self._has_checkout_filters(worktree):
-            return
-        command = ["git", "pull", "--ff-only"]
-        if remaining_queue_time() is not None:
-            # Cancellation must not strand local edits in Git's temporary stash.
-            command.append("--no-autostash")
+    def refresh_worktree(self, worktree: Path) -> None:
+        """Refresh from the branch's remote without touching the checkout while queued."""
+        command = (
+            ["git", "fetch"] if remaining_queue_time() is not None else ["git", "pull", "--ff-only"]
+        )
         run_queue_process(command, cwd=worktree)
 
     def fetch_remote(self, main_path: Path, remote: str) -> None:
@@ -661,10 +658,10 @@ class GitHelper:
         """Switch the root clone to its default branch and fast-forward it.
 
         Item branches live in dedicated worktrees. A queued checkout can skip
-        this refresh when filters are configured because it uses fetched refs.
+        this refresh because it uses fetched refs and the root may be in use.
         """
         try:
-            if self._has_checkout_filters(main_path):
+            if remaining_queue_time() is not None:
                 return
             default_branch = self.resolve_origin_head(main_path).partition("/")[2]
             run_queue_process(["git", "switch", default_branch], cwd=main_path, check=True)
@@ -750,23 +747,32 @@ class GitHelper:
             raise RuntimeError(f"Failed to create worktree for branch {branch}: {stderr}") from exc
 
     def fast_forward_branch(self, worktree: Path, remote_branch: str) -> None:
-        if self._has_checkout_filters(worktree):
-            current = run_queue_process(
-                ["git", "merge-base", "--is-ancestor", remote_branch, "HEAD"],
-                cwd=worktree,
-                check=False,
-            )
-            if current.returncode != 1:
-                current.check_returncode()
-                return
-            raise RuntimeError(
-                f"Update {worktree} from {remote_branch} manually before retrying; "
-                "queued checkout updates cannot interrupt Git filters."
-            )
-        command = ["git", "merge", "--ff-only"]
-        if remaining_queue_time() is not None:
-            command.append("--no-autostash")
-        run_queue_process([*command, remote_branch], cwd=worktree, check=True)
+        run_queue_process(["git", "merge", "--ff-only", remote_branch], cwd=worktree, check=True)
+
+    def fast_forward_branch_before_checkout(self, main_path: Path, branch: str) -> None:
+        """Fast-forward a branch before checkout, retaining commits ahead of origin."""
+        local_ref = f"refs/heads/{branch}"
+        remote_ref = f"refs/remotes/origin/{branch}"
+        ancestry = run_queue_process(
+            ["git", "merge-base", "--is-ancestor", remote_ref, local_ref], cwd=main_path
+        )
+        if ancestry.returncode != 1:
+            ancestry.check_returncode()
+            return
+        # A local fetch refuses both divergence and updates to checked-out branches.
+        run_queue_process(
+            [
+                "git",
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                ".",
+                f"{remote_ref}:{local_ref}",
+            ],
+            cwd=main_path,
+            check=True,
+        )
 
     def local_branch_exists(self, main_path: Path, branch: str) -> bool:
         result = run_queue_process(
@@ -851,19 +857,6 @@ class GitHelper:
             cwd=main_path,
             check=queued,
         )
-
-    def _has_checkout_filters(self, worktree: Path) -> bool:
-        if remaining_queue_time() is None:
-            return False
-        result = run_queue_process(
-            ["git", "config", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
-            cwd=worktree,
-            check=False,
-        )
-        if result.returncode == 1:
-            return False
-        result.check_returncode()
-        return True
 
 
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
