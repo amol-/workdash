@@ -242,6 +242,10 @@ class PullRequestCheckout:
     def verify(self) -> None:
         verify_pr_checkout(self.path, self._head, git=self._git)
 
+    def advance_clean_head(self, head_sha: str) -> None:
+        """Advance the prepared checkout to the observed PR head without replacing local work."""
+        self._git.fast_forward_clean_pr_checkout(self.path, head_sha, self._head[1])
+
     def has_unpublished_work(self, head_sha: str, *, allow_behind: bool) -> bool:
         return self._git.has_unpublished_work(
             self.path, head_sha, published_repo=self._head[1] if allow_behind else None

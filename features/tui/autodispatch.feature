@@ -164,6 +164,20 @@ Feature: Control autodispatch from the dashboard
     Given a queued autodispatch session visible in dashboard progress
     Then the progress row shows the session queued with its scope and the item it waits behind
 
+  @id:F-AUTODISPATCH-S078
+  Scenario Outline: Repair the published pull request after a queue wait
+    Given the selected <selection> points to a failing pull request whose clean checkout is behind
+    And another autodispatch session is working on `owner/repo#ISSUE-2`, which blocks `owner/repo#ISSUE-1`
+    When the user presses d and chooses an autodispatch agent
+    Then the progress row shows the session queued with its scope and the item it waits behind
+    When the blocking issue closes
+    Then a coding agent is asked to fix the failing checks at the published pull request head
+
+    Examples:
+      | selection    |
+      | issue        |
+      | pull request |
+
   @id:F-AUTODISPATCH-S063
   Scenario: Stop a queued session from the dashboard
     Given a queued autodispatch session visible in dashboard progress

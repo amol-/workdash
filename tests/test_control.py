@@ -5629,7 +5629,8 @@ def _resumed_target(monkeypatch, session, worktree):
     selection = SimpleNamespace(
         claim_paths=(worktree,),
         path=worktree,
-        prepare=lambda **kwargs: str(worktree),
+        head_repo=pr.repo,
+        prepare=lambda *, github_client: str(worktree),
         verify=lambda: None,
         has_unpublished_work=lambda *args, **kwargs: True,
         has_unpublished_work_after_refresh=lambda _head_sha: True,

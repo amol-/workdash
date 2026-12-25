@@ -1177,6 +1177,7 @@ class WorkdashSession:
             # closed immediately before the launch, not during the checks below.
             checked_paths: list[Path] = []
             # Reuse a live agent before updating its checkout.
+            selection = None
             if resumed:
                 selection = self._select_resumed_checkout(resumed)
                 for path in selection.claim_paths:
@@ -1212,6 +1213,19 @@ class WorkdashSession:
                 item_id, repo_path, panes, autoclose=autoclose, take_over=take_over_orphans
             ):
                 return claimed
+            if (
+                (selection is not None or selected_head is not None)
+                and isinstance(work, PullRequestWorkState)
+                and work.ready
+                and work.head_sha
+                and remaining_queue_time() is not None
+            ):
+                if selection is not None:
+                    selection.advance_clean_head(work.head_sha)
+                elif selected_head is not None:
+                    git.fast_forward_clean_pr_checkout(
+                        Path(repo_path), work.head_sha, selected_head[1]
+                    )
             if before_launch is not None:
                 before_launch()
             from_todo = (

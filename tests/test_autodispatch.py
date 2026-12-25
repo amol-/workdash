@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
@@ -6442,13 +6443,26 @@ def test_queued_blocker_checks_respect_deadline_under_contention(
     )
 
 
-def test_queued_resume_leaves_clean_behind_checkout_for_review(
-    monkeypatch, tmp_path, queued_autodispatch
+@pytest.mark.parametrize(
+    "local_work",
+    [
+        "review",
+        "dirty",
+        "ignored",
+        "ahead",
+        "diverged",
+        "filter",
+        "late_write",
+        "late_conflict",
+    ],
+)
+def test_queued_resume_advances_only_safe_repair_checkouts(
+    monkeypatch, tmp_path, queued_autodispatch, local_work
 ):
-    from workdash._queue_budget import reset_queue_deadline, set_queue_deadline
+    from workdash._queue_budget import _QueueExpired, reset_queue_deadline, set_queue_deadline
     from workdash.work_state import PullRequestWorkState
 
-    session, entry, _, _, _ = queued_autodispatch
+    session, entry, _, _, clock = queued_autodispatch
     entry.automerge = True
     session.config.github_username = "testuser"
     session.config.workdir = str(tmp_path)
@@ -6468,8 +6482,50 @@ def test_queued_resume_leaves_clean_behind_checkout_for_review(
     git(tmp_path, "clone", "-q", str(origin), str(checkout))
     git(checkout, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
     git(checkout, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
+    git(checkout, "config", "merge.autostash", "true")
+    git(checkout, "config", "user.name", "Test")
+    git(checkout, "config", "user.email", "test@example.com")
+    if local_work in {"ignored", "late_conflict"}:
+        (checkout / ".git/info/exclude").write_text("/local.txt\n")
+    if local_work in {"ignored", "late_conflict", "late_write", "filter"}:
+        (origin / "local.txt").write_text("published")
+        git(origin, "add", "--force", "local.txt")
+    if local_work == "filter":
+        git(checkout, "config", "filter.custom.smudge", "false")
     git(origin, "commit", "-qm", "published head", "--allow-empty")
     head = git(origin, "rev-parse", "HEAD")
+    if local_work in {"ahead", "diverged"}:
+        if local_work == "ahead":
+            git(checkout, "pull", "--ff-only")
+        git(checkout, "commit", "-qm", "unpublished", "--allow-empty")
+        old_head = git(checkout, "rev-parse", "HEAD")
+    if local_work in {"dirty", "ignored", "late_conflict"}:
+        (checkout / "local.txt").write_text("unpublished")
+    if local_work in {"ignored", "late_conflict"}:
+        assert git(checkout, "status", "--porcelain", "--untracked-files=normal") == ""
+
+    merge_timeouts = []
+    if local_work.startswith("late_"):
+        hook = checkout / ".git/hooks/post-merge"
+        hook.write_text("#!/bin/sh\ntouch .git/post-merge-ran\n")
+        hook.chmod(0o755)
+        real_popen = subprocess.Popen
+
+        def popen(command, **kwargs):
+            process = real_popen(command, **kwargs)
+            if command[0] == "git" and "merge" in command:
+                communicate = process.communicate
+
+                def settle(*args, timeout=None, **kwargs):
+                    # Cross the cutoff after Git has started the real checkout update.
+                    clock.now = 11
+                    merge_timeouts.append(timeout)
+                    return communicate(*args, timeout=timeout, **kwargs)
+
+                process.communicate = settle
+            return process
+
+        monkeypatch.setattr(subprocess, "Popen", popen)
 
     pr = PullRequestWorkState(
         item=make_work_item(item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9),
@@ -6482,32 +6538,64 @@ def test_queued_resume_leaves_clean_behind_checkout_for_review(
         base_head_sha=None,
         mergeability="mergeable",
         review_decision=None,
-        ci_status="passing",
-        failing_checks=(),
+        ci_status="passing" if local_work == "review" else "failing",
+        failing_checks=() if local_work == "review" else ("tests",),
         feedback=(),
     )
     github = session.backend.github_client
     github.work_pull_request.return_value = pr
     github.confirm_ready_ci.return_value = pr
     github.fetch_worktree_head.return_value = ("feature", "owner/repo")
+    github.fetch_launch_context.return_value = {}
     monkeypatch.setattr(session, "_live_panes", lambda: [])
     launch = MagicMock(return_value={"status": "launched"})
     monkeypatch.setattr(session, "_launch_coding_pane", launch)
+    failures = {
+        "ignored": rf"(?s){re.escape(str(checkout))}.*{head}.*would be overwritten.*local\.txt",
+        "filter": rf"{re.escape(str(checkout))}.*Git checkout filters.*manually",
+    }
+    if local_work.startswith("late_"):
+        checkout_failure = pytest.raises(_QueueExpired)
+    elif local_work in failures:
+        checkout_failure = pytest.raises(RuntimeError, match=failures[local_work])
+    else:
+        checkout_failure = nullcontext()
     token = set_queue_deadline(10)
     try:
-        resumed = entry._resume_issue(
-            _clean_issue_state(child), "pi", lambda _: None, pending_pr=pr.item
-        )
+        with checkout_failure:
+            resumed = entry._resume_issue(
+                _clean_issue_state(child), "pi", lambda _: None, pending_pr=pr.item
+            )
     finally:
         reset_queue_deadline(token)
 
     assert git(checkout, "rev-parse", "origin/feature") == head
-    assert git(checkout, "rev-parse", "HEAD") == old_head
+    assert git(checkout, "rev-parse", "HEAD") == (head if local_work == "late_write" else old_head)
+    if local_work in {"dirty", "ignored", "late_conflict"}:
+        assert (checkout / "local.txt").read_text() == "unpublished"
+    if local_work.startswith("late_"):
+        launch.assert_not_called()
+        assert merge_timeouts == [None], "a timeout could interrupt the checkout update"
+        assert not (checkout / ".git/post-merge-ran").exists()
+        assert git(checkout, "status", "--porcelain") == ""
+        if local_work == "late_write":
+            assert (checkout / "local.txt").read_text() == "published"
+        return
+    if local_work == "filter":
+        assert not (checkout / "local.txt").exists()
+        assert git(checkout, "status", "--porcelain") == ""
+    if local_work in failures:
+        launch.assert_not_called()
+        return
     assert resumed is not None
-    assert resumed.pr.resume_stage == "review"
-    assert resumed.result["status"] == "finished"
     assert resumed.reconciliation is None
-    launch.assert_not_called()
+    if local_work == "review":
+        assert resumed.pr.resume_stage == "review"
+        assert resumed.result["status"] == "finished"
+        launch.assert_not_called()
+    else:
+        assert resumed.result["status"] == "launched"
+        launch.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -7113,35 +7201,26 @@ def test_queued_group_lookup_crossing_deadline_cannot_open_pane(
     _assert_queued_launch_expired(session, entry)
 
 
-@pytest.mark.parametrize(
-    ("delay", "fails"),
-    [(0, True), (2, True), (2, False)],
-    ids=["timely-failure", "late-failure", "late-success"],
-)
-def test_queued_tab_creation_finishes_without_launching(
-    monkeypatch, queued_issue_launch, delay, fails
-):
+@pytest.mark.parametrize("stalls", [False, True], ids=["timely-failure", "stall"])
+def test_queued_tab_creation_finishes_without_launching(monkeypatch, queued_issue_launch, stalls):
     session, entry, clock, _, run = queued_issue_launch
     monkeypatch.setattr("workdash.launcher.zellij.load_zellij_panes", lambda _: [])
 
     def create_tab(command, **kwargs):
         assert command[0] == "fake-zellij" and command[4] == "new-tab"
         assert clock.now == _QUEUED_LAUNCH_DEADLINE - 1
-        timeout = kwargs.get("timeout")
-        if timeout is not None and timeout < delay:
-            clock.now += timeout
-            raise subprocess.TimeoutExpired(command, timeout)
-        clock.now += delay
-        if fails:
-            raise subprocess.CalledProcessError(1, command, stderr="tab creation failed")
-        return subprocess.CompletedProcess(command, 0, stdout="1", stderr="")
+        if stalls:
+            assert kwargs["timeout"] == 1
+            clock.now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        raise subprocess.CalledProcessError(1, command, stderr="tab creation failed")
 
     run.side_effect = create_tab
     entry.run()
 
     run.assert_called_once()
-    if delay:
-        assert clock.now == _QUEUED_LAUNCH_DEADLINE + 1, "new-tab was canceled before it completed"
+    if stalls:
+        assert clock.now == _QUEUED_LAUNCH_DEADLINE
         _assert_queued_launch_expired(session, entry)
     else:
         assert entry.status == "failed"

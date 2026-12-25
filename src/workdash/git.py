@@ -749,6 +749,86 @@ class GitHelper:
     def fast_forward_branch(self, worktree: Path, remote_branch: str) -> None:
         run_queue_process(["git", "merge", "--ff-only", remote_branch], cwd=worktree, check=True)
 
+    def fast_forward_clean_pr_checkout(self, worktree: Path, head_sha: str, head_repo: str) -> None:
+        """Advance a clean ancestor to the published PR head, preserving local work."""
+        if self.has_unpublished_work(worktree, head_sha, published_repo=head_repo):
+            return
+        if (
+            run_queue_process(["git", "rev-parse", "HEAD"], cwd=worktree, check=True).stdout.strip()
+            == head_sha
+        ):
+            return
+        # A filter can stall or fail after Git has already changed working files.
+        filters = run_queue_read(
+            [
+                "git",
+                "config",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\..*\.(clean|smudge|process|required)$",
+            ],
+            cwd=worktree,
+            check=False,
+        )
+        if filters.returncode not in (0, 1):
+            raise RuntimeError(
+                f"Cannot inspect Git checkout filters in {worktree}: {filters.stderr.strip()}"
+            )
+        if filters.returncode == 0:
+            raise RuntimeError(
+                f"Cannot fast-forward {worktree} to {head_sha} within the queue deadline: "
+                "Git checkout filters are configured. Update the checkout manually and retry."
+            )
+        signatures = run_queue_read(
+            ["git", "config", "--type=bool", "--get", "merge.verifySignatures"],
+            cwd=worktree,
+            check=False,
+        )
+        if signatures.returncode not in (0, 1) or signatures.stdout.strip() == "true":
+            raise RuntimeError(
+                f"Cannot fast-forward {worktree} to {head_sha} within the queue deadline: "
+                "Git merge signature verification is enabled or unavailable. Update the checkout manually and retry."
+            )
+
+        # Finish the local checkout write even if the deadline passes. Keep Git from
+        # running external helpers or updating other checkouts during that write.
+        remaining_queue_time()
+        try:
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "maintenance.auto=false",
+                    "-c",
+                    "submodule.recurse=false",
+                    "merge",
+                    "--ff-only",
+                    "--no-autostash",
+                    "--no-overwrite-ignore",
+                    "--no-stat",
+                    head_sha,
+                ],
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except (subprocess.CalledProcessError, OSError) as error:
+            remaining_queue_time(cause=error)
+            if not isinstance(error, subprocess.CalledProcessError):
+                raise
+            diagnostic = (
+                error.stderr.strip() or error.stdout.strip() or f"exit code {error.returncode}"
+            )
+            raise RuntimeError(
+                f"Failed to fast-forward {worktree} to {head_sha}: {diagnostic}"
+            ) from error
+        remaining_queue_time()
+
     def fast_forward_branch_before_checkout(self, main_path: Path, branch: str) -> None:
         """Fast-forward a branch before checkout, retaining commits ahead of origin."""
         local_ref = f"refs/heads/{branch}"

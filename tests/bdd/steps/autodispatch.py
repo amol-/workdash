@@ -1635,6 +1635,7 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
 
 
 @then("a coding agent is asked to fix the failing checks")
+@then("a coding agent is asked to fix the failing checks at the published pull request head")
 def at_published_head(scenario_state):
     pr = scenario_state["github"].pull_requests["owner/repo#9"]
     wait_for(lambda: scenario_state.get("agent_launches"))
@@ -1642,6 +1643,8 @@ def at_published_head(scenario_state):
     if "git" in scenario_state:
         git = scenario_state["git"]
         assert git("rev-parse", "HEAD", cwd=cwd) == pr["head"]
+        if "repair_checkout" in scenario_state:
+            assert Path(cwd) == scenario_state["repair_checkout"]
         if "new_issue_checkout" in scenario_state:
             checkout, branch = scenario_state["new_issue_checkout"]
             assert Path(cwd) == checkout
@@ -2740,6 +2743,38 @@ def session_working_on_blocker(scenario_state, monkeypatch, request):
     )
 
 
+@given(
+    parsers.parse(
+        "the selected {selection} points to a failing pull request whose clean checkout is behind"
+    )
+)
+def selected_behind_repair(dashboard_dispatch, scenario_state, monkeypatch, request, selection):
+    resumable_pull_request(
+        dashboard_dispatch,
+        scenario_state,
+        monkeypatch,
+        request,
+        "pull request with failing checks and its checkout is behind",
+    )
+    if selection == "pull request":
+        scenario_state["dashboard_item"] = make_work_item(
+            item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9
+        )
+    else:
+        scenario_state["dashboard_item"] = make_work_item(number=1)
+    scenario_state["repair_checkout"] = (
+        scenario_state["dashboard_session"].config.workdir / "owner_repo_1"
+    )
+
+
+@when("the blocking issue closes")
+def close_autodispatch_blocker(scenario_state):
+    scenario_state["panes"][:] = [p for p in scenario_state["panes"] if p["id"] != 8]
+    scenario_state["github"].issues["owner/repo#2"]["state"] = "CLOSED"
+    scenario_state["blocker"].stop()
+    scenario_state["blocker_cleared"].set()
+
+
 @when("the blocker clears but the replacement cannot start within 24 hours of queueing")
 def replacement_misses_deadline(scenario_state, monkeypatch):
     clock = scenario_state["queue_clock"]
@@ -2766,10 +2801,7 @@ def replacement_misses_deadline(scenario_state, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", slow_zellij)
     clock.now = 24 * 3600 - 1
-    scenario_state["github"].issues["owner/repo#2"]["state"] = "CLOSED"
-    scenario_state["blocker"].stop()
-    scenario_state["panes"][:] = [p for p in scenario_state["panes"] if p["id"] != 8]
-    scenario_state["blocker_cleared"].set()
+    close_autodispatch_blocker(scenario_state)
 
 
 @then("the original coding pane keeps running without a replacement")
@@ -2796,7 +2828,7 @@ def queued_session_in_progress(autodispatch_state):
 
 @then("the progress row shows the session queued with its scope and the item it waits behind")
 def queued_progress_row(autodispatch_state, scenario_state):
-    session = autodispatch_state["session"]
+    session = scenario_state.get("dashboard_session", autodispatch_state["session"])
 
     async def interact(app, pilot):
         progress = app.query_one("#autodispatch-progress", Static)
