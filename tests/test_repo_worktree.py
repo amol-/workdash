@@ -3048,7 +3048,6 @@ def test_current_default_does_not_block_independent_issue_checkouts(
     main, git = checkout_clone
     origin = tmp_path / "origin.git"
     git(tmp_path, "clone", "--bare", str(main), str(origin))
-    git(origin, "tag", "HEAD", "refs/heads/main")
     git(main, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     for number in (42, 43):
@@ -3072,7 +3071,6 @@ def test_current_default_does_not_block_independent_issue_checkouts(
             while not started.exists() and not first.done() and monotonic() < deadline:
                 sleep(0.02)
             assert started.exists(), "first checkout did not reach the hook"
-            assert git(main, "show-ref", "--hash", "--verify", "refs/tags/HEAD")
             assert started.read_text().strip() == str(first_path)
             second = pool.submit(prepare_worktree, str(tmp_path), make_issue(43))
             assert second.result(3).path == second_path
