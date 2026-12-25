@@ -2592,13 +2592,17 @@ def test_committed_replacement_times_out_waiting_for_silent_peer(monkeypatch, tm
         watchdog = Timer(3, peer.shutdown, args=(socket.SHUT_WR,))
         watchdog.start()
         try:
-            with pytest.raises(RuntimeError, match="timed out during the committed handoff"):
+            with pytest.raises(
+                launcher_module.ZellijHandoffUnconfirmedError,
+                match="timed out during the committed handoff",
+            ) as error:
                 zellij.launch_replacement_pane(
                     str(tmp_path),
                     ["/bin/sh", "-c", "true"],
                     zellij_session="test",
                     authorize=lambda _: ["terminal_7"],
                 )
+            assert error.value.pane_id == "terminal_9"
             with peer.makefile("rb") as request:
                 frame = request.readline()
             assert frame.endswith(b"\n")

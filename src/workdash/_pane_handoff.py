@@ -44,7 +44,8 @@ def handoff(
         )
         with _wait_for_ready(listener, context=context, timeout=startup_timeout) as conn:
             closes = authorize_closes(launch)
-            _commit(conn, closes, context=context, ack_timeout=ack_timeout)
+            assert launch.pane_id is not None
+            _commit(conn, closes, pane_id=launch.pane_id, context=context, ack_timeout=ack_timeout)
         return launch
 
 
@@ -82,11 +83,13 @@ def _commit(
     conn: socket.socket,
     closes: list[list[str]],
     *,
+    pane_id: str,
     context: str,
     ack_timeout: float,
 ) -> None:
     """Authorize takeover within the queue budget, then wait for its outcome."""
     from ._queue_budget import remaining_queue_time
+    from .launcher import ZellijHandoffUnconfirmedError
 
     frame = json.dumps(closes).encode() + _FRAME_END
     # A complete frame commits the handoff even if the dashboard disconnects.
@@ -98,11 +101,12 @@ def _commit(
         raise RuntimeError(f"{context}: could not authorize the replacement pane") from error
     conn.settimeout(ack_timeout)
     failure = f"{context}: the replacement pane did not complete the handoff"
-    timed_out = f"{context}: timed out during the committed handoff; check `workdash info`"
     try:
         result = conn.recv(1)
     except TimeoutError as error:
-        raise RuntimeError(timed_out) from error
+        raise ZellijHandoffUnconfirmedError(
+            f"{context}: timed out during the committed handoff; check `workdash info`", pane_id
+        ) from error
     except OSError as error:
         raise RuntimeError(failure) from error
     if result != _OK:

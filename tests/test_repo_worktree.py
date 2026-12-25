@@ -1090,7 +1090,8 @@ def test_queued_checkout_refreshes_refs_without_advancing_existing_checkouts(
         helper = tmp_path / "slow-git-helper.py"
         helper.write_text(
             f"#!{sys.executable}\n"
-            "import os, socket\n"
+            "import os, signal, socket\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
             f"os.chdir({str(tmp_path)!r})\n"
             "with socket.socket(socket.AF_UNIX) as connection:\n"
             "    connection.settimeout(8)\n"

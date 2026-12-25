@@ -34,6 +34,7 @@ from ..editors import BRANCHDIFF_EDITOR
 from ..git import GitHelper, is_repository_name, is_todo_target
 from ..github_client import parse_github_item_url
 from ..launcher import (
+    ZellijHandoffUnconfirmedError,
     ZellijPaneLaunch,
     _zellij_pane_name_for_work_action,
     is_live_zellij_pane,
@@ -1418,7 +1419,10 @@ class WorkdashSession:
                 if not allow_behind:
                     with suppress(subprocess.CalledProcessError, OSError):
                         self.git.refresh_worktree(checkout)
-                if not selection.has_unpublished_work(pr.head_sha, allow_behind=allow_behind):
+                # A queued refresh fetches without moving HEAD, so clean lag is still published.
+                if not selection.has_unpublished_work(
+                    pr.head_sha, allow_behind=allow_behind or remaining_queue_time() is not None
+                ):
                     return no_launch, None
                 _validate_group(group)
                 selected_agent = self._select_coding_agent(agent)
@@ -1605,6 +1609,10 @@ class WorkdashSession:
             )
         except _TakeoverClaimed as claimed:
             return claimed.claim
+        except ZellijHandoffUnconfirmedError as error:
+            # The staged pane can still start an agent after this timeout.
+            self._manual_panes.add(error.pane_id)
+            raise
         except _QueueExpired:
             if not stage_takeover:
                 del self._unconfirmed_launches[launch_key]
@@ -1730,7 +1738,7 @@ class WorkdashSession:
         """Whether this server actively manages the pane.
 
         Active means supervised, deliberately released by autoclose while still alive,
-        or launched manually here; anything else is orphaned.
+        or tracked without supervision; anything else is orphaned.
         """
         pane_id = pane.get("id")
         if not isinstance(pane_id, int):

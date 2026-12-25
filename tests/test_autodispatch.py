@@ -6442,6 +6442,74 @@ def test_queued_blocker_checks_respect_deadline_under_contention(
     )
 
 
+def test_queued_resume_leaves_clean_behind_checkout_for_review(
+    monkeypatch, tmp_path, queued_autodispatch
+):
+    from workdash._queue_budget import reset_queue_deadline, set_queue_deadline
+    from workdash.work_state import PullRequestWorkState
+
+    session, entry, _, _, _ = queued_autodispatch
+    entry.automerge = True
+    session.config.github_username = "testuser"
+    session.config.workdir = str(tmp_path)
+    child = _issue_item(2)
+    checkout = tmp_path / "owner_repo_2"
+    origin = tmp_path / "origin"
+    origin.mkdir()
+
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+    git(origin, "init", "-q", "-b", "feature")
+    git(origin, "config", "user.name", "Test")
+    git(origin, "config", "user.email", "test@example.com")
+    git(origin, "commit", "-qm", "old head", "--allow-empty")
+    old_head = git(origin, "rev-parse", "HEAD")
+    git(tmp_path, "clone", "-q", str(origin), str(checkout))
+    git(checkout, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+    git(checkout, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
+    git(origin, "commit", "-qm", "published head", "--allow-empty")
+    head = git(origin, "rev-parse", "HEAD")
+
+    pr = PullRequestWorkState(
+        item=make_work_item(item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9),
+        state="OPEN",
+        author="testuser",
+        linked_issues=(child,),
+        head_sha=head,
+        head_writable=True,
+        base_ref="main",
+        base_head_sha=None,
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    github = session.backend.github_client
+    github.work_pull_request.return_value = pr
+    github.confirm_ready_ci.return_value = pr
+    github.fetch_worktree_head.return_value = ("feature", "owner/repo")
+    monkeypatch.setattr(session, "_live_panes", lambda: [])
+    launch = MagicMock(return_value={"status": "launched"})
+    monkeypatch.setattr(session, "_launch_coding_pane", launch)
+    token = set_queue_deadline(10)
+    try:
+        resumed = entry._resume_issue(
+            _clean_issue_state(child), "pi", lambda _: None, pending_pr=pr.item
+        )
+    finally:
+        reset_queue_deadline(token)
+
+    assert git(checkout, "rev-parse", "origin/feature") == head
+    assert git(checkout, "rev-parse", "HEAD") == old_head
+    assert resumed is not None
+    assert resumed.pr.resume_stage == "review"
+    assert resumed.result["status"] == "finished"
+    assert resumed.reconciliation is None
+    launch.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "slow_step", ["ci", "reconciliation_prompt", "resume_lock", "git_status", "git_ancestry"]
 )
@@ -6820,7 +6888,15 @@ def test_queued_checkout_respects_remaining_budget(monkeypatch, tmp_path, queued
 
 @pytest.mark.parametrize(
     "outcome",
-    ["started", "close-failed", "expired", "new-claim", "startup-failed", "orphan-exited"],
+    [
+        "started",
+        "close-failed",
+        "late-ack",
+        "expired",
+        "new-claim",
+        "startup-failed",
+        "orphan-exited",
+    ],
 )
 def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
     monkeypatch,
@@ -6853,10 +6929,14 @@ def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
     binary.write_text(
         '#!/bin/sh\n[ "$4" = close-pane ] && [ "$6" != terminal_8 ] || exit 1\n'
         'printf "%s\\n" "$6" >> "$PANE_EVENTS"\n'
+        '[ "$PANE_LATE_ACK" != 1 ] || read -r acknowledged\n'
     )
     binary.chmod(0o755)
     monkeypatch.setenv("PANE_EVENTS", str(events))
     monkeypatch.setenv("SHELL", "/bin/sh")
+    monkeypatch.setenv("PANE_LATE_ACK", "1" if outcome == "late-ack" else "0")
+    if outcome == "late-ack":
+        monkeypatch.setattr(launcher, "_ZELLIJ_COMMAND_TIMEOUT_SECONDS", 1)
     session.config.code_agent_launch_command_tokens.return_value = [
         "/bin/sh",
         "-c",
@@ -6916,7 +6996,7 @@ def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
             argv[argv.index("--") + 1 :],
             cwd=tmp_path,
             env={**os.environ, "ZELLIJ_PANE_ID": "9"},
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -6944,9 +7024,15 @@ def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
     try:
         entry.run()
         stderr = ""
+        if outcome == "late-ack":
+            assert entry.status == "failed"
+            assert "timed out during the committed handoff" in entry.error
+            assert events.read_text().splitlines() == ["terminal_7"]
         if worker is not None:
-            _, stderr = worker.communicate(timeout=3)
-        started = outcome in {"started", "orphan-exited"}
+            _, stderr = worker.communicate(
+                input="closed\n" if outcome == "late-ack" else None, timeout=3
+            )
+        started = outcome in {"started", "orphan-exited", "late-ack"}
         if outcome == "startup-failed":
             assert worker is None
             assert entry.status == "failed"
@@ -6954,7 +7040,18 @@ def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
         else:
             assert worker is not None
             assert worker.returncode == (0 if started else 1), stderr
-        if started:
+        if outcome == "late-ack":
+            assert events.read_text().splitlines() == ["terminal_7", "agent implement"]
+            assert entry.pane is None
+            assert not session.autoclose.is_active("workdash", "terminal_9")
+            with session._lock:
+                claim = session._find_resumed_work_claim(
+                    "owner/repo#ISSUE-1", (tmp_path,), take_over=True
+                )
+            assert claim is not None
+            assert claim["status"] == "already_running"
+            assert claim["pane_id"] == "terminal_9"
+        elif started:
             expected = ["terminal_7"] if outcome == "started" else []
             assert events.read_text().splitlines() == [*expected, "agent implement"]
             assert [pane["id"] for pane in live_panes()] == [10, 9]
@@ -6969,6 +7066,13 @@ def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
                 assert [pane["id"] for pane in live_panes() if pane["id"] != 9] == [10, 8]
                 assert entry.status == "failed"
                 assert "did not complete the handoff" in entry.error
+                with session._lock:
+                    assert (
+                        session._find_resumed_work_claim(
+                            "owner/repo#ISSUE-1", (tmp_path,), take_over=True
+                        )
+                        is None
+                    )
             else:
                 assert not events.read_text()
                 assert [pane["id"] for pane in live_panes() if pane["id"] != 9] == (

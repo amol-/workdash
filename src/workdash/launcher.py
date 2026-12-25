@@ -74,6 +74,14 @@ class ZellijVersionError(RuntimeError):
     """The available Zellij client is older than Workdash requires or cannot be checked."""
 
 
+class ZellijHandoffUnconfirmedError(RuntimeError):
+    """The committed handoff was not acknowledged; the replacement may still start."""
+
+    def __init__(self, message: str, pane_id: str) -> None:
+        super().__init__(message)
+        self.pane_id = pane_id
+
+
 @dataclass(frozen=True)
 class ZellijPaneLaunch:
     session: str | None
