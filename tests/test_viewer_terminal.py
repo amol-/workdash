@@ -16,11 +16,12 @@ def test_item_viewer_pane_keeps_lookup_error_until_dismissed(monkeypatch, tmp_pa
     executable.chmod(0o755)
     monkeypatch.setattr(launcher.shutil, "which", lambda name: str(executable))
     launched = []
-    monkeypatch.setattr(
-        launcher.zellij,
-        "open_viewer",
-        lambda session, command, *, executable: launched.append(command),
-    )
+
+    def launch_pane(command, **kwargs):
+        launched.append(command)
+        return "terminal_17"
+
+    monkeypatch.setattr(launcher, "_launch_zellij_pane", launch_pane)
 
     for target in ("owner/repo#1", "owner/repo#2"):
         launcher.open_item_document(target, zellij_session="test")

@@ -3,7 +3,9 @@
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
@@ -40,6 +42,55 @@ def test_tmp_socket_keeps_its_address_when_user_runtime_directory_appears() -> N
     assert DashboardRecords(environ={"XDG_RUNTIME_DIR": str(runtime)}).load(saved.session) is None
 
 
+def test_tab_ownership_survives_reopen_but_not_fresh_start_or_socket_change(tmp_path) -> None:
+    session = "workdash-9432"
+    env = {"ZELLIJ_SOCKET_DIR": str(tmp_path / "sockets")}
+    records = DashboardRecords(environ=env)
+    token = records.tab_owner_token(session, create=True)
+    assert token
+    assert DashboardRecords(environ=env).tab_owner_token(session) == token
+    other = DashboardRecords(environ={"ZELLIJ_SOCKET_DIR": str(tmp_path / "other-sockets")})
+    assert other.tab_owner_token(session) is None
+
+    records.discard_if_unchanged(session, None)
+    assert records.tab_owner_token(session) is None
+    assert records.tab_owner_token(session, create=True) != token
+
+
+def test_tab_ownership_is_separate_for_sessions_in_the_same_socket_directory(tmp_path):
+    records = DashboardRecords(environ={"ZELLIJ_SOCKET_DIR": str(tmp_path / "sockets")})
+    first, second = "workdash-9432", "workdash-9433"
+    assert records.tab_owner_token(first) is None
+    assert records.tab_owner_token(second) is None
+
+    first_token = records.tab_owner_token(first, create=True)
+    second_token = records.tab_owner_token(second, create=True)
+    assert first_token and second_token and first_token != second_token
+
+    records.discard_if_unchanged(first, None)
+    assert records.tab_owner_token(first) is None
+    assert records.tab_owner_token(second) == second_token
+
+
+def test_concurrent_first_creators_use_the_same_tab_ownership_token(tmp_path, monkeypatch):
+    env = {"ZELLIJ_SOCKET_DIR": str(tmp_path / "sockets")}
+    session = "workdash-9432"
+    ready = Barrier(2, timeout=5)
+    generate_token = dashboard_record.secrets.token_hex
+
+    def generate_after_both_miss(size):
+        ready.wait()
+        return generate_token(size)
+
+    monkeypatch.setattr(dashboard_record.secrets, "token_hex", generate_after_both_miss)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(DashboardRecords(environ=env).tab_owner_token, session, create=True)
+        second = pool.submit(DashboardRecords(environ=env).tab_owner_token, session, create=True)
+        token = first.result()
+        assert token and second.result() == token
+    assert DashboardRecords(environ=env).tab_owner_token(session) == token
+
+
 def test_the_store_publishes_the_approved_address_without_consulting_the_environment(
     monkeypatch,
 ) -> None:
@@ -59,14 +110,13 @@ def test_the_store_publishes_the_approved_address_without_consulting_the_environ
 
 def test_changed_record_cannot_be_overwritten_or_cleared() -> None:
     records = DashboardRecords()
-    with records.dashboard_registration(
-        DashboardRecord("project", os.getpid(), "127.0.0.1:9432", "3"), previous=None
-    ):
-        original = records.load("project")
+    original = DashboardRecord("project", os.getpid(), "127.0.0.1:9432")
+    replacement = DashboardRecord("project", os.getpid() + 1, original.address)
+    with records.dashboard_registration(original, previous=None):
         registration = records.dashboard_registration(original, previous=original)
         path = dashboard_record.SESSIONS_DIR / "project.json"
         raw = json.loads(path.read_text())
-        raw["dashboard"]["pane_id"] = "4"
+        raw["dashboard"]["pid"] = replacement.pid
         path.write_text(json.dumps(raw))
 
         with (
@@ -74,9 +124,7 @@ def test_changed_record_cannot_be_overwritten_or_cleared() -> None:
             registration,
         ):
             pytest.fail("overwrote a changed record")
-    assert records.load("project") == DashboardRecord(
-        "project", original.pid, original.address, "4"
-    )
+    assert records.load("project") == replacement
 
 
 def test_a_failed_quit_time_cleanup_leaves_the_record_without_raising(monkeypatch) -> None:
@@ -150,14 +198,14 @@ def test_session_names_that_differ_only_in_separators_keep_their_own_records() -
         )
 
 
-def test_pane_id_round_trips_and_old_records_remain_usable():
+def test_legacy_record_with_a_pane_id_still_supplies_the_address():
     records = DashboardRecords()
-    with records.dashboard_registration(
-        DashboardRecord("project", os.getpid(), "a:1", "3"), previous=None
-    ):
-        assert records.load("project").pane_id == "3"
+    record = DashboardRecord("project", os.getpid(), "a:1")
+    with records.dashboard_registration(record, previous=None):
         path = dashboard_record.SESSIONS_DIR / "project.json"
         raw = json.loads(path.read_text())
-        del raw["dashboard"]["pane_id"]
+        assert "pane_id" not in raw["dashboard"]
+        raw["dashboard"]["pane_id"] = "3"
         path.write_text(json.dumps(raw))
-        assert records.load("project").pane_id is None
+        assert records.load("project") == record
+    assert records.load("project") == DashboardRecord("project", None, record.address)

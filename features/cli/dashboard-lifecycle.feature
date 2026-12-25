@@ -1,6 +1,11 @@
 @feature:F-CLI-DASHBOARD-LIFECYCLE
 Feature: Start and reopen a persistent dashboard
 
+  Return to your dashboard and conversational assistant without losing
+  ongoing work, even after quitting from a renamed dashboard tab. Preserve
+  work-group layouts and keep assistant failure output available while
+  another terminal is attached.
+
   @id:F-CLI-DASHBOARD-LIFECYCLE-S036 @private_zellij_server
   Scenario: Use the CLI in a new pane after reopening an exited session
     Given a Workdash Zellij session has exited and Workdash knows its original address
@@ -20,6 +25,7 @@ Feature: Start and reopen a persistent dashboard
     When the user starts Workdash from the restored work tab and runs `workdash info` in a new pane without specifying an address
     Then `workdash info` reports the reopened session
     When the user attaches to Zellij, selects the tab containing the reopened dashboard, and presses Space there
+    And the user shows floating panes and selects the Workdash permission pane
     Then Zellij opens the Workdash permission pane in that tab
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S038 @private_zellij_server
@@ -61,10 +67,11 @@ Feature: Start and reopen a persistent dashboard
   Scenario: Restart the dashboard while preserving the conversational agent pane
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
+    And approves Workdash's first Zellij permission prompt
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
-    When the user presses `q` in the dashboard and runs `workdash --debug` from another terminal
+    When the user quits the dashboard, detaches, and runs `workdash --debug` from another terminal
     Then the reopened dashboard is usable and the existing conversational agent pane remains open
-    And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
+    And the `dashboard` tab contains the reopened dashboard above the conversational agent
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S017
   Scenario: Refresh from a sibling shell without replacing the running dashboard
@@ -73,17 +80,18 @@ Feature: Start and reopen a persistent dashboard
     Then the dashboard responds to `/` and its sibling shell accepts work
     When the user runs `workdash --refresh` in the sibling shell
     Then Workdash reports that the new options are ignored and leaves the original dashboard running
-    When the user presses `q` in the dashboard and runs `workdash --debug` from another terminal
-    Then the reopened dashboard is usable and the sibling shell still holds the user's work
-    And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
+    When the user quits the dashboard, detaches, and runs `workdash --debug` from another terminal
+    Then the reopened dashboard is usable and the sibling shell still holds the user's work in the `user` tab
+    And the `dashboard` tab contains the reopened dashboard above the conversational agent
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S027
-  Scenario: Restart the dashboard when its tab holds only the stale pane
+  Scenario: Recreate the dashboard after closing its tab and detaching
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
+    And approves Workdash's first Zellij permission prompt
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
-    When the user opens another tab, closes the dashboard tab's agent pane, quits the dashboard, and runs `workdash --debug`
-    Then the `dashboard` tab is recreated with exactly one `workdash tui` pane: the reopened dashboard
+    When the user quits the dashboard, closes its tab, detaches from Zellij, and runs `workdash --debug` from another terminal
+    Then the `dashboard` tab contains the reopened dashboard above a new configured conversational agent
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S015
   Scenario: Start a second dashboard on a different port
@@ -129,7 +137,64 @@ Feature: Start and reopen a persistent dashboard
     Then the dashboard is above the conversational agent in the work directory, prompted to help manage Workdash projects using its CLI and control skill
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S029
-  Scenario: Reattach without starting another conversational agent
-    Given a Workdash session already exists with a legacy shell pane
+  Scenario: Restore the assistant without replacing a running dashboard
+    Given a Workdash session has a running dashboard and a legacy shell pane but no assistant pane
+    When the user detaches and opens Workdash again
+    Then the original dashboard remains above a new configured conversational agent in the `dashboard` tab
+    And the legacy shell stays open in the `user` tab
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S001
+  Scenario: Reopen after renaming the dashboard tab and its assistant pane
+    Given the user is outside Zellij and has configured a conversational agent
+    When the user launches `workdash` from the terminal
+    And approves Workdash's first Zellij permission prompt
+    Then the dashboard responds to `/` and the user types text in the conversational agent pane
+    When the user renames the dashboard tab and its assistant pane and opens Workdash again
+    Then the original tab is named `dashboard` again and the renamed assistant still holds the user's work below the original dashboard
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S040 @private_zellij_server
+  Scenario: Inspect a failed assistant without losing the running dashboard
+    Given the user has configured a conversational agent
+    When the user starts a new Workdash session
+    And approves Workdash's first Zellij permission prompt
+    And the user closes the assistant and reopens Workdash but the assistant fails to start
+    Then the original dashboard is still usable and the assistant pane shows its startup failure
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S042 @private_zellij_server
+  Scenario: Find out why a stopped dashboard cannot reopen
+    Given the user has configured a conversational agent
+    And the dashboard is configured with a secondary listener
+    When the user starts a new Workdash session
+    And approves Workdash's first Zellij permission prompt
+    And quits the dashboard and detaches
+    And another program takes the dashboard's secondary listener address
+    When the user runs `workdash` to reopen the session
+    Then the command fails and names the occupied address
+    And the conversational agent is still running
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S043 @private_zellij_server
+  Scenario: Restore the dashboard after moving it beside a work shell
+    Given the user has configured a conversational agent
+    When the user starts a new Workdash session
+    And approves Workdash's first Zellij permission prompt
+    And closes the assistant and moves the dashboard pane beside a work shell
+    When the user detaches and opens Workdash again
+    Then the original dashboard remains above a new configured conversational agent in the `dashboard` tab
+    And the user's work shell stays in its own tab with its work intact
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S044 @private_zellij_server
+  Scenario: Keep work in an existing user tab separate from dashboard cleanup
+    Given the user has configured a conversational agent
+    And a saved Workdash session has a work tab named `user` and a spare dashboard shell
     When the user opens Workdash again
-    Then Workdash reuses the existing session without launching a conversational agent
+    Then Workdash warns that it cannot safely reuse the `user` tab
+    And the original `workdash user shell` stays open in the `user` tab and the spare shell stays open in the `dashboard` tab
+
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S041 @private_zellij_server
+  Scenario: Defer dashboard cleanup while another terminal is attached
+    Given the user is outside Zellij and has configured a conversational agent
+    And a dashboard is running alongside a sibling shell
+    Then the dashboard responds to `/` and its sibling shell accepts work
+    When the user opens Workdash from a second terminal without detaching the first
+    Then Workdash warns that moving panes and restoring the assistant must wait
+    And the original dashboard and shell remain available

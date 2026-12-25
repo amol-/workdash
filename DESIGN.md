@@ -72,8 +72,9 @@ otherwise, start Workdash outside Zellij.
   the command's environment, using a Zellij config without conflicting address or
   socket settings. Both variables accept `HOST[:PORT]`. Alternatively, delete the
   saved session and start fresh.
-- Concurrent dashboard restarts are not coordinated. A launcher refuses if it
-  observes a changed address record, but does not reconcile duplicate tabs.
+- Concurrent dashboard restarts and layout repairs are not coordinated. A
+  launcher refuses if it observes a changed address record, but does not
+  reconcile duplicate tabs or assistant panes.
 - Client commands may target any server. Their `--host` overrides
   `WORKDASH_HOST` only for that invocation.
 

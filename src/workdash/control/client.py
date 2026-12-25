@@ -10,7 +10,7 @@ import urllib.request
 from http import HTTPStatus
 from importlib.metadata import version
 from ipaddress import ip_address
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from .session import WorkdashControlError, server_address
 
@@ -78,14 +78,17 @@ class WorkdashControlClient:
         return session, info
 
 
-class _DashboardIdentity(TypedDict):
+class DashboardIdentity(TypedDict):
+    """The serving dashboard's Zellij and address identity reported by the control API."""
+
     session: str
     session_id: str | None
     socket_namespace: str | None
     primary_address: str | None
+    pane_id: NotRequired[str]
 
 
-def probe_dashboard_session(address: str) -> _DashboardIdentity | None:
+def probe_dashboard_session(address: str) -> DashboardIdentity | None:
     """Ask the server for its Zellij session identity and primary address.
 
     ``None`` means nothing listens at that address. An answer that is not a Workdash
@@ -102,12 +105,16 @@ def probe_dashboard_session(address: str) -> _DashboardIdentity | None:
             session_id = info.get("session_id")
             namespace = info.get("socket_namespace")
             primary = info.get("primary_address")
-            return {
+            identity: DashboardIdentity = {
                 "session": session,
                 "session_id": session_id if isinstance(session_id, str) and session_id else None,
                 "socket_namespace": namespace if isinstance(namespace, str) and namespace else None,
                 "primary_address": primary if isinstance(primary, str) and primary else None,
             }
+            pane_id = info.get("pane_id")
+            if isinstance(pane_id, str) and pane_id.isascii() and pane_id.isdecimal():
+                identity["pane_id"] = pane_id
+            return identity
         except WorkdashControlError as error:
             if error.code == "server_unreachable":
                 return None

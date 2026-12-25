@@ -10,6 +10,7 @@ import urllib.request
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -103,7 +104,7 @@ def analysis_dashboard(tmp_path, monkeypatch):
         assert release.wait(10), "test did not release analysis pane"
         run_agent(*args, **kwargs)
 
-    def open_viewer(session, argv, *, executable):
+    def open_viewer(session, argv, *, executable, built_in):
         subprocess.run(argv, check=True, capture_output=True)
         return "terminal_17"
 
@@ -182,7 +183,7 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
     issue = analysis_dashboard["issue"]
     viewer_args = []
 
-    def open_viewer(session, argv, *, executable):
+    def open_viewer(session, argv, *, executable, built_in):
         assert session == "workdash-18765"
         executable_index = argv.index(executable)
         viewer_args.extend(argv[executable_index + 1 :])
@@ -219,8 +220,9 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setenv("WORKDASH_HOST", dashboard_address)
     monkeypatch.setenv("WORKDASH_SESSION_ADDRESS", dashboard_address)
+    monkeypatch.setattr(workdash.os, "execvp", lambda *_: None)
     with patch.object(WorkdashApp, "run", lambda app, **_: asyncio.run(open_saved_analysis(app))):
-        assert workdash.main([]) == 0
+        assert workdash.main(["--persistent-pane"]) == 0
 
     def open_request(request, *, timeout):
         if request.host != dashboard_address:
@@ -250,8 +252,15 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
             await _wait_for(pilot, lambda: "terminal_31" in status.render().plain)
             return status.render().plain
 
+    run = subprocess.run
+
+    def run_with_offline_github(command, *args, **kwargs):
+        if Path(command[0]).name == "gh":
+            return offline_github(command, *args, **kwargs)
+        return run(command, *args, **kwargs)
+
     monkeypatch.setattr(view, "load_config", lambda: config)
-    monkeypatch.setattr(view.subprocess, "run", offline_github)
+    monkeypatch.setattr(subprocess, "run", run_with_offline_github)
     monkeypatch.setattr(
         urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request)
     )

@@ -579,6 +579,7 @@ class WorkdashCommands:
             primary_address=control_address,
             zellij_session_id=os.getenv("ZELLIJ_SESSION_ID"),
             zellij_socket_namespace=records.socket_namespace,
+            zellij_pane_id=os.getenv("ZELLIJ_PANE_ID"),
         )
         app = WorkdashApp(
             work_items=session.work_items,
@@ -671,7 +672,6 @@ class WorkdashCommands:
                             zellij_session,
                             os.getpid(),
                             f"{host}:{port}",
-                            os.getenv("ZELLIJ_PANE_ID"),
                         ),
                         previous=previous,
                     )
@@ -705,8 +705,8 @@ class WorkdashCommands:
         return config, backend
 
 
-def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> int:
-    pane_args = [
+def _dashboard_pane_args(options: CLIOptions) -> list[str]:
+    return [
         flag
         for flag, enabled in (
             ("--debug", options.debug),
@@ -715,6 +715,10 @@ def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> 
         )
         if enabled
     ]
+
+
+def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> int:
+    pane_args = _dashboard_pane_args(options)
     config_access_error = None
     try:
         CONFIG_PATH.lstat()
@@ -801,10 +805,12 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
                 "created by an older Zellij. Run 'workdash --dependencies' to update the "
                 "managed Zellij, then run 'workdash' outside Zellij to start a new session."
             )
-        if launcher.dashboard_is_running(
+        if dashboard := launcher.running_dashboard_in_session(
             session, control_address=control_address, session_id=session_id
         ):
             print("Workdash is already running; new options are ignored.", flush=True)
+            if not options.persistent_pane:
+                launcher.zellij.restore_dashboard_layout(session, dashboard.get("pane_id"))
             return 0
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr, flush=True)
@@ -830,17 +836,23 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         return 1
 
     commands = WorkdashCommands()
-    if commands._preflight_dashboard() is None:
+    config = commands._preflight_dashboard()
+    if config is None:
         return 1
 
     try:
-        if launcher.dashboard_is_running(
+        if dashboard := launcher.running_dashboard_in_session(
             session, control_address=control_address, session_id=session_id
         ):
             print(f"Workdash is already running at {address}; use that dashboard.", flush=True)
+            if not options.persistent_pane:
+                launcher.zellij.restore_dashboard_layout(session, dashboard.get("pane_id"))
             return 0
-        if not options.persistent_pane and (pane := os.getenv("ZELLIJ_PANE_ID")):
-            launcher.zellij.name_dashboard_pane(session, pane)
+        if not options.persistent_pane:
+            launcher.zellij.start_dashboard_in_session(
+                session, address, _dashboard_pane_args(options), config
+            )
+            return 0
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr, flush=True)
         return 1
@@ -851,9 +863,7 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
             "Dashboard exited. Ctrl+Q quits the entire Zellij session and all its panes.",
             flush=True,
         )
-        if options.persistent_pane:
-            shell = os.environ.get("SHELL") or "/bin/sh"
-            os.execvp(shell, [shell, "-i"])
+        launcher.exec_dashboard_shell()
     return result
 
 

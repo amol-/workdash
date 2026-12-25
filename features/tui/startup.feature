@@ -25,10 +25,10 @@ Feature: Open the dashboard in Zellij
     Then the Workdash permission prompt is available again in that tab
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S002
-  Scenario: Open a populated dashboard in the current pane
+  Scenario: Open a populated dashboard from a Workdash shell
     Given the user is in a Zellij session with a Workdash address and has a tracked issue titled "Fix the issue"
     When the user runs `workdash`
-    Then the dashboard opens in the current pane and shows "Fix the issue"
+    Then the dashboard opens in the `dashboard` tab and shows "Fix the issue"
 
   @id:F-TUI-STARTUP-S003
   Scenario Outline: Find out how to start a dashboard from a differently named Zellij session
