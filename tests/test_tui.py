@@ -45,6 +45,7 @@ from workdash.tui.app import (
 )
 from workdash.tui.dialogs import YesNoDialog
 from workdash.work_state import ReadyWork, ScopedReadyWork
+from worktree_fake import install_worktree_fake
 
 _DEFAULT_TUI_CONFIG = WorkdashConfig(
     agents={
@@ -2236,7 +2237,9 @@ def test_terminal_failure_reports_details_and_clears_progress(
     if failure == "worktree":
         session.git.create_worktree.side_effect = RuntimeError("worktree failed")
     else:
-        session.git.create_worktree.side_effect = lambda _main, path, *_: path.mkdir()
+        session.git.create_worktree.side_effect = lambda _main, path, *_args, **_kwargs: (
+            path.mkdir()
+        )
 
     def fail_launch(command, *, timeout=None, **_kwargs):
         if "list-panes" in command:
@@ -2388,7 +2391,7 @@ def test_code_selection_handles_launch_failures_and_late_claims(
     prepare = MagicMock(return_value=str(worktree))
     if outcome == "worktree failure":
         prepare.side_effect = RuntimeError("worktree failed")
-    monkeypatch.setattr(control_module, "ensure_worktree", prepare)
+    install_worktree_fake(monkeypatch, prepare)
     monkeypatch.setattr(control_module, "get_merge_base", lambda *a, **k: None)
     monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", lambda *a, **k: "Briefing")
     launch = MagicMock(side_effect=RuntimeError("coding launch failed"))

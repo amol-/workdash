@@ -33,6 +33,7 @@ from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.tui.autodispatch import AutodispatchPanel
 from workdash.workdash import main
+from worktree_fake import install_worktree_fake
 
 from .common import install_zellij_agent_fakes, make_work_item, run_app, wait_for_ui
 from .triage import is_linked_issues_query, linked_issues_response
@@ -581,11 +582,12 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
     )
     session.git = MagicMock()
     session.git.find_worktree_for_branch.return_value = None
+    session.git.create_worktree.side_effect = lambda _main, path, *_args, **_kwargs: path.mkdir()
     install_zellij_agent_fakes(scenario_state, monkeypatch)
     worktree = tmp_path / "owner_repo_9"
     worktree.mkdir()
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *args, **kwargs: None)
-    monkeypatch.setattr(control_module, "ensure_worktree", lambda *args, **kwargs: str(worktree))
+    install_worktree_fake(monkeypatch, lambda *args, **kwargs: str(worktree))
     monkeypatch.setattr(control_module, "get_merge_base", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
@@ -1425,7 +1427,7 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
         pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
     if condition.startswith("approved"):
         from workdash.git import GitHelper
-        from workdash.repo_worktree import ensure_worktree, existing_worktree_path
+        from workdash.repo_worktree import existing_worktree_path, prepare_worktree
 
         pr["review_decision"] = "APPROVED"
         if condition.endswith("checkout is behind"):
@@ -1475,7 +1477,8 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
         if condition == "approved pull request with passing checks":
             (session.config.workdir / "owner_repo_1").rmdir()
             monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
-            monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
+            monkeypatch.setattr(control_module, "prepare_worktree", prepare_worktree)
+
             session.git = GitHelper()
             assert not list(session.config.workdir.iterdir())
             return
@@ -1575,8 +1578,8 @@ def unpublished_todo(dashboard_dispatch, scenario_state, monkeypatch, local_work
 def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=False):
     from workdash.git import GitHelper
     from workdash.repo_worktree import (
-        ensure_worktree,
         existing_worktree_path,
+        prepare_worktree,
     )
 
     session = scenario_state["dashboard_session"]
@@ -1627,7 +1630,8 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
         git("push", "-q", "origin", "branch", cwd=publisher)
     pr["checks"][pr["head"]] = next(iter(pr["checks"].values()))
     monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
-    monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
+    monkeypatch.setattr(control_module, "prepare_worktree", prepare_worktree)
+
     session.git = GitHelper()
     scenario_state["git"] = git
     return worktree

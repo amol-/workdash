@@ -44,6 +44,13 @@ Feature: Start and resume work on the dashboard
     When I press "c" and then Esc in the code menu
     Then I return to the dashboard without starting an agent or preparing a checkout
 
+  @id:F-WORKTREES-CONCURRENT-S001
+  Scenario: Open another issue while a checkout is being prepared
+    Given issues #42 and #43 from the same repository are on the dashboard
+    When `workdash terminal owner/repo#42` is waiting for its checkout and I use the code menu to open terminals for #43 and then #42
+    Then the terminal for #43 opens before the command for #42 finishes
+    And the dashboard terminal and the command for #42 both open in the same ready checkout
+
   @id:F-WORKTREES-PR-S001
   Scenario: Inspect a pull request's changes in a terminal
     Given a pull request by another author is selected

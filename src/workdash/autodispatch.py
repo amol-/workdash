@@ -775,13 +775,15 @@ class _AutodispatchSession:
             guard = (
                 self.owner._protect_resumed_checkout(resumed.target, state.head_sha)
                 if resumed and state and state.state == "OPEN" and state.head_sha == head
-                else contextlib.nullcontext((None, False))
+                else contextlib.nullcontext(("authorized", None))
             )
             merged = False
-            with guard as (claim, unpublished):
-                if unpublished:
+            with guard as (authorization, claim):
+                if authorization == "defer" and not claim:
+                    return "waiting"
+                if authorization == "unpublished":
                     return "redispatch"
-                if not claim:
+                if authorization == "authorized":
                     if resumed:
                         readiness = self._merge_readiness(
                             state, head, require_approval=require_approval

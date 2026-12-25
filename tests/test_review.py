@@ -383,7 +383,9 @@ def test_review_checkout_removal_failure_is_logged_and_preserves_the_review_resu
         with pytest.raises(RuntimeError, match="review failed"):
             session.review(target="owner/repo#PR-2")
     else:
-        assert session.review(target="owner/repo#PR-2")["head_sha"] == head
+        result = session.review(target="owner/repo#PR-2")
+        assert result["status"] == "reviewed"
+        assert result["head_sha"] == head
     assert checkout is not None
     assert checkout.exists()
     assert str(checkout) in caplog.text
@@ -1586,6 +1588,55 @@ def test_stopped_review_does_not_retry_after_running_pane_finishes(setup_review,
             release.set()
         assert review.result(5)["status"] == "stopped"
     assert panes == ["terminal_1"]
+
+
+def test_review_checkout_preparation_leaves_session_and_other_reviews_available(
+    setup_review, monkeypatch
+):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from dataclasses import replace
+    from threading import Event
+
+    session, path = setup_review
+    session.work_items.append(replace(session.work_items[1], number=3))
+    preparing, release, joined = Event(), Event(), Event()
+    preparations = []
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+
+    def prepare(_workdir, item, **kwargs):
+        preparations.append(item.number)
+        if item.number == 2:
+            preparing.set()
+            assert release.wait(10)
+        return str(path)
+
+    def review(item, **kwargs):
+        return {"status": "reviewed", "document_path": str(kwargs["document"])}
+
+    monkeypatch.setattr(control, "Future", ObservedFuture)
+    monkeypatch.setattr(control, "ensure_worktree", prepare)
+    monkeypatch.setattr(control, "review_pull_request", review)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(session.review, target="owner/repo#PR-2")
+        try:
+            assert preparing.wait(5)
+            items = pool.submit(session.list_items).result(2)["items"]
+            assert {item["number"] for item in items} == {1, 2, 3}
+            other = pool.submit(session.review, target="owner/repo#PR-3").result(2)
+            assert other["status"] == "reviewed"
+            duplicate = pool.submit(session.review, target="owner/repo#PR-2")
+            assert joined.wait(5)
+            assert not duplicate.done()
+        finally:
+            release.set()
+        result = first.result(5)
+        assert result["status"] == "reviewed"
+        assert duplicate.result(5) == result
+    assert preparations == [2, 3]
 
 
 def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(

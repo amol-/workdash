@@ -18,6 +18,7 @@ from workdash.control.httpserver.app import make_control_app
 from workdash.control.session import format_work_item_id
 from workdash.models import WorkItem, WorkItemType, worktree_item_number
 from workdash.repo_worktree import worktree_path
+from worktree_fake import install_worktree_fake
 
 from .common import (
     ensure_api_session,
@@ -60,7 +61,7 @@ def _install_fake_ensure_worktree(
         todo = item.todo_target is not None
         return str(worktree_path(workdir, repo, worktree_item_number(item), todo=todo))
 
-    monkeypatch.setattr("workdash.control.session.ensure_worktree", ensure_worktree)
+    install_worktree_fake(monkeypatch, ensure_worktree)
     monkeypatch.setattr(
         "workdash.control.session.analysis_worktree",
         lambda *args, **kwargs: nullcontext(ensure_worktree(*args, **kwargs)),

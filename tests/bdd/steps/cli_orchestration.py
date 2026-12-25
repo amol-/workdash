@@ -16,6 +16,7 @@ from gh_work_state_fake import failure, install_fake_github
 from workdash.backend import compute_suggestion_markers
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from worktree_fake import install_worktree_fake
 
 from .common import NOW_UTC, ensure_api_session, install_zellij_agent_fakes, make_work_item
 
@@ -80,7 +81,6 @@ def _run_workdash(
             return str(analysis_path)
 
     github_run = subprocess.run
-    ensure_worktree = control_module.ensure_worktree
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -251,22 +251,22 @@ def _run_workdash(
                 else True
             ),
             find_worktree_for_branch=lambda *_: None,
+            pull_ff_only=lambda *_: None,
+            repository_matches=lambda *_: True,
         ),
     )
     if "api_session" in scenario_state and not real_worktree:
         scenario_state["api_session"].git = control_module.GitHelper()
-    monkeypatch.setattr(
-        control_module,
-        "ensure_worktree",
-        ensure_worktree
-        if real_worktree
-        else lambda workdir, item, **_kwargs: (
-            scenario_state.setdefault("ensure_calls", []).append((workdir, item))
-            or scenario_state.get("pr_worktree_paths", {}).get(
-                item.number, str(Path(workdir) / "owner_repo_1")
-            )
-        ),
-    )
+    if not real_worktree:
+        install_worktree_fake(
+            monkeypatch,
+            lambda workdir, item, **_kwargs: (
+                scenario_state.setdefault("ensure_calls", []).append((workdir, item))
+                or scenario_state.get("pr_worktree_paths", {}).get(
+                    item.number, str(Path(workdir) / "owner_repo_1")
+                )
+            ),
+        )
     monkeypatch.setattr(
         control_module,
         "analysis_worktree",

@@ -6,16 +6,23 @@ import asyncio
 import json
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
+from io import StringIO
 from pathlib import Path
+from threading import Event
 from typing import Any
+from wsgiref.simple_server import make_server
 
 import pytest
 from pytest_bdd import given, parsers, then, when
 from textual.widgets import Static
 
 from gh_work_state_fake import AFTER_PUSH, comment, install_fake_github, thread
+from workdash import workdash as cli
 from workdash.backend import WorkdashBackend
+from workdash.control.httpserver.app import make_control_app
 from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.tui.app import CodeDialog
@@ -65,9 +72,7 @@ def _install_fake_git(
         if cmd[:3] == ["gh", "issue", "develop"]:
             raise subprocess.CalledProcessError(1, cmd)
         if cmd[:3] == ["gh", "repo", "clone"] or cmd[:2] == ["git", "clone"]:
-            target = Path(cmd[-1])
-            target.mkdir(parents=True, exist_ok=True)
-            cloned_repositories[target] = cmd[-2]
+            cloned_repositories[Path(cmd[-1])] = cmd[-2]
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--show-toplevel"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"]), stderr="")
@@ -92,33 +97,23 @@ def _install_fake_git(
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
         if cmd[:2] == ["git", "switch"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/HEAD"]:
+        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "remote", "get-url", "upstream"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[:3] == ["git", "remote", "add"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:3] == ["git", "remote", "set-url"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:3] == ["git", "worktree", "prune"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
         if cmd[:2] == ["git", "show-ref"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[:3] == ["git", "worktree", "list"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=_porcelain(), stderr="")
         if cmd[:3] == ["git", "worktree", "add"]:
-            wt_path = Path(cmd[-2]) if cmd[-3] == "-b" or "-b" in cmd else Path(cmd[3])
-            # Layout: either ["add", "-b", branch, path, start] or ["add", path, branch]
-            if "-b" in cmd:
-                path_index = cmd.index("-b") + 2
-                wt_path = Path(cmd[path_index])
-            elif "--detach" in cmd:
-                wt_path = Path(cmd[4])
-            else:
-                wt_path = Path(cmd[3])
+            wt_path = Path(cmd[4] if "--detach" in cmd else cmd[3])
             wt_path.mkdir(parents=True, exist_ok=True)
             if source_repository is not None and (
-                cloned_repositories.get(kwargs.get("cwd")) == source_repository
+                cloned_repositories.get(kwargs["cwd"]) == source_repository
             ):
                 for name, content in target_source.items():
                     source = wt_path / name
@@ -131,7 +126,7 @@ def _install_fake_git(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:2] == ["git", "pull"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:3] == ["git", "branch", "-f"]:
+        if cmd[:2] == ["git", "branch"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         raise AssertionError(f"Unexpected command in worktree scenario: {cmd}")
 
@@ -224,10 +219,12 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
                 assert "new-pane" in command, command
                 cwd = command[command.index("--cwd") + 1]
                 scenario_state["terminal_cwd"] = Path(cwd)
-                scenario_state["panes"].append(
-                    {"id": 22, "title": f"terminal_{Path(cwd).name}", "pane_cwd": cwd}
+                panes = scenario_state["panes"]
+                pane_id = 22 + len(panes)
+                panes.append(
+                    {"id": pane_id, "title": f"terminal_{Path(cwd).name}", "pane_cwd": cwd}
                 )
-                mark_pane_started(command, "22")
+                mark_pane_started(command, str(pane_id))
                 payload = ""
             case _:
                 assert command[0] == "git", command
@@ -241,6 +238,12 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
 @given("an issue is selected for a repository I have not cloned")
 def _select_new_issue(scenario_state, worktree_remote):
     scenario_state["dashboard_item"] = make_work_item(number=42, title="Keyboard shortcuts")
+
+
+@given("issues #42 and #43 from the same repository are on the dashboard")
+def _two_dashboard_issues(scenario_state, worktree_remote):
+    _select_new_issue(scenario_state, worktree_remote)
+    scenario_state["other_issue"] = make_work_item(number=43, title="Improve help text")
 
 
 @given("a pull request by another author is selected")
@@ -385,6 +388,98 @@ def _back_out_of_autostart_prompt(choice, scenario_state):
         interactions=interactions,
     )
     scenario_state["autostart_launches"] = launches
+
+
+@when(
+    "`workdash terminal owner/repo#42` is waiting for its checkout and I use the code menu to "
+    "open terminals for #43 and then #42"
+)
+def _open_terminals_during_checkout(scenario_state, tmp_path, monkeypatch):
+    issue = scenario_state["dashboard_item"]
+    items = [issue, scenario_state["other_issue"]]
+    config, session = _make_session(issue, tmp_path, monkeypatch)
+    session.work_items = items
+    preparing, release, dashboard_requested = Event(), Event(), Event()
+    output = StringIO()
+    monkeypatch.setattr(cli, "print", partial(print, file=output), raising=False)
+    run = subprocess.run
+
+    def slow_checkout(command, **kwargs):
+        result = run(command, **kwargs)
+        if command[:3] == ["git", "worktree", "add"] and command[-1] == "issue-42":
+            preparing.set()
+            assert release.wait(10), "checkout was not released"
+        return result
+
+    monkeypatch.setattr(subprocess, "run", slow_checkout)
+
+    def open_dashboard_terminal(item):
+        if item.number == issue.number:
+            dashboard_requested.set()
+        result = session.terminal(target=format_work_item_id(item))
+        scenario_state[f"dashboard_checkout_{item.number}"] = Path(result["cwd"])
+        return result
+
+    async def interactions(app, pilot):
+        footer = app.query_one("#status-footer", Static)
+
+        async def open_terminal(direction, number):
+            async with asyncio.timeout(5):
+                await pilot.press(direction, "c", "t")
+                while footer.render().plain != f"Opened terminal for issue owner/repo#{number}.":
+                    assert not footer.render().plain.startswith("Terminal failed")
+                    await asyncio.sleep(0.01)
+
+        command = asyncio.create_task(
+            asyncio.to_thread(cli.main, ["terminal", "owner/repo#42", "--host", host])
+        )
+        try:
+            assert await asyncio.to_thread(preparing.wait, 5), "CLI never began preparing #42"
+            await open_terminal("down", 43)
+            scenario_state["command_still_waiting"] = not command.done()
+
+            same_issue = asyncio.create_task(open_terminal("up", 42))
+            assert await asyncio.to_thread(dashboard_requested.wait, 5), (
+                "dashboard never requested #42"
+            )
+            done, _ = await asyncio.wait({same_issue}, timeout=0.2)
+            assert not done, "dashboard did not wait for issue #42's checkout"
+        finally:
+            release.set()
+        await same_issue
+        assert await asyncio.wait_for(command, 5) == 0
+
+    with make_server("127.0.0.1", 0, make_control_app(session)) as server:
+        host = f"127.0.0.1:{server.server_port}"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            serving = pool.submit(server.serve_forever)
+            try:
+                run_app(
+                    config=config,
+                    work_items=items,
+                    session=session,
+                    interactions=interactions,
+                    terminal_callback=open_dashboard_terminal,
+                )
+            finally:
+                server.shutdown()
+                serving.result(timeout=5)
+    scenario_state["terminal_command_output"] = output.getvalue()
+
+
+@then("the terminal for #43 opens before the command for #42 finishes")
+def _other_issue_opens_first(scenario_state):
+    assert scenario_state["command_still_waiting"]
+    assert _git(scenario_state["dashboard_checkout_43"], "branch", "--show-current") == "issue-43"
+
+
+@then("the dashboard terminal and the command for #42 both open in the same ready checkout")
+def _terminal_requests_share_ready_checkout(scenario_state):
+    checkout = scenario_state["dashboard_checkout_42"]
+    assert f"Cwd: {checkout}" in scenario_state["terminal_command_output"].splitlines()
+    assert _git(checkout, "branch", "--show-current") == "issue-42"
+    assert _git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-42"
+    assert (checkout / "source.py").read_text() == _DEFAULT_CODE
 
 
 def _make_session(item, tmp_path, monkeypatch):

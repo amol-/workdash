@@ -58,7 +58,7 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
         path == worktree and candidate == item
     )
     session.git.find_worktree_for_branch.return_value = None
-    session.git.create_worktree.side_effect = lambda _main, path, *_: path.mkdir()
+    session.git.create_worktree.side_effect = lambda _main, path, *_args, **_kwargs: path.mkdir()
 
     def launch_pane(command, **_kwargs):
         if "new-tab" in command:
