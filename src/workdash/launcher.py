@@ -1495,17 +1495,6 @@ class Zellij:
         """Stage prepared shell argv and let ``authorize`` choose which predecessors to close."""
         context = "Failed to replace coding panes in zellij"
 
-        def launch_staged(command: list[str]) -> ZellijPaneLaunch:
-            return self._launch_work_pane(
-                repo_path,
-                command,
-                context=context,
-                work_action="code",
-                zellij_session=zellij_session,
-                group=group,
-                staged=True,
-            )
-
         def authorize_closes(launch: ZellijPaneLaunch) -> list[list[str]]:
             session = launch.session
             assert session is not None
@@ -1536,14 +1525,35 @@ class Zellij:
                     )
             return [_close_zellij_pane_command(session, pane) for pane in predecessors]
 
-        return _pane_handoff.handoff(
-            shell_argv,
-            launch_staged=launch_staged,
-            authorize_closes=authorize_closes,
-            context=context,
-            startup_timeout=_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS,
-            ack_timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-        )
+        def handoff(*, floating: bool = False) -> ZellijPaneLaunch:
+            def launch_staged(command: list[str]) -> ZellijPaneLaunch:
+                return self._launch_work_pane(
+                    repo_path,
+                    command,
+                    context=context,
+                    work_action="code",
+                    zellij_session=zellij_session,
+                    group=group,
+                    staged=True,
+                    floating=floating,
+                )
+
+            return _pane_handoff.handoff(
+                shell_argv,
+                launch_staged=launch_staged,
+                authorize_closes=authorize_closes,
+                context=context,
+                startup_timeout=_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS,
+                ack_timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+
+        try:
+            return handoff()
+        except _ZellijSplitRefused:
+            if group is None:
+                raise
+        # A refused tile may already have connected. Start a new handoff for the retry.
+        return handoff(floating=True)
 
     def launch_pane_and_wait(
         self,
@@ -1745,6 +1755,7 @@ class Zellij:
         zellij_session: str | None,
         group: str | None,
         staged: bool = False,
+        floating: bool = False,
     ) -> ZellijPaneLaunch:
         target_session = (zellij_session or "").strip()
         if not target_session and (staged or not os.getenv("ZELLIJ", "").strip()):
@@ -1757,28 +1768,19 @@ class Zellij:
             _resolve_zellij_binary(), target_session, group, context=context
         )
 
-        def launch(*, floating: bool = False) -> str | None:
-            return _launch_zellij_pane(
-                command,
-                context=context,
-                zellij_session=target_session or None,
-                cwd=repo_path,
-                name=pane_title,
-                checked_executable=command[0]
-                if staged or work_action in {"terminal", "diff", "edit"}
-                else None,
-                tab_id=tab_id,
-                floating=floating,
-                staged=staged,
-            )
-
-        if staged and tab_id is not None:
-            try:
-                pane_id = launch()
-            except _ZellijSplitRefused:
-                pane_id = launch(floating=True)
-        else:
-            pane_id = launch()
+        pane_id = _launch_zellij_pane(
+            command,
+            context=context,
+            zellij_session=target_session or None,
+            cwd=repo_path,
+            name=pane_title,
+            checked_executable=command[0]
+            if staged or work_action in {"terminal", "diff", "edit"}
+            else None,
+            tab_id=tab_id,
+            floating=floating,
+            staged=staged,
+        )
         if pane_id is None:
             raise RuntimeError(
                 f"{context}: the {'replacement pane' if staged else 'Zellij pane'} never ran"

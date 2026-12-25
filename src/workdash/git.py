@@ -758,37 +758,7 @@ class GitHelper:
             == head_sha
         ):
             return
-        # A filter can stall or fail after Git has already changed working files.
-        filters = run_queue_read(
-            [
-                "git",
-                "config",
-                "--name-only",
-                "--get-regexp",
-                r"^filter\..*\.(clean|smudge|process|required)$",
-            ],
-            cwd=worktree,
-            check=False,
-        )
-        if filters.returncode not in (0, 1):
-            raise RuntimeError(
-                f"Cannot inspect Git checkout filters in {worktree}: {filters.stderr.strip()}"
-            )
-        if filters.returncode == 0:
-            raise RuntimeError(
-                f"Cannot fast-forward {worktree} to {head_sha} within the queue deadline: "
-                "Git checkout filters are configured. Update the checkout manually and retry."
-            )
-        signatures = run_queue_read(
-            ["git", "config", "--type=bool", "--get", "merge.verifySignatures"],
-            cwd=worktree,
-            check=False,
-        )
-        if signatures.returncode not in (0, 1) or signatures.stdout.strip() == "true":
-            raise RuntimeError(
-                f"Cannot fast-forward {worktree} to {head_sha} within the queue deadline: "
-                "Git merge signature verification is enabled or unavailable. Update the checkout manually and retry."
-            )
+        self._check_pr_checkout_update(worktree, head_sha)
 
         # Finish the local checkout write even if the deadline passes. Keep Git from
         # running external helpers or updating other checkouts during that write.
@@ -813,6 +783,7 @@ class GitHelper:
                     head_sha,
                 ],
                 cwd=worktree,
+                env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
                 capture_output=True,
                 text=True,
                 check=True,
@@ -828,6 +799,65 @@ class GitHelper:
                 f"Failed to fast-forward {worktree} to {head_sha}: {diagnostic}"
             ) from error
         remaining_queue_time()
+
+    def _check_pr_checkout_update(self, worktree: Path, head_sha: str) -> None:
+        """Refuse fast-forwards that need external helpers or update nested checkouts."""
+
+        def config(*args: str) -> str:
+            result = run_queue_read(["git", "config", *args], cwd=worktree, check=False)
+            if result.returncode not in (0, 1):
+                raise RuntimeError(
+                    f"Cannot inspect Git config in {worktree}: {result.stderr.strip()}"
+                )
+            return result.stdout.strip()
+
+        def refuse(reason: str) -> None:
+            raise RuntimeError(
+                f"Cannot fast-forward {worktree} to {head_sha} within the queue deadline: "
+                f"{reason}. Update the checkout manually and retry."
+            )
+
+        branch = self.get_current_branch(worktree)
+        merge_options = config("--get", f"branch.{branch}.mergeOptions")
+        # Git accepts quoted and abbreviated options in branch merge options.
+        if config("--type=bool", "--get", "merge.verifySignatures") == "true" or re.search(
+            r"(?:^|\s)--veri", merge_options.translate(str.maketrans("", "", "'\"\\"))
+        ):
+            refuse("Git merge signature verification is enabled")
+        recurse = config("--type=bool", "--get", "submodule.recurse") == "true"
+        drivers = {
+            key.removeprefix("filter.").rpartition(".")[0]
+            for key in config(
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\..*\.(clean|smudge|process|required)$",
+            ).split("\0")
+            if key
+        }
+        if not (drivers or recurse):
+            return
+
+        # Git's quoted path format can be fed directly to check-attr --stdin.
+        git = ["git", "-c", "core.quotePath=true"]
+        paths = set()
+        for tree in ("HEAD", head_sha):
+            entries = run_queue_read([*git, "ls-tree", "-r", tree], cwd=worktree).stdout
+            for entry in entries.splitlines():
+                mode, _, path = entry.partition("\t")
+                if recurse and mode.startswith("160000 "):
+                    refuse("Git recursive submodule updates are enabled")
+                paths.add(path)
+        if drivers and paths:
+            paths_input = "\n".join(paths) + "\n"
+            for source in ([], ["--cached"], ["--source", head_sha]):
+                attrs = run_queue_read(
+                    [*git, "check-attr", "--stdin", *source, "filter"],
+                    cwd=worktree,
+                    input=paths_input,
+                ).stdout
+                if any(line.rpartition(": filter: ")[2] in drivers for line in attrs.splitlines()):
+                    refuse("Git checkout filters apply to tracked paths")
 
     def fast_forward_branch_before_checkout(self, main_path: Path, branch: str) -> None:
         """Fast-forward a branch before checkout, retaining commits ahead of origin."""

@@ -6451,7 +6451,10 @@ def test_queued_blocker_checks_respect_deadline_under_contention(
         "ignored",
         "ahead",
         "diverged",
+        "unused_filter",
         "filter",
+        "branch_signature",
+        "recursive_submodules",
         "late_write",
         "late_conflict",
     ],
@@ -6487,13 +6490,24 @@ def test_queued_resume_advances_only_safe_repair_checkouts(
     git(checkout, "config", "user.email", "test@example.com")
     if local_work in {"ignored", "late_conflict"}:
         (checkout / ".git/info/exclude").write_text("/local.txt\n")
-    if local_work in {"ignored", "late_conflict", "late_write", "filter"}:
+    if local_work in {"ignored", "late_conflict", "late_write", "unused_filter", "filter"}:
         (origin / "local.txt").write_text("published")
         git(origin, "add", "--force", "local.txt")
     if local_work == "filter":
-        git(checkout, "config", "filter.custom.smudge", "false")
+        (origin / ".gitattributes").write_text("local.txt filter=workdash-test\n")
+        git(origin, "add", ".gitattributes")
+    if local_work == "branch_signature":
+        git(checkout, "config", "branch.feature.mergeOptions", '"--verify-s"')
+    if local_work == "recursive_submodules":
+        git(checkout, "config", "submodule.recurse", "true")
+        git(origin, "update-index", "--add", "--cacheinfo", f"160000,{old_head},module")
     git(origin, "commit", "-qm", "published head", "--allow-empty")
     head = git(origin, "rev-parse", "HEAD")
+    if local_work in {"unused_filter", "filter"}:
+        global_config = tmp_path / "global.gitconfig"
+        driver = "lfs" if local_work == "unused_filter" else "workdash-test"
+        global_config.write_text(f'[filter "{driver}"]\n  process = false\n  required = true\n')
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
     if local_work in {"ahead", "diverged"}:
         if local_work == "ahead":
             git(checkout, "pull", "--ff-only")
@@ -6553,6 +6567,8 @@ def test_queued_resume_advances_only_safe_repair_checkouts(
     failures = {
         "ignored": rf"(?s){re.escape(str(checkout))}.*{head}.*would be overwritten.*local\.txt",
         "filter": rf"{re.escape(str(checkout))}.*Git checkout filters.*manually",
+        "branch_signature": "Git merge signature verification.*manually",
+        "recursive_submodules": "recursive submodule updates.*manually",
     }
     if local_work.startswith("late_"):
         checkout_failure = pytest.raises(_QueueExpired)
@@ -6570,7 +6586,10 @@ def test_queued_resume_advances_only_safe_repair_checkouts(
         reset_queue_deadline(token)
 
     assert git(checkout, "rev-parse", "origin/feature") == head
-    assert git(checkout, "rev-parse", "HEAD") == (head if local_work == "late_write" else old_head)
+    advanced = local_work in {"late_write", "unused_filter"}
+    assert git(checkout, "rev-parse", "HEAD") == (head if advanced else old_head)
+    if local_work == "unused_filter":
+        assert (checkout / "local.txt").read_text() == "published"
     if local_work in {"dirty", "ignored", "late_conflict"}:
         assert (checkout / "local.txt").read_text() == "unpublished"
     if local_work.startswith("late_"):

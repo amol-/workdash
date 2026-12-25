@@ -59,7 +59,12 @@ def queue_lock(lock: LockType | RLock) -> Iterator[None]:
 
 
 def run_queue_read(
-    command: list[str], *, timeout: float | None = None, cwd: Path | None = None, check: bool = True
+    command: list[str],
+    *,
+    timeout: float | None = None,
+    cwd: Path | None = None,
+    check: bool = True,
+    input: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a read without letting it outlive the active queue budget."""
     remaining = remaining_queue_time()
@@ -72,6 +77,7 @@ def run_queue_read(
             capture_output=True,
             text=True,
             timeout=remaining if queue_limited else timeout,
+            input=input,
         )
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as error:
         if queue_limited and isinstance(error, subprocess.TimeoutExpired):

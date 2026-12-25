@@ -2444,6 +2444,55 @@ def test_queued_replacement_tries_floating_only_once_after_split_refusal(monkeyp
     authorize.assert_not_called()
 
 
+def test_refused_tile_cannot_receive_floating_replacement_authorization(monkeypatch, tmp_path):
+    zellij = launcher_module.Zellij()
+    predecessor = {"id": 7, "tab_id": 2, "tab_name": "group", "is_selectable": True}
+    survivor = {"id": 8, "tab_id": 2, "tab_name": "group", "is_selectable": True}
+    replacement = {
+        "id": 10,
+        "tab_id": 2,
+        "tab_name": "group",
+        "title": f"code_{tmp_path.name}",
+        "is_floating": True,
+    }
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+    monkeypatch.setattr(zellij, "load_zellij_panes", lambda _: [predecessor, survivor, replacement])
+
+    with socket.socket(socket.AF_UNIX) as tiled, socket.socket(socket.AF_UNIX) as floating:
+        for peer in (tiled, floating):
+            peer.settimeout(1)
+
+        def run(argv, **kwargs):
+            args, pane = pane_launch(argv)
+            is_floating = "--floating" in args
+            mark_pane_started(argv, "10" if is_floating else "9")
+            address = next(token for token in pane if token.endswith("/pane.sock"))
+            peer = floating if is_floating else tiled
+            peer.connect(address)
+            peer.sendall(b"11")  # Ready and acknowledge without running close commands.
+            stderr = "" if is_floating else "No room for a new pane"
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr=stderr)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        launch = zellij.launch_replacement_pane(
+            str(tmp_path),
+            ["/bin/sh", "-c", "true"],
+            zellij_session="test",
+            group="group",
+            authorize=lambda _: ["terminal_7"],
+        )
+
+        assert launch.pane_id == "terminal_10"
+        with floating.makefile("rb") as request:
+            assert json.loads(request.readline()) == [
+                ["fake-zellij", "--session", "test", "action", "close-pane", "-p", "terminal_7"]
+            ]
+        try:
+            assert tiled.recv(1) == b""
+        except ConnectionResetError:
+            pass  # The refused connection was closed without reading its readiness byte.
+
+
 @pytest.mark.parametrize(
     "outcome",
     [
