@@ -5885,6 +5885,91 @@ def test_code_resumed_launch_respects_a_supervised_pane(monkeypatch, tmp_path):
     launch_agent.assert_not_called()
 
 
+@pytest.mark.parametrize("active_pane", [False, True])
+def test_resumed_default_branch_uses_checkout_published_by_another_issue(
+    monkeypatch, tmp_path, local_checkout_git, active_pane
+):
+    from workdash.autodispatch import _ResumedPullRequestTarget
+    from workdash.work_state import WorkAction
+
+    panes = []
+    session, _, _, launch = _coding_session(monkeypatch, tmp_path, panes)
+    workdir, origin = tmp_path / "fresh", tmp_path / "origin"
+    main = workdir / "owner_repo"
+    canonical = workdir / "owner_repo_1"
+    session.config = replace(session.config, workdir=str(workdir))
+    git = local_checkout_git
+    git(origin, "branch", "issue-43")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
+    github = session.backend.github_client = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("main", "owner/repo")
+    github.fetch_linked_issues_for_pull_request.return_value = ()
+    issue = session.work_items[0]
+    pr = replace(
+        _work_item(number=2, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+        closing_issue_numbers=(issue.number,),
+    )
+    target = _ResumedPullRequestTarget(issue, pr, explicit=True)
+    monkeypatch.setattr(
+        control_module,
+        "autostart_briefing",
+        lambda item, **kwargs: (item, None, WorkAction.ADDRESS_REVIEW),
+    )
+    cloning, publish, resolving = (Event() for _ in range(3))
+
+    def clone(repo, path):
+        git(workdir, "clone", f"https://github.com/{repo}.git", str(path))
+        cloning.set()
+        assert publish.wait(5)
+
+    resolve = repo_worktree.PullRequestCheckout.resolve
+
+    def observe_resolution(selection, **kwargs):
+        assert selection.path == canonical
+        resolving.set()
+        return resolve(selection, **kwargs)
+
+    github.clone_repository.side_effect = clone
+    monkeypatch.setattr(repo_worktree.PullRequestCheckout, "resolve", observe_resolution)
+    refresh = MagicMock(wraps=session.git.refresh_pr_head)
+    monkeypatch.setattr(session.git, "refresh_pr_head", refresh)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creator = pool.submit(
+            repo_worktree.prepare_worktree,
+            str(workdir),
+            replace(issue, number=43),
+            git=session.git,
+            github_client=github,
+        )
+        try:
+            assert cloning.wait(5)
+            resumed = pool.submit(session._code, target=target, agent="pi", autostart=True)
+            assert resolving.wait(5)
+            with pytest.raises(TimeoutError):
+                resumed.result(0.2)
+            if active_pane:
+                _supervise_pane(session, main, 7, issue)
+                panes.append({"id": 7, "title": "code_owner_repo", "pane_cwd": str(main)})
+        finally:
+            publish.set()
+        assert creator.result(5).path == workdir / "owner_repo_43"
+        result = resumed.result(5)
+
+    assert result["cwd"] == str(main)
+    assert not canonical.exists()
+    if active_pane:
+        assert (result["status"], result["pane_id"]) == ("already_running", "terminal_7")
+        refresh.assert_not_called()
+        launch.assert_not_called()
+    else:
+        assert result["status"] == "launched"
+        refresh.assert_called_once_with(main, ("main", "owner/repo"))
+        launch.assert_called_once()
+
+
 def test_resumed_work_claim_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
     session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
     target = _resumed_target(monkeypatch, session, worktree)
@@ -7314,6 +7399,57 @@ def local_checkout_git(monkeypatch, tmp_path):
     git(main, "config", f"url.{origin}.insteadOf", url)
     git(main, "remote", "set-url", "origin", url)
     return git
+
+
+def test_cli_reports_tracking_failure_without_losing_existing_pr_branch(
+    monkeypatch, tmp_path, local_checkout_git, capsys
+):
+    import socket
+
+    from workdash.workdash import main as cli
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    session, worktree, _, launch = _coding_session(
+        monkeypatch, tmp_path, [], primary_address=("127.0.0.1", port)
+    )
+    worktree.rmdir()
+    main, origin = tmp_path / "owner_repo", tmp_path / "origin"
+    git = local_checkout_git
+    git(origin, "branch", "feature")
+    git(main, "branch", "feature")
+    local_head = git(main, "rev-parse", "feature")
+    pr = replace(
+        _work_item(number=1, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+    )
+    session.work_items = [pr]
+    github = session.backend.github_client = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("feature", pr.repo)
+    github.fetch_linked_issues_for_pull_request.return_value = ()
+    monkeypatch.setattr(
+        control_module, "existing_worktree_path", repo_worktree.existing_worktree_path
+    )
+    monkeypatch.setattr(control_module, "prepare_worktree", repo_worktree.prepare_worktree)
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+    lock = main / ".git/config.lock"
+    lock.touch()
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    try:
+        assert cli(["--host", f"127.0.0.1:{port}", "code", "owner/repo#PR-1"]) == 1
+    finally:
+        server.stop()
+        lock.unlink()
+
+    error = capsys.readouterr().err
+    assert f"Failed to configure tracking for feature in {worktree}" in error
+    assert "could not lock config file" in error
+    launch.assert_not_called()
+    assert git(main, "rev-parse", "feature") == local_head
+    assert not worktree.exists()
+    assert f"worktree {worktree}" not in git(main, "worktree", "list", "--porcelain").splitlines()
 
 
 def test_dispatch_checks_out_pull_request_head_branch(monkeypatch, tmp_path, local_checkout_git):

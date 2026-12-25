@@ -95,10 +95,17 @@ def _install_fake_git(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd[:2] == ["git", "switch"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="abc123\nabc123\n", stderr="")
         if cmd == ["git", "remote", "get-url", "upstream"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[:3] == ["git", "remote", "add"]:

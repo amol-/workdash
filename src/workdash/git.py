@@ -859,8 +859,32 @@ class GitHelper:
         try:
             upstream = self.resolve_origin_head(main_path)
             default_branch = upstream.partition("/")[2]
+            local_ref = f"refs/heads/{default_branch}"
             # The root clone can itself be the checkout of a PR on the default branch.
             with self.checkout_refresh_lock(main_path):
+                branch = subprocess.run(
+                    ["git", "symbolic-ref", "--quiet", "HEAD"],
+                    cwd=main_path,
+                    capture_output=True,
+                    text=True,
+                )
+                if branch.returncode == 0 and branch.stdout.strip() == local_ref:
+                    shas = subprocess.run(
+                        [
+                            "git",
+                            "show-ref",
+                            "--hash",
+                            "--verify",
+                            local_ref,
+                            f"refs/remotes/{upstream}",
+                        ],
+                        cwd=main_path,
+                        capture_output=True,
+                        text=True,
+                    )
+                    commits = shas.stdout.splitlines()
+                    if shas.returncode == 0 and len(commits) == 2 and commits[0] == commits[1]:
+                        return
                 subprocess.run(
                     ["git", "switch", default_branch],
                     cwd=main_path,
@@ -977,7 +1001,7 @@ class GitHelper:
                     text=True,
                 )
                 if created_branch is not None:
-                    self._set_branch_upstream(main_path, created_branch)
+                    self._set_branch_upstream(main_path, wt_path, created_branch)
             except FileNotFoundError as exc:
                 raise RuntimeError(
                     f"Failed to create worktree for branch {branch}: "
@@ -990,7 +1014,7 @@ class GitHelper:
                 ) from exc
             if pr_head_repo is not None:
                 if start_ref is None:
-                    self._set_branch_upstream(main_path, branch)
+                    self._set_branch_upstream(main_path, wt_path, branch)
                     try:
                         subprocess.run(
                             ["git", "merge", "--ff-only", f"origin/{branch}"],
@@ -1129,21 +1153,23 @@ class GitHelper:
             return ""
         return f"{parts[-2]}/{parts[-1]}"
 
-    def _set_branch_upstream(self, main_path: Path, branch: str) -> None:
+    def _set_branch_upstream(self, main_path: Path, wt_path: Path, branch: str) -> None:
         """Configure the local branch to track origin/<branch> for push/pull."""
-        with self._repository_write_lock(main_path):
-            subprocess.run(
-                ["git", "config", f"branch.{branch}.remote", "origin"],
-                cwd=main_path,
-                check=True,
-                capture_output=True,
-            )
-            subprocess.run(
-                ["git", "config", f"branch.{branch}.merge", f"refs/heads/{branch}"],
-                cwd=main_path,
-                check=True,
-                capture_output=True,
-            )
+        try:
+            with self._repository_write_lock(main_path):
+                for key, value in (("remote", "origin"), ("merge", f"refs/heads/{branch}")):
+                    subprocess.run(
+                        ["git", "config", f"branch.{branch}.{key}", value],
+                        cwd=main_path,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or "").strip() or f"exit code {exc.returncode}"
+            raise RuntimeError(
+                f"Failed to configure tracking for {branch} in {wt_path}: {detail}"
+            ) from exc
 
     def _remove_worktree(self, repo_path: Path, path: Path) -> None:
         subprocess.run(

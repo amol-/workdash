@@ -486,23 +486,55 @@ def _prepare_worktree(
         _probe_workdir_case(main.parent.resolve())
     branch_key = (_destination_key(main.resolve()), branch)
 
+    def find_existing_branch_checkout(destination: Path) -> Path | None:
+        cloned = _ensure_clone(
+            main, repo, todo_target, git=git, github=github, create=not destination.exists()
+        )
+        checkout = existing_worktree_for_branch(workdir, repo, branch, git=git)
+        # A clone made for this attempt is not an existing checkout for the item.
+        if cloned and checkout is not None and checkout.resolve() == main.resolve():
+            return None
+        return checkout
+
     creation = _CheckoutCreation()
+    upstream_clone = None
     with contextlib.ExitStack() as upstream, contextlib.ExitStack() as reservation:
         if selected is None:
             keys = (*_checkout_keys(path, repo), branch_key)
             reservation.enter_context(_reserve_creation(keys, creation=creation))
+            existing = existing_worktree_path(workdir, item, git=git)
+            if existing is None:
+                _require_repository_paths(repo, path, git=git)
+                existing = find_existing_branch_checkout(path)
+                if existing is not None:
+                    if pr_base is not None and repo.lower() != pr_base.lower():
+                        upstream_clone = main
+                    else:
+                        pr_base = None
+            claim_paths = ()
         else:
             while selected._destination_keys:
-                if reservation.enter_context(
+                reserved = reservation.enter_context(
                     _reserve_creation(
                         (*selected._destination_keys, branch_key),
                         creation=creation,
                         unless_changed=selected._selection_changes,
                     )
-                ):
-                    break
+                )
+                if reserved:
+                    if selected.path.exists():
+                        break
+                    branch_checkout = find_existing_branch_checkout(selected.path)
+                    if branch_checkout is None:
+                        break
+                    if _destination_key(branch_checkout.resolve()) != branch_key[0]:
+                        raise RuntimeError(
+                            f"Cannot prepare selected worktree {selected.path}: branch {branch} "
+                            f"is already checked out at {branch_checkout}."
+                        )
+                    creation.joined.update(selected._joined)
+                # Selection may wait on creation, so release the provisional destination first.
                 reservation.close()
-                # A provisional destination can change when a concurrent checkout publishes.
                 selected = select_pull_request_checkout(
                     workdir,
                     selected._issue,
@@ -514,31 +546,12 @@ def _prepare_worktree(
                 assert selected is not None
             path, expected_head = selected.path, selected._head
             creation.joined.update(selected._joined)
-        claim_paths = selected.claim_paths if selected is not None else ()
-        if selected is None:
-            existing = existing_worktree_path(workdir, item, git=git)
-            if existing is None:
-                _require_repository_paths(repo, path, git=git)
-        else:
             existing = path if path.exists() else None
             if existing is not None and not _is_published(existing):
                 raise RuntimeError(f"Worktree path {path} is occupied by an incomplete checkout.")
             if existing is None and not selected._destination_keys:
                 raise RuntimeError(f"Selected worktree {path} no longer exists.")
-        matched_branch = existing is None
-        if matched_branch:
-            cloned = _ensure_clone(
-                main, repo, todo_target, git=git, github=github, create=not path.exists()
-            )
-            existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
-            # A clone made for this attempt is not an existing checkout for the item.
-            if cloned and existing is not None and existing.resolve() == main.resolve():
-                existing = None
-            if selected is not None and existing is not None:
-                raise RuntimeError(
-                    f"Cannot prepare selected worktree {path}: branch {branch} "
-                    f"is already checked out at {existing}."
-                )
+            claim_paths = selected.claim_paths
         if existing is None:
             if path.exists():
                 raise RuntimeError(f"Worktree path {path} is already occupied.")
@@ -574,12 +587,6 @@ def _prepare_worktree(
 
     # Sharing a branch does not prove that the caller's PR base was prepared.
     reused = (existing.resolve(), item.repo.lower()) not in creation.joined
-    upstream_clone = None
-    if matched_branch:
-        if pr_base is not None and repo.lower() != pr_base.lower():
-            upstream_clone = main
-        else:
-            pr_base = None
     return PreparedWorktree(
         existing, git, expected_head, reused, pr_base, upstream_clone, claim_paths
     )

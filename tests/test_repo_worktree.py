@@ -145,10 +145,19 @@ def test_ensure_worktree_clones_fetches_and_creates_for_pr(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
+            )
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
         if cmd[0] == "git" and cmd[1] == "show-ref":
@@ -173,11 +182,9 @@ def test_ensure_worktree_clones_fetches_and_creates_for_pr(
     assert calls[1][:3] == ["gh", "repo", "clone"]
     assert ["git", "fetch", "--prune", "--no-write-fetch-head", "origin"] in calls
     wt_add = [c for c in calls if c[0] == "git" and c[1] == "worktree" and c[2] == "add"][0]
-    assert (
-        calls.index(["git", "fetch", "--prune", "--no-write-fetch-head", "origin"])
-        < calls.index(["git", "merge", "--ff-only", "origin/main"])
-        < calls.index(wt_add)
-    )
+    assert calls.index(
+        ["git", "fetch", "--prune", "--no-write-fetch-head", "origin"]
+    ) < calls.index(wt_add)
     assert ["git", "branch", "feature-branch", "origin/feature-branch"] in calls
     assert wt_add[3:] == [result, "feature-branch"]
     config_cmds = [c for c in calls if c[0] == "git" and c[1] == "config"]
@@ -218,10 +225,19 @@ def test_ensure_worktree_fork_pr_clones_from_fork_and_fetches_upstream(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
+            )
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
         if cmd == ["git", "remote", "get-url", "upstream"]:
@@ -289,10 +305,19 @@ def test_ensure_worktree_clones_and_creates_for_issue(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
+            )
         if cmd[0] == "git" and cmd[1] == "show-ref":
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[:2] == ["git", "branch"]:
@@ -351,10 +376,19 @@ def test_ensure_worktree_fetches_existing_main_for_pr(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
+            )
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
         if cmd[0] == "git" and cmd[1] == "show-ref":
@@ -404,10 +438,19 @@ def test_ensure_worktree_fetches_existing_main_for_issue(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
+            )
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
         if cmd[0] == "git" and cmd[1] == "show-ref":
@@ -1041,10 +1084,19 @@ def test_ensure_worktree_does_not_pull_unrelated_number_suffix_dir(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
+            )
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
         if cmd[0] == "git" and cmd[1] == "show-ref":
@@ -1190,12 +1242,20 @@ def test_ensure_worktree_pr_with_existing_local_branch(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd in (
-            ["git", "merge", "--ff-only", "origin/main"],
-            ["git", "merge", "--ff-only", "origin/feature-branch"],
-        ):
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
+            )
+        if cmd == ["git", "merge", "--ff-only", "origin/feature-branch"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
@@ -1281,10 +1341,19 @@ def test_ensure_worktree_creates_workdir_if_missing(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "origin/main"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
+        if cmd == [
+            "git",
+            "show-ref",
+            "--hash",
+            "--verify",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
+            )
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
         if cmd[0] == "git" and cmd[1] == "show-ref":
@@ -2970,6 +3039,107 @@ def test_review_checkout_can_finish_during_root_checkout_hook(tmp_path, checkout
     )
 
 
+def test_current_default_does_not_block_independent_issue_checkouts(
+    tmp_path, monkeypatch, checkout_clone
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    main, git = checkout_clone
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", str(main), str(origin))
+    git(origin, "tag", "HEAD", "refs/heads/main")
+    git(main, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    for number in (42, 43):
+        git(main, "branch", "-D", f"issue-{number}")
+    hook = main / ".git/hooks/post-checkout"
+    hook.write_text(
+        "#!/bin/sh\n"
+        'case "${PWD##*/}" in owner_repo|owner_repo_42) ;; *) exit 0;; esac\n'
+        f'echo "$PWD" > "{hook}.started"\n'
+        f'while [ ! -f "{hook}.release" ]; do sleep 0.02; done\n'
+    )
+    hook.chmod(0o755)
+    git(main, "config", "core.hooksPath", str(hook.parent))
+    started = hook.with_suffix(".started")
+    release = hook.with_suffix(".release")
+    first_path, second_path = (tmp_path / f"owner_repo_{number}" for number in (42, 43))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(prepare_worktree, str(tmp_path), make_issue(42))
+        try:
+            deadline = monotonic() + 5
+            while not started.exists() and not first.done() and monotonic() < deadline:
+                sleep(0.02)
+            assert started.exists(), "first checkout did not reach the hook"
+            assert git(main, "show-ref", "--hash", "--verify", "refs/tags/HEAD")
+            assert started.read_text().strip() == str(first_path)
+            second = pool.submit(prepare_worktree, str(tmp_path), make_issue(43))
+            assert second.result(3).path == second_path
+        finally:
+            release.touch()
+        assert first.result(5).path == first_path
+
+
+def test_retry_issue_checkout_after_empty_origin_gets_first_commit(
+    tmp_path, monkeypatch, checkout_clone
+):
+    seed, git = checkout_clone
+    origin, workdir = tmp_path / "origin.git", tmp_path / "work"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    url = "https://github.com/owner/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    github = MagicMock()
+    github.clone_repository.side_effect = lambda repo, path: git(tmp_path, "clone", url, str(path))
+    github.create_issue_branch.side_effect = RuntimeError("unavailable")
+
+    with pytest.raises(RuntimeError, match="Cannot determine the remote default branch"):
+        ensure_worktree(str(workdir), make_issue(), github_client=github)
+
+    git(origin, "fetch", str(seed), "main:main")
+    worktree = ensure_worktree(str(workdir), make_issue(), github_client=github)
+
+    main = workdir / "owner_repo"
+    github.clone_repository.assert_called_once_with("owner/repo", main)
+    assert git(main, "branch", "--show-current") == "main"
+    assert (
+        git(main, "rev-parse", "HEAD")
+        == git(worktree, "rev-parse", "HEAD")
+        == git(seed, "rev-parse", "HEAD")
+    )
+
+
+def test_default_branch_refresh_preserves_staged_revert_resolution(checkout_clone):
+    main, git = checkout_clone
+    git(main, "config", "user.name", "Test")
+    git(main, "config", "user.email", "test@example.com")
+    notes = main / "notes"
+    notes.write_text("first\n")
+    git(main, "add", "notes")
+    git(main, "commit", "-m", "Add notes")
+    reverted = git(main, "rev-parse", "HEAD")
+    notes.write_text("second\n")
+    git(main, "commit", "-am", "Edit notes")
+    head = git(main, "rev-parse", "HEAD")
+    fetched = git(main, "commit-tree", "HEAD^{tree}", "-p", head, "-m", "Update upstream")
+    git(main, "update-ref", "refs/remotes/origin/main", fetched)
+    git(main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(main, "revert", "--no-edit", reverted)
+    notes.write_text("resolved\n")
+    git(main, "add", "notes")
+
+    with pytest.raises(RuntimeError, match=r"Failed to fast-forward the default branch:.*revert"):
+        GitHelper().fast_forward_default_branch(main)
+
+    assert git(main, "rev-parse", "HEAD") == head
+    assert git(main, "rev-parse", "REVERT_HEAD") == reverted
+    assert git(main, "show", ":notes") == "resolved"
+
+
 def test_clone_runs_checkout_hook_from_gitdir_include(tmp_path, monkeypatch, checkout_clone):
     origin, git = checkout_clone
     workdir = tmp_path / "work"
@@ -3331,7 +3501,9 @@ def test_fork_pr_on_default_branch(tmp_path, monkeypatch, checkout_clone, warm):
     assert git(clone, "rev-parse", "HEAD") == git(fork, "rev-parse", "HEAD")
 
 
-def test_fork_default_checkout_cannot_switch_during_merge(tmp_path, monkeypatch, checkout_clone):
+def test_fork_default_checkout_cannot_fast_forward_during_merge(
+    tmp_path, monkeypatch, checkout_clone
+):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -3344,7 +3516,22 @@ def test_fork_default_checkout_cannot_switch_during_merge(tmp_path, monkeypatch,
     git(tmp_path, "clone", str(fork), str(clone))
     git(clone, "config", f"url.{fork}.insteadOf", "https://github.com/fork/repo.git")
     git(clone, "remote", "set-url", "origin", "https://github.com/fork/repo.git")
-    hook = clone / ".git/hooks/post-checkout"
+    old_head = git(clone, "rev-parse", "HEAD")
+    advanced = git(
+        fork,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "advance default branch",
+    )
+    git(fork, "update-ref", "refs/heads/main", advanced)
+    hook = clone / ".git/hooks/post-merge"
     hook.write_text('#!/bin/sh\n[ "${PWD##*/}" != fork_repo ] || touch unpublished\n')
     hook.chmod(0o755)
     git(clone, "config", "--local", "core.hooksPath", str(hook.parent))
@@ -3375,17 +3562,17 @@ def test_fork_default_checkout_cannot_switch_during_merge(tmp_path, monkeypatch,
                 wait_for_creation=False,
             )
             assert checkout is not None and checkout.path == clone
-            with checkout.protect_merge(
-                git(clone, "rev-parse", "HEAD"), is_unclaimed=lambda: True
-            ) as status:
+            with checkout.protect_merge(old_head, is_unclaimed=lambda: True) as status:
                 assert status == "authorized"
                 switch.set()
                 with pytest.raises(TimeoutError):
                     creating.result(0.5)
+                assert git(clone, "rev-parse", "HEAD") == old_head
                 assert git(clone, "status", "--porcelain") == ""
         finally:
             switch.set()
         assert creating.result(5) == str(tmp_path / "fork_repo_43")
+    assert git(clone, "rev-parse", "HEAD") == advanced
     assert git(clone, "status", "--porcelain") == "?? unpublished"
 
 

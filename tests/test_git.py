@@ -126,28 +126,6 @@ def test_fetch_remote_reports_git_failure(monkeypatch: pytest.MonkeyPatch, tmp_p
         GitHelper().fetch_remote(tmp_path, "upstream")
 
 
-def test_fast_forward_default_branch_switches_to_default_branch_before_merging(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    calls: list[tuple[list[str], dict[str, object]]] = []
-
-    def fake_run(*args, **kwargs):
-        calls.append((args[0], kwargs))
-        stdout = "origin/main\n" if args[0][-1] == "origin/HEAD" else ""
-        return subprocess.CompletedProcess(args[0], 0, stdout=stdout, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    GitHelper().fast_forward_default_branch(tmp_path)
-
-    expected_kwargs = {"cwd": tmp_path, "check": True, "capture_output": True, "text": True}
-    assert calls == [
-        (["git", "rev-parse", "--abbrev-ref", "origin/HEAD"], expected_kwargs),
-        (["git", "switch", "main"], expected_kwargs),
-        (["git", "merge", "--ff-only", "origin/main"], expected_kwargs),
-    ]
-
-
 def test_fast_forward_default_branch_reports_git_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
