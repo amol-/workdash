@@ -8,7 +8,6 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
@@ -6443,26 +6442,9 @@ def test_queued_blocker_checks_respect_deadline_under_contention(
     )
 
 
-@pytest.mark.parametrize(
-    "local_work",
-    [
-        "review",
-        "dirty",
-        "ignored",
-        "ahead",
-        "diverged",
-        "unused_filter",
-        "filter",
-        "branch_signature",
-        "recursive_submodules",
-        "late_write",
-        "late_conflict",
-    ],
-)
-def test_queued_resume_advances_only_safe_repair_checkouts(
-    monkeypatch, tmp_path, queued_autodispatch, local_work
-):
-    from workdash._queue_budget import _QueueExpired, reset_queue_deadline, set_queue_deadline
+@pytest.fixture
+def queued_pr_checkout(monkeypatch, tmp_path, queued_autodispatch):
+    from workdash._queue_budget import reset_queue_deadline, set_queue_deadline
     from workdash.work_state import PullRequestWorkState
 
     session, entry, _, _, clock = queued_autodispatch
@@ -6473,6 +6455,7 @@ def test_queued_resume_advances_only_safe_repair_checkouts(
     checkout = tmp_path / "owner_repo_2"
     origin = tmp_path / "origin"
     origin.mkdir()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "global.gitconfig"))
 
     def git(path, *args):
         return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
@@ -6488,133 +6471,241 @@ def test_queued_resume_advances_only_safe_repair_checkouts(
     git(checkout, "config", "merge.autostash", "true")
     git(checkout, "config", "user.name", "Test")
     git(checkout, "config", "user.email", "test@example.com")
-    if local_work in {"ignored", "late_conflict"}:
-        (checkout / ".git/info/exclude").write_text("/local.txt\n")
-    if local_work in {"ignored", "late_conflict", "late_write", "unused_filter", "filter"}:
+
+    def publish():
         (origin / "local.txt").write_text("published")
         git(origin, "add", "--force", "local.txt")
-    if local_work == "filter":
-        (origin / ".gitattributes").write_text("local.txt filter=workdash-test\n")
-        git(origin, "add", ".gitattributes")
-    if local_work == "branch_signature":
-        git(checkout, "config", "branch.feature.mergeOptions", '"--verify-s"')
-    if local_work == "recursive_submodules":
-        git(checkout, "config", "submodule.recurse", "true")
-        git(origin, "update-index", "--add", "--cacheinfo", f"160000,{old_head},module")
-    git(origin, "commit", "-qm", "published head", "--allow-empty")
-    head = git(origin, "rev-parse", "HEAD")
-    if local_work in {"unused_filter", "filter"}:
-        global_config = tmp_path / "global.gitconfig"
-        driver = "lfs" if local_work == "unused_filter" else "workdash-test"
-        global_config.write_text(f'[filter "{driver}"]\n  process = false\n  required = true\n')
-        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
-    if local_work in {"ahead", "diverged"}:
-        if local_work == "ahead":
-            git(checkout, "pull", "--ff-only")
-        git(checkout, "commit", "-qm", "unpublished", "--allow-empty")
-        old_head = git(checkout, "rev-parse", "HEAD")
-    if local_work in {"dirty", "ignored", "late_conflict"}:
-        (checkout / "local.txt").write_text("unpublished")
-    if local_work in {"ignored", "late_conflict"}:
-        assert git(checkout, "status", "--porcelain", "--untracked-files=normal") == ""
+        git(origin, "commit", "-qm", "published head")
+        return git(origin, "rev-parse", "HEAD")
 
-    merge_timeouts = []
-    if local_work.startswith("late_"):
-        hook = checkout / ".git/hooks/post-merge"
-        hook.write_text("#!/bin/sh\ntouch .git/post-merge-ran\n")
-        hook.chmod(0o755)
-        real_popen = subprocess.Popen
-
-        def popen(command, **kwargs):
-            process = real_popen(command, **kwargs)
-            if command[0] == "git" and "merge" in command:
-                communicate = process.communicate
-
-                def settle(*args, timeout=None, **kwargs):
-                    # Cross the cutoff after Git has started the real checkout update.
-                    clock.now = 11
-                    merge_timeouts.append(timeout)
-                    return communicate(*args, timeout=timeout, **kwargs)
-
-                process.communicate = settle
-            return process
-
-        monkeypatch.setattr(subprocess, "Popen", popen)
-
-    pr = PullRequestWorkState(
-        item=make_work_item(item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9),
-        state="OPEN",
-        author="testuser",
-        linked_issues=(child,),
-        head_sha=head,
-        head_writable=True,
-        base_ref="main",
-        base_head_sha=None,
-        mergeability="mergeable",
-        review_decision=None,
-        ci_status="passing" if local_work == "review" else "failing",
-        failing_checks=() if local_work == "review" else ("tests",),
-        feedback=(),
-    )
     github = session.backend.github_client
-    github.work_pull_request.return_value = pr
-    github.confirm_ready_ci.return_value = pr
     github.fetch_worktree_head.return_value = ("feature", "owner/repo")
     github.fetch_launch_context.return_value = {}
     monkeypatch.setattr(session, "_live_panes", lambda: [])
     launch = MagicMock(return_value={"status": "launched"})
     monkeypatch.setattr(session, "_launch_coding_pane", launch)
-    failures = {
-        "ignored": rf"(?s){re.escape(str(checkout))}.*{head}.*would be overwritten.*local\.txt",
-        "filter": rf"{re.escape(str(checkout))}.*Git checkout filters.*manually",
-        "branch_signature": "Git merge signature verification.*manually",
-        "recursive_submodules": "recursive submodule updates.*manually",
-    }
-    if local_work.startswith("late_"):
-        checkout_failure = pytest.raises(_QueueExpired)
-    elif local_work in failures:
-        checkout_failure = pytest.raises(RuntimeError, match=failures[local_work])
-    else:
-        checkout_failure = nullcontext()
-    token = set_queue_deadline(10)
-    try:
-        with checkout_failure:
-            resumed = entry._resume_issue(
+
+    def resume(head, *, passing=False):
+        pr = PullRequestWorkState(
+            item=make_work_item(item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9),
+            state="OPEN",
+            author="testuser",
+            linked_issues=(child,),
+            head_sha=head,
+            head_writable=True,
+            base_ref="main",
+            base_head_sha=None,
+            mergeability="mergeable",
+            review_decision=None,
+            ci_status="passing" if passing else "failing",
+            failing_checks=() if passing else ("tests",),
+            feedback=(),
+        )
+        github.work_pull_request.return_value = pr
+        github.confirm_ready_ci.return_value = pr
+        token = set_queue_deadline(10)
+        try:
+            return entry._resume_issue(
                 _clean_issue_state(child), "pi", lambda _: None, pending_pr=pr.item
             )
-    finally:
-        reset_queue_deadline(token)
+        finally:
+            reset_queue_deadline(token)
 
-    assert git(checkout, "rev-parse", "origin/feature") == head
-    advanced = local_work in {"late_write", "unused_filter"}
-    assert git(checkout, "rev-parse", "HEAD") == (head if advanced else old_head)
-    if local_work == "unused_filter":
-        assert (checkout / "local.txt").read_text() == "published"
-    if local_work in {"dirty", "ignored", "late_conflict"}:
-        assert (checkout / "local.txt").read_text() == "unpublished"
-    if local_work.startswith("late_"):
-        launch.assert_not_called()
-        assert merge_timeouts == [None], "a timeout could interrupt the checkout update"
-        assert not (checkout / ".git/post-merge-ran").exists()
-        assert git(checkout, "status", "--porcelain") == ""
-        if local_work == "late_write":
-            assert (checkout / "local.txt").read_text() == "published"
-        return
-    if local_work == "filter":
-        assert not (checkout / "local.txt").exists()
-        assert git(checkout, "status", "--porcelain") == ""
-    if local_work in failures:
-        launch.assert_not_called()
-        return
+    return SimpleNamespace(
+        git=git,
+        origin=origin,
+        checkout=checkout,
+        old_head=old_head,
+        publish=publish,
+        resume=resume,
+        launch=launch,
+        clock=clock,
+    )
+
+
+def test_queued_resume_leaves_clean_behind_checkout_for_review(queued_pr_checkout):
+    pr = queued_pr_checkout
+    head = pr.publish()
+
+    resumed = pr.resume(head, passing=True)
+
+    assert pr.git(pr.checkout, "rev-parse", "origin/feature") == head
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == pr.old_head
     assert resumed is not None
+    assert resumed.pr.resume_stage == "review"
+    assert resumed.result["status"] == "finished"
     assert resumed.reconciliation is None
-    if local_work == "review":
-        assert resumed.pr.resume_stage == "review"
-        assert resumed.result["status"] == "finished"
-        launch.assert_not_called()
+    pr.launch.assert_not_called()
+
+
+@pytest.mark.parametrize("local_work", ["dirty", "ahead", "diverged"])
+def test_queued_resume_launches_repair_without_replacing_local_work(queued_pr_checkout, local_work):
+    pr = queued_pr_checkout
+    head = pr.publish()
+    local_file = pr.checkout / "local.txt"
+    if local_work == "dirty":
+        local_file.write_text("unpublished")
     else:
-        assert resumed.result["status"] == "launched"
-        launch.assert_called_once()
+        if local_work == "ahead":
+            pr.git(pr.checkout, "pull", "--ff-only")
+        pr.git(pr.checkout, "commit", "-qm", "unpublished", "--allow-empty")
+    local_head = pr.git(pr.checkout, "rev-parse", "HEAD")
+
+    resumed = pr.resume(head)
+
+    assert pr.git(pr.checkout, "rev-parse", "origin/feature") == head
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == local_head
+    if local_work == "dirty":
+        assert local_file.read_text() == "unpublished"
+    assert resumed is not None
+    assert resumed.result["status"] == "launched"
+    assert resumed.reconciliation is None
+    pr.launch.assert_called_once()
+
+
+def test_queued_resume_advances_checkout_with_unused_lfs(queued_pr_checkout):
+    pr = queued_pr_checkout
+    (pr.origin / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+    pr.git(pr.origin, "add", ".gitattributes")
+    head = pr.publish()
+    pr.git(pr.checkout, "config", "--global", "filter.lfs.process", "git-lfs filter-process")
+    pr.git(pr.checkout, "config", "--global", "filter.lfs.required", "true")
+
+    resumed = pr.resume(head)
+
+    assert pr.git(pr.checkout, "rev-parse", "origin/feature") == head
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == head
+    assert (pr.checkout / "local.txt").read_text() == "published"
+    assert resumed is not None
+    assert resumed.result["status"] == "launched"
+    assert resumed.reconciliation is None
+    pr.launch.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("config", "reason"),
+    [
+        pytest.param(
+            ("branch.feature.mergeOptions", "--no-stat"),
+            "branch-specific merge options",
+            id="branch-options",
+        ),
+        pytest.param(
+            ("branch.feature.mergeOptions", '"--verify-s"'),
+            "branch-specific merge options",
+            id="quoted-branch-options",
+        ),
+        pytest.param(
+            ("merge.verifySignatures", "true"),
+            "Git merge signature verification",
+            id="local-signature-check",
+        ),
+        pytest.param(
+            ("--global", "merge.verifySignatures", "true"),
+            "Git merge signature verification",
+            id="global-signature-check",
+        ),
+        pytest.param(
+            ("--global", "filter.workdash-test.process", "false"),
+            "Git checkout filters",
+            id="active-filter",
+        ),
+        pytest.param(
+            ("submodule.recurse", "true"), "recursive submodule updates", id="recursive-submodules"
+        ),
+    ],
+)
+def test_queued_resume_requires_manual_update_and_leaves_checkout_intact(
+    queued_pr_checkout, config, reason
+):
+    pr = queued_pr_checkout
+    if "filter.workdash-test.process" in config:
+        (pr.origin / ".gitattributes").write_text("local.txt filter=workdash-test\n")
+        pr.git(pr.origin, "add", ".gitattributes")
+    if "submodule.recurse" in config:
+        pr.git(pr.origin, "update-index", "--add", "--cacheinfo", f"160000,{pr.old_head},module")
+    head = pr.publish()
+    if "filter.workdash-test.process" in config:
+        pr.git(pr.checkout, "config", "--global", "filter.workdash-test.required", "true")
+    pr.git(pr.checkout, "config", *config)
+
+    with pytest.raises(
+        RuntimeError, match=rf"{re.escape(str(pr.checkout))}.*{head}.*{reason}.*manually"
+    ):
+        pr.resume(head)
+
+    assert pr.git(pr.checkout, "rev-parse", "origin/feature") == head
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == pr.old_head
+    assert not (pr.checkout / "local.txt").exists()
+    assert pr.git(pr.checkout, "status", "--porcelain") == ""
+    pr.launch.assert_not_called()
+
+
+def test_queued_resume_refuses_to_overwrite_ignored_file(queued_pr_checkout):
+    pr = queued_pr_checkout
+    head = pr.publish()
+    (pr.checkout / ".git/info/exclude").write_text("/local.txt\n")
+    local_file = pr.checkout / "local.txt"
+    local_file.write_text("unpublished")
+    assert pr.git(pr.checkout, "status", "--porcelain") == ""
+
+    with pytest.raises(
+        RuntimeError,
+        match=rf"(?s){re.escape(str(pr.checkout))}.*{head}.*would be overwritten.*local\.txt",
+    ):
+        pr.resume(head)
+
+    assert pr.git(pr.checkout, "rev-parse", "origin/feature") == head
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == pr.old_head
+    assert local_file.read_text() == "unpublished"
+    pr.launch.assert_not_called()
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["updated", "conflict"])
+def test_queued_resume_does_not_launch_when_deadline_expires_during_checkout_write(
+    monkeypatch, queued_pr_checkout, conflict
+):
+    from workdash._queue_budget import _QueueExpired
+
+    pr = queued_pr_checkout
+    head = pr.publish()
+    local_file = pr.checkout / "local.txt"
+    if conflict:
+        (pr.checkout / ".git/info/exclude").write_text("/local.txt\n")
+        local_file.write_text("unpublished")
+        assert pr.git(pr.checkout, "status", "--porcelain") == ""
+    hook = pr.checkout / ".git/hooks/post-merge"
+    hook.write_text("#!/bin/sh\ntouch .git/post-merge-ran\n")
+    hook.chmod(0o755)
+    merge_timeouts = []
+    real_popen = subprocess.Popen
+
+    def popen(command, **kwargs):
+        process = real_popen(command, **kwargs)
+        if command[0] == "git" and "merge" in command:
+            communicate = process.communicate
+
+            def settle(*args, timeout=None, **kwargs):
+                # Cross the cutoff after Git has started the real checkout update.
+                pr.clock.now = 11
+                merge_timeouts.append(timeout)
+                return communicate(*args, timeout=timeout, **kwargs)
+
+            process.communicate = settle
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+
+    with pytest.raises(_QueueExpired):
+        pr.resume(head)
+
+    assert pr.git(pr.checkout, "rev-parse", "origin/feature") == head
+    assert pr.git(pr.checkout, "rev-parse", "HEAD") == (pr.old_head if conflict else head)
+    assert local_file.read_text() == ("unpublished" if conflict else "published")
+    assert merge_timeouts == [None], "a timeout could interrupt the checkout update"
+    assert not (pr.checkout / ".git/post-merge-ran").exists()
+    assert pr.git(pr.checkout, "status", "--porcelain") == ""
+    pr.launch.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -809,7 +809,7 @@ class GitHelper:
                 raise RuntimeError(
                     f"Cannot inspect Git config in {worktree}: {result.stderr.strip()}"
                 )
-            return result.stdout.strip()
+            return result.stdout.removesuffix("\n")
 
         def refuse(reason: str) -> None:
             raise RuntimeError(
@@ -818,11 +818,9 @@ class GitHelper:
             )
 
         branch = self.get_current_branch(worktree)
-        merge_options = config("--get", f"branch.{branch}.mergeOptions")
-        # Git accepts quoted and abbreviated options in branch merge options.
-        if config("--type=bool", "--get", "merge.verifySignatures") == "true" or re.search(
-            r"(?:^|\s)--veri", merge_options.translate(str.maketrans("", "", "'\"\\"))
-        ):
+        if config("--get", f"branch.{branch}.mergeOptions"):
+            refuse("Git branch-specific merge options are unsupported")
+        if config("--type=bool", "--get", "merge.verifySignatures") == "true":
             refuse("Git merge signature verification is enabled")
         recurse = config("--type=bool", "--get", "submodule.recurse") == "true"
         drivers = {
