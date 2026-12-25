@@ -665,17 +665,15 @@ class GitHelper:
         self.pull_ff_only(worktree, expected_head=head)
 
     def fetch_remote(self, main_path: Path, remote: str) -> None:
-        command = ["git", "fetch", "--prune"]
-        if remote == "upstream":
-            # Callers pin the shared URL and only consume refs; don't wait on FETCH_HEAD.
-            command.append("--no-write-fetch-head")
-            locks = self._shared_fetch_locks(main_path, remote)
-        else:
-            locks = self._tracking_fetch(main_path, remote)
+        """Refresh tracking refs without reserving the checkout."""
         try:
-            with locks:
+            with self._shared_fetch_locks(main_path, remote):
                 subprocess.run(
-                    [*command, remote], cwd=main_path, check=True, capture_output=True, text=True
+                    ["git", "fetch", "--prune", "--no-write-fetch-head", remote],
+                    cwd=main_path,
+                    check=True,
+                    capture_output=True,
+                    text=True,
                 )
         except FileNotFoundError as exc:
             raise RuntimeError(
@@ -752,9 +750,9 @@ class GitHelper:
         ).stdout.splitlines()
 
         def fetch(remote: str) -> None:
-            with self._tracking_fetch(checkout, remote):
+            with self._shared_fetch_locks(checkout, remote):
                 subprocess.run(
-                    ["git", "fetch", remote, f"refs/heads/{branch}"],
+                    ["git", "fetch", "--no-write-fetch-head", remote, f"refs/heads/{branch}"],
                     cwd=checkout,
                     check=True,
                     capture_output=True,
@@ -767,7 +765,7 @@ class GitHelper:
             if remote != "upstream":
                 fetch(remote)
                 return
-            with self.checkout_refresh_lock(checkout), self._upstream_remote_lock(checkout):
+            with self._upstream_remote_lock(checkout):
                 if (self.remote_repo(checkout, remote) or "").lower() == repo.lower():
                     fetch(remote)
                     return
@@ -815,9 +813,9 @@ class GitHelper:
                         capture_output=True,
                         text=True,
                     )
-        with self._tracking_fetch(main_path, "origin"):
+        with self._shared_fetch_locks(main_path, "origin"):
             subprocess.run(
-                ["git", "fetch", "origin", fetch_spec],
+                ["git", "fetch", "--no-write-fetch-head", "origin", fetch_spec],
                 cwd=main_path,
                 check=True,
                 capture_output=True,
@@ -1204,11 +1202,6 @@ class GitHelper:
             if branch
             else ""
         ) or "origin"
-
-    @contextmanager
-    def _tracking_fetch(self, checkout: Path, remote: str) -> Iterator[None]:
-        with self.checkout_refresh_lock(checkout), self._shared_fetch_locks(checkout, remote):
-            yield
 
     @contextmanager
     def _shared_fetch_locks(self, checkout: Path, remote: str) -> Iterator[None]:

@@ -171,10 +171,10 @@ def test_ensure_worktree_clones_fetches_and_creates_for_pr(
     assert result == str(expected)
     assert calls[0][:3] == ["gh", "pr", "view"]
     assert calls[1][:3] == ["gh", "repo", "clone"]
-    assert ["git", "fetch", "--prune", "origin"] in calls
+    assert ["git", "fetch", "--prune", "--no-write-fetch-head", "origin"] in calls
     wt_add = [c for c in calls if c[0] == "git" and c[1] == "worktree" and c[2] == "add"][0]
     assert (
-        calls.index(["git", "fetch", "--prune", "origin"])
+        calls.index(["git", "fetch", "--prune", "--no-write-fetch-head", "origin"])
         < calls.index(["git", "merge", "--ff-only", "origin/main"])
         < calls.index(wt_add)
     )
@@ -319,7 +319,9 @@ def test_ensure_worktree_clones_and_creates_for_issue(
     start = "origin/issue-42" if can_link else "origin/HEAD"
     assert ["git", "branch", "issue-42", start] in calls
     assert wt_add[3:] == [result, "issue-42"]
-    assert calls.index(["git", "fetch", "--prune", "origin"]) < calls.index(wt_add)
+    assert calls.index(
+        ["git", "fetch", "--prune", "--no-write-fetch-head", "origin"]
+    ) < calls.index(wt_add)
     if can_link:
         config_cmds = [c for c in calls if c[:2] == ["git", "config"]]
         assert ["git", "config", "branch.issue-42.remote", "origin"] in config_cmds
@@ -375,7 +377,7 @@ def test_ensure_worktree_fetches_existing_main_for_pr(
     assert result == str(tmp_path / "owner_repo_42")
     assert not any(c[0] == "gh" and c[1] == "repo" and c[2] == "clone" for c in calls)
     fetch_cmds = [c for c in calls if c[0] == "git" and c[1] == "fetch"]
-    assert fetch_cmds == [["git", "fetch", "--prune", "origin"]]
+    assert fetch_cmds == [["git", "fetch", "--prune", "--no-write-fetch-head", "origin"]]
 
 
 def test_ensure_worktree_fetches_existing_main_for_issue(
@@ -499,7 +501,9 @@ def test_ensure_worktree_creates_a_target_clone_branch_for_a_targeted_todo(
     wt_add = next(cmd for cmd in calls if cmd[:3] == ["git", "worktree", "add"])
     assert ["git", "branch", "wt-110", "origin/HEAD"] in calls
     assert wt_add[3:] == [result, "wt-110"]
-    assert calls.index(["git", "fetch", "--prune", "origin"]) < calls.index(wt_add)
+    assert calls.index(
+        ["git", "fetch", "--prune", "--no-write-fetch-head", "origin"]
+    ) < calls.index(wt_add)
 
 
 def test_existing_worktree_path_finds_direct_worktree_when_origin_matches_item_repo(
@@ -2933,6 +2937,7 @@ def test_review_checkout_can_finish_during_root_checkout_hook(tmp_path, checkout
     git(main, "config", "core.hooksPath", str(hooks))
     started = hooks / "post-checkout.started"
     release = hooks / "post-checkout.release"
+    git(origin, "branch", "issue-44")
 
     def review():
         with review_worktree(
@@ -2950,6 +2955,8 @@ def test_review_checkout_can_finish_during_root_checkout_hook(tmp_path, checkout
                 sleep(0.02)
             assert started.exists(), "the root checkout hook did not start"
             pool.submit(review).result(3)
+            pool.submit(GitHelper().fetch_remote, main, "origin").result(3)
+            assert git(main, "rev-parse", "origin/issue-44") == git(origin, "rev-parse", "issue-44")
             assert fetch_head.read_bytes() == previous_fetch
             assert not refreshing.done()
         finally:
@@ -3866,7 +3873,7 @@ def test_pr_uses_configured_upstream_before_it_is_retargeted(
         )
         git(base, "update-ref", "refs/heads/review-head", head)
         git(other, "update-ref", "refs/heads/review-head", "HEAD")
-        fetch = ["git", "fetch", "upstream", "refs/heads/review-head"]
+        fetch = ["git", "fetch", "--no-write-fetch-head", "upstream", "refs/heads/review-head"]
         pr = make_pr()
         backend = MagicMock()
         backend.github_client.fetch_launch_context.return_value = {"state": "OPEN"}
