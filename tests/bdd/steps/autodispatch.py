@@ -1635,7 +1635,6 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
 
 
 @then("a coding agent is asked to fix the failing checks")
-@then("a coding agent is asked to fix the failing checks at the published pull request head")
 def at_published_head(scenario_state):
     pr = scenario_state["github"].pull_requests["owner/repo#9"]
     wait_for(lambda: scenario_state.get("agent_launches"))
@@ -1643,8 +1642,6 @@ def at_published_head(scenario_state):
     if "git" in scenario_state:
         git = scenario_state["git"]
         assert git("rev-parse", "HEAD", cwd=cwd) == pr["head"]
-        if "repair_checkout" in scenario_state:
-            assert Path(cwd) == scenario_state["repair_checkout"]
         if "new_issue_checkout" in scenario_state:
             checkout, branch = scenario_state["new_issue_checkout"]
             assert Path(cwd) == checkout
@@ -2762,9 +2759,39 @@ def selected_behind_repair(dashboard_dispatch, scenario_state, monkeypatch, requ
         )
     else:
         scenario_state["dashboard_item"] = make_work_item(number=1)
-    scenario_state["repair_checkout"] = (
-        scenario_state["dashboard_session"].config.workdir / "owner_repo_1"
+    scenario_state["agent_launch_heads"] = []
+
+
+@when("another commit is pushed but GitHub still shows the earlier commit with failing checks")
+def publish_ahead_of_github(scenario_state):
+    git = scenario_state["git"]
+    publisher = scenario_state["dashboard_session"].config.workdir / "publisher"
+    reported_head = scenario_state["github"].pull_requests["owner/repo#9"]["head"]
+    assert git("rev-parse", "HEAD", cwd=publisher) == reported_head
+    git(
+        "-c",
+        "user.name=Publisher",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Newer published change",
+        cwd=publisher,
     )
+    git("push", "-q", "origin", "branch", cwd=publisher)
+    published_head = git("ls-remote", "origin", "refs/heads/branch", cwd=publisher).split()[0]
+    assert published_head == git("rev-parse", "HEAD", cwd=publisher) != reported_head
+
+
+@then("a coding agent is asked to fix the failing checks and starts from the commit GitHub showed")
+def repairs_reported_commit(scenario_state):
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    assert scenario_state["agent_launch_heads"] == [pr["head"]]
+    assert Path(cwd) == scenario_state["dashboard_session"].config.workdir / "owner_repo_1"
+    assert "has failing checks: tests" in prompt
 
 
 @when("the blocking issue closes")

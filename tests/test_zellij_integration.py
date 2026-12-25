@@ -737,9 +737,6 @@ def test_queued_takeover_without_room_for_a_tiled_pane(tmp_path, monkeypatch, ou
     ):
         group = "destination"
         sleeping = ["/bin/sleep", "120"]
-        previous = zellij.launch_pane(
-            str(tmp_path), sleeping, context="test", work_action="code", zellij_session=session
-        )
         # The bars leave 12-by-12 cells for nine tiles, each too small to split again.
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 15, 12, 0, 0))
         column = 'pane split_direction="horizontal" { pane; pane; pane; }'
@@ -783,6 +780,8 @@ def test_queued_takeover_without_room_for_a_tiled_pane(tmp_path, monkeypatch, ou
                 os.read(fd, 65536)
         else:
             pytest.fail("Zellij did not render nine tiles in the resized destination tab")
+        previous_id = f"terminal_{panes[0]['id']}"
+        original_tiles = {f"terminal_{pane['id']}" for pane in panes}
         monkeypatch.setattr(launcher, "_ZELLIJ_PANE_LAUNCH_ATTEMPTS", 1)
         try:
             tiled = zellij.launch_pane(
@@ -810,16 +809,14 @@ def test_queued_takeover_without_room_for_a_tiled_pane(tmp_path, monkeypatch, ou
 
         def authorize(panes):
             assert not started.exists()
-            assert launcher.find_zellij_pane(panes, previous.pane_id) is not None
-            assert [p["title"] for p in panes].count(previous.pane_title) == 1
-            authorized.append(previous.pane_id)
+            previous = launcher.find_zellij_pane(panes, previous_id)
+            assert previous is not None and previous["tab_name"] == group
+            assert not previous["is_floating"] and not previous["is_suppressed"]
+            authorized.append(previous_id)
             if outcome == "expired":
                 clock.now = 5
             if outcome == "no-survivor":
-                return [
-                    *authorized,
-                    *(f"terminal_{pane['id']}" for pane in panes if pane["tab_name"] == group),
-                ]
+                return sorted(original_tiles)
             return authorized
 
         token = set_queue_deadline(5)
@@ -839,30 +836,35 @@ def test_queued_takeover_without_room_for_a_tiled_pane(tmp_path, monkeypatch, ou
                 )
         finally:
             reset_queue_deadline(token)
-        assert authorized == [previous.pane_id]
+        assert authorized == [previous_id]
+        deadline = time.monotonic() + 5
         if outcome != "committed":
-            remaining = zellij.load_zellij_panes(session)
-            if outcome == "expired":
-                deadline = time.monotonic() + 5
-                while any(p["tab_name"] == group and p["is_floating"] for p in remaining):
-                    if time.monotonic() >= deadline:
-                        pytest.fail("The staged floating pane remained after expiry")
-                    time.sleep(0.05)
-                    remaining = zellij.load_zellij_panes(session)
-            assert launcher.find_zellij_pane(remaining, previous.pane_id)
-            assert all(
-                launcher.find_zellij_pane(remaining, f"terminal_{pane['id']}") for pane in panes
-            )
+            while True:
+                remaining = zellij.load_zellij_panes(session)
+                if not any(p["tab_name"] == group and p["is_floating"] for p in remaining):
+                    break
+                if time.monotonic() >= deadline:
+                    pytest.fail(f"The staged floating pane remained after {outcome}")
+                time.sleep(0.05)
+            expected_tiles = original_tiles
             assert not started.exists()
         else:
-            deadline = time.monotonic() + 5
             while not started.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
             assert started.exists()
-            panes = zellij.load_zellij_panes(session)
-            assert launcher.find_zellij_pane(panes, previous.pane_id) is None
-            pane = launcher.find_zellij_pane(panes, replacement.pane_id)
+            remaining = zellij.load_zellij_panes(session)
+            assert launcher.find_zellij_pane(remaining, previous_id) is None
+            pane = launcher.find_zellij_pane(remaining, replacement.pane_id)
             assert pane is not None and pane["tab_name"] == group and pane["is_floating"]
+            expected_tiles = original_tiles - {previous_id}
+        assert {
+            f"terminal_{pane['id']}"
+            for pane in remaining
+            if pane["tab_name"] == group
+            and launcher.is_live_zellij_pane(pane)
+            and not pane["is_floating"]
+            and not pane["is_suppressed"]
+        } == expected_tiles
 
 
 def _workdash_plugin_panes(panes: list[dict[str, object]]) -> list[dict[str, object]]:

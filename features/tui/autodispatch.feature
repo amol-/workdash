@@ -170,8 +170,9 @@ Feature: Control autodispatch from the dashboard
     And another autodispatch session is working on `owner/repo#ISSUE-2`, which blocks `owner/repo#ISSUE-1`
     When the user presses d and chooses an autodispatch agent
     Then the progress row shows the session queued with its scope and the item it waits behind
-    When the blocking issue closes
-    Then a coding agent is asked to fix the failing checks at the published pull request head
+    When another commit is pushed but GitHub still shows the earlier commit with failing checks
+    And the blocking issue closes
+    Then a coding agent is asked to fix the failing checks and starts from the commit GitHub showed
 
     Examples:
       | selection    |

@@ -406,6 +406,11 @@ def install_zellij_agent_fakes(
         group=None,
         authorize_replacement=None,
     ):
+        if "agent_launch_heads" in scenario_state:
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo_path, text=True
+            ).strip()
+            scenario_state["agent_launch_heads"].append(head)
         launches = scenario_state.setdefault("agent_launches", [])
         launches.append((repo_path, prompt, agent_command_tokens, zellij_session))
         pane_id = 22 + len(launches)
