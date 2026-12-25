@@ -2514,65 +2514,6 @@ def test_replacement_wrapper_starts_only_after_predecessors_close(monkeypatch, t
                     worker.kill()
 
 
-def test_committed_replacement_starts_after_late_close_acknowledgment(monkeypatch, tmp_path):
-    zellij = launcher_module.Zellij()
-    binary = tmp_path / "fake-zellij"
-    events = tmp_path / "closes"
-    binary.write_text(
-        f"#!{sys.executable}\n"
-        "import os, select, sys\n"
-        "with open(os.environ['CLOSE_EVENTS'], 'a') as events:\n"
-        "    print(sys.argv[6], file=events)\n"
-        "if sys.argv[6] == 'terminal_7':\n"
-        "    if not select.select([sys.stdin], [], [], 5)[0] or not sys.stdin.readline():\n"
-        "        sys.exit(1)\n"
-    )
-    binary.chmod(0o755)
-    worker = None
-
-    def run(argv, **kwargs):
-        nonlocal worker
-        assert argv[4] == "new-pane"
-        worker = subprocess.Popen(
-            argv[argv.index("--") + 1 :],
-            cwd=tmp_path,
-            env={**os.environ, "ZELLIJ_PANE_ID": "9", "CLOSE_EVENTS": str(events)},
-            stdin=subprocess.PIPE,
-        )
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-
-    monkeypatch.setenv("SHELL", "/bin/sh")
-    monkeypatch.delenv("ENV", raising=False)
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: str(binary))
-    monkeypatch.setattr(launcher_module, "_ZELLIJ_COMMAND_TIMEOUT_SECONDS", 1)
-    monkeypatch.setattr(
-        zellij, "list_workdash_panes", lambda _: [{"id": 9, "title": f"code_{tmp_path.name}"}]
-    )
-    monkeypatch.setattr(subprocess, "run", run)
-    try:
-        with pytest.raises(RuntimeError, match="timed out during the committed handoff"):
-            zellij.launch_replacement_pane(
-                str(tmp_path),
-                ["/bin/sh", "-c", 'echo agent >> "$CLOSE_EVENTS"'],
-                zellij_session="test",
-                authorize=lambda _: ["terminal_7", "terminal_8"],
-            )
-        assert worker is not None
-        # The close was applied, but its acknowledgment arrives after the dashboard returns.
-        worker.stdin.write(b"closed\n")
-        worker.stdin.flush()
-        assert worker.wait(timeout=3) == 0
-        assert events.read_text().splitlines() == ["terminal_7", "terminal_8", "agent"]
-    finally:
-        if worker is not None:
-            with worker:
-                worker.stdin.close()
-                try:
-                    worker.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    worker.kill()
-
-
 def test_committed_replacement_times_out_waiting_for_silent_peer(monkeypatch, tmp_path):
     zellij = launcher_module.Zellij()
     monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")

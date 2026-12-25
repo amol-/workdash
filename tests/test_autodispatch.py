@@ -6916,20 +6916,22 @@ def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
             "pane_cwd": str(tmp_path / "other_checkout"),
         }
     )
-    if outcome == "close-failed":
+    if outcome in {"close-failed", "late-ack"}:
         panes.append({**panes[0], "id": 8})
     events = tmp_path / "pane-events"
     events.touch()
     binary = tmp_path / "fake-zellij"
     binary.write_text(
-        '#!/bin/sh\n[ "$4" = close-pane ] && [ "$6" != terminal_8 ] || exit 1\n'
+        '#!/bin/sh\n[ "$4" = close-pane ] || exit 1\n'
+        '[ "$PANE_OUTCOME" != close-failed ] || [ "$6" != terminal_8 ] || exit 1\n'
         'printf "%s\\n" "$6" >> "$PANE_EVENTS"\n'
-        '[ "$PANE_LATE_ACK" != 1 ] || read -r acknowledged\n'
+        'if [ "$PANE_OUTCOME" = late-ack ] && [ "$6" = terminal_7 ]; then read -r acknowledged; fi\n'
     )
     binary.chmod(0o755)
     monkeypatch.setenv("PANE_EVENTS", str(events))
     monkeypatch.setenv("SHELL", "/bin/sh")
-    monkeypatch.setenv("PANE_LATE_ACK", "1" if outcome == "late-ack" else "0")
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.setenv("PANE_OUTCOME", outcome)
     if outcome == "late-ack":
         monkeypatch.setattr(launcher, "_ZELLIJ_COMMAND_TIMEOUT_SECONDS", 1)
     session.config.code_agent_launch_command_tokens.return_value = [
@@ -7036,7 +7038,12 @@ def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
             assert worker is not None
             assert worker.returncode == (0 if started else 1), stderr
         if outcome == "late-ack":
-            assert events.read_text().splitlines() == ["terminal_7", "agent implement"]
+            assert events.read_text().splitlines() == [
+                "terminal_7",
+                "terminal_8",
+                "agent implement",
+            ]
+            assert [pane["id"] for pane in live_panes()] == [10, 9]
             assert entry.pane is None
             assert not session.autoclose.is_active("workdash", "terminal_9")
             with session._lock:
@@ -7080,7 +7087,10 @@ def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
     finally:
         if worker is not None:
             with worker:
-                if worker.poll() is None:
+                worker.stdin.close()
+                try:
+                    worker.wait(timeout=3)
+                except subprocess.TimeoutExpired:
                     worker.kill()
 
 

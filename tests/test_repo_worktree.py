@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -1189,13 +1190,21 @@ def test_first_clone_interrupted_at_queue_cutoff_can_be_retried(tmp_path, monkey
 
     assert stalled.read_text().strip().isdigit(), "The final root was visible during checkout"
     assert list(workdir.iterdir()) == []
-    worktree = Path(ensure_worktree(str(workdir), item))
+
+    token = set_queue_deadline(time.monotonic() + 10)
+    try:
+        worktree = Path(ensure_worktree(str(workdir), item))
+    finally:
+        reset_queue_deadline(token)
+
+    assert worktree == workdir / "owner_repo_todo_110"
+    assert {path.name for path in workdir.iterdir()} == {"owner_repo", worktree.name}
     assert git("branch", "--show-current", cwd=worktree) == "wt-110"
     assert (worktree / "notes").read_text() == "committed notes\n"
 
 
-@pytest.mark.parametrize("start", ["local-pr", "remote-pr", "default"])
-def test_queued_checkout_created_at_cutoff_can_be_reused(tmp_path, monkeypatch, start):
+@pytest.mark.parametrize("start", ["local-pr", "remote-pr", "default", "stalled-default"])
+def test_queued_checkout_can_be_retried_after_cutoff(tmp_path, monkeypatch, start):
     main = tmp_path / "owner_repo"
 
     def git(*args, cwd=main):
@@ -1215,17 +1224,18 @@ def test_queued_checkout_created_at_cutoff_can_be_reused(tmp_path, monkeypatch, 
         "base",
     )
     git("remote", "add", "origin", "https://github.com/owner/repo.git")
-    git("config", "branch.autoSetupMerge", "always" if start == "default" else "false")
+    default = start in {"default", "stalled-default"}
+    git("config", "branch.autoSetupMerge", "always" if default else "false")
     origin = tmp_path / "origin.git"
     git("clone", "--bare", str(main), str(origin))
-    if start != "default":
+    if not default:
         git("branch", "feature-branch", cwd=origin)
     if start == "local-pr":
         git("branch", "feature-branch")
     git("config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
     git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     github = MagicMock()
-    if start == "default":
+    if default:
         branch = "issue-42"
         path = tmp_path / "owner_repo_42"
 
@@ -1249,30 +1259,53 @@ def test_queued_checkout_created_at_cutoff_can_be_reused(tmp_path, monkeypatch, 
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr("workdash._queue_budget.time", SimpleNamespace(monotonic=lambda: clock.now))
     original_popen = subprocess.Popen
+    deadline = 10
+    elapsed = 8
+    stalled = start == "stalled-default"
 
     def popen(command, *args, **kwargs):
+        if stalled and command[:3] == ["git", "worktree", "prune"]:
+            clock.now = elapsed
+        if stalled and command[:3] == ["git", "worktree", "add"]:
+            stalled_add.communicate.side_effect = [
+                subprocess.TimeoutExpired(command, deadline - elapsed),
+                ("", ""),
+            ]
+            return stalled_add
         child = original_popen(command, *args, **kwargs)
         if command[:3] == ["git", "worktree", "add"]:
             communicate = child.communicate
 
             def cross_cutoff(*args, **kwargs):
                 result = communicate(*args, **kwargs)
-                clock.now = 10
+                clock.now = deadline
                 return result
 
             child.communicate = cross_cutoff
         return child
 
-    monkeypatch.setattr(subprocess, "Popen", popen)
-    token = set_queue_deadline(10)
-    try:
-        with pytest.raises(_QueueExpired):
-            prepare()
-    finally:
-        reset_queue_deadline(token)
+    with monkeypatch.context() as checkout_io:
+        if stalled:
+            stalled_add = MagicMock(pid=321)
+            stalled_add.__enter__.return_value = stalled_add
+            terminate = MagicMock()
+            checkout_io.setattr("os.killpg", terminate)
+        checkout_io.setattr(subprocess, "Popen", popen)
+        token = set_queue_deadline(deadline)
+        try:
+            with pytest.raises(_QueueExpired):
+                prepare()
+        finally:
+            reset_queue_deadline(token)
+    if stalled:
+        assert stalled_add.communicate.call_args_list[0].kwargs == {"timeout": deadline - elapsed}
+        terminate.assert_called_once_with(stalled_add.pid, signal.SIGTERM)
+        assert not path.exists()
+        assert prepare() == str(path)
     assert git("config", f"branch.{branch}.remote", cwd=path) == "origin"
     assert git("config", f"branch.{branch}.merge", cwd=path) == f"refs/heads/{branch}"
-    assert prepare() == str(path)
+    if not stalled:
+        assert prepare() == str(path)
 
 
 @pytest.mark.parametrize("stalled", ["ls-remote", "fetch", "remote"])
