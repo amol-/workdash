@@ -182,6 +182,14 @@ Feature: Start and reopen a persistent dashboard
     Then the original dashboard remains above a new configured conversational agent in the `dashboard` tab
     And the user's work shell stays in its own tab with its work intact
 
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S044 @private_zellij_server
+  Scenario: Keep work in an existing user tab separate from dashboard cleanup
+    Given the user has configured a conversational agent
+    And a saved Workdash session has a work tab named `user` and a spare dashboard shell
+    When the user opens Workdash again
+    Then Workdash warns that it cannot safely reuse the `user` tab
+    And the original `workdash user shell` stays open in the `user` tab and the spare shell stays open in the `dashboard` tab
+
   @id:F-CLI-DASHBOARD-LIFECYCLE-S041 @private_zellij_server
   Scenario: Defer dashboard cleanup while another terminal is attached
     Given the user is outside Zellij and has configured a conversational agent

@@ -28,7 +28,7 @@ import nh3
 
 from .agent_context import render_github_context
 from .config import CONFIG_PATH, LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
-from .dashboard_record import DashboardRecords, dashboard_group_record
+from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
@@ -62,7 +62,8 @@ _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS = 5.0
 _DASHBOARD_READY_TIMEOUT_SECONDS = 180.0
 _PANE_WRAPPER_NAME = "workdash-pane"
 _WORK_GROUP_PANE_WRAPPER_NAME = "workdash-group-pane"
-_DASHBOARD_GROUP_TAB = "group: dashboard"
+_LEGACY_DASHBOARD_GROUP_TAB = "group: dashboard"
+_WORK_GROUP_TAB_PREFIX = "workdash group: "
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 _STANDALONE_VIEWER_ROLE = "workdash-viewer"
 _DASHBOARD_TUI_ROLE = "workdash-dashboard"
@@ -466,6 +467,31 @@ def _pane_launch_role(command: object) -> str | None:
         if script.startswith(f"{body} {role} "):
             return role
     return None
+
+
+def _work_group_alias(group: str | None) -> str | None:
+    if group is not None and (
+        group in {"dashboard", "user", _LEGACY_DASHBOARD_GROUP_TAB}
+        or group.startswith(_WORK_GROUP_TAB_PREFIX)
+    ):
+        return _WORK_GROUP_TAB_PREFIX + group
+    return None
+
+
+def _tab_owner_title(tab_name: str, token: str) -> str:
+    return f"Workdash tab owner {token}: {tab_name}"
+
+
+def _owned_tab_ids(panes: Sequence[dict[str, object]], session: str) -> set[object]:
+    token = DashboardRecords().tab_owner_token(session)
+    if not token:
+        return set()
+    return {
+        pane["tab_id"]
+        for pane in _terminal_zellij_panes(panes)
+        if isinstance(name := pane.get("tab_name"), str)
+        and pane.get("title") == _tab_owner_title(name, token)
+    }
 
 
 def _is_protected_work_pane(pane: dict[str, object]) -> bool:
@@ -1832,6 +1858,7 @@ class Zellij:
         context: str,
         include_held: bool = False,
         before_dispatch: Callable[[], None] | None = None,
+        target_tab_id: str | None = None,
     ) -> dict[str, object]:
         if not session:
             raise RuntimeError(f"{context}: moving panes requires a selected Zellij session.")
@@ -1864,9 +1891,10 @@ class Zellij:
                 "Select the dashboard tab, press Space there, and retry. If the plugin is "
                 "still missing, restart Workdash, select the dashboard tab, and press Space there."
             )
-        target_tab_id = self._group_tab_id(
-            _resolve_zellij_binary(), session, group, context=context
-        )
+        if target_tab_id is None:
+            target_tab_id = self._group_tab_id(
+                _resolve_zellij_binary(), session, group, context=context
+            )
         assert target_tab_id is not None
         result = {"pane_ids": requested, "tab_name": group, "tab_id": target_tab_id}
         if all(str(pane.get("tab_id")) == target_tab_id for pane in source_panes):
@@ -2441,18 +2469,50 @@ class Zellij:
             if pid not in grouped and (not grouped_tiled or p.get("is_floating"))
         }
         if movable:
+
+            def owned_user_tab() -> str | None:
+                user_panes = [
+                    p for p in self.load_zellij_panes(session) if p.get("tab_name") == "user"
+                ]
+                user_tabs = {p["tab_id"] for p in user_panes}
+                if any(_is_protected_work_pane(p) for p in user_panes):
+                    raise RuntimeError("the `user` tab may contain a Workdash work group")
+                if user_tabs and (
+                    len(user_tabs) != 1 or not user_tabs <= _owned_tab_ids(user_panes, session)
+                ):
+                    raise RuntimeError(
+                        "cannot safely reuse the `user` tab: ownership is unconfirmed; "
+                        "rename it before retrying"
+                    )
+                return str(user_tabs.pop()) if user_tabs else None
+
             try:
                 require_sole_client()
-                if any(p.get("tab_name") == "user" and _is_protected_work_pane(p) for p in panes):
-                    raise RuntimeError("the `user` tab may contain a Workdash work group")
                 self._wait_for_plugin_pane(session, tui_id, focus_client, require_sole_client)
+                user_tab = owned_user_tab()
+                require_sole_client()
+                if user_tab is None:
+                    user_tab = self._new_group_tab(
+                        _resolve_zellij_binary(),
+                        session,
+                        "user",
+                        context="Failed to create the user tab",
+                        marked=True,
+                    )
+
+                def require_owned_target() -> None:
+                    require_sole_client()
+                    if owned_user_tab() != user_tab:
+                        raise RuntimeError("the selected `user` tab is no longer uniquely owned")
+
                 self._move_live_panes_to_group_tab(
                     session,
                     [pid for pid, _ in inventory if pid in movable],
                     "user",
                     context="Failed to move extra panes",
                     include_held=True,
-                    before_dispatch=require_sole_client,
+                    before_dispatch=require_owned_target,
+                    target_tab_id=user_tab,
                 )
                 return tab_id, [p for pid, p in inventory if pid not in movable]
             except RuntimeError as error:
@@ -2827,12 +2887,7 @@ class Zellij:
         pane_callback: Callable[[str | None], None] | None = None,
     ) -> str:
         zellij = _resolve_zellij_binary()
-        if group in ("dashboard", _DASHBOARD_GROUP_TAB):
-            tab_id, pane_callback = self._dashboard_group_tab(
-                zellij, session, group, context=context, pane_callback=pane_callback
-            )
-        else:
-            tab_id = self._group_tab_id(zellij, session, group, context=context)
+        tab_id = self._group_tab_id(zellij, session, group, context=context, work_group=True)
         pane_id = _launch_zellij_pane(
             command,
             context=context,
@@ -2848,118 +2903,107 @@ class Zellij:
             raise RuntimeError(f"{context}: the Zellij pane never ran")
         return pane_id
 
-    def _dashboard_group_tab(
+    def _group_tab_id(
         self,
         zellij: str,
         session: str,
-        group: str,
+        group: str | None,
         *,
         context: str,
-        pane_callback: Callable[[str | None], None] | None,
-    ) -> tuple[str, Callable[[str | None], None] | None]:
-        if not session:
-            raise RuntimeError(f"{context}: grouping requires a selected Zellij session.")
-
-        def terminal_pane_tabs(panes: Sequence[dict[str, object]]) -> dict[str, str]:
-            return {str(pane["id"]): str(pane["tab_id"]) for pane in _terminal_zellij_panes(panes)}
-
-        def matching_identity(pane_tabs: dict[str, str]) -> tuple[str, set[str]] | None:
-            if saved := record.load():
-                tab_id, pane_ids = saved
-                # Unlike tab IDs, native terminal IDs aren't recycled within a live Zellij server.
-                matching_panes = {pane for pane in pane_ids if pane_tabs.get(pane) == tab_id}
-                if matching_panes:
-                    return tab_id, matching_panes
-            return None
-
-        with _GROUP_TAB_LOCK:
-            panes = self.load_zellij_panes(session)
-            record = dashboard_group_record(session, context=context)
-            tui = find_zellij_pane(panes, os.getenv("ZELLIJ_PANE_ID"))
-            dashboard_tab = tui["tab_id"] if tui is not None else None
-            panes = [pane for pane in panes if pane.get("tab_id") != dashboard_tab]
-            identity = matching_identity(terminal_pane_tabs(panes))
-            reserved_tab = identity[0] if identity is not None else None
-            if group != "dashboard":
-                tab_id = next(
-                    (
-                        str(pane["tab_id"])
-                        for pane in panes
-                        if pane.get("tab_name") == group and str(pane["tab_id"]) != reserved_tab
-                    ),
-                    None,
-                ) or self._new_group_tab(zellij, session, group, context=context)
-                return tab_id, pane_callback
-
-            tab_id = reserved_tab
-            if tab_id is None:
-                tab_id = self._new_group_tab(zellij, session, _DASHBOARD_GROUP_TAB, context=context)
-                pane_tabs = terminal_pane_tabs(self.load_zellij_panes(session))
-                record.save(tab_id, {pane for pane, tab in pane_tabs.items() if tab == tab_id})
-
-        def notify_pane(pane_id: str | None) -> None:
-            if pane_id is not None:
-                try:
-                    with _GROUP_TAB_LOCK:
-                        terminal_id = pane_id.removeprefix("terminal_")
-                        pane_tabs = terminal_pane_tabs(self.load_zellij_panes(session))
-                        if pane_tabs.get(terminal_id) == tab_id:
-                            identity = matching_identity(pane_tabs)
-                            if identity is not None and identity[0] == tab_id:
-                                record.save(tab_id, identity[1] | {terminal_id})
-                except RuntimeError as error:
-                    logger.warning(f"Could not record dashboard work pane {pane_id}: {error}")
-            if pane_callback is not None:
-                pane_callback(pane_id)
-
-        return tab_id, notify_pane
-
-    def _group_tab_id(
-        self, zellij: str, session: str, group: str | None, *, context: str
+        work_group: bool = False,
     ) -> str | None:
-        """Find or create a group tab by its exact name."""
+        """Find or create a tab by its serialized name."""
         if group is None:
             return None
         if not session:
             raise RuntimeError(f"{context}: grouping requires a selected Zellij session.")
+        alias = _work_group_alias(group) if work_group else None
+        tab_name = alias or group
         with _GROUP_TAB_LOCK:
-            tab_id = next(
-                (
-                    pane.get("tab_id")
-                    for pane in self.load_zellij_panes(session)
-                    if pane.get("tab_name") == group
-                ),
-                None,
+            panes = self.load_zellij_panes(session)
+            matches = dict.fromkeys(
+                str(p["tab_id"]) for p in panes if p.get("tab_name") == tab_name
             )
-            if tab_id is not None:
-                return str(tab_id)
-            return self._new_group_tab(zellij, session, group, context=context)
+            if work_group and len(matches) > 1:
+                raise RuntimeError(
+                    f"{context}: multiple Zellij tabs named {tab_name!r}; resolve the conflict before retrying."
+                )
+            if alias is not None:
+                guarded_names = {alias}
+                if group.startswith(_WORK_GROUP_TAB_PREFIX) or (group == "user" and not matches):
+                    # Don't shadow an indistinguishable literal group from an older session.
+                    guarded_names.add(group)
+                owned_tabs = _owned_tab_ids(panes, session)
+                for pane in panes:
+                    name = pane.get("tab_name")
+                    if name in guarded_names and pane["tab_id"] not in owned_tabs:
+                        raise RuntimeError(
+                            f"{context}: Zellij tab {name!r} is ambiguous: ownership is unconfirmed; "
+                            "rename it before retrying."
+                        )
+            if matches:
+                return next(iter(matches))
+            # Older sessions used the literal spelling for either group.
+            if (
+                work_group
+                and group in {"dashboard", _LEGACY_DASHBOARD_GROUP_TAB}
+                and any(p.get("tab_name") == _LEGACY_DASHBOARD_GROUP_TAB for p in panes)
+            ):
+                raise RuntimeError(
+                    f"{context}: Zellij tab {_LEGACY_DASHBOARD_GROUP_TAB!r} is ambiguous; "
+                    "rename it before retrying."
+                )
+            return self._new_group_tab(
+                zellij,
+                session,
+                tab_name,
+                context=context,
+                marked=alias is not None,
+            )
 
-    @staticmethod
-    def _new_group_tab(zellij: str, session: str, group: str, *, context: str) -> str:
+    def _new_group_tab(
+        self, zellij: str, session: str, group: str, *, context: str, marked: bool = False
+    ) -> str:
+        prefix = [zellij, "--session", session, "action"]
+        token = DashboardRecords().tab_owner_token(session, create=True) if marked else None
         try:
             result = subprocess.run(
-                [
-                    zellij,
-                    "--session",
-                    session,
-                    "action",
-                    "new-tab",
-                    f"--name={group}",
-                    "--no-focus",
-                ],
+                [*prefix, "new-tab", f"--name={group}", "--no-focus"],
                 check=True,
                 capture_output=True,
                 text=True,
             )
+            tab_id = result.stdout.strip()
+            if not tab_id.isdigit():
+                raise RuntimeError(f"{context}: Zellij did not report the new tab ID.")
+            if marked:
+                starters = [
+                    p
+                    for p in self.list_workdash_panes(session)
+                    if str(p.get("tab_id")) == tab_id and p.get("tab_name") == group
+                ]
+                if len(starters) != 1 or not token:
+                    raise RuntimeError(
+                        f"{context}: cannot mark ownership of the new {group!r} tab."
+                    )
+                # Zellij saves explicit names even when a foreground job replaces the shell command.
+                subprocess.run(
+                    [
+                        *prefix,
+                        "rename-pane",
+                        "--pane-id",
+                        f"terminal_{starters[0]['id']}",
+                        _tab_owner_title(group, token),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            return tab_id
         except subprocess.CalledProcessError as error:
             raise RuntimeError(
                 f"{context}: {error.stderr.strip() or error.stdout.strip()}"
             ) from error
-        tab_id = result.stdout.strip()
-        if not tab_id.isdigit():
-            raise RuntimeError(f"{context}: Zellij did not report the new tab ID.")
-        return tab_id
 
     def _find_zellij_pane(self, session: str, pane_id: str) -> dict[str, object] | None:
         """Return the identified pane's state, or None when it cannot be read."""

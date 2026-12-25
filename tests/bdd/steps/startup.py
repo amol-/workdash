@@ -1077,7 +1077,7 @@ def _open_work_terminals(dashboard_lifecycle, original_panes, tmp_path):
 
 
 @then(
-    "both work terminals share a `group: dashboard` work tab separate from the dashboard",
+    "both work terminals share a `workdash group: dashboard` work tab separate from the dashboard",
     target_fixture="work_tab",
 )
 def _work_tab_is_separate(dashboard_lifecycle, original_panes, work_panes):
@@ -1087,7 +1087,7 @@ def _work_tab_is_separate(dashboard_lifecycle, original_panes, work_panes):
     work, default = (panes[pane] for pane in work_panes)
     assert work["tab_id"] == default["tab_id"]
     assert work["tab_id"] != panes[tui]["tab_id"]
-    assert work["tab_name"] == "group: dashboard"
+    assert work["tab_name"] == "workdash group: dashboard"
     return work["tab_id"]
 
 
@@ -1117,12 +1117,12 @@ def _open_group_terminal(dashboard_lifecycle, tmp_path, group):
 
 
 @then(
-    "that terminal opens in a separate work tab named `group: dashboard`",
+    "that terminal opens in a separate work tab named `workdash group: group: dashboard`",
     target_fixture="literal_tab",
 )
 def _literal_group_keeps_its_name(dashboard_lifecycle, group_pane, work_tab):
     pane = dashboard_lifecycle["panes"]()[group_pane]
-    assert pane["tab_name"] == "group: dashboard"
+    assert pane["tab_name"] == "workdash group: group: dashboard"
     assert pane["tab_id"] != work_tab
     return pane["tab_id"]
 
@@ -1163,6 +1163,134 @@ def _dashboard_group_reused(dashboard_lifecycle, group_pane, work_tab):
 @then("the new terminal joins the original literal group tab")
 def _literal_group_reused(dashboard_lifecycle, group_pane, literal_tab):
     assert dashboard_lifecycle["panes"]()[group_pane]["tab_id"] == literal_tab
+
+
+@when(
+    "the user exits Zellij with the work tabs saved and opens Workdash again",
+    target_fixture="saved_work_tabs",
+)
+def _restore_work_tabs(dashboard_lifecycle):
+    run = dashboard_lifecycle
+    original_tabs = {}
+    jobs = ("197", "198")
+    for group, duration in zip(("dashboard", "group: dashboard"), jobs, strict=True):
+        name = f"workdash group: {group}"
+        panes = {pid: p for pid, p in run["panes"]().items() if p["tab_name"] == name}
+        (starter,) = [
+            pid for pid, pane in panes.items() if not pane["title"].startswith("terminal_")
+        ]
+        work_titles = sorted(pane["title"] for pid, pane in panes.items() if pid != starter)
+        chrome = _work_tab_controls(run, name)
+        assert work_titles and chrome
+        original_tabs[name] = (work_titles, chrome)
+        run["wait_for"](
+            lambda: run["screen"](starter),
+            lambda s: _SHELL_READY.rstrip() in s,
+            "starter not ready",
+        )
+        run["type_in"](starter, f"sleep {duration}", enter=True)
+    run["save_and_exit"](*original_tabs, *jobs)
+    run["start"]()
+    client = WorkdashControlClient(run["env"]["WORKDASH_HOST"])
+
+    def dashboard_ready():
+        try:
+            return client.request("info", {"panes": "none"}, timeout=1)
+        except WorkdashControlError:
+            return None
+
+    info = run["wait_for"](dashboard_ready, bool, "dashboard did not reopen")
+    return f"terminal_{info['pane_id']}", original_tabs
+
+
+def _work_tab_controls(run, tab):
+    panes = json.loads(run["action"]("list-panes", "--json", "--all", "--tab"))
+    return sorted(p["plugin_url"] for p in panes if p["tab_name"] == tab and p["is_plugin"])
+
+
+@then(
+    "the `dashboard` tab reopens with the dashboard above the conversational agent, "
+    "and both work tabs reopen separately with their original panes and tab controls"
+)
+def _saved_work_tabs_survive(dashboard_lifecycle, saved_work_tabs):
+    run = dashboard_lifecycle
+    tui, original_tabs = saved_work_tabs
+    current = run["wait_for_split"](tui)
+    tab_ids = {current[tui]["tab_id"]}
+    for name, (work_titles, chrome) in original_tabs.items():
+        panes = [p for p in current.values() if p["tab_name"] == name]
+        (tab_id,) = {p["tab_id"] for p in panes}
+        assert tab_id not in tab_ids
+        tab_ids.add(tab_id)
+        assert (
+            sorted(p["title"] for p in panes if p["title"].startswith("terminal_")) == work_titles
+        )
+        assert len(panes) == len(work_titles) + 1
+        assert any(p["is_held"] and "sleep " in p["terminal_command"] for p in panes)
+        assert _work_tab_controls(run, name) == chrome
+
+
+@then("new terminals for `dashboard` and `group: dashboard` still join their respective work tabs")
+def _restored_work_tabs_are_reused(dashboard_lifecycle, tmp_path):
+    panes = dashboard_lifecycle["panes"]
+    for group in ("dashboard", "group: dashboard"):
+        name = f"workdash group: {group}"
+        current = panes()
+        restored_tabs = {pane["tab_id"] for pane in current.values() if pane["tab_name"] == name}
+        assert len(restored_tabs) == 1, current
+        (restored_tab,) = restored_tabs
+        new_pane = _open_group_terminal(dashboard_lifecycle, tmp_path, shlex.quote(group))
+        current = panes()
+        assert current[new_pane]["tab_id"] == restored_tab
+        assert {pane["tab_id"] for pane in current.values() if pane["tab_name"] == name} == {
+            restored_tab
+        }
+
+
+@given("a saved Workdash session has a work tab named `user` and a spare dashboard shell")
+def _save_user_work_tab(dashboard_lifecycle):
+    run = dashboard_lifecycle
+    tui, assistant = run["launch_dashboard"]()
+    run["approve_plugin"]()
+    run["verify_dashboard_and_agent"]((tui, assistant))
+    tab = str(run["panes"]()[tui]["tab_id"])
+    run["action"]("new-pane", "--tab-id", tab, "--name", "spare shell", "--no-focus")
+    run["action"](
+        "new-tab",
+        "--name",
+        "user",
+        "--no-focus",
+        "--layout-string",
+        'layout { pane name="workdash user shell"; }',
+    )
+    run["save_and_exit"]("user", "workdash user shell", "spare shell")
+
+
+@when("the user opens Workdash again", target_fixture="restored_user_session_fd")
+def _restore_user_session(dashboard_lifecycle):
+    return dashboard_lifecycle["start"]()
+
+
+@then("Workdash warns that it cannot safely reuse the `user` tab")
+def _reports_unknown_user_tab(dashboard_lifecycle, restored_user_session_fd):
+    run = dashboard_lifecycle
+    run["wait_for"](
+        lambda: run["cli_output"][restored_user_session_fd],
+        lambda out: b"cannot safely reuse the `user` tab" in out,
+        "Workdash did not warn about the restored user tab",
+    )
+
+
+@then(
+    "the original `workdash user shell` stays open in the `user` tab "
+    "and the spare shell stays open in the `dashboard` tab"
+)
+def _keeps_user_tab_and_dashboard_shell(dashboard_lifecycle):
+    panes = dashboard_lifecycle["panes"]().values()
+    (user_shell,) = [p for p in panes if p["tab_name"] == "user"]
+    (spare_shell,) = [p for p in panes if p["title"] == "spare shell"]
+    assert user_shell["title"] == "workdash user shell" and not user_shell["exited"]
+    assert spare_shell["tab_name"] == "dashboard" and not spare_shell["exited"]
 
 
 @when("quits the dashboard and detaches")

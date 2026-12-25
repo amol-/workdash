@@ -197,9 +197,9 @@ Feature: CLI orchestration commands
     When the user starts a new Workdash session
     And approves Workdash's first Zellij permission prompt
     And opens one work terminal with `--group dashboard` and another for the `dashboard` project without `--group`
-    Then both work terminals share a `group: dashboard` work tab separate from the dashboard
+    Then both work terminals share a `workdash group: dashboard` work tab separate from the dashboard
     When the user opens a terminal with `--group 'group: dashboard'`
-    Then that terminal opens in a separate work tab named `group: dashboard`
+    Then that terminal opens in a separate work tab named `workdash group: group: dashboard`
     When the user leaves unfinished work in all three terminals
     And the user quits the dashboard, detaches, and runs `workdash --debug` from another terminal
     Then the `dashboard` tab contains the reopened dashboard above the conversational agent
@@ -208,6 +208,9 @@ Feature: CLI orchestration commands
     Then the new terminal joins the original work tab for the `dashboard` group
     When the user opens a terminal with `--group 'group: dashboard'`
     Then the new terminal joins the original literal group tab
+    When the user exits Zellij with the work tabs saved and opens Workdash again
+    Then the `dashboard` tab reopens with the dashboard above the conversational agent, and both work tabs reopen separately with their original panes and tab controls
+    And new terminals for `dashboard` and `group: dashboard` still join their respective work tabs
 
   @id:F-CLI-ORCHESTRATION-S046
   Scenario: Start a pull request review

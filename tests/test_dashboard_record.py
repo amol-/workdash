@@ -2,15 +2,16 @@
 
 import json
 import os
-import socket
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
 
 from workdash import dashboard_record
-from workdash.dashboard_record import DashboardRecord, DashboardRecords, dashboard_group_record
+from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +40,55 @@ def test_tmp_socket_keeps_its_address_when_user_runtime_directory_appears() -> N
         == saved
     )
     assert DashboardRecords(environ={"XDG_RUNTIME_DIR": str(runtime)}).load(saved.session) is None
+
+
+def test_tab_ownership_survives_reopen_but_not_fresh_start_or_socket_change(tmp_path) -> None:
+    session = "workdash-9432"
+    env = {"ZELLIJ_SOCKET_DIR": str(tmp_path / "sockets")}
+    records = DashboardRecords(environ=env)
+    token = records.tab_owner_token(session, create=True)
+    assert token
+    assert DashboardRecords(environ=env).tab_owner_token(session) == token
+    other = DashboardRecords(environ={"ZELLIJ_SOCKET_DIR": str(tmp_path / "other-sockets")})
+    assert other.tab_owner_token(session) is None
+
+    records.discard_if_unchanged(session, None)
+    assert records.tab_owner_token(session) is None
+    assert records.tab_owner_token(session, create=True) != token
+
+
+def test_tab_ownership_is_separate_for_sessions_in_the_same_socket_directory(tmp_path):
+    records = DashboardRecords(environ={"ZELLIJ_SOCKET_DIR": str(tmp_path / "sockets")})
+    first, second = "workdash-9432", "workdash-9433"
+    assert records.tab_owner_token(first) is None
+    assert records.tab_owner_token(second) is None
+
+    first_token = records.tab_owner_token(first, create=True)
+    second_token = records.tab_owner_token(second, create=True)
+    assert first_token and second_token and first_token != second_token
+
+    records.discard_if_unchanged(first, None)
+    assert records.tab_owner_token(first) is None
+    assert records.tab_owner_token(second) == second_token
+
+
+def test_concurrent_first_creators_use_the_same_tab_ownership_token(tmp_path, monkeypatch):
+    env = {"ZELLIJ_SOCKET_DIR": str(tmp_path / "sockets")}
+    session = "workdash-9432"
+    ready = Barrier(2, timeout=5)
+    generate_token = dashboard_record.secrets.token_hex
+
+    def generate_after_both_miss(size):
+        ready.wait()
+        return generate_token(size)
+
+    monkeypatch.setattr(dashboard_record.secrets, "token_hex", generate_after_both_miss)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(DashboardRecords(environ=env).tab_owner_token, session, create=True)
+        second = pool.submit(DashboardRecords(environ=env).tab_owner_token, session, create=True)
+        token = first.result()
+        assert token and second.result() == token
+    assert DashboardRecords(environ=env).tab_owner_token(session) == token
 
 
 def test_the_store_publishes_the_approved_address_without_consulting_the_environment(
@@ -146,49 +196,6 @@ def test_session_names_that_differ_only_in_separators_keep_their_own_records() -
         assert records.load("foo-") == DashboardRecord(
             session="foo-", pid=os.getpid(), address="a:2"
         )
-
-
-def test_failed_group_record_replacement_keeps_the_previous_identity(
-    monkeypatch, shared_zellij_server
-):
-    monkeypatch.setenv("ZELLIJ_SOCKET_DIR", shared_zellij_server)
-    monkeypatch.setenv("ZELLIJ_SESSION_ID", "record-test")
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
-    socket_path = Path(shared_zellij_server) / "contract_version_1" / "record-test"
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
-    with socket.socket(socket.AF_UNIX) as server:
-        server.bind(str(socket_path))
-        record = dashboard_group_record("project", context="test")
-        record.save("1", {"10"})
-
-        monkeypatch.setattr(os, "replace", Mock(side_effect=PermissionError("denied")))
-        with pytest.raises(RuntimeError, match="test: cannot save the dashboard group tab: denied"):
-            record.save("2", {"20"})
-
-        assert dashboard_group_record("project", context="test").load() == ("1", {"10"})
-        assert not list(dashboard_record.SESSIONS_DIR.rglob("*.tmp"))
-
-
-def test_replacing_the_live_socket_at_the_same_path_invalidates_the_group_record(
-    monkeypatch, shared_zellij_server
-):
-    monkeypatch.setenv("ZELLIJ_SOCKET_DIR", shared_zellij_server)
-    monkeypatch.setenv("ZELLIJ_SESSION_ID", "record-generation")
-    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "project")
-    socket_path = Path(shared_zellij_server) / "contract_version_1" / "record-generation"
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
-    with socket.socket(socket.AF_UNIX) as original, socket.socket(socket.AF_UNIX) as replacement:
-        original.bind(str(socket_path))
-        original.listen()
-        dashboard_group_record("project", context="test").save("1", {"10"})
-        assert dashboard_group_record("project", context="test").load() == ("1", {"10"})
-
-        new_path = socket_path.with_name("new-record-generation")
-        replacement.bind(str(new_path))
-        replacement.listen()
-        new_path.replace(socket_path)
-
-        assert dashboard_group_record("project", context="test").load() is None
 
 
 def test_legacy_record_with_a_pane_id_still_supplies_the_address():

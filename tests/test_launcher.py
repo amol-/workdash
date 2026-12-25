@@ -2353,20 +2353,35 @@ def test_launch_pane_and_wait_returns_the_pane_id_when_the_client_exits_early(
     assert "client lost" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "group, tab_name", [("project", "project"), ("dashboard", "workdash group: dashboard")]
+)
 def test_launch_pane_and_wait_opens_the_requested_group_tab(
     monkeypatch: pytest.MonkeyPatch,
     fake_blocking_zellij,
+    group,
+    tab_name,
 ) -> None:
+    panes = []
     commands: list[list[str]] = []
 
     def fake_run(command, **kwargs):
-        commands.append(command)
-        if command[4:5] == ["list-panes"]:
-            return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
-        if command[4:5] == ["new-tab"]:
-            return subprocess.CompletedProcess(command, 0, stdout="4\n", stderr="")
-        mark_pane_started(command, "6")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        action = command[4]
+        if action == "list-panes":
+            output = json.dumps(panes)
+        elif action == "new-tab":
+            assert command[5:] == [f"--name={tab_name}", "--no-focus"]
+            panes.append({**_pane(5, 4), "tab_name": tab_name})
+            output = "4\n"
+        elif action == "rename-pane":
+            assert command[5:7] == ["--pane-id", "terminal_5"]
+            panes[0]["title"] = command[7]
+            output = ""
+        else:
+            commands.append(command)
+            mark_pane_started(command, "6")
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
@@ -2376,11 +2391,11 @@ def test_launch_pane_and_wait_opens_the_requested_group_tab(
         context="Failed to generate analysis",
         work_action="review",
         zellij_session="workdash-main",
-        group="project",
+        group=group,
     )
 
-    assert commands[1][4:7] == ["new-tab", "--name=project", "--no-focus"]
-    assert commands[2][4:9] == ["new-pane", "--tab-id", "4", "--name", "review_owner_repo_52"]
+    (launch,) = commands
+    assert launch[4:9] == ["new-pane", "--tab-id", "4", "--name", "review_owner_repo_52"]
 
 
 def test_launch_pane_and_wait_reuses_an_existing_group_tab(
@@ -2413,42 +2428,37 @@ def test_launch_pane_and_wait_reuses_an_existing_group_tab(
     assert commands[-1][4:9] == ["new-pane", "--tab-id", "2", "--name", "review_owner_repo_52"]
 
 
-def test_launch_pane_and_wait_ignores_a_recycled_dashboard_work_tab_id(
-    monkeypatch, fake_blocking_zellij
+@pytest.mark.parametrize(
+    "group, tab_name, tab_ids, conflict",
+    [
+        ("dashboard", "group: dashboard", [2], "ambiguous"),
+        ("group: dashboard", "group: dashboard", [2], "ambiguous"),
+        ("user", "user", [2], "ownership is unconfirmed"),
+        ("dashboard", "workdash group: dashboard", [2, 4], "multiple Zellij tabs"),
+        ("project", "project", [2, 4], "multiple Zellij tabs"),
+    ],
+)
+def test_group_launch_refuses_conflicting_tabs(
+    monkeypatch, fake_blocking_zellij, group, tab_name, tab_ids, conflict
 ):
-    record = MagicMock()
-    record.load.return_value = ("2", {"10"})
-    monkeypatch.setattr(launcher_module, "dashboard_group_record", MagicMock(return_value=record))
-    panes = [{**_pane(20, 2), "tab_name": "group: dashboard"}]
-    commands = []
+    panes = [{**_pane(index, tab), "tab_name": tab_name} for index, tab in enumerate(tab_ids)]
 
     def fake_run(command, **kwargs):
-        action = command[4]
-        if action == "list-panes":
-            output = json.dumps(panes)
-        elif action == "new-tab":
-            panes.append({**_pane(21, 4), "tab_name": "group: dashboard"})
-            output = "4\n"
-        else:
-            assert action == "new-pane"
-            commands.append(command)
-            mark_pane_started(command, "22")
-            output = ""
-        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+        assert command[4] == "list-panes", f"group launch touched the session: {command}"
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(panes), stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    launcher_module.Zellij().launch_pane_and_wait(
-        "/tmp/owner_repo_52",
-        ["/bin/bash", "-ic", "review"],
-        context="Failed to generate analysis",
-        work_action="review",
-        zellij_session="workdash-main",
-        group="dashboard",
-    )
-
-    (launch,) = commands
-    assert launch[4:7] == ["new-pane", "--tab-id", "4"]
+    with pytest.raises(RuntimeError, match=conflict) as error:
+        launcher_module.Zellij().launch_pane_and_wait(
+            "/tmp/owner_repo_52",
+            ["/bin/bash", "-ic", "review"],
+            context="Failed to generate analysis",
+            work_action="review",
+            zellij_session="workdash-main",
+            group=group,
+        )
+    assert tab_name in str(error.value)
 
 
 def _pane(idx, tab_id):

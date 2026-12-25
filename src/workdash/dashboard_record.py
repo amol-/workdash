@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
-import stat
+import secrets
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
@@ -34,7 +34,7 @@ class DashboardRecords:
     """Dashboard records keyed by Zellij session.
 
     A missing, unreadable, or malformed record is not an error; it loads as no
-    record. Writes are atomic (temp file + ``os.replace``).
+    record. Address writes are atomic (temp file + ``os.replace``).
     """
 
     def __init__(self, *, environ: Mapping[str, str] | None = None) -> None:
@@ -104,13 +104,40 @@ class DashboardRecords:
     def discard_if_unchanged(self, session: str, previous: DashboardRecord | None) -> None:
         """Discard a stale address only if it still matches the earlier observation."""
         self.require_unchanged(session, previous)
-        if previous is not None:
-            try:
-                self._path(session).unlink(missing_ok=True)
-            except OSError as error:
-                raise RuntimeError(
-                    f"Failed to remove stale Workdash address record for {session!r}: {error}"
-                ) from error
+        try:
+            path = self._path(session)
+            if previous is not None:
+                path.unlink(missing_ok=True)
+            path.with_suffix(".tab-owner").unlink(missing_ok=True)
+        except OSError as error:
+            raise RuntimeError(
+                f"Failed to remove stale Workdash address record for {session!r}: {error}"
+            ) from error
+
+    def tab_owner_token(self, session: str, *, create: bool = False) -> str | None:
+        """Keep one ownership token for the saved Zellij session, not its live pane IDs."""
+        path = self._path(session).with_suffix(".tab-owner")
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                return path.read_text(encoding="ascii") or None
+            if not create:
+                return None
+            token = secrets.token_hex(16)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="ascii", dir=path.parent, delete_on_close=False
+            ) as handle:
+                handle.write(token)
+                handle.close()
+                try:
+                    os.link(handle.name, path)
+                except FileExistsError:
+                    return path.read_text(encoding="ascii") or None
+            return token
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError(
+                f"Cannot access Workdash tab ownership for {session!r}: {error}"
+            ) from error
 
     def _save(self, record: DashboardRecord, *, previous: DashboardRecord | None) -> None:
         """Publish the dashboard record if the earlier observation still holds."""
@@ -140,58 +167,6 @@ class DashboardRecords:
 
     def _path(self, session: str) -> Path:
         return self._directory / f"{quote(session, safe='')}.json"
-
-
-def dashboard_group_record(session: str, *, context: str) -> _DashboardGroupRecord:
-    """Open the dashboard work group's record for the current live Zellij server."""
-    session_id = os.getenv("ZELLIJ_SESSION_ID")
-    if not session_id or os.getenv("ZELLIJ_SESSION_NAME") != session:
-        raise RuntimeError(f"{context}: the dashboard group requires the current Zellij session.")
-    records = DashboardRecords()
-    # The implicit macOS default has an unscoped address namespace.
-    socket_base = records._socket_path or Path(tempfile.gettempdir()) / f"zellij-{os.getuid()}"
-    socket = socket_base / "contract_version_1" / session_id
-    try:
-        live = socket.stat()
-    except OSError as error:
-        raise RuntimeError(
-            f"{context}: cannot identify the live Zellij instance: {error}"
-        ) from error
-    if not stat.S_ISSOCK(live.st_mode):
-        raise RuntimeError(f"{context}: no live Zellij socket at {socket}.")
-    # Zellij reuses the session ID on resurrection, but tab IDs belong to one live server.
-    generation = f"{live.st_dev}:{live.st_ino}:{live.st_ctime_ns}"
-    path = SESSIONS_DIR / records.socket_namespace / f"{quote(session, safe='')}.workdash-group"
-    return _DashboardGroupRecord(path, generation, context)
-
-
-class _DashboardGroupRecord:
-    def __init__(self, path: Path, generation: str, context: str) -> None:
-        self._path = path
-        self._generation = generation
-        self._context = context
-
-    def load(self) -> tuple[str, set[str]] | None:
-        try:
-            saved = self._path.read_text(encoding="ascii", errors="replace").split()
-        except FileNotFoundError:
-            return None
-        except OSError as error:
-            raise RuntimeError(
-                f"{self._context}: cannot read the dashboard group tab: {error}"
-            ) from error
-        if len(saved) >= 3 and saved[0] == self._generation:
-            return saved[1], set(saved[2:])
-        return None
-
-    def save(self, tab_id: str, pane_ids: set[str]) -> None:
-        try:
-            with _atomic_record_write(self._path, encoding="ascii") as handle:
-                handle.write(" ".join((self._generation, tab_id, *sorted(pane_ids))))
-        except OSError as error:
-            raise RuntimeError(
-                f"{self._context}: cannot save the dashboard group tab: {error}"
-            ) from error
 
 
 @contextlib.contextmanager
