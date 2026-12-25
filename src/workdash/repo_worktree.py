@@ -155,10 +155,13 @@ def ensure_worktree(
 
     Path(workdir).expanduser().mkdir(parents=True, exist_ok=True)
     if not main.exists():
-        if todo_target is not None and ":" in repo:
-            git.clone_repository(repo, main)
-        else:
-            git.clone_github_repository(repo, main, github_client=github)
+        _clone_root(
+            repo,
+            main,
+            git=git,
+            github_client=github,
+            url_target=todo_target is not None and ":" in repo,
+        )
     if (
         item.item_type != WorkItemType.PR
         and todo_target is None
@@ -227,7 +230,7 @@ class PullRequestCheckout:
                 raise RuntimeError(f"Worktree path {path} is already occupied.")
             main.parent.mkdir(parents=True, exist_ok=True)
             if not main.exists():
-                git.clone_github_repository(repo, main, github_client=github_client)
+                _clone_root(repo, main, git=git, github_client=github_client)
             git.fetch_remote(main, "origin")
             git.fast_forward_default_branch(main)
             _create_pull_request_worktree(
@@ -243,6 +246,12 @@ class PullRequestCheckout:
         return self._git.has_unpublished_work(
             self.path, head_sha, published_repo=self._head[1] if allow_behind else None
         )
+
+    def has_unpublished_work_after_refresh(self, head_sha: str) -> bool:
+        with contextlib.suppress(subprocess.CalledProcessError, OSError):
+            self._git.refresh_worktree(self.path)
+        # A queued refresh fetches without moving HEAD, so clean lag is still published.
+        return self.has_unpublished_work(head_sha, allow_behind=remaining_queue_time() is not None)
 
 
 def select_pull_request_checkout(
@@ -350,6 +359,29 @@ def issue_branch_number(branch: str) -> int | None:
     """Return the issue number of a branch named the way ``ensure_worktree`` names an issue's."""
     match = _ISSUE_BRANCH_RE.match(branch)
     return int(match.group(1)) if match else None
+
+
+def _clone_root(
+    repo: str, main: Path, *, git: GitHelper, github_client: GitHubClient, url_target: bool = False
+) -> None:
+    queued = remaining_queue_time() is not None
+    with contextlib.ExitStack() as cleanup:
+        destination = main
+        if queued:
+            # A killed clone can leave a repository that looks reusable but isn't.
+            staging = cleanup.enter_context(
+                tempfile.TemporaryDirectory(dir=main.parent, prefix=".workdash-clone-")
+            )
+            destination = Path(staging) / main.name
+        if url_target:
+            git.clone_repository(repo, destination)
+        else:
+            git.clone_github_repository(repo, destination, github_client=github_client)
+        if queued:
+            if os.path.lexists(main):
+                raise RuntimeError(f"Repository path {main} is already occupied.")
+            remaining_queue_time()
+            destination.rename(main)
 
 
 def _update_existing_worktree(existing: Path, item: WorkItem, *, git: GitHelper) -> str:

@@ -6571,14 +6571,12 @@ def test_queued_pr_cannot_resume_after_deadline(
     render_reconciliation = MagicMock(side_effect=render)
     monkeypatch.setattr("workdash.control.session.render_prompt", render_reconciliation)
     # An unpublished checkout would launch a reconciliation pane through the real resume path.
-    checkout = SimpleNamespace(
-        path=tmp_path,
-        claim_paths=(tmp_path,),
-        verify=MagicMock(),
-        has_unpublished_work=MagicMock(return_value=True),
-    )
-    monkeypatch.setattr(session, "_select_resumed_checkout", lambda target: checkout)
-    pane = {"id": 7, "title": f"code_{tmp_path.name}", "pane_cwd": str(tmp_path)}
+    session.config.workdir = str(tmp_path)
+    checkout = tmp_path / "owner_repo_2"
+    checkout.mkdir()
+    github.fetch_worktree_head.return_value = ("feature", "owner/repo")
+    monkeypatch.setattr(session.git, "branch_tracks_repository", MagicMock(return_value=True))
+    pane = {"id": 7, "title": f"code_{checkout.name}", "pane_cwd": str(checkout)}
 
     def list_panes():
         assert clock.now < 24 * 3600, "claim settlement started after expiry"
@@ -6594,11 +6592,6 @@ def test_queued_pr_cannot_resume_after_deadline(
     monkeypatch.setattr(session, "_launch_coding_pane", launch)
 
     if slow_step in {"git_status", "git_ancestry"}:
-        checkout.has_unpublished_work = lambda head, *, allow_behind: (
-            session.git.has_unpublished_work(
-                tmp_path, head, published_repo=child.repo if allow_behind else None
-            )
-        )
         stalled_timeouts = []
         stalled = "status" if slow_step == "git_status" else "merge-base"
 
@@ -6623,6 +6616,8 @@ def test_queued_pr_cannot_resume_after_deadline(
         monkeypatch.setattr(subprocess, "Popen", popen)
         terminate = MagicMock()
         monkeypatch.setattr("os.killpg", terminate)
+    else:
+        monkeypatch.setattr(session.git, "has_unpublished_work", MagicMock(return_value=True))
 
     if slow_step == "resume_lock":
         _assert_expires_while_session_lock_is_held(session, entry, waiting, locked)

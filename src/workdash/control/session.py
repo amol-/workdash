@@ -1416,13 +1416,12 @@ class WorkdashSession:
                 if not checkout.exists():
                     return no_launch, None
                 selection.verify()
-                if not allow_behind:
-                    with suppress(subprocess.CalledProcessError, OSError):
-                        self.git.refresh_worktree(checkout)
-                # A queued refresh fetches without moving HEAD, so clean lag is still published.
-                if not selection.has_unpublished_work(
-                    pr.head_sha, allow_behind=allow_behind or remaining_queue_time() is not None
-                ):
+                unpublished = (
+                    selection.has_unpublished_work(pr.head_sha, allow_behind=True)
+                    if allow_behind
+                    else selection.has_unpublished_work_after_refresh(pr.head_sha)
+                )
+                if not unpublished:
                     return no_launch, None
                 _validate_group(group)
                 selected_agent = self._select_coding_agent(agent)

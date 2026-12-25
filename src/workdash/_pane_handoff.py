@@ -33,7 +33,7 @@ def handoff(
 ) -> ZellijPaneLaunch:
     """Stage a replacement and commit only after it is ready and authorized."""
     with (
-        tempfile.TemporaryDirectory(prefix="wd-") as directory,
+        tempfile.TemporaryDirectory(prefix="wd-", dir="/tmp") as directory,
         socket.socket(socket.AF_UNIX) as listener,
     ):
         address = f"{directory}/pane.sock"

@@ -2411,6 +2411,11 @@ def test_queued_replacement_startup_stops_at_remaining_deadline(monkeypatch, tmp
     ],
 )
 def test_replacement_wrapper_starts_only_after_predecessors_close(monkeypatch, tmp_path, outcome):
+    if outcome == "started":
+        long_tmpdir = tmp_path / ("x" * 100)
+        long_tmpdir.mkdir()
+        monkeypatch.setenv("TMPDIR", str(long_tmpdir))
+        monkeypatch.setattr("tempfile.tempdir", None)
     zellij = launcher_module.Zellij()
     events = tmp_path / "events"
     events.touch()

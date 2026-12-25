@@ -1147,6 +1147,53 @@ def test_queued_checkout_refreshes_refs_without_advancing_existing_checkouts(
     assert git("status", "--porcelain") == "MM notes"
 
 
+def test_first_clone_interrupted_at_queue_cutoff_can_be_retried(tmp_path, monkeypatch):
+    origin = tmp_path / "origin"
+    workdir = tmp_path / "work"
+    config = tmp_path / "gitconfig"
+    stalled = tmp_path / "smudge.pid"
+    target = "https://forge.example/owner/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args, cwd=tmp_path):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-b", "main", str(origin))
+    git("config", "--global", f"url.{origin}.insteadOf", target)
+    marker = shlex.quote(str(stalled))
+    final_root = shlex.quote(str(workdir / "owner_repo"))
+    git(
+        "config",
+        "--global",
+        "filter.stall.smudge",
+        f'if test ! -f {marker}; then echo "$$" > {marker}; '
+        f"if test -e {final_root}; then echo visible >> {marker}; fi; exec sleep 15; fi; cat",
+    )
+    (origin / ".gitattributes").write_text("notes filter=stall\n")
+    (origin / "notes").write_text("committed notes\n")
+    git("config", "user.name", "Test", cwd=origin)
+    git("config", "user.email", "test@example.com", cwd=origin)
+    git("add", ".", cwd=origin)
+    git("commit", "-m", "seed", cwd=origin)
+    item = make_targeted_todo(target=target)
+
+    token = set_queue_deadline(time.monotonic() + 1)
+    try:
+        with pytest.raises(_QueueExpired):
+            ensure_worktree(str(workdir), item)
+    finally:
+        reset_queue_deadline(token)
+
+    assert stalled.read_text().strip().isdigit(), "The final root was visible during checkout"
+    assert list(workdir.iterdir()) == []
+    worktree = Path(ensure_worktree(str(workdir), item))
+    assert git("branch", "--show-current", cwd=worktree) == "wt-110"
+    assert (worktree / "notes").read_text() == "committed notes\n"
+
+
 @pytest.mark.parametrize("start", ["local-pr", "remote-pr", "default"])
 def test_queued_checkout_created_at_cutoff_can_be_reused(tmp_path, monkeypatch, start):
     main = tmp_path / "owner_repo"
