@@ -3514,6 +3514,7 @@ def test_code_api_launches_the_selected_agent(monkeypatch, tmp_path):
         agent_command_tokens=["pi"],
         zellij_session="workdash-main",
         group="repo",
+        authorize_replacement=None,
     )
 
 
@@ -5761,18 +5762,34 @@ def test_code_resumed_launch_respects_a_supervised_pane(monkeypatch, tmp_path):
     launch_agent.assert_not_called()
 
 
-def test_resumed_work_claim_takes_over_an_orphaned_pane(monkeypatch, tmp_path):
+def test_resumed_work_claim_takes_over_a_late_orphan_without_settling_its_launch(
+    monkeypatch, tmp_path
+):
     session, worktree, panes, closed, _launch_agent = _take_over_session(monkeypatch, tmp_path)
     target = _resumed_target(monkeypatch, session, worktree)
     monkeypatch.setattr(
         session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_args: []
     )
+    session._unconfirmed_launches[str(worktree)] = 0.0
+    orphan = panes.pop()
+    first_listing = True
+
+    def list_panes(_session):
+        nonlocal first_listing
+        if first_listing:
+            first_listing = False
+            panes.append(orphan)
+            return []
+        return list(panes)
+
+    monkeypatch.setattr(control_module.launcher.zellij, "list_workdash_panes", list_panes)
 
     claim = session._resumed_work_claim(target)
 
     assert claim is None
     assert closed == ["terminal_7"]
-    assert [pane["id"] for pane in panes] == []
+    assert panes == []
+    assert session._unconfirmed_launches == {str(worktree): 0.0}
 
 
 def test_resumed_work_claim_respects_a_supervised_pane(monkeypatch, tmp_path):
@@ -7870,14 +7887,21 @@ def test_ready_and_code_share_replaceable_github_state(monkeypatch, tmp_path):
 
 
 def test_zellij_replacement_tracks_terminal_and_coding_lifecycle(monkeypatch, tmp_path):
-    class FakeZellij:
+    class FakeZellij(launcher_module.Zellij):
         def __init__(self):
             self.panes = {}
             self.content = {}
             self.launches = []
 
         def launch_pane(
-            self, repo_path, command, *, context, work_action, zellij_session, group=None
+            self,
+            repo_path,
+            command,
+            *,
+            context,
+            work_action,
+            zellij_session,
+            group=None,
         ):
             self.launches.append((repo_path, command, context, work_action, zellij_session, group))
             pane_number = len(self.launches)
@@ -8151,10 +8175,10 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
             "workdash-main", "terminal_30", "code_owner_repo_1", repo
         )
 
-    fake_zellij = MagicMock()
-    fake_zellij.list_workdash_panes.side_effect = lambda _: list(panes)
-    fake_zellij.launch_pane_and_wait.side_effect = launch_pane_and_wait
-    fake_zellij.launch_pane.side_effect = launch_pane
+    fake_zellij = launcher_module.Zellij()
+    monkeypatch.setattr(fake_zellij, "list_workdash_panes", lambda _: list(panes))
+    monkeypatch.setattr(fake_zellij, "launch_pane_and_wait", launch_pane_and_wait)
+    monkeypatch.setattr(fake_zellij, "launch_pane", launch_pane)
     monkeypatch.setattr(launcher_module, "zellij", fake_zellij)
 
     analysis = session.analyze(target="owner/repo#ISSUE-1", agent="pi")
@@ -8225,7 +8249,16 @@ def test_shared_agent_execution_can_simulate_analysis_and_coding(monkeypatch, tm
         def launch_editor(self, command_tokens, *, cwd=None):
             self.calls.append(("editor", command_tokens, cwd))
 
-        def launch(self, repo_path, prompt, agent_command_tokens, *, zellij_session, group=None):
+        def launch(
+            self,
+            repo_path,
+            prompt,
+            agent_command_tokens,
+            *,
+            zellij_session,
+            group=None,
+            authorize_replacement=None,
+        ):
             self.calls.append(("code", repo_path, prompt, agent_command_tokens, zellij_session))
             panes.append({"id": 30, "title": "code_owner_repo_1", "pane_cwd": repo_path})
             return SimpleNamespace(

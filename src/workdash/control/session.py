@@ -195,6 +195,14 @@ class WorkdashControlError(RuntimeError):
         super().__init__(message)
 
 
+class _TakeoverClaimed(Exception):
+    """Cancel a staged replacement when another launch holds the checkout."""
+
+    def __init__(self, claim: dict[str, object]) -> None:
+        self.claim = claim
+        super().__init__()
+
+
 class WorkdashSession:
     """Shared in-memory dashboard state used by the TUI and JSON API."""
 
@@ -1257,12 +1265,6 @@ class WorkdashSession:
                 review_round=review_round,
             )
             remaining_queue_time()
-            # Settle orphaned claims only after preparing the launch; an active pane
-            # that appeared meanwhile keeps its claim.
-            if take_over_orphans and (
-                claimed := self._close_orphaned_claims(item_id, checked_paths, autoclose=autoclose)
-            ):
-                return claimed
             launched = self._launch_coding_pane(
                 item,
                 item_id,
@@ -1271,9 +1273,10 @@ class WorkdashSession:
                 agent=selected_agent,
                 group=group,
                 autoclose=autoclose,
+                take_over_paths=checked_paths if take_over_orphans else (),
                 launch_reason=launch_reason if autostart and include_launch_reason else None,
             )
-            if review_round:
+            if review_round and launched["status"] == "launched":
                 # A launch that failed before reaching an agent is retried, not a round.
                 for key in counting_keys:
                     self._implement_rounds[key] = review_round
@@ -1428,11 +1431,6 @@ class WorkdashSession:
                     "reconcile_unpublished_work.txt", url=pr.item.url, head_sha=pr.head_sha
                 )
                 remaining_queue_time()
-                # Settle orphaned claims immediately before the launch, as `_code` does.
-                if claim := self._close_orphaned_claims(
-                    item_id, selection.claim_paths, autoclose=True
-                ):
-                    return claim, None
                 result = self._launch_coding_pane(
                     pr.item,
                     item_id,
@@ -1441,9 +1439,10 @@ class WorkdashSession:
                     agent=selected_agent,
                     group=group,
                     autoclose=True,
+                    take_over_paths=selection.claim_paths,
                     launch_reason=pr.action,
                 )
-                return result, checkout
+                return result, checkout if result["status"] == "launched" else None
 
         try:
             result = self._code(
@@ -1559,23 +1558,62 @@ class WorkdashSession:
         group: str | None,
         autoclose: bool,
         launch_reason: str | None = None,
+        take_over_paths: Sequence[Path] = (),
     ) -> dict[str, object]:
         """Confirm and optionally supervise a new pane while holding the launch lock."""
+        queued = remaining_queue_time() is not None
+        stage_takeover = False
+        if take_over_paths:
+            if not queued:
+                if claim := self._close_orphaned_claims(
+                    item_id, take_over_paths, autoclose=autoclose
+                ):
+                    return claim
+            else:
+                claim, orphaned = self._orphaned_claims(
+                    item_id, take_over_paths, self._live_panes(), autoclose=autoclose
+                )
+                if claim:
+                    return claim
+                stage_takeover = bool(orphaned)
+
         launch_key = _normalized_path(repo_path)
         command_tokens = self.config.code_agent_launch_command_tokens(agent)
         launched_at = datetime.now(UTC).replace(microsecond=0)
-        self._unconfirmed_launches[launch_key] = time.monotonic() + _UNCONFIRMED_LAUNCH_TTL_SECONDS
+
+        def authorize_replacement(others: list[dict[str, object]]) -> list[str]:
+            claim, orphaned = self._orphaned_claims(
+                item_id, take_over_paths, others, autoclose=autoclose
+            )
+            if claim:
+                raise _TakeoverClaimed(claim)
+            return sorted({pane_id for pane_ids in orphaned.values() for pane_id in pane_ids})
+
+        group = group or _default_group(item)
+        if not stage_takeover:
+            self._unconfirmed_launches[launch_key] = (
+                time.monotonic() + _UNCONFIRMED_LAUNCH_TTL_SECONDS
+            )
         try:
             launch = agent_execution.executor.launch(
                 repo_path,
                 prompt,
                 agent_command_tokens=command_tokens,
                 zellij_session=self.zellij_session,
-                group=group or _default_group(item),
+                group=group,
+                authorize_replacement=authorize_replacement if stage_takeover else None,
             )
+        except _TakeoverClaimed as claimed:
+            return claimed.claim
         except _QueueExpired:
-            del self._unconfirmed_launches[launch_key]
+            if not stage_takeover:
+                del self._unconfirmed_launches[launch_key]
             raise
+        if stage_takeover:
+            # The final takeover check must not see its own unconfirmed claim.
+            self._unconfirmed_launches[launch_key] = (
+                time.monotonic() + _UNCONFIRMED_LAUNCH_TTL_SECONDS
+            )
         # An issued launch still needs confirmation even if the queue budget expires.
         with suspend_queue_budget():
             for check in range(_LAUNCH_VISIBILITY_CHECKS):
@@ -1729,25 +1767,33 @@ class WorkdashSession:
     def _close_orphaned_claims(
         self, item_id: str, paths: Iterable[os.PathLike[str] | str], *, autoclose: bool
     ) -> dict[str, object] | None:
-        """Close orphaned claiming panes on ``paths`` immediately before a launch.
+        """Settle ordinary takeover under the launch lock, or return the claim that prevents it."""
+        claim, orphaned = self._orphaned_claims(
+            item_id, paths, self._live_panes(), autoclose=autoclose
+        )
+        if orphaned:
+            # Refresh the close targets in case a pane exited during ordinary takeover.
+            self._close_coding_panes(orphaned)
+        return claim
 
-        Called with the session lock held, after every fallible step before the
-        launch, so a failure above leaves the existing pane alive. Returns the claim
-        of an active pane that appeared since the earlier checks, so the caller skips
-        the launch; otherwise closes the orphaned panes and returns None.
-        """
-        panes = self._live_panes()
-        orphaned = []
+    def _orphaned_claims(
+        self,
+        item_id: str,
+        paths: Iterable[os.PathLike[str] | str],
+        panes: list[dict[str, object]],
+        *,
+        autoclose: bool,
+    ) -> tuple[dict[str, object] | None, dict[os.PathLike[str] | str, list[str]]]:
+        """Scan live claims after preflight checked unconfirmed launches under the same lock."""
+        orphaned = {}
         for path in paths:
             claiming = _agent_panes_in_worktree(panes, path)
             if not claiming:
                 continue
             if any(self._is_active_pane(pane) for pane in claiming):
-                return self._claimed_launch(item_id, path, panes, autoclose=autoclose)
-            orphaned.append(path)
-        if orphaned:
-            self._close_coding_panes(orphaned)
-        return None
+                return self._claimed_launch(item_id, path, panes, autoclose=autoclose), {}
+            orphaned[path] = [launcher._format_zellij_pane_id(pane["id"]) for pane in claiming]
+        return None, orphaned
 
     def terminal(self, *, target: str, group: str | None = None) -> dict[str, object]:
         """Open a terminal for an explicit target."""
@@ -2033,7 +2079,7 @@ class WorkdashSession:
                 )
             return ready.scope_issue
 
-    def _close_coding_panes(self, paths: Iterable[Path]) -> None:
+    def _close_coding_panes(self, paths: Iterable[os.PathLike[str] | str]) -> None:
         paths = set(paths)
         if not paths:
             return

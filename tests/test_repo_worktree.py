@@ -2,14 +2,20 @@
 
 import json
 import os
+import shlex
+import socket
 import subprocess
+import sys
+import time
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from workdash._queue_budget import _QueueExpired, reset_queue_deadline, set_queue_deadline
 from workdash.control.httpserver.app import make_control_app
 from workdash.editors import EditorConfig
 from workdash.git import GitHelper
@@ -19,6 +25,7 @@ from workdash.repo_worktree import (
     ensure_worktree,
     existing_worktree_path,
     main_repo_path,
+    select_pull_request_checkout,
     worktree_path,
 )
 
@@ -1043,6 +1050,256 @@ def test_ensure_worktree_does_not_pull_unrelated_number_suffix_dir(
     assert ["git", "pull", "--ff-only"] not in calls
 
 
+@pytest.mark.parametrize(
+    "stalled", ["upload-pack", "post-merge", "root-post-merge", "checkout-filter", "root-filter"]
+)
+def test_queued_checkout_bounds_git_without_stashing_edits_or_interrupting_filters(
+    tmp_path, monkeypatch, stalled
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "global.gitconfig"))
+    origin = tmp_path / "origin.git"
+    checkout = tmp_path / ("owner_repo" if stalled.startswith("root-") else "owner_repo_42")
+    post_merge = stalled.endswith("post-merge")
+
+    def git(*args, cwd=tmp_path):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "--bare", "--initial-branch=main", str(origin))
+    git("clone", str(origin), str(checkout))
+    git("remote", "set-url", "origin", "https://github.com/owner/repo.git", cwd=checkout)
+    git("config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git", cwd=checkout)
+    git("config", "user.name", "Workdash Tests", cwd=checkout)
+    git("config", "user.email", "workdash@example.com", cwd=checkout)
+    (checkout / "a-existing").write_text("original content\n")
+    (checkout / "notes").write_text("original notes\n")
+    git("add", "a-existing", "notes", cwd=checkout)
+    git("commit", "-m", "Initial checkout", cwd=checkout)
+    (checkout / "a-existing").write_text("updated content\n")
+    if stalled != "root-filter":
+        (checkout / ".gitattributes").write_text("z-payload filter=slow\n")
+    (checkout / "z-payload").write_text("new content\n")
+    git("add", ".", cwd=checkout)
+    git("commit", "-m", "Add filtered content", cwd=checkout)
+    git("push", "origin", "main", cwd=checkout)
+    git("reset", "--hard", "HEAD^", cwd=checkout)
+    before = git("rev-parse", "HEAD", cwd=checkout)
+    helper = tmp_path / "slow-git-helper.py"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, socket\n"
+        f"os.chdir({str(tmp_path)!r})\n"
+        + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if post_merge else "")
+        + "with socket.socket(socket.AF_UNIX) as connection:\n"
+        "    connection.settimeout(8)\n"
+        "    connection.connect('git-helper.sock')\n"
+        "    connection.recv(1)\n"
+    )
+    helper.chmod(0o755)
+    if stalled == "upload-pack":
+        git("config", "remote.origin.uploadpack", shlex.quote(str(helper)), cwd=checkout)
+    elif post_merge:
+        git("config", "core.hooksPath", str(tmp_path), cwd=checkout)
+        git("config", "merge.autostash", "true", cwd=checkout)
+        (checkout / "notes").write_text("staged notes\n")
+        git("add", "notes", cwd=checkout)
+        (checkout / "notes").write_text("unstaged notes\n")
+        helper.rename(tmp_path / "post-merge")
+    else:
+        git("config", "--global", "filter.slow.smudge", shlex.quote(str(helper)), cwd=checkout)
+
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind("git-helper.sock")
+        listener.listen()
+        token = set_queue_deadline(time.monotonic() + 1)
+        try:
+            if stalled == "checkout-filter":
+                assert ensure_worktree(str(tmp_path), make_issue()) == str(checkout)
+            elif stalled == "root-filter":
+                worktree = Path(
+                    ensure_worktree(str(tmp_path), make_issue(), todo_repository="owner/repo")
+                )
+                assert (worktree / "a-existing").read_text() == "updated content\n"
+                assert git("rev-parse", "HEAD", cwd=worktree) == git(
+                    "rev-parse", "origin/main", cwd=checkout
+                )
+            else:
+                with pytest.raises(_QueueExpired) as failure:
+                    ensure_worktree(str(tmp_path), make_issue())
+                assert isinstance(failure.value.__cause__, subprocess.TimeoutExpired)
+                expected_command = "merge" if stalled == "root-post-merge" else "pull"
+                assert failure.value.__cause__.cmd[:3] == ["git", expected_command, "--ff-only"]
+        finally:
+            reset_queue_deadline(token)
+        if stalled.endswith("filter"):
+            listener.setblocking(False)
+            with pytest.raises(BlockingIOError):
+                listener.accept()
+        else:
+            listener.settimeout(1)
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(1)
+                assert connection.recv(1) == b""
+
+    if post_merge:
+        assert git("rev-parse", "HEAD", cwd=checkout) == git(
+            "rev-parse", "origin/main", cwd=checkout
+        )
+        assert (checkout / "a-existing").read_text() == "updated content\n"
+        assert (checkout / "notes").read_text() == "unstaged notes\n"
+        assert git("show", ":notes", cwd=checkout) == "staged notes"
+        assert git("status", "--porcelain", cwd=checkout) == "MM notes"
+    else:
+        assert git("rev-parse", "HEAD", cwd=checkout) == before
+        assert (checkout / "a-existing").read_text() == "original content\n"
+        assert not (checkout / "z-payload").exists()
+        assert git("status", "--porcelain", cwd=checkout) == ""
+
+
+@pytest.mark.parametrize("start", ["local-pr", "remote-pr", "default"])
+def test_queued_checkout_created_at_cutoff_can_be_reused(tmp_path, monkeypatch, start):
+    main = tmp_path / "owner_repo"
+
+    def git(*args, cwd=main):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "--initial-branch=main", str(main), cwd=tmp_path)
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "base",
+    )
+    git("remote", "add", "origin", "https://github.com/owner/repo.git")
+    git("config", "branch.autoSetupMerge", "always" if start == "default" else "false")
+    origin = tmp_path / "origin.git"
+    git("clone", "--bare", str(main), str(origin))
+    if start != "default":
+        git("branch", "feature-branch", cwd=origin)
+    if start == "local-pr":
+        git("branch", "feature-branch")
+    git("config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    github = MagicMock()
+    if start == "default":
+        branch = "issue-42"
+        path = tmp_path / "owner_repo_42"
+
+        def prepare():
+            return ensure_worktree(str(tmp_path), make_issue(), todo_repository="owner/repo")
+    else:
+        branch = "feature-branch"
+        checkout = select_pull_request_checkout(
+            str(tmp_path),
+            make_issue(),
+            make_pr(),
+            (branch, "owner/repo"),
+            explicit=False,
+            git=GitHelper(),
+        )
+        path = checkout.path
+
+        def prepare():
+            return checkout.prepare(github_client=github)
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr("workdash._queue_budget.time", SimpleNamespace(monotonic=lambda: clock.now))
+    original_popen = subprocess.Popen
+
+    def popen(command, *args, **kwargs):
+        child = original_popen(command, *args, **kwargs)
+        if command[:3] == ["git", "worktree", "add"]:
+            communicate = child.communicate
+
+            def cross_cutoff(*args, **kwargs):
+                result = communicate(*args, **kwargs)
+                clock.now = 10
+                return result
+
+            child.communicate = cross_cutoff
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    token = set_queue_deadline(10)
+    try:
+        with pytest.raises(_QueueExpired):
+            prepare()
+    finally:
+        reset_queue_deadline(token)
+    assert git("config", f"branch.{branch}.remote", cwd=path) == "origin"
+    assert git("config", f"branch.{branch}.merge", cwd=path) == f"refs/heads/{branch}"
+    assert prepare() == str(path)
+
+
+@pytest.mark.parametrize("stalled", ["ls-remote", "fetch", "remote"])
+def test_queued_cold_checkout_stops_commands_at_cutoff(tmp_path, monkeypatch, stalled):
+    root = tmp_path / "owner_repo"
+    root.mkdir()
+    deadline = 1
+    elapsed = 0.25
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr("workdash._queue_budget.time", SimpleNamespace(monotonic=lambda: clock.now))
+    attempts = []
+    transport = MagicMock()
+    monkeypatch.setattr("os.killpg", transport)
+
+    results = {
+        ("rev-parse", "--show-toplevel"): (0, str(root)),
+        ("config", "--local", "--get", "remote.origin.url"): (
+            0,
+            "https://github.com/owner/repo.git",
+        ),
+        ("config", "--get-all", "remote.origin.fetch"): (0, "+refs/heads/*:refs/remotes/origin/*"),
+        ("worktree", "list", "--porcelain"): (0, ""),
+        ("show-ref", "--verify", "--quiet", "refs/heads/issue-42"): (1, ""),
+        ("ls-remote", "--symref", "origin", "HEAD"): (0, "ref: refs/heads/main\tHEAD\n"),
+        ("fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"): (0, ""),
+        ("remote", "set-head", "origin", "main"): (0, ""),
+    }
+
+    def popen(command, **kwargs):
+        returncode, stdout = results[tuple(command[1:])]
+        child = MagicMock(pid=321, returncode=returncode)
+        child.__enter__.return_value = child
+        child.poll.return_value = returncode
+        child.communicate.return_value = (stdout, "")
+        if command[1] == "show-ref":
+            clock.now = elapsed
+        if command[1] == stalled:
+
+            def timeout_at_cutoff(*args, timeout=None):
+                if attempts:
+                    return "", ""
+                attempts.append(timeout)
+                clock.now = deadline
+                raise subprocess.TimeoutExpired(command, timeout)
+
+            child.communicate.side_effect = timeout_at_cutoff
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    token = set_queue_deadline(deadline)
+    try:
+        with pytest.raises(_QueueExpired):
+            ensure_worktree(str(tmp_path), make_issue())
+    finally:
+        reset_queue_deadline(token)
+
+    assert attempts == [deadline - elapsed]
+    assert clock.now == deadline
+    assert not (tmp_path / "owner_repo_42").exists()
+    transport.assert_called_once()
+
+
 def test_ensure_worktree_pulls_existing_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1772,19 +2029,21 @@ def test_same_repo_pr_head_casing_does_not_configure_fork_upstream(
     monkeypatch.setattr(
         GitHelper, "ensure_upstream_remote", lambda *args: pytest.fail("unexpected fork upstream")
     )
-    created = []
-    monkeypatch.setattr(GitHelper, "create_worktree", lambda self, *args: created.append(args))
+    create = MagicMock()
+    monkeypatch.setattr(GitHelper, "create_worktree", create)
 
     result = ensure_worktree(str(tmp_path), make_pr(repo="Owner/Repo"))
 
     if existing_branch:
         assert result == str(branch_worktree)
         assert fetches == []
-        assert created == []
+        create.assert_not_called()
     else:
         assert result == str(tmp_path / "owner_repo_42")
         assert fetches == ["origin"]
-        assert created == [(main, tmp_path / "owner_repo_42", "feature", "origin/feature")]
+        create.assert_called_once_with(
+            main, tmp_path / "owner_repo_42", "feature", "origin/feature", track_existing=True
+        )
 
 
 def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatch, tmp_path):
@@ -1826,7 +2085,7 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
         def local_branch_exists(self, main, branch):
             return False
 
-        def create_worktree(self, main, path, branch, start):
+        def create_worktree(self, main, path, branch, start, *, track_existing=False):
             assert branch == "feature"
             assert start == "origin/feature"
             path.mkdir()
@@ -1904,7 +2163,10 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
     git_factory.assert_called_once_with()
 
 
-def test_existing_local_branch_and_upstream_are_preserved(tmp_path: Path) -> None:
+@pytest.mark.parametrize("track_existing", [False, True])
+def test_existing_local_branch_preserves_upstream_unless_tracking_is_requested(
+    tmp_path: Path, track_existing: bool
+) -> None:
     def git(*args: str) -> str:
         return subprocess.run(
             ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
@@ -1920,11 +2182,14 @@ def test_existing_local_branch_and_upstream_are_preserved(tmp_path: Path) -> Non
     git("commit", "--allow-empty", "-m", "new default")
     original = git("rev-parse", "issue-42")
 
-    GitHelper().create_worktree(tmp_path, tmp_path / "checkout", "issue-42", "HEAD")
+    GitHelper().create_worktree(
+        tmp_path, tmp_path / "checkout", "issue-42", "HEAD", track_existing=track_existing
+    )
 
     assert git("rev-parse", "issue-42") == original
-    assert git("config", "branch.issue-42.remote") == "custom"
-    assert git("config", "branch.issue-42.merge") == "refs/heads/custom-branch"
+    assert git("config", "branch.issue-42.remote") == ("origin" if track_existing else "custom")
+    expected_branch = "issue-42" if track_existing else "custom-branch"
+    assert git("config", "branch.issue-42.merge") == f"refs/heads/{expected_branch}"
 
 
 @pytest.mark.parametrize(
@@ -2280,8 +2545,19 @@ def test_analysis_refreshes_changed_remote_default(tmp_path, monkeypatch, single
     assert git(main, "rev-parse", "main") != git(seed, "rev-parse", "HEAD")
 
 
-@pytest.mark.parametrize("case", ["fast-forward", "divergent-branch", "divergent-worktree"])
-def test_local_issue_branch_updates_from_its_upstream(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fast-forward",
+        "divergent-branch",
+        "divergent-worktree",
+        "queued-todo",
+        "blocked-todo",
+        "ordinary-autostash-todo",
+        "divergent-todo",
+    ],
+)
+def test_local_branch_updates_from_its_upstream(tmp_path, monkeypatch, case):
     def git(cwd, *args):
         return subprocess.run(
             ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
@@ -2292,7 +2568,9 @@ def test_local_issue_branch_updates_from_its_upstream(tmp_path, monkeypatch, cas
     git(tmp_path, "init", "-b", "main", str(seed))
     git(seed, "config", "user.name", "Test")
     git(seed, "config", "user.email", "test@example.com")
-    git(seed, "commit", "--allow-empty", "-m", "base")
+    (seed / "incoming").write_text("base\nseparate\nlines\nlast\n")
+    git(seed, "add", "incoming")
+    git(seed, "commit", "-m", "base")
     git(seed, "remote", "add", "origin", str(origin))
     git(seed, "push", "origin", "main")
     git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
@@ -2307,23 +2585,65 @@ def test_local_issue_branch_updates_from_its_upstream(tmp_path, monkeypatch, cas
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
     git(main, "config", "user.name", "Test")
     git(main, "config", "user.email", "test@example.com")
-    git(main, "switch", "-c", "issue-42", "--track", "origin/shared")
-    if case != "fast-forward":
+    todo = case.endswith("todo")
+    item = make_targeted_todo(42) if todo else make_issue()
+    branch, upstream = "issue-42", "origin/shared"
+    if todo:
+        git(main, "config", "merge.autostash", "false")
+        git(main, "remote", "add", "alternate", str(origin))
+        git(main, "fetch", "alternate")
+        branch, upstream = "wt-42", "alternate/shared"
+    git(main, "switch", "-c", branch, "--track", upstream)
+    if case.startswith("divergent"):
         git(main, "commit", "--allow-empty", "-m", "local")
     local = git(main, "rev-parse", "HEAD")
     git(main, "switch", "main")
     github = MagicMock()
-    if case == "divergent-worktree":
-        original = Path(ensure_worktree(str(workdir), make_issue(), github_client=github))
+    if todo:
+        original = worktree_path(str(workdir), "owner/repo", 42, todo=True)
+        git(main, "worktree", "add", str(original), branch)
+    elif case == "divergent-worktree":
+        original = Path(ensure_worktree(str(workdir), item, github_client=github))
         (original / "notes.txt").write_text("local changes")
 
-    git(seed, "commit", "--allow-empty", "-m", "remote")
+    if case in ("blocked-todo", "ordinary-autostash-todo"):
+        git(main, "config", "--unset", "merge.autostash")
+        git(main, "config", "pull.rebase", "true")
+        git(main, "config", "rebase.autostash", "true")
+        (original / "incoming").write_text("base\nseparate\nlines\nlocal\n")
+    (seed / "incoming").write_text("remote content\nseparate\nlines\nlast\n")
+    git(seed, "add", "incoming")
+    git(seed, "commit", "-m", "remote")
     git(seed, "push", "origin", "shared")
     remote = git(seed, "rev-parse", "HEAD")
+    if todo:
+        git(seed, "switch", "main")
+        (seed / "default-only").write_text("default branch content\n")
+        git(seed, "add", "default-only")
+        git(seed, "commit", "-m", "Advance default separately")
+        git(seed, "push", "origin", "main")
 
-    worktree = Path(ensure_worktree(str(workdir), make_issue(), github_client=github))
-    assert git(worktree, "rev-parse", "HEAD") == (remote if case == "fast-forward" else local)
-    assert git(worktree, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/shared"
+    queued = todo and case != "ordinary-autostash-todo"
+    token = set_queue_deadline(time.monotonic() + 5 if queued else None)
+    try:
+        worktree = Path(ensure_worktree(str(workdir), item, github_client=github))
+    finally:
+        reset_queue_deadline(token)
+    assert git(worktree, "rev-parse", "--abbrev-ref", "@{upstream}") == upstream
+    if todo:
+        assert not (worktree / "default-only").exists()
+    if case.startswith("divergent"):
+        assert git(worktree, "rev-parse", "HEAD") == local
+        assert (worktree / "incoming").read_text() == "base\nseparate\nlines\nlast\n"
+    elif case == "blocked-todo":
+        assert git(worktree, "rev-parse", "HEAD") == local
+        assert (worktree / "incoming").read_text() == "base\nseparate\nlines\nlocal\n"
+    else:
+        assert git(worktree, "rev-parse", "HEAD") == remote
+        last_line = "local" if case == "ordinary-autostash-todo" else "last"
+        assert (
+            worktree / "incoming"
+        ).read_text() == f"remote content\nseparate\nlines\n{last_line}\n"
     if case == "divergent-worktree":
         assert worktree == original
         assert (worktree / "notes.txt").read_text() == "local changes"

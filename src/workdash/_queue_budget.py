@@ -1,10 +1,12 @@
 """The active autodispatch worker's queue deadline, if it is still queued."""
 
+import os
+import signal
 import subprocess
 import time
 from _thread import LockType, RLock
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from pathlib import Path
 
@@ -77,6 +79,46 @@ def run_queue_read(
         remaining_queue_time(cause=error)
         raise
     remaining_queue_time()
+    return result
+
+
+def run_queue_process(
+    command: list[str],
+    *,
+    cwd: str | Path | None = None,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Bound checkout commands and stop their process group on expiry."""
+    if remaining_queue_time() is None:
+        return subprocess.run(command, cwd=cwd, check=check, capture_output=True, text=True)
+    try:
+        with subprocess.Popen(
+            command,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=remaining_queue_time())
+            except (_QueueExpired, subprocess.TimeoutExpired) as error:
+                # Let Git release its locks and stop the transport.
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.communicate(timeout=1)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                raise _QueueExpired from error
+    except OSError as error:
+        remaining_queue_time(cause=error)
+        raise
+    remaining_queue_time()
+    result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    if check:
+        result.check_returncode()
     return result
 
 

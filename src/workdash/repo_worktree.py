@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._queue_budget import run_queue_process
 from .git import GitHelper
 from .github_client import GitHubClient
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers, worktree_item_number
@@ -376,9 +377,8 @@ def _create_pull_request_worktree(
         git.ensure_upstream_remote(main, item.repo)
         git.fetch_remote(main, "upstream")
     local_branch = git.local_branch_exists(main, branch)
-    git.create_worktree(main, wt, branch, f"origin/{branch}")
+    git.create_worktree(main, wt, branch, f"origin/{branch}", track_existing=True)
     if local_branch:
-        git.set_branch_upstream(main, branch)
         try:
             git.fast_forward_branch(wt, f"origin/{branch}")
         except (subprocess.CalledProcessError, OSError) as exc:
@@ -388,13 +388,7 @@ def _create_pull_request_worktree(
                     "Reconcile the local branch with the pull request head before retrying."
                 ) from exc
             try:
-                subprocess.run(
-                    ["git", "worktree", "remove", str(wt)],
-                    cwd=main,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
+                run_queue_process(["git", "worktree", "remove", str(wt)], cwd=main, check=True)
             except (subprocess.CalledProcessError, OSError) as cleanup_exc:
                 raise RuntimeError(
                     f"Failed to update {branch} from origin/{branch}; "
@@ -408,12 +402,10 @@ def _create_pull_request_worktree(
 
 
 def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
-    remote_head = subprocess.run(
+    remote_head = run_queue_process(
         ["git", "ls-remote", "--symref", "origin", "HEAD"],
         cwd=main,
         check=True,
-        capture_output=True,
-        text=True,
     ).stdout
     default_ref = next(
         (line.split()[1] for line in remote_head.splitlines() if line.startswith("ref: ")),
@@ -424,17 +416,16 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
     branch = default_ref.removeprefix("refs/heads/")
     fetch_spec = f"+{default_ref}:refs/remotes/origin/{branch}"
     if configure_fetch:
-        fetch_specs = subprocess.run(
+        fetch_specs = run_queue_process(
             ["git", "config", "--get-all", "remote.origin.fetch"],
             cwd=main,
-            capture_output=True,
-            text=True,
+            check=False,
         ).stdout.splitlines()
         if (
             fetch_spec not in fetch_specs
             and "+refs/heads/*:refs/remotes/origin/*" not in fetch_specs
         ):
-            subprocess.run(
+            run_queue_process(
                 [
                     "git",
                     "config",
@@ -443,24 +434,13 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
                     "+refs/heads/*:refs/remotes/origin/*",
                 ],
                 cwd=main,
-                check=True,
-                capture_output=True,
-                text=True,
             )
-    subprocess.run(
+    run_queue_process(
         ["git", "fetch", "origin", fetch_spec],
         cwd=main,
         check=True,
-        capture_output=True,
-        text=True,
     )
-    subprocess.run(
-        ["git", "remote", "set-head", "origin", branch],
-        cwd=main,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    run_queue_process(["git", "remote", "set-head", "origin", branch], cwd=main, check=True)
 
 
 def _worktree_candidates(base: Path, item: WorkItem) -> list[Path]:

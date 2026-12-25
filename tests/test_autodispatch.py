@@ -1,11 +1,13 @@
 import asyncio
 import json
+import os
 import queue
 import re
 import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http import HTTPStatus
 from importlib.metadata import version
@@ -6440,7 +6442,9 @@ def test_queued_blocker_checks_respect_deadline_under_contention(
     )
 
 
-@pytest.mark.parametrize("slow_step", ["ci", "reconciliation_prompt", "resume_lock"])
+@pytest.mark.parametrize(
+    "slow_step", ["ci", "reconciliation_prompt", "resume_lock", "git_status", "git_ancestry"]
+)
 def test_queued_pr_cannot_resume_after_deadline(
     monkeypatch, tmp_path, queued_autodispatch, slow_step
 ):
@@ -6460,7 +6464,7 @@ def test_queued_pr_cannot_resume_after_deadline(
         base_ref="main",
         base_head_sha=None,
         mergeability="mergeable",
-        review_decision=None,
+        review_decision="APPROVED" if slow_step == "git_ancestry" else None,
         ci_status="passing",
         failing_checks=(),
         feedback=(),
@@ -6487,6 +6491,8 @@ def test_queued_pr_cannot_resume_after_deadline(
             clock.now = 24 * 3600 - 0.1
             waiting.set()
             assert locked.wait(3)
+        elif slow_step in {"git_status", "git_ancestry"}:
+            clock.now = 24 * 3600 - 1
         return state
 
     def render(*args, **kwargs):
@@ -6512,11 +6518,43 @@ def test_queued_pr_cannot_resume_after_deadline(
 
     monkeypatch.setattr(session, "_live_panes", list_panes)
     monkeypatch.setattr(session.git, "pull_ff_only", MagicMock())
-    run = MagicMock()
+
+    run = MagicMock(side_effect=AssertionError("unexpected untimed command"))
     launch = MagicMock()
     monkeypatch.setattr("workdash.launcher._resolve_zellij_binary", lambda: "fake-zellij")
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(session, "_launch_coding_pane", launch)
+
+    if slow_step in {"git_status", "git_ancestry"}:
+        checkout.has_unpublished_work = lambda head, *, allow_behind: (
+            session.git.has_unpublished_work(
+                tmp_path, head, published_repo=child.repo if allow_behind else None
+            )
+        )
+        stalled_timeouts = []
+        stalled = "status" if slow_step == "git_status" else "merge-base"
+
+        def popen(command, **kwargs):
+            guarded_status = command[1] == "--no-optional-locks"
+            step = command[4 if guarded_status else 3]
+            assert guarded_status == (step == "status")
+            assert kwargs["start_new_session"]
+            process = MagicMock(pid=321, returncode=0)
+            process.__enter__.return_value = process
+
+            def communicate(*, timeout):
+                if step == stalled and not stalled_timeouts:
+                    stalled_timeouts.append(timeout)
+                    clock.now += timeout
+                    raise subprocess.TimeoutExpired(command, timeout)
+                return ("older-head\n" if step == "rev-parse" else ""), ""
+
+            process.communicate.side_effect = communicate
+            return process
+
+        monkeypatch.setattr(subprocess, "Popen", popen)
+        terminate = MagicMock()
+        monkeypatch.setattr("os.killpg", terminate)
 
     if slow_step == "resume_lock":
         _assert_expires_while_session_lock_is_held(session, entry, waiting, locked)
@@ -6531,6 +6569,21 @@ def test_queued_pr_cannot_resume_after_deadline(
         entry.outcome
         == "owner/repo#ISSUE-1 gave up waiting behind owner/repo#ISSUE-2 after 24 hours"
     )
+    if slow_step in {"git_status", "git_ancestry"}:
+        assert stalled_timeouts == [1]
+        assert clock.now == 24 * 3600
+        terminate.assert_called_once()
+        render_reconciliation.assert_not_called()
+
+        def list_items():
+            assert session._lock.acquire(timeout=1), "Git inspection left the dashboard lock held"
+            try:
+                return session.list_items()
+            finally:
+                session._lock.release()
+
+        with ThreadPoolExecutor(max_workers=1) as clients:
+            assert "items" in clients.submit(list_items).result(timeout=2)
 
 
 @pytest.mark.parametrize("failure", ["stalled", "backoff", "denied"])
@@ -6702,80 +6755,237 @@ def test_queued_prompt_crossing_deadline_leaves_orphaned_pane(
     _assert_queued_launch_expired(session, entry)
 
 
-def test_queued_takeover_scan_crossing_deadline_does_not_close_pane(
-    monkeypatch, queued_issue_launch, orphaned_coding_panes
-):
-    session, entry, clock, _, run = queued_issue_launch
-    close_panes = session._close_coding_panes
+def test_queued_checkout_respects_remaining_budget(monkeypatch, tmp_path, queued_issue_launch):
+    from workdash.repo_worktree import ensure_worktree
 
-    def scan():
-        clock.now = _QUEUED_LAUNCH_DEADLINE
-        return orphaned_coding_panes
+    session, entry, clock, prompt, run = queued_issue_launch
+    checkout = tmp_path / "owner_repo_1"
+    checkout.mkdir()
+    session.config.workdir = str(tmp_path)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", ensure_worktree)
+    pane = {"id": 7, "title": f"code_{checkout.name}", "pane_cwd": str(checkout)}
+    monkeypatch.setattr(session, "_live_panes", lambda: [pane])
+    monkeypatch.setattr(session, "_code_checkout_path", lambda *args: checkout)
+    pull = ["git", "pull", "--ff-only", "--no-autostash"]
+    timeouts = []
 
-    slow_scan = MagicMock(side_effect=scan)
+    def wait_for_pull(*, timeout):
+        if not timeouts:
+            timeouts.append(timeout)
+            clock.now += timeout
+            raise subprocess.TimeoutExpired(pull, timeout)
+        return "", ""
 
-    def close_after_slow_scan(paths):
-        with monkeypatch.context() as takeover:
-            takeover.setattr(session, "_live_panes", slow_scan)
-            close_panes(paths)
+    def popen(command, **kwargs):
+        assert command[0] == "git" and kwargs["cwd"] == checkout
+        child = MagicMock(pid=321, returncode=0)
+        child.__enter__.return_value = child
+        if command == pull:
+            child.communicate.side_effect = wait_for_pull
+        elif command[:3] == ["git", "config", "--get-regexp"]:
+            child.returncode = 1
+            child.communicate.return_value = ("", "")
+        else:
+            stdout = {
+                ("rev-parse", "--show-toplevel"): str(checkout),
+                (
+                    "config",
+                    "--local",
+                    "--get",
+                    "remote.origin.url",
+                ): "https://github.com/owner/repo.git",
+            }[tuple(command[1:])]
+            child.communicate.return_value = (stdout, "")
+        return child
 
-    monkeypatch.setattr(session, "_close_coding_panes", close_after_slow_scan)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    signal_git = MagicMock()
+    monkeypatch.setattr("os.killpg", signal_git)
     entry.run()
 
-    assert slow_scan.called
+    assert timeouts == [1]
+    assert clock.now == _QUEUED_LAUNCH_DEADLINE
+    signal_git.assert_called_once()
     run.assert_not_called()
+    prompt.assert_not_called()
     _assert_queued_launch_expired(session, entry)
 
+    def list_items():
+        assert session._lock.acquire(timeout=1), "checkout left the dashboard lock held"
+        try:
+            return session.list_items()
+        finally:
+            session._lock.release()
 
-@pytest.mark.parametrize("pane_count", [1, 2])
-def test_queued_takeover_stops_after_close_completes_past_deadline(
-    queued_issue_launch, orphaned_coding_panes, pane_count
+    with ThreadPoolExecutor(max_workers=1) as clients:
+        assert clients.submit(list_items).result(timeout=2)["items"]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["started", "close-failed", "expired", "new-claim", "startup-failed", "orphan-exited"],
+)
+def test_queued_takeover_closes_only_the_selected_orphan_before_starting_agent(
+    monkeypatch,
+    tmp_path,
+    queued_autodispatch,
+    queued_issue_launch,
+    orphaned_coding_panes,
+    outcome,
 ):
+    from workdash import launcher
+
     session, entry, clock, _, run = queued_issue_launch
+    _, _, blocker, _, _ = queued_autodispatch
     panes = orphaned_coding_panes
-    if pane_count == 2:
+    panes[0].update(tab_name="old", tab_id=2)
+    entry.group = "replacement"
+    panes.append(
+        {
+            **panes[0],
+            "id": 10,
+            "title": "code_other_checkout",
+            "pane_cwd": str(tmp_path / "other_checkout"),
+        }
+    )
+    if outcome == "close-failed":
         panes.append({**panes[0], "id": 8})
+    events = tmp_path / "pane-events"
+    events.touch()
+    binary = tmp_path / "fake-zellij"
+    binary.write_text(
+        '#!/bin/sh\n[ "$4" = close-pane ] && [ "$6" != terminal_8 ] || exit 1\n'
+        'printf "%s\\n" "$6" >> "$PANE_EVENTS"\n'
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("PANE_EVENTS", str(events))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    session.config.code_agent_launch_command_tokens.return_value = [
+        "/bin/sh",
+        "-c",
+        'printf "agent %s\\n" "$1" >> "$PANE_EVENTS"',
+        "fake-agent",
+    ]
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: str(binary))
+    monkeypatch.setattr(launcher, "zellij", Zellij())
+    monkeypatch.setattr(session, "_live_panes", WorkdashSession._live_panes.__get__(session))
+    worker = None
+    staged_panes = None
 
-    def close(command, **kwargs):
-        assert command[0] == "fake-zellij"
-        assert command[4:] == ["close-pane", "-p", "terminal_7"]
-        panes.pop(0)
-        clock.now = _QUEUED_LAUNCH_DEADLINE + 1
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+    def live_panes():
+        closed = events.read_text().splitlines()
+        return [pane for pane in panes if f"terminal_{pane['id']}" not in closed]
 
-    run.side_effect = close
-    entry.run()
+    real_run = subprocess.run
 
-    run.assert_called_once()
-    assert [pane["id"] for pane in panes] == ([8] if pane_count == 2 else [])
-    _assert_queued_launch_expired(session, entry)
+    def zellij_io(argv, **kwargs):
+        nonlocal worker, staged_panes
+        assert argv[:4] == [str(binary), "--session", "workdash", "action"]
+        if argv[4] == "list-panes":
+            if worker is None:
+                snapshot = [*live_panes(), {"tab_name": "replacement", "tab_id": 3}]
+            else:
+                if staged_panes is None:
+                    assert events.read_text() == "", (
+                        "a pane closed or the agent started before commit"
+                    )
+                    if outcome == "expired":
+                        clock.now = _QUEUED_LAUNCH_DEADLINE
+                    elif outcome == "new-claim":
+                        panes.append({**panes[0], "id": 6})
+                        session._manual_panes.add("terminal_6")
+                    elif outcome == "orphan-exited":
+                        panes[:] = [pane for pane in panes if pane["id"] != 7]
+                    staged_panes = [pane["id"] for pane in live_panes()]
+                snapshot = live_panes()
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(snapshot), stderr="")
+        if argv[4] == "close-pane":
+            return real_run(argv, **kwargs)
+        assert argv[4] == "new-pane" and worker is None
+        assert entry.status == "queued"
+        if outcome == "startup-failed":
+            raise subprocess.CalledProcessError(1, argv, stderr="could not start replacement pane")
+        assert argv[argv.index("--tab-id") + 1] == "3"
+        panes.append(
+            {
+                **panes[0],
+                "id": 9,
+                "tab_name": "replacement",
+                "tab_id": 3,
+                "title": argv[argv.index("--name") + 1],
+            }
+        )
+        worker = subprocess.Popen(
+            argv[argv.index("--") + 1 :],
+            cwd=tmp_path,
+            env={**os.environ, "ZELLIJ_PANE_ID": "9"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
+    def wait(_):
+        if not clock.now:
+            assert entry.status == "queued"
+            clock.now = _QUEUED_LAUNCH_DEADLINE - 1
+            blocker.stop()
+            return False
+        entry.stop()
+        return True
 
-@pytest.mark.parametrize("delay", [0, 2], ids=["timely", "late"])
-def test_queued_takeover_close_failure_depends_on_deadline(
-    queued_issue_launch, orphaned_coding_panes, delay
-):
-    session, entry, clock, _, run = queued_issue_launch
-    panes = orphaned_coding_panes
-    panes.append({**panes[0], "id": 8})
+    # Closing is allowed to outlive the queue budget once the handoff is committed.
+    def monotonic():
+        if "terminal_7" in events.read_text().splitlines():
+            return _QUEUED_LAUNCH_DEADLINE + 1
+        return clock.now
 
-    def close(command, **kwargs):
-        assert command[0] == "fake-zellij" and command[4] == "close-pane"
-        assert clock.now == _QUEUED_LAUNCH_DEADLINE - 1
-        assert kwargs.get("timeout") is None, "an issued close must not be canceled"
-        clock.now += delay
-        raise subprocess.CalledProcessError(1, command, stderr="pane close failed")
-
-    run.side_effect = close
-    entry.run()
-
-    run.assert_called_once()
-    assert [pane["id"] for pane in panes] == [7, 8]
-    if delay:
-        _assert_queued_launch_expired(session, entry)
-    else:
-        assert entry.status == "failed"
-        assert entry.error.endswith("pane close failed")
+    monkeypatch.setattr("workdash._queue_budget.time", SimpleNamespace(monotonic=monotonic))
+    run.side_effect = zellij_io
+    monkeypatch.setattr(entry.stop_event, "wait", wait)
+    try:
+        entry.run()
+        stderr = ""
+        if worker is not None:
+            _, stderr = worker.communicate(timeout=3)
+        started = outcome in {"started", "orphan-exited"}
+        if outcome == "startup-failed":
+            assert worker is None
+            assert entry.status == "failed"
+            assert "could not start replacement pane" in entry.error
+        else:
+            assert worker is not None
+            assert worker.returncode == (0 if started else 1), stderr
+        if started:
+            expected = ["terminal_7"] if outcome == "started" else []
+            assert events.read_text().splitlines() == [*expected, "agent implement"]
+            assert [pane["id"] for pane in live_panes()] == [10, 9]
+            assert entry.pane == ("workdash", "terminal_9"), entry.error
+            assert session.autoclose.is_active(*entry.pane)
+        else:
+            assert entry.pane is None
+            assert not session.autoclose.is_active("workdash", "terminal_9")
+            assert not session._unconfirmed_launches
+            if outcome == "close-failed":
+                assert events.read_text().splitlines() == ["terminal_7"]
+                assert [pane["id"] for pane in live_panes() if pane["id"] != 9] == [10, 8]
+                assert entry.status == "failed"
+                assert "did not complete the handoff" in entry.error
+            else:
+                assert not events.read_text()
+                assert [pane["id"] for pane in live_panes() if pane["id"] != 9] == (
+                    [7, 10, 6] if outcome == "new-claim" else [7, 10]
+                )
+                if outcome == "expired":
+                    _assert_queued_launch_expired(session, entry)
+                elif outcome == "new-claim":
+                    assert entry.error is None
+    finally:
+        if worker is not None:
+            with worker:
+                if worker.poll() is None:
+                    worker.kill()
 
 
 @pytest.mark.parametrize("group_exists", [False, True], ids=["missing-group", "existing-group"])

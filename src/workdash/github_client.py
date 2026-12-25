@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
-from ._queue_budget import queue_retry_delay, run_queue_read
+from ._queue_budget import queue_retry_delay, run_queue_process, run_queue_read
 from .git import is_todo_target
 from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemKind, WorkItemType
@@ -1959,11 +1959,9 @@ class GitHubClient:
     def create_issue_branch(self, repo: str, number: int, branch: str) -> None:
         """Create a GitHub branch linked to an issue."""
         try:
-            subprocess.run(
+            run_queue_process(
                 ["gh", "issue", "develop", str(number), "--repo", repo, "--name", branch],
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except (FileNotFoundError, subprocess.CalledProcessError) as exc:
             raise RuntimeError(
@@ -1972,11 +1970,9 @@ class GitHubClient:
 
     def clone_repository(self, repo: str, target: Path) -> None:
         try:
-            subprocess.run(
+            run_queue_process(
                 ["gh", "repo", "clone", repo, str(target)],
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(

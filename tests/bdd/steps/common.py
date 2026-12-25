@@ -398,7 +398,13 @@ def install_zellij_agent_fakes(
         return [dict(pane) for pane in panes]
 
     def launch_agent(
-        repo_path, prompt, agent_command_tokens=None, *, zellij_session=None, group=None
+        repo_path,
+        prompt,
+        agent_command_tokens=None,
+        *,
+        zellij_session=None,
+        group=None,
+        authorize_replacement=None,
     ):
         launches = scenario_state.setdefault("agent_launches", [])
         launches.append((repo_path, prompt, agent_command_tokens, zellij_session))

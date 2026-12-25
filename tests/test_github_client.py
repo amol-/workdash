@@ -3012,16 +3012,19 @@ def test_merged_closing_pull_requests_obey_deadline(monkeypatch):
     assert delays == []
 
 
-def test_queue_budget_caps_default_branch_read_but_not_checkout_or_write_commands(
-    monkeypatch, tmp_path
-):
+def test_queue_budget_caps_checkout_commands_but_not_unrelated_writes(monkeypatch, tmp_path):
     from workdash._queue_budget import reset_queue_deadline, set_queue_deadline
 
     monkeypatch.setattr("workdash._queue_budget.time.monotonic", lambda: 10.0)
     run = MagicMock(
         return_value=subprocess.CompletedProcess([], 0, stdout='{"default_branch":"main"}')
     )
+    checkout = MagicMock(returncode=0)
+    checkout.__enter__.return_value = checkout
+    checkout.communicate.return_value = ("", "")
+    popen = MagicMock(return_value=checkout)
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", popen)
     client = GitHubClient()
 
     token = set_queue_deadline(15.0)
@@ -3033,7 +3036,12 @@ def test_queue_budget_caps_default_branch_read_but_not_checkout_or_write_command
     finally:
         reset_queue_deadline(token)
 
-    assert [call.kwargs.get("timeout") for call in run.call_args_list] == [5.0, None, None, None]
+    assert [call.kwargs.get("timeout") for call in run.call_args_list] == [5.0, None]
+    assert [call.args[0][:3] for call in popen.call_args_list] == [
+        ["gh", "issue", "develop"],
+        ["gh", "repo", "clone"],
+    ]
+    assert [call.kwargs["timeout"] for call in checkout.communicate.call_args_list] == [5.0, 5.0]
 
 
 def test_server_errors_retry_with_backoff(monkeypatch):
