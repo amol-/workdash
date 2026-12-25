@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._queue_budget import remaining_queue_time, run_queue_process
 from .git import GitHelper
 from .github_client import GitHubClient
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers, worktree_item_number
@@ -143,7 +144,7 @@ def ensure_worktree(
     git_existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
     if git_existing is not None:
         with contextlib.suppress(subprocess.CalledProcessError, OSError):
-            git.pull_ff_only(git_existing)
+            git.refresh_worktree(git_existing)
         if item.item_type == WorkItemType.PR and repo.lower() != item.repo.lower():
             git.ensure_upstream_remote(main, item.repo)
             git.fetch_remote(main, "upstream")
@@ -154,10 +155,13 @@ def ensure_worktree(
 
     Path(workdir).expanduser().mkdir(parents=True, exist_ok=True)
     if not main.exists():
-        if todo_target is not None and ":" in repo:
-            git.clone_repository(repo, main)
-        else:
-            git.clone_github_repository(repo, main, github_client=github)
+        _clone_root(
+            repo,
+            main,
+            git=git,
+            github_client=github,
+            url_target=todo_target is not None and ":" in repo,
+        )
     if (
         item.item_type != WorkItemType.PR
         and todo_target is None
@@ -165,7 +169,7 @@ def ensure_worktree(
     ):
         git.create_worktree(main, wt, branch, "origin/HEAD")
         with contextlib.suppress(subprocess.CalledProcessError, OSError):
-            git.pull_ff_only(wt)
+            git.refresh_worktree(wt)
         return str(wt)
     if item.item_type != WorkItemType.PR:
         try:
@@ -226,7 +230,7 @@ class PullRequestCheckout:
                 raise RuntimeError(f"Worktree path {path} is already occupied.")
             main.parent.mkdir(parents=True, exist_ok=True)
             if not main.exists():
-                git.clone_github_repository(repo, main, github_client=github_client)
+                _clone_root(repo, main, git=git, github_client=github_client)
             git.fetch_remote(main, "origin")
             git.fast_forward_default_branch(main)
             _create_pull_request_worktree(
@@ -242,6 +246,12 @@ class PullRequestCheckout:
         return self._git.has_unpublished_work(
             self.path, head_sha, published_repo=self._head[1] if allow_behind else None
         )
+
+    def has_unpublished_work_after_refresh(self, head_sha: str) -> bool:
+        with contextlib.suppress(subprocess.CalledProcessError, OSError):
+            self._git.refresh_worktree(self.path)
+        # A queued refresh fetches without moving HEAD, so clean lag is still published.
+        return self.has_unpublished_work(head_sha, allow_behind=remaining_queue_time() is not None)
 
 
 def select_pull_request_checkout(
@@ -351,10 +361,33 @@ def issue_branch_number(branch: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _clone_root(
+    repo: str, main: Path, *, git: GitHelper, github_client: GitHubClient, url_target: bool = False
+) -> None:
+    queued = remaining_queue_time() is not None
+    with contextlib.ExitStack() as cleanup:
+        destination = main
+        if queued:
+            # A killed clone can leave a repository that looks reusable but isn't.
+            staging = cleanup.enter_context(
+                tempfile.TemporaryDirectory(dir=main.parent, prefix=".workdash-clone-")
+            )
+            destination = Path(staging) / main.name
+        if url_target:
+            git.clone_repository(repo, destination)
+        else:
+            git.clone_github_repository(repo, destination, github_client=github_client)
+        if queued:
+            if os.path.lexists(main):
+                raise RuntimeError(f"Repository path {main} is already occupied.")
+            remaining_queue_time()
+            destination.rename(main)
+
+
 def _update_existing_worktree(existing: Path, item: WorkItem, *, git: GitHelper) -> str:
     # Local divergence or missing upstream shouldn't block the user.
     with contextlib.suppress(subprocess.CalledProcessError, OSError):
-        git.pull_ff_only(existing)
+        git.refresh_worktree(existing)
     # A fork's base branches are only reachable through the upstream remote.
     if item.item_type == WorkItemType.PR and not git.repository_matches(existing, item.repo):
         with contextlib.suppress(RuntimeError):
@@ -376,9 +409,17 @@ def _create_pull_request_worktree(
         git.ensure_upstream_remote(main, item.repo)
         git.fetch_remote(main, "upstream")
     local_branch = git.local_branch_exists(main, branch)
-    git.create_worktree(main, wt, branch, f"origin/{branch}")
-    if local_branch:
-        git.set_branch_upstream(main, branch)
+    queued = remaining_queue_time() is not None
+    if local_branch and queued:
+        try:
+            git.fast_forward_branch_before_checkout(main, branch)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise RuntimeError(
+                f"Failed to update {branch} from origin/{branch} before checkout; "
+                "reconcile the local branch with the pull request head before retrying."
+            ) from exc
+    git.create_worktree(main, wt, branch, f"origin/{branch}", track_existing=True)
+    if local_branch and not queued:
         try:
             git.fast_forward_branch(wt, f"origin/{branch}")
         except (subprocess.CalledProcessError, OSError) as exc:
@@ -388,13 +429,7 @@ def _create_pull_request_worktree(
                     "Reconcile the local branch with the pull request head before retrying."
                 ) from exc
             try:
-                subprocess.run(
-                    ["git", "worktree", "remove", str(wt)],
-                    cwd=main,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
+                run_queue_process(["git", "worktree", "remove", str(wt)], cwd=main, check=True)
             except (subprocess.CalledProcessError, OSError) as cleanup_exc:
                 raise RuntimeError(
                     f"Failed to update {branch} from origin/{branch}; "
@@ -408,12 +443,10 @@ def _create_pull_request_worktree(
 
 
 def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
-    remote_head = subprocess.run(
+    remote_head = run_queue_process(
         ["git", "ls-remote", "--symref", "origin", "HEAD"],
         cwd=main,
         check=True,
-        capture_output=True,
-        text=True,
     ).stdout
     default_ref = next(
         (line.split()[1] for line in remote_head.splitlines() if line.startswith("ref: ")),
@@ -424,17 +457,16 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
     branch = default_ref.removeprefix("refs/heads/")
     fetch_spec = f"+{default_ref}:refs/remotes/origin/{branch}"
     if configure_fetch:
-        fetch_specs = subprocess.run(
+        fetch_specs = run_queue_process(
             ["git", "config", "--get-all", "remote.origin.fetch"],
             cwd=main,
-            capture_output=True,
-            text=True,
+            check=False,
         ).stdout.splitlines()
         if (
             fetch_spec not in fetch_specs
             and "+refs/heads/*:refs/remotes/origin/*" not in fetch_specs
         ):
-            subprocess.run(
+            run_queue_process(
                 [
                     "git",
                     "config",
@@ -444,23 +476,13 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
                 ],
                 cwd=main,
                 check=True,
-                capture_output=True,
-                text=True,
             )
-    subprocess.run(
+    run_queue_process(
         ["git", "fetch", "origin", fetch_spec],
         cwd=main,
         check=True,
-        capture_output=True,
-        text=True,
     )
-    subprocess.run(
-        ["git", "remote", "set-head", "origin", branch],
-        cwd=main,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    run_queue_process(["git", "remote", "set-head", "origin", branch], cwd=main, check=True)
 
 
 def _worktree_candidates(base: Path, item: WorkItem) -> list[Path]:

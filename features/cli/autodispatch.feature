@@ -259,11 +259,22 @@ Feature: Run and monitor autodispatch from the command line
     Then `workdash info` shows the session developing `owner/repo#ISSUE-1`
 
   @id:F-AUTODISPATCH-S061
-  Scenario: A queued session gives up when the other session never finishes
-    Given another autodispatch session is stuck working on `owner/repo#ISSUE-2`, a sub-issue of `owner/repo#ISSUE-1`
+  Scenario: Find out why a queued session gave up after 24 hours
+    Given another autodispatch session is working on `owner/repo#ISSUE-2`, a sub-issue of `owner/repo#ISSUE-1`
     When the user runs `workdash autodispatch owner/repo#ISSUE-1`
     Then `workdash info` shows the session queued behind `owner/repo#ISSUE-2`
-    And `workdash info` reports the session gave up waiting behind `owner/repo#ISSUE-2`
+    When the session has waited 24 hours without the other session finishing
+    Then `workdash info` reports that `owner/repo#ISSUE-1` gave up waiting behind `owner/repo#ISSUE-2`
+
+  @id:F-AUTODISPATCH-S074
+  Scenario: Keep the existing coding pane if a queued replacement misses the deadline
+    Given a coding agent is already working on ready issue `owner/repo#ISSUE-1`
+    And another autodispatch session is working on `owner/repo#ISSUE-2`, which blocks `owner/repo#ISSUE-1`
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1`
+    Then `workdash info` shows the session queued behind `owner/repo#ISSUE-2`
+    When the blocker clears but the replacement cannot start within 24 hours of queueing
+    Then `workdash info` reports that `owner/repo#ISSUE-1` gave up waiting behind `owner/repo#ISSUE-2`
+    And the original coding pane keeps running without a replacement
 
   @id:F-AUTODISPATCH-S064
   Scenario: Queue a start while another session works on a sub-issue's blocker

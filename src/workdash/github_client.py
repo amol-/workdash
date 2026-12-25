@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
+from ._queue_budget import queue_retry_delay, run_queue_process, run_queue_read
 from .git import is_todo_target
 from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemKind, WorkItemType
@@ -525,9 +526,7 @@ def _run_gh_command_with_retry(
         if timeout is not None and timeout <= 0:
             raise TransientFetchError(f"{failure_message_prefix}: timed out")
         try:
-            return subprocess.run(
-                command, check=True, capture_output=True, text=True, timeout=timeout
-            )
+            return run_queue_read(command, timeout=timeout)
         except subprocess.TimeoutExpired as error:
             raise TransientFetchError(f"{failure_message_prefix}: timed out") from error
         except FileNotFoundError as error:
@@ -579,7 +578,7 @@ def _run_gh_command_with_retry(
                         f"{retry_label} got transient error, "
                         f"retrying in {delay:.0f}s ({attempt + 1}/{_TRANSIENT_RETRIES})..."
                     )
-                time.sleep(delay)
+                time.sleep(queue_retry_delay(delay))
                 continue
             message = (
                 f"{failure_message_prefix}: "
@@ -1613,7 +1612,7 @@ class GitHubClient:
             if node["state"] == "OPEN" and node.get("mergeable") == "UNKNOWN"
         ]
         if recomputing:
-            time.sleep(_MERGEABILITY_RETRY_DELAY_SECONDS)
+            time.sleep(queue_retry_delay(_MERGEABILITY_RETRY_DELAY_SECONDS))
             refreshed = self._fetch_pull_requests([pull_requests[index] for index in recomputing])
             for index, node in zip(recomputing, refreshed, strict=True):
                 nodes[index] = node
@@ -1871,6 +1870,7 @@ class GitHubClient:
                 ["gh", "api", f"repos/{repo}"],
                 operation=f"get {repo} default branch",
                 todo_repository="",
+                queue_read=True,
             )
         )["default_branch"]
 
@@ -1959,11 +1959,9 @@ class GitHubClient:
     def create_issue_branch(self, repo: str, number: int, branch: str) -> None:
         """Create a GitHub branch linked to an issue."""
         try:
-            subprocess.run(
+            run_queue_process(
                 ["gh", "issue", "develop", str(number), "--repo", repo, "--name", branch],
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except (FileNotFoundError, subprocess.CalledProcessError) as exc:
             raise RuntimeError(
@@ -1972,11 +1970,9 @@ class GitHubClient:
 
     def clone_repository(self, repo: str, target: Path) -> None:
         try:
-            subprocess.run(
+            run_queue_process(
                 ["gh", "repo", "clone", repo, str(target)],
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(
@@ -4047,13 +4043,17 @@ def _run_gh(
     operation: str,
     todo_repository: str,
     tolerate_stderr: str | None = None,
+    queue_read: bool = False,
 ) -> str:
     """Run a gh command, translating its failures into user-facing advice.
 
     :param str | None tolerate_stderr: Marker that makes a gh failure a success.
+    :param bool queue_read: Apply the active queue budget to a pre-launch lookup.
     """
 
     try:
+        if queue_read:
+            return run_queue_read(command).stdout
         return subprocess.run(command, check=True, capture_output=True, text=True).stdout
     except FileNotFoundError as error:
         raise RuntimeError(

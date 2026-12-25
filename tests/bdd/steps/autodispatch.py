@@ -33,6 +33,7 @@ from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.tui.autodispatch import AutodispatchPanel
 from workdash.workdash import main
+from zellij_pane_launch import mark_pane_started
 
 from .common import install_zellij_agent_fakes, make_work_item, run_app, wait_for_ui
 from .triage import is_linked_issues_query, linked_issues_response
@@ -2596,8 +2597,6 @@ def _queue_behind_subissue(autodispatch_state, monkeypatch, *, scope, item):
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
     )
-    # A generous budget keeps the queue alive until the scenario ends it.
-    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
     blocker = _AutodispatchSession(session, item, None, "pi")
     blocker.status = blocker.Status.RUNNING
     blocker.current_item = item
@@ -2607,27 +2606,26 @@ def _queue_behind_subissue(autodispatch_state, monkeypatch, *, scope, item):
     return session
 
 
+def _queue_clock(monkeypatch):
+    clock = SimpleNamespace(now=0)
+    fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+    monkeypatch.setattr("workdash.autodispatch.time", fake_time)
+    monkeypatch.setattr("workdash._queue_budget.time", fake_time)
+    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_SCHEDULE", ((24 * 3600, 0.01),))
+    return clock
+
+
 @given(
     parsers.parse("another autodispatch session is working on `{item}`, a sub-issue of `{scope}`")
 )
 def session_working_on_subissue(autodispatch_state, monkeypatch, item, scope):
     session = _queue_behind_subissue(autodispatch_state, monkeypatch, scope=scope, item=item)
-    _install_cli(monkeypatch, session)
-
-
-@given(
-    parsers.parse(
-        "another autodispatch session is stuck working on `{item}`, a sub-issue of `{scope}`"
-    )
-)
-def stuck_session_working_on_subissue(autodispatch_state, monkeypatch, item, scope):
-    session = _queue_behind_subissue(autodispatch_state, monkeypatch, scope=scope, item=item)
-    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 100)
+    autodispatch_state["queue_clock"] = _queue_clock(monkeypatch)
     _install_cli(monkeypatch, session)
 
 
 @then(parsers.parse("`workdash info` shows the session queued behind `{item}`"))
-def info_shows_queued_behind(autodispatch_state, capsys, item):
+def info_shows_queued_behind(capsys, item):
     def observed():
         capsys.readouterr()
         assert main(["info"]) == 0
@@ -2640,8 +2638,6 @@ def info_shows_queued_behind(autodispatch_state, capsys, item):
             and f"behind {item}" in output
         )
 
-    # Retry the whole observation so a single slow `info` run cannot land after
-    # a short queue window has already ended.
     wait_for(observed)
 
 
@@ -2687,20 +2683,162 @@ def info_shows_session_developing(autodispatch_state, capsys, item):
     assert f"scope={scope} stage=developing" in output
 
 
-@then(parsers.parse("`workdash info` reports the session gave up waiting behind `{item}`"))
-def info_reports_gave_up_waiting(autodispatch_state, capsys, item):
-    session = autodispatch_state["session"]
-    wait_for(
-        lambda: any(
-            entry["status"] == "finished" and entry.get("outcome")
-            for entry in session.autodispatch_sessions()
-        ),
-        # The widened poll budget makes the give-up take over a second.
-        timeout=10,
+@when("the session has waited 24 hours without the other session finishing")
+def queue_waits_for_a_day(autodispatch_state):
+    autodispatch_state["queue_clock"].now += 24 * 3600
+
+
+@then(parsers.parse("`workdash info` reports that `{scope}` gave up waiting behind `{item}`"))
+def info_reports_gave_up_waiting(capsys, scope, item):
+    def observed():
+        capsys.readouterr()
+        assert main(["info"]) == 0
+        return f"{scope} gave up waiting behind {item} after 24 hours" in capsys.readouterr().out
+
+    wait_for(observed)
+
+
+@given(
+    "another autodispatch session is working on `owner/repo#ISSUE-2`, "
+    "which blocks `owner/repo#ISSUE-1`"
+)
+def session_working_on_blocker(scenario_state, monkeypatch, request):
+    from workdash.autodispatch import _AutodispatchSession
+
+    session = scenario_state["dashboard_session"]
+    github = scenario_state["github"]
+    github.add_issue("owner/repo#2")
+    github.issues["owner/repo#1"]["blocked_by"] = ("owner/repo#2",)
+    blocker = _AutodispatchSession(session, "owner/repo#ISSUE-2", None, "pi")
+    blocker.status = blocker.Status.RUNNING
+    blocker.current_item = blocker.scope
+    session._autodispatch[blocker.id] = blocker
+    scenario_state["blocker"] = blocker
+
+    checkout = session.config.workdir / "owner_repo_2"
+    existing = control_module.existing_worktree_path
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda workdir, item, **kw: checkout if item.number == 2 else existing(workdir, item, **kw),
     )
+    scenario_state["panes"].append({"id": 8, "title": "code_owner_repo_2"})
+    monkeypatch.setattr(session.autoclose, "is_active", lambda _, pane: pane == "terminal_8")
+
+    scenario_state["queue_clock"] = _queue_clock(monkeypatch)
+    cleared = scenario_state["blocker_cleared"] = threading.Event()
+    request.addfinalizer(cleared.set)
+    find_ready = session.backend.github_client.find_ready_work
+
+    def find_ready_after_clearance(**kwargs):
+        if control_module.remaining_queue_time() is not None:
+            assert cleared.wait(5)
+        return find_ready(**kwargs)
+
+    monkeypatch.setattr(
+        session.backend.github_client, "find_ready_work", find_ready_after_clearance
+    )
+
+
+@given(
+    parsers.parse(
+        "the selected {selection} points to a failing pull request whose clean checkout is behind"
+    )
+)
+def selected_behind_repair(dashboard_dispatch, scenario_state, monkeypatch, request, selection):
+    resumable_pull_request(
+        dashboard_dispatch,
+        scenario_state,
+        monkeypatch,
+        request,
+        "pull request with failing checks and its checkout is behind",
+    )
+    if selection == "pull request":
+        scenario_state["dashboard_item"] = make_work_item(
+            item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9
+        )
+    else:
+        scenario_state["dashboard_item"] = make_work_item(number=1)
+    scenario_state["agent_launch_heads"] = []
+
+
+@when("another commit is pushed but GitHub still shows the earlier commit with failing checks")
+def publish_ahead_of_github(scenario_state):
+    git = scenario_state["git"]
+    publisher = scenario_state["dashboard_session"].config.workdir / "publisher"
+    reported_head = scenario_state["github"].pull_requests["owner/repo#9"]["head"]
+    assert git("rev-parse", "HEAD", cwd=publisher) == reported_head
+    git(
+        "-c",
+        "user.name=Publisher",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Newer published change",
+        cwd=publisher,
+    )
+    git("push", "-q", "origin", "branch", cwd=publisher)
+    published_head = git("ls-remote", "origin", "refs/heads/branch", cwd=publisher).split()[0]
+    assert published_head == git("rev-parse", "HEAD", cwd=publisher) != reported_head
+
+
+@then("a coding agent is asked to fix the failing checks and starts from the commit GitHub showed")
+def repairs_reported_commit(scenario_state):
+    wait_for(lambda: scenario_state.get("agent_launches"))
+    [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
+    pr = scenario_state["github"].pull_requests["owner/repo#9"]
+    assert scenario_state["agent_launch_heads"] == [pr["head"]]
+    assert Path(cwd) == scenario_state["dashboard_session"].config.workdir / "owner_repo_1"
+    assert "has failing checks: tests" in prompt
+
+
+@when("the blocking issue closes")
+def close_autodispatch_blocker(scenario_state):
+    scenario_state["panes"][:] = [p for p in scenario_state["panes"] if p["id"] != 8]
+    scenario_state["github"].issues["owner/repo#2"]["state"] = "CLOSED"
+    scenario_state["blocker"].stop()
+    scenario_state["blocker_cleared"].set()
+
+
+@when("the blocker clears but the replacement cannot start within 24 hours of queueing")
+def replacement_misses_deadline(scenario_state, monkeypatch):
+    clock = scenario_state["queue_clock"]
+    executor = control_module.agent_execution.executor
+    monkeypatch.setattr(executor, "launch", type(executor).launch.__get__(executor))
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+    run = subprocess.run
+
+    def slow_zellij(command, *args, **kwargs):
+        if command[0] != "fake-zellij":
+            return run(command, *args, **kwargs)
+        if command[4] == "new-tab":
+            return subprocess.CompletedProcess(command, 0, stdout="1", stderr="")
+        assert command[4] == "new-pane", command
+        delay = 2
+        timeout = kwargs.get("timeout")
+        if timeout is not None and timeout < delay:
+            clock.now += timeout
+            raise subprocess.TimeoutExpired(command, timeout)
+        clock.now += delay
+        mark_pane_started(command, "10")
+        scenario_state["panes"].append({"id": 10, "title": command[command.index("--name") + 1]})
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", slow_zellij)
+    clock.now = 24 * 3600 - 1
+    close_autodispatch_blocker(scenario_state)
+
+
+@then("the original coding pane keeps running without a replacement")
+def original_pane_kept(capsys):
     capsys.readouterr()
     assert main(["info"]) == 0
-    assert f"gave up waiting behind {item}" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    coding_panes = [line for line in output.splitlines() if " code_owner_repo_9 " in line]
+    assert len(coding_panes) == 1, output
+    assert " terminal_7 " in coding_panes[0] and " state=running " in coding_panes[0]
 
 
 @given("a queued autodispatch session visible in dashboard progress")
@@ -2717,7 +2855,7 @@ def queued_session_in_progress(autodispatch_state):
 
 @then("the progress row shows the session queued with its scope and the item it waits behind")
 def queued_progress_row(autodispatch_state, scenario_state):
-    session = autodispatch_state["session"]
+    session = scenario_state.get("dashboard_session", autodispatch_state["session"])
 
     async def interact(app, pilot):
         progress = app.query_one("#autodispatch-progress", Static)
@@ -2770,8 +2908,6 @@ def session_working_on_descendant_blocker(autodispatch_state, monkeypatch, item,
     monkeypatch.setattr(
         session, "dispatch_once", MagicMock(return_value={"status": "no_ready_task"})
     )
-    # A generous budget keeps the queue alive until the scenario ends it.
-    monkeypatch.setattr("workdash.autodispatch._QUEUED_POLL_LIMIT", 10000)
     blocker = _AutodispatchSession(session, item, None, "pi")
     blocker.status = blocker.Status.RUNNING
     blocker.current_item = item

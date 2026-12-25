@@ -6,6 +6,11 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from ._queue_budget import (
+    remaining_queue_time,
+    run_queue_process,
+    run_queue_read,
+)
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 
 
@@ -49,11 +54,10 @@ class GitHelper:
 
     def get_current_branch(self, repo_path: Path) -> str:
         """Get the branch checked out at ``repo_path``."""
-        result = subprocess.run(
+        result = run_queue_process(
             ["git", "rev-parse", "--symbolic-full-name", "HEAD"],
             cwd=repo_path,
-            capture_output=True,
-            text=True,
+            check=False,
         )
         if result.returncode != 0:
             raise RuntimeError("Failed to determine the current branch.")
@@ -157,7 +161,12 @@ class GitHelper:
         """
 
         def git(*args: str, allow_failure: bool = False) -> subprocess.CompletedProcess[str]:
-            result = subprocess.run(["git", "-C", worktree, *args], capture_output=True, text=True)
+            queued_status = args[0] == "status" and remaining_queue_time() is not None
+            command = ["git"]
+            if queued_status:
+                command.append("--no-optional-locks")
+            command.extend(["-C", str(worktree), *args])
+            result = run_queue_process(command)
             if result.returncode != 0 and not allow_failure:
                 raise RuntimeError(f"Failed to inspect {worktree}: {result.stderr.strip()}")
             return result
@@ -404,11 +413,10 @@ class GitHelper:
 
     def is_worktree_root(self, candidate: Path) -> bool:
         try:
-            result = subprocess.run(
+            result = run_queue_process(
                 ["git", "rev-parse", "--show-toplevel"],
                 cwd=candidate,
-                capture_output=True,
-                text=True,
+                check=False,
             )
         except OSError:
             return False
@@ -442,11 +450,10 @@ class GitHelper:
 
     def remote_url(self, candidate: Path, remote_name: str) -> str | None:
         try:
-            result = subprocess.run(
+            result = run_queue_process(
                 ["git", "config", "--local", "--get", f"remote.{remote_name}.url"],
                 cwd=candidate,
-                capture_output=True,
-                text=True,
+                check=False,
             )
         except OSError:
             return None
@@ -462,7 +469,7 @@ class GitHelper:
         if not local_branch:
             return False
         try:
-            result = subprocess.run(
+            result = run_queue_process(
                 [
                     "git",
                     "for-each-ref",
@@ -470,27 +477,23 @@ class GitHelper:
                     f"refs/heads/{local_branch}",
                 ],
                 cwd=candidate,
-                capture_output=True,
-                text=True,
+                check=False,
             )
             remote, ref = result.stdout.strip().split("\t")
-            upstream = subprocess.run(
+            upstream = run_queue_process(
                 ["git", "rev-parse", "--verify", "@{upstream}"],
                 cwd=candidate,
-                capture_output=True,
-                text=True,
+                check=False,
             )
-            merge = subprocess.run(
+            merge = run_queue_process(
                 ["git", "config", "--get-all", f"branch.{local_branch}.merge"],
                 cwd=candidate,
-                capture_output=True,
-                text=True,
+                check=False,
             )
-            configured_remote = subprocess.run(
+            configured_remote = run_queue_process(
                 ["git", "config", "--get-all", f"branch.{local_branch}.remote"],
                 cwd=candidate,
-                capture_output=True,
-                text=True,
+                check=False,
             )
         except (OSError, ValueError):
             return False
@@ -560,11 +563,9 @@ class GitHelper:
     def clone_repository(self, url: str, destination: Path) -> None:
         """Clone a URL target with Git rather than a hosting-service CLI."""
         try:
-            subprocess.run(
+            run_queue_process(
                 ["git", "clone", url, str(destination)],
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except FileNotFoundError as error:
             raise RuntimeError(
@@ -575,22 +576,19 @@ class GitHelper:
                 f"Failed to clone {url}: {(error.stderr or '').strip() or f'exit code {error.returncode}'}"
             ) from error
 
-    def pull_ff_only(self, worktree: Path) -> None:
-        subprocess.run(
-            ["git", "pull", "--ff-only"],
-            cwd=worktree,
-            capture_output=True,
-            text=True,
+    def refresh_worktree(self, worktree: Path) -> None:
+        """Refresh from the branch's remote without touching the checkout while queued."""
+        command = (
+            ["git", "fetch"] if remaining_queue_time() is not None else ["git", "pull", "--ff-only"]
         )
+        run_queue_process(command, cwd=worktree)
 
     def fetch_remote(self, main_path: Path, remote: str) -> None:
         try:
-            subprocess.run(
+            run_queue_process(
                 ["git", "fetch", "--prune", remote],
                 cwd=main_path,
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(
@@ -606,11 +604,9 @@ class GitHelper:
         self, main_path: Path, branch: str, *, missing_ok: bool = False
     ) -> bool:
         ref = f"refs/heads/{branch}"
-        result = subprocess.run(
+        result = run_queue_process(
             ["git", "ls-remote", "--exit-code", "--heads", "origin", ref],
             cwd=main_path,
-            capture_output=True,
-            text=True,
         )
         if result.returncode == 2 and missing_ok:
             return False
@@ -620,30 +616,25 @@ class GitHelper:
             )
         refspec = f"{ref}:refs/remotes/origin/{branch}"
         try:
-            subprocess.run(
+            run_queue_process(
                 ["git", "fetch", "origin", f"+{refspec}"],
                 cwd=main_path,
                 check=True,
-                capture_output=True,
-                text=True,
             )
-            fetch_specs = subprocess.run(
+            fetch_specs = run_queue_process(
                 ["git", "config", "--get-all", "remote.origin.fetch"],
                 cwd=main_path,
-                capture_output=True,
-                text=True,
+                check=False,
             ).stdout.splitlines()
             issue_spec = "+refs/heads/issue-*:refs/remotes/origin/issue-*"
             if (
                 issue_spec not in fetch_specs
                 and "+refs/heads/*:refs/remotes/origin/*" not in fetch_specs
             ):
-                subprocess.run(
+                run_queue_process(
                     ["git", "config", "--add", "remote.origin.fetch", issue_spec],
                     cwd=main_path,
                     check=True,
-                    capture_output=True,
-                    text=True,
                 )
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(
@@ -654,43 +645,27 @@ class GitHelper:
     def resolve_origin_head(self, main_path: Path) -> str:
         command = ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]
         try:
-            return subprocess.run(
-                command, cwd=main_path, check=True, capture_output=True, text=True
-            ).stdout.strip()
+            return run_queue_process(command, cwd=main_path, check=True).stdout.strip()
         except subprocess.CalledProcessError:
-            subprocess.run(
+            run_queue_process(
                 ["git", "remote", "set-head", "origin", "--auto"],
                 cwd=main_path,
                 check=True,
-                capture_output=True,
-                text=True,
             )
-            return subprocess.run(
-                command, cwd=main_path, check=True, capture_output=True, text=True
-            ).stdout.strip()
+            return run_queue_process(command, cwd=main_path, check=True).stdout.strip()
 
     def fast_forward_default_branch(self, main_path: Path) -> None:
         """Switch the root clone to its default branch and fast-forward it.
 
-        The root clone is exclusively managed by Workdash and must always stay
-        on the default branch; item branches live in dedicated worktrees.
+        Item branches live in dedicated worktrees. A queued checkout can skip
+        this refresh because it uses fetched refs and the root may be in use.
         """
         try:
+            if remaining_queue_time() is not None:
+                return
             default_branch = self.resolve_origin_head(main_path).partition("/")[2]
-            subprocess.run(
-                ["git", "switch", default_branch],
-                cwd=main_path,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            subprocess.run(
-                ["git", "merge", "--ff-only", "origin/HEAD"],
-                cwd=main_path,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            run_queue_process(["git", "switch", default_branch], cwd=main_path, check=True)
+            self.fast_forward_branch(main_path, "origin/HEAD")
         except FileNotFoundError as exc:
             raise RuntimeError(
                 "Failed to fast-forward the default branch: git is not installed or not on PATH."
@@ -705,23 +680,20 @@ class GitHelper:
     def ensure_upstream_remote(self, main_path: Path, repo: str) -> None:
         upstream_url = f"https://github.com/{repo}.git"
         try:
-            existing = subprocess.run(
+            existing = run_queue_process(
                 ["git", "remote", "get-url", "upstream"],
                 cwd=main_path,
-                capture_output=True,
-                text=True,
+                check=False,
             )
             command = (
                 ["git", "remote", "set-url", "upstream", upstream_url]
                 if existing.returncode == 0
                 else ["git", "remote", "add", "upstream", upstream_url]
             )
-            subprocess.run(
+            run_queue_process(
                 command,
                 cwd=main_path,
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(
@@ -735,31 +707,36 @@ class GitHelper:
             ) from exc
 
     def create_worktree(
-        self, main_path: Path, wt_path: Path, branch: str, start_point: str
+        self,
+        main_path: Path,
+        wt_path: Path,
+        branch: str,
+        start_point: str,
+        *,
+        track_existing: bool = False,
     ) -> None:
+        """Check out a branch, tracking origin/<branch> if new or requested."""
         try:
-            subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=main_path,
-                capture_output=True,
-            )
-            if self.local_branch_exists(main_path, branch):
-                subprocess.run(
-                    ["git", "worktree", "add", str(wt_path), branch],
-                    cwd=main_path,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
+            run_queue_process(["git", "worktree", "prune"], cwd=main_path)
+            existing = self.local_branch_exists(main_path, branch)
+            track_origin = not existing or track_existing
+            track_before_checkout = track_origin and remaining_queue_time() is not None
+            command = ["git", "worktree", "add"]
+            if track_before_checkout:
+                # Leave a reusable worktree even if a checkout hook runs past cutoff.
+                if not existing and start_point == f"origin/{branch}":
+                    command.append("--track")
+                else:
+                    self._set_branch_upstream(main_path, branch)
+                    if not existing:
+                        command.append("--no-track")
+            if existing:
+                command.extend([str(wt_path), branch])
             else:
-                subprocess.run(
-                    ["git", "worktree", "add", "-b", branch, str(wt_path), start_point],
-                    cwd=main_path,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                self.set_branch_upstream(main_path, branch)
+                command.extend(["-b", branch, str(wt_path), start_point])
+            run_queue_process(command, cwd=main_path, check=True)
+            if track_origin and not track_before_checkout:
+                self._set_branch_upstream(main_path, branch)
         except FileNotFoundError as exc:
             raise RuntimeError(
                 f"Failed to create worktree for branch {branch}: "
@@ -770,19 +747,89 @@ class GitHelper:
             raise RuntimeError(f"Failed to create worktree for branch {branch}: {stderr}") from exc
 
     def fast_forward_branch(self, worktree: Path, remote_branch: str) -> None:
-        subprocess.run(
-            ["git", "merge", "--ff-only", remote_branch],
-            cwd=worktree,
+        run_queue_process(["git", "merge", "--ff-only", remote_branch], cwd=worktree, check=True)
+
+    def fast_forward_clean_pr_checkout(self, worktree: Path, head_sha: str, head_repo: str) -> None:
+        """Advance a clean ancestor to the published PR head, preserving local work."""
+        if self.has_unpublished_work(worktree, head_sha, published_repo=head_repo):
+            return
+        if (
+            run_queue_process(["git", "rev-parse", "HEAD"], cwd=worktree, check=True).stdout.strip()
+            == head_sha
+        ):
+            return
+        self._check_pr_checkout_update(worktree, head_sha)
+
+        # Finish the local checkout write even if the deadline passes. Keep Git from
+        # running external helpers or updating other checkouts during that write.
+        remaining_queue_time()
+        try:
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "maintenance.auto=false",
+                    "-c",
+                    "submodule.recurse=false",
+                    "merge",
+                    "--ff-only",
+                    "--no-autostash",
+                    "--no-overwrite-ignore",
+                    "--no-stat",
+                    head_sha,
+                ],
+                cwd=worktree,
+                env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except (subprocess.CalledProcessError, OSError) as error:
+            remaining_queue_time(cause=error)
+            if not isinstance(error, subprocess.CalledProcessError):
+                raise
+            diagnostic = (
+                error.stderr.strip() or error.stdout.strip() or f"exit code {error.returncode}"
+            )
+            raise RuntimeError(
+                f"Failed to fast-forward {worktree} to {head_sha}: {diagnostic}"
+            ) from error
+        remaining_queue_time()
+
+    def fast_forward_branch_before_checkout(self, main_path: Path, branch: str) -> None:
+        """Fast-forward a branch before checkout, retaining commits ahead of origin."""
+        local_ref = f"refs/heads/{branch}"
+        remote_ref = f"refs/remotes/origin/{branch}"
+        ancestry = run_queue_process(
+            ["git", "merge-base", "--is-ancestor", remote_ref, local_ref], cwd=main_path
+        )
+        if ancestry.returncode != 1:
+            ancestry.check_returncode()
+            return
+        # A local fetch refuses both divergence and updates to checked-out branches.
+        run_queue_process(
+            [
+                "git",
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                ".",
+                f"{remote_ref}:{local_ref}",
+            ],
+            cwd=main_path,
             check=True,
-            capture_output=True,
-            text=True,
         )
 
     def local_branch_exists(self, main_path: Path, branch: str) -> bool:
-        result = subprocess.run(
+        result = run_queue_process(
             ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
             cwd=main_path,
-            capture_output=True,
+            check=False,
         )
         return result.returncode == 0
 
@@ -794,28 +841,14 @@ class GitHelper:
         )
         return result.returncode == 0
 
-    def set_branch_upstream(self, main_path: Path, branch: str) -> None:
-        """Configure the local branch to track origin/<branch> for push/pull."""
-        subprocess.run(
-            ["git", "config", f"branch.{branch}.remote", "origin"],
-            cwd=main_path,
-            capture_output=True,
-        )
-        subprocess.run(
-            ["git", "config", f"branch.{branch}.merge", f"refs/heads/{branch}"],
-            cwd=main_path,
-            capture_output=True,
-        )
-
     def find_worktree_for_branch(self, main_path: Path, branch: str) -> Path | None:
         """Find an existing worktree checked out on the given branch via git."""
         if not main_path.is_dir():
             return None
-        result = subprocess.run(
+        result = run_queue_process(
             ["git", "worktree", "list", "--porcelain"],
             cwd=main_path,
-            capture_output=True,
-            text=True,
+            check=False,
         )
         if result.returncode != 0:
             return None
@@ -833,22 +866,20 @@ class GitHelper:
 
     def merge_base_with_origin_default(self, worktree: str) -> str | None:
         """Return the merge-base commit between HEAD and origin's default branch."""
-        result = subprocess.run(
+        result = run_queue_read(
             ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"],
             cwd=worktree,
-            capture_output=True,
-            text=True,
+            check=False,
         )
         if result.returncode != 0:
             return None
         default_branch = result.stdout.strip()
         if not default_branch:
             return None
-        result = subprocess.run(
+        result = run_queue_read(
             ["git", "merge-base", "HEAD", default_branch],
             cwd=worktree,
-            capture_output=True,
-            text=True,
+            check=False,
         )
         if result.returncode != 0:
             return None
@@ -864,6 +895,101 @@ class GitHelper:
         if len(parts) < 2:
             return ""
         return f"{parts[-2]}/{parts[-1]}"
+
+    def _set_branch_upstream(self, main_path: Path, branch: str) -> None:
+        queued = remaining_queue_time() is not None
+        run_queue_process(
+            ["git", "config", f"branch.{branch}.remote", "origin"],
+            cwd=main_path,
+            check=queued,
+        )
+        run_queue_process(
+            ["git", "config", f"branch.{branch}.merge", f"refs/heads/{branch}"],
+            cwd=main_path,
+            check=queued,
+        )
+
+    def _check_pr_checkout_update(self, worktree: Path, head_sha: str) -> None:
+        """Refuse fast-forwards that need external helpers or update nested checkouts."""
+
+        def config(*args: str) -> str:
+            result = run_queue_read(["git", "config", *args], cwd=worktree, check=False)
+            if result.returncode not in (0, 1):
+                raise RuntimeError(
+                    f"Cannot inspect Git config in {worktree}: {result.stderr.strip()}"
+                )
+            return result.stdout.removesuffix("\n")
+
+        def refuse(reason: str) -> None:
+            raise RuntimeError(
+                f"Cannot fast-forward {worktree} to {head_sha} within the queue deadline: "
+                f"{reason}. Update the checkout manually and retry."
+            )
+
+        branch = self.get_current_branch(worktree)
+        if config("--get", f"branch.{branch}.mergeOptions"):
+            refuse("Git branch-specific merge options are unsupported")
+        if config("--type=bool", "--get", "merge.verifySignatures") == "true":
+            refuse("Git merge signature verification is enabled")
+        recurse = config("--type=bool", "--get", "submodule.recurse") == "true"
+        drivers = set()
+        refresh_drivers = set()
+        for key in config(
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process|required)$",
+        ).split("\0"):
+            if key:
+                driver, _, setting = key.removeprefix("filter.").rpartition(".")
+                drivers.add(driver)
+                if setting in {"clean", "process"}:
+                    refresh_drivers.add(driver)
+        if not (drivers or recurse):
+            return
+
+        # Git's quoted path format can be fed directly to check-attr --stdin.
+        git = ["git", "-c", "core.quotePath=true"]
+
+        def check_filters(paths: str, drivers: set[str], *source: str) -> None:
+            attrs = run_queue_read(
+                [*git, "check-attr", "--stdin", *source, "filter"], cwd=worktree, input=paths
+            ).stdout
+            if any(line.rpartition(": filter: ")[2] in drivers for line in attrs.splitlines()):
+                refuse("Git checkout filters apply to tracked paths")
+
+        changes = run_queue_read(
+            [
+                *git,
+                "diff-tree",
+                "--raw",
+                "-r",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "HEAD",
+                head_sha,
+                "--",
+            ],
+            cwd=worktree,
+        ).stdout
+        paths = []
+        for entry in changes.splitlines():
+            modes, _, path = entry.partition("\t")
+            if recurse and "160000" in modes[1:].split(" ", 2)[:2]:
+                refuse("Git recursive submodule updates are enabled")
+            paths.append(path)
+        if drivers and paths:
+            changed_paths = "\n".join(paths) + "\n"
+            check_filters(changed_paths, drivers)
+            check_filters(changed_paths, drivers, "--cached")
+            if any(path.strip('"').rsplit("/", 1)[-1] == ".gitattributes" for path in paths):
+                check_filters(changed_paths, drivers, "--source", head_sha)
+        if refresh_drivers:
+            # Merge refreshes index entries with changed stat metadata before checkout,
+            # so clean/process filters can run even on paths the PR does not change.
+            tracked_paths = run_queue_read([*git, "ls-files", "--cached"], cwd=worktree).stdout
+            check_filters(tracked_paths, refresh_drivers)
+            check_filters(tracked_paths, refresh_drivers, "--cached")
 
 
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")

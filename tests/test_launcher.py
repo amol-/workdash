@@ -3,19 +3,21 @@ import logging
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Timer
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 import workdash.launcher as launcher_module
+from workdash._queue_budget import _QueueExpired, reset_queue_deadline, set_queue_deadline
 from workdash.agent_execution import executor
 from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig
 from workdash.launcher import (
@@ -28,7 +30,7 @@ from workdash.launcher import (
 )
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.work_state import PullRequestWorkState
-from zellij_pane_launch import mark_pane_started, pane_launch
+from zellij_pane_launch import mark_pane_started, pane_launch, pane_marker
 
 
 def make_work_item(
@@ -1206,7 +1208,7 @@ def test_launch_agent_context_requires_active_zellij_session(
         executor.launch("/tmp/repo", "review this change", agent_command_tokens=["codex"])
 
 
-def test_launch_agent_sets_leading_assignments_in_the_environment(
+def test_launch_agent_uses_the_same_shell_command_for_both_routes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     output = tmp_path / "output.json"
@@ -1217,24 +1219,29 @@ def test_launch_agent_sets_leading_assignments_in_the_environment(
         f"open({str(output)!r}, 'w').write(json.dumps([os.environ['API_KEY'], sys.argv[1:]]))\n"
     )
     agent.chmod(0o755)
-    launched: list[list[str]] = []
-    monkeypatch.setattr(
-        launcher_module.zellij,
-        "launch_pane",
-        lambda repo_path, command, **kwargs: launched.append(command),
-    )
+    zellij = MagicMock(spec=launcher_module.Zellij)
+    monkeypatch.setattr(launcher_module, "zellij", zellij)
     monkeypatch.setenv("SHELL", "/bin/sh")
+    command_tokens = ["API_KEY=hello world", str(agent)]
+    prompt = "TASK=don't expand $HOME"
+    shell_line = launcher_module.build_agent_command_line(command_tokens, prompt)
 
+    executor.launch(str(tmp_path), prompt, agent_command_tokens=command_tokens)
     executor.launch(
         str(tmp_path),
-        "do it",
-        agent_command_tokens=["API_KEY=hello world", str(agent)],
+        prompt,
+        agent_command_tokens=command_tokens,
+        zellij_session="test",
+        authorize_replacement=MagicMock(),
     )
 
-    subprocess.run(["/bin/sh", "-c", launched[0][2]], check=True)
-    key, args = json.loads(output.read_text())
-    assert key == "hello world"
-    assert args == ["do it"]
+    zellij.launch_pane.assert_called_once()
+    zellij.launch_replacement_pane.assert_called_once()
+    expected = (str(tmp_path), ["/bin/sh", "-ic", shell_line])
+    assert zellij.launch_pane.call_args.args == expected
+    assert zellij.launch_replacement_pane.call_args.args == expected
+    subprocess.run(["/bin/sh", "-c", shell_line], check=True)
+    assert json.loads(output.read_text()) == ["hello world", [prompt]]
 
 
 @pytest.fixture
@@ -2349,6 +2356,305 @@ def test_independent_zellij_uses_its_own_operations(monkeypatch: pytest.MonkeyPa
     assert result.pane_id == "terminal_3"
 
 
+@pytest.mark.parametrize("stalled", [True, False], ids=["stalled-new-pane", "no-startup-marker"])
+def test_queued_replacement_startup_stops_at_remaining_deadline(monkeypatch, tmp_path, stalled):
+    zellij = launcher_module.Zellij()
+    authorize = MagicMock(return_value=["terminal_7"])
+    now = 1.0
+    deadline = 1.125
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def run(argv, **kwargs):
+        assert argv[4] == "new-pane"
+        if stalled:
+            sleep(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        sleep(0.0625)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setattr("workdash._queue_budget.time", clock)
+    monkeypatch.setattr(launcher_module, "time", clock)
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+    monkeypatch.setattr(zellij, "list_workdash_panes", lambda _: [{"id": 7}])
+    commands = MagicMock(side_effect=run)
+    monkeypatch.setattr(subprocess, "run", commands)
+    token = set_queue_deadline(deadline)
+    try:
+        with pytest.raises(_QueueExpired):
+            zellij.launch_replacement_pane(
+                str(tmp_path),
+                ["/bin/sh", "-ic", "agent 'implement this'"],
+                zellij_session="test",
+                authorize=authorize,
+            )
+    finally:
+        reset_queue_deadline(token)
+
+    assert now == deadline
+    commands.assert_called_once()
+    authorize.assert_not_called()
+
+
+def test_queued_replacement_tries_floating_only_once_after_split_refusal(monkeypatch, tmp_path):
+    zellij = launcher_module.Zellij()
+    authorize = MagicMock()
+    now = 1.0
+    launches = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def run(argv, *, timeout, **kwargs):
+        args, _ = pane_launch(argv)
+        floating = "--floating" in args
+        launches.append((floating, timeout, pane_marker(argv)))
+        if not floating:
+            sleep(9)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="No room for a new pane")
+        with pytest.raises((FileExistsError, FileNotFoundError)):
+            launches[0][2].symlink_to("99")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setattr("workdash._queue_budget.time", clock)
+    monkeypatch.setattr(launcher_module, "time", clock)
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+    monkeypatch.setattr(zellij, "load_zellij_panes", lambda _: [{"tab_name": "group", "tab_id": 2}])
+    monkeypatch.setattr(subprocess, "run", run)
+    token = set_queue_deadline(18)
+    try:
+        with pytest.raises(RuntimeError, match="the replacement pane never ran"):
+            zellij.launch_replacement_pane(
+                str(tmp_path),
+                ["/bin/sh", "-ic", "agent 'implement this'"],
+                zellij_session="test",
+                group="group",
+                authorize=authorize,
+            )
+    finally:
+        reset_queue_deadline(token)
+
+    assert [(floating, timeout) for floating, timeout, _ in launches] == [(False, 10), (True, 8)]
+    assert launches[0][2] != launches[1][2]
+    authorize.assert_not_called()
+
+
+def test_refused_tile_cannot_receive_floating_replacement_authorization(monkeypatch, tmp_path):
+    zellij = launcher_module.Zellij()
+    predecessor = {"id": 7, "tab_id": 2, "tab_name": "group", "is_selectable": True}
+    survivor = {"id": 8, "tab_id": 2, "tab_name": "group", "is_selectable": True}
+    replacement = {
+        "id": 10,
+        "tab_id": 2,
+        "tab_name": "group",
+        "title": f"code_{tmp_path.name}",
+        "is_floating": True,
+    }
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+    monkeypatch.setattr(zellij, "load_zellij_panes", lambda _: [predecessor, survivor, replacement])
+
+    with socket.socket(socket.AF_UNIX) as tiled, socket.socket(socket.AF_UNIX) as floating:
+        for peer in (tiled, floating):
+            peer.settimeout(1)
+
+        def run(argv, **kwargs):
+            args, pane = pane_launch(argv)
+            is_floating = "--floating" in args
+            mark_pane_started(argv, "10" if is_floating else "9")
+            address = next(token for token in pane if token.endswith("/pane.sock"))
+            peer = floating if is_floating else tiled
+            peer.connect(address)
+            peer.sendall(b"11")  # Ready and acknowledge without running close commands.
+            stderr = "" if is_floating else "No room for a new pane"
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr=stderr)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        launch = zellij.launch_replacement_pane(
+            str(tmp_path),
+            ["/bin/sh", "-c", "true"],
+            zellij_session="test",
+            group="group",
+            authorize=lambda _: ["terminal_7"],
+        )
+
+        assert launch.pane_id == "terminal_10"
+        with floating.makefile("rb") as request:
+            assert json.loads(request.readline()) == [
+                ["fake-zellij", "--session", "test", "action", "close-pane", "-p", "terminal_7"]
+            ]
+        try:
+            assert tiled.recv(1) == b""
+        except ConnectionResetError:
+            pass  # The refused connection was closed without reading its readiness byte.
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "expired",
+        "started",
+        "close-failed",
+        "missing-shell",
+        "partial-send",
+        "disconnected",
+    ],
+)
+def test_replacement_wrapper_starts_only_after_predecessors_close(monkeypatch, tmp_path, outcome):
+    if outcome == "started":
+        long_tmpdir = tmp_path / ("x" * 100)
+        long_tmpdir.mkdir()
+        monkeypatch.setenv("TMPDIR", str(long_tmpdir))
+        monkeypatch.setattr("tempfile.tempdir", None)
+    zellij = launcher_module.Zellij()
+    events = tmp_path / "events"
+    events.touch()
+    binary = tmp_path / "fake-zellij"
+    close = '[ "$6" != terminal_8 ]\n' if outcome == "close-failed" else "exit 0\n"
+    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$PANE_EVENTS"\n' + close)
+    binary.chmod(0o755)
+    shell_startup = tmp_path / "shell-startup"
+    shell_startup.write_text(
+        'printf "shell started\\n" >> "$PANE_EVENTS"\n'
+        'workdash_test_agent() { printf "%s: %s\\n" "$LABEL" "$1" >> "$PANE_EVENTS"; }\n'
+    )
+    predecessors = [{"id": 7}, {"id": 8}]
+    replacement = {"id": 9, "title": f"code_{tmp_path.name}"}
+    clock = SimpleNamespace(now=0)
+    worker = None
+
+    def authorize(panes):
+        assert events.read_text() == ""
+        if outcome == "expired":
+            clock.now = 1
+        return [f"terminal_{pane['id']}" for pane in panes]
+
+    def run(argv, **kwargs):
+        nonlocal worker
+        if argv[4] != "new-pane":
+            return real_run(argv, **kwargs)
+        worker = subprocess.Popen(
+            argv[argv.index("--") + 1 :],
+            cwd=tmp_path,
+            env={**os.environ, "ZELLIJ_PANE_ID": "9"},
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    if outcome in {"partial-send", "disconnected"}:
+
+        class DisconnectingSocket(socket.socket):
+            def sendall(self, data, flags=0):
+                super().sendall(data[:-1] if outcome == "partial-send" else data, flags)
+                raise ConnectionAbortedError("dashboard disconnected")
+
+        monkeypatch.setattr(socket, "socket", DisconnectingSocket)
+
+    real_run = subprocess.run
+    monkeypatch.setenv("PANE_EVENTS", str(events))
+    monkeypatch.setenv(
+        "SHELL", str(tmp_path / "missing-shell") if outcome == "missing-shell" else "/bin/sh"
+    )
+    monkeypatch.setenv("ENV", str(shell_startup))
+    monkeypatch.setattr(launcher_module, "zellij", zellij)
+    monkeypatch.setattr("workdash._queue_budget.time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: str(binary))
+    monkeypatch.setattr(zellij, "load_zellij_panes", lambda _: [*predecessors, replacement])
+    monkeypatch.setattr(subprocess, "run", run)
+    token = set_queue_deadline(1)
+    try:
+        expected = {
+            "expired": pytest.raises(_QueueExpired),
+            "close-failed": pytest.raises(RuntimeError, match="handoff"),
+            "missing-shell": pytest.raises(RuntimeError, match="Shell.*not available"),
+            "started": nullcontext(),
+            "partial-send": pytest.raises(RuntimeError, match="could not authorize"),
+            "disconnected": pytest.raises(RuntimeError, match="could not authorize"),
+        }
+        with expected[outcome]:
+            result = executor.launch(
+                str(tmp_path),
+                "implement $this",
+                ["LABEL=agent started", "workdash_test_agent"],
+                zellij_session="test",
+                authorize_replacement=authorize,
+            )
+        assert worker is not None
+        _, stderr = worker.communicate(timeout=3)
+        if outcome in {"expired", "missing-shell", "partial-send"}:
+            assert events.read_text() == ""
+        else:
+            expected_events = [
+                "--session test action close-pane -p terminal_7",
+                "--session test action close-pane -p terminal_8",
+            ]
+            if outcome == "started":
+                assert result.pane_id == "terminal_9"
+            if outcome in {"started", "disconnected"}:
+                expected_events.extend(["shell started", "agent started: implement $this"])
+            assert events.read_text().splitlines() == expected_events
+        assert worker.returncode == (0 if outcome in {"started", "disconnected"} else 1), stderr
+    finally:
+        reset_queue_deadline(token)
+        if worker is not None:
+            with worker:
+                if worker.poll() is None:
+                    worker.kill()
+
+
+def test_committed_replacement_times_out_waiting_for_silent_peer(monkeypatch, tmp_path):
+    zellij = launcher_module.Zellij()
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+    monkeypatch.setattr(launcher_module, "_ZELLIJ_COMMAND_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(
+        zellij, "load_zellij_panes", lambda _: [{"id": 9, "title": f"code_{tmp_path.name}"}]
+    )
+
+    with socket.socket(socket.AF_UNIX) as peer:
+
+        def run(argv, **kwargs):
+            assert argv[4] == "new-pane"
+            mark_pane_started(argv, "9")
+            _, pane = pane_launch(argv)
+            address = next(token for token in pane if token.endswith("/pane.sock"))
+            peer.connect(address)
+            peer.sendall(b"1")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        # Unblock the dashboard on regression without sending an acknowledgment.
+        watchdog = Timer(3, peer.shutdown, args=(socket.SHUT_WR,))
+        watchdog.start()
+        try:
+            with pytest.raises(
+                launcher_module.ZellijHandoffUnconfirmedError,
+                match="timed out during the committed handoff",
+            ) as error:
+                zellij.launch_replacement_pane(
+                    str(tmp_path),
+                    ["/bin/sh", "-c", "true"],
+                    zellij_session="test",
+                    authorize=lambda _: ["terminal_7"],
+                )
+            assert error.value.pane_id == "terminal_9"
+            with peer.makefile("rb") as request:
+                frame = request.readline()
+            assert frame.endswith(b"\n")
+            closes = json.loads(frame)
+            assert closes == [
+                ["fake-zellij", "--session", "test", "action", "close-pane", "-p", "terminal_7"]
+            ]
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+
+
 def test_terminal_launch_uses_public_zellij_operation(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -2557,6 +2863,87 @@ def test_launch_pane_and_wait_returns_the_pane_id_when_the_client_exits_early(
     assert "(exit code 1)" in caplog.text
     # The client's stderr is external command output and stays out of the log.
     assert "client lost" not in caplog.text
+
+
+@pytest.mark.parametrize("action", ["close-pane", "new-tab"])
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.CalledProcessError(1, "zellij", stderr="command failed"), AssertionError("bug")],
+    ids=["nonzero-exit", "unexpected"],
+)
+def test_queued_zellij_mutation_preserves_late_failure(monkeypatch, action, failure):
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr("workdash._queue_budget.time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+
+    def run(command, **kwargs):
+        if command[4] == "list-panes":
+            return subprocess.CompletedProcess(command, 0, stdout="[]")
+        assert command[4] == action
+        clock.now = 1
+        raise failure
+
+    monkeypatch.setattr(subprocess, "run", run)
+    zellij = launcher_module.Zellij()
+    expected = AssertionError if isinstance(failure, AssertionError) else _QueueExpired
+    token = set_queue_deadline(1)
+    try:
+        with pytest.raises(expected) as error:
+            if action == "close-pane":
+                zellij.close_zellij_pane("test-session", "terminal_7")
+            else:
+                zellij.launch_pane(
+                    "/tmp/worktree",
+                    ["agent"],
+                    context="Failed to launch agent",
+                    work_action="code",
+                    zellij_session="test-session",
+                    group="project",
+                )
+    finally:
+        reset_queue_deadline(token)
+
+    if expected is AssertionError:
+        assert error.value is failure
+    else:
+        assert error.value.__cause__ is failure
+
+
+def test_queued_launch_times_out_creating_tab_and_reuses_it_on_retry(monkeypatch):
+    monkeypatch.setattr("workdash._queue_budget.time", SimpleNamespace(monotonic=lambda: 0))
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "fake-zellij")
+    panes = []
+    actions = []
+
+    def run(command, **kwargs):
+        action = command[4]
+        actions.append(action)
+        if action == "list-panes":
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(panes), stderr="")
+        if action == "new-tab":
+            panes.append({"tab_name": "project", "tab_id": 4})
+            timeout = kwargs.get("timeout")
+            assert timeout == 0.25, "new-tab waited beyond the queue budget"
+            raise subprocess.TimeoutExpired(command, timeout)
+        assert action == "new-pane"
+        assert command[command.index("--tab-id") + 1] == "4"
+        mark_pane_started(command, "6")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    zellij = launcher_module.Zellij()
+    options = dict(
+        context="test", work_action="code", zellij_session="test-session", group="project"
+    )
+    token = set_queue_deadline(0.25)
+    try:
+        with pytest.raises(_QueueExpired):
+            zellij.launch_pane("/tmp/worktree", ["agent"], **options)
+    finally:
+        reset_queue_deadline(token)
+    assert actions == ["list-panes", "new-tab"]
+    assert zellij.launch_pane("/tmp/worktree", ["agent"], **options).pane_id == "terminal_6"
+    assert actions == ["list-panes", "new-tab", "list-panes", "new-pane"]
 
 
 def test_launch_pane_and_wait_opens_the_requested_group_tab(

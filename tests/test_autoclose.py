@@ -149,7 +149,14 @@ class Supervision:
         )
 
     def _launch(
-        self, repo_path, _prompt, agent_command_tokens=None, *, zellij_session=None, group=None
+        self,
+        repo_path,
+        _prompt,
+        agent_command_tokens=None,
+        *,
+        zellij_session=None,
+        group=None,
+        authorize_replacement=None,
     ):
         self._create_agent_pane(repo_path)
         return SimpleNamespace(

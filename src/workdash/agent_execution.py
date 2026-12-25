@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -73,6 +74,7 @@ class AgentExecution:
         *,
         zellij_session: str | None = None,
         group: str | None = None,
+        authorize_replacement: Callable[[list[dict[str, object]]], list[str]] | None = None,
     ) -> launcher.ZellijPaneLaunch:
         if not isinstance(repo_path, str) or not repo_path.strip():
             raise ValueError("Repository path must be a non-empty string.")
@@ -83,15 +85,22 @@ class AgentExecution:
             not isinstance(token, str) or not token.strip() for token in agent_command_tokens
         ):
             raise ValueError("Agent command tokens must be a non-empty list of non-empty strings.")
-        user_shell = os.environ.get("SHELL", "/bin/sh")
-        agent_command = [
-            user_shell,
+        shell_argv = [
+            os.environ.get("SHELL", "/bin/sh"),
             "-ic",
             launcher.build_agent_command_line(agent_command_tokens, prompt),
         ]
+        if authorize_replacement is not None:
+            return launcher.zellij.launch_replacement_pane(
+                repo_path,
+                shell_argv,
+                zellij_session=zellij_session,
+                group=group,
+                authorize=authorize_replacement,
+            )
         return launcher.zellij.launch_pane(
             repo_path,
-            agent_command,
+            shell_argv,
             context="Failed to launch coding agent in zellij",
             work_action="code",
             zellij_session=zellij_session,

@@ -24,6 +24,8 @@ import kdl
 import markdown
 import nh3
 
+from . import _pane_handoff
+from ._queue_budget import queue_lock, queue_retry_delay, remaining_queue_time, run_queue_read
 from .agent_context import render_github_context
 from .config import CONFIG_PATH, LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
 from .dashboard_record import DashboardRecords
@@ -70,6 +72,14 @@ class ZellijBinaryUnavailableError(RuntimeError):
 
 class ZellijVersionError(RuntimeError):
     """The available Zellij client is older than Workdash requires or cannot be checked."""
+
+
+class ZellijHandoffUnconfirmedError(RuntimeError):
+    """The committed handoff was not acknowledged; the replacement may still start."""
+
+    def __init__(self, message: str, pane_id: str) -> None:
+        super().__init__(message)
+        self.pane_id = pane_id
 
 
 @dataclass(frozen=True)
@@ -599,6 +609,10 @@ def _zellij_startup_layout(
     )
 
 
+class _ZellijSplitRefused(RuntimeError):
+    """Zellij could not fit a staged tiled pane."""
+
+
 def _launch_zellij_pane(
     command: list[str],
     *,
@@ -611,6 +625,7 @@ def _launch_zellij_pane(
     blocking: bool = False,
     pane_callback: Callable[[str | None], None] | None = None,
     checked_executable: str | None = None,
+    staged: bool = False,
 ) -> str | None:
     """Launch one Zellij pane and return its ID once the pane proves it started.
 
@@ -636,16 +651,19 @@ def _launch_zellij_pane(
                     '[ -f "$cmd" ] && [ -x "$cmd" ] && break; done; '
                 )
             preflight += '[ -f "$cmd" ] && [ -x "$cmd" ] || claim=missing; '
+        floating_args = []
+        if floating:
+            floating_args = (
+                ["--floating"]
+                if staged
+                else ["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"]
+            )
         argv = [
             zellij,
             *session_args,
             "action",
             "new-pane",
-            *(
-                ["-f", "-x", "0", "-y", "0", "--width", "100%", "--height", "100%"]
-                if floating
-                else []
-            ),
+            *floating_args,
             *(["--tab-id", str(tab_id)] if tab_id is not None else []),
             *(["--name", name] if name is not None else []),
             *(["--cwd", cwd] if cwd is not None else []),
@@ -664,7 +682,7 @@ def _launch_zellij_pane(
         last_timeout = None
         prefix = f"{context}: " if context else ""
         try:
-            for attempt in range(_ZELLIJ_PANE_LAUNCH_ATTEMPTS):
+            for attempt in range(1 if staged and floating else _ZELLIJ_PANE_LAUNCH_ATTEMPTS):
                 marker = claim_dir / f"pane-{attempt}"
                 launch_argv = [*argv, str(marker), checked_executable or "", *command]
                 error = None
@@ -672,6 +690,8 @@ def _launch_zellij_pane(
                 with ExitStack() as clients:
                     client = None
                     try:
+                        # An ordinary launch is already committed once submitted.
+                        remaining_queue_time()
                         if blocking:
                             client = clients.enter_context(
                                 subprocess.Popen(
@@ -696,15 +716,37 @@ def _launch_zellij_pane(
                             stderr = _run_launch_command(
                                 launch_argv,
                                 context=context,
-                                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                                timeout=(
+                                    queue_retry_delay(_ZELLIJ_COMMAND_TIMEOUT_SECONDS)
+                                    if staged
+                                    else _ZELLIJ_COMMAND_TIMEOUT_SECONDS
+                                ),
                             ).stderr
-                            deadline = time.monotonic() + _ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS
-                            while not marker.is_symlink() and time.monotonic() < deadline:
-                                time.sleep(_ZELLIJ_PANE_POLL_SECONDS)
                     except (RuntimeError, OSError, subprocess.TimeoutExpired) as launch_error:
                         error = launch_error
 
-                    if pane_id := _cancel_or_find_pane(marker):
+                    split_refused = (
+                        staged
+                        and not floating
+                        and "No room for a new pane" in (stderr or str(error))
+                    )
+                    if not blocking and error is None and not split_refused:
+                        deadline = time.monotonic() + _ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS
+                        while not marker.is_symlink() and time.monotonic() < deadline:
+                            time.sleep(
+                                queue_retry_delay(_ZELLIJ_PANE_POLL_SECONDS)
+                                if staged
+                                else _ZELLIJ_PANE_POLL_SECONDS
+                            )
+                    pane_id = _cancel_or_find_pane(marker)
+                    if staged:
+                        remaining_queue_time(cause=error)
+                    if split_refused:
+                        # Even a wrapper that writes its marker can lose the tile.
+                        raise _ZellijSplitRefused(
+                            str(error) if error is not None else f"{prefix}{stderr.strip()}"
+                        ) from error
+                    if pane_id:
                         if pane_id == "missing":
                             raise RuntimeError(
                                 f"{prefix}Executable {checked_executable!r} is not available in the Zellij pane."
@@ -1050,13 +1092,7 @@ def _read_zellij_panes(
         "--tab",
     ]
     try:
-        completed = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        completed = run_queue_read(command, timeout=timeout)
     except subprocess.CalledProcessError as error:
         details = (error.stderr or "").strip() or (error.stdout or "").strip()
         raise RuntimeError(
@@ -1306,7 +1342,7 @@ class Zellij:
             except RuntimeError:
                 if attempt == _ZELLIJ_PANE_READ_ATTEMPTS:
                     raise
-                time.sleep(_ZELLIJ_PANE_READ_RETRY_SECONDS)
+                time.sleep(queue_retry_delay(_ZELLIJ_PANE_READ_RETRY_SECONDS))
         raise AssertionError("unreachable: retry loop exited without return or raise")
 
     def list_workdash_panes(self, session: str) -> list[dict[str, object]]:
@@ -1437,32 +1473,87 @@ class Zellij:
         zellij_session: str | None = None,
         group: str | None = None,
     ) -> ZellijPaneLaunch:
-        target_session = (zellij_session or "").strip()
-        if not target_session and not os.getenv("ZELLIJ", "").strip():
-            raise RuntimeError(
-                f"{context}: terminal-backed work actions require an active Zellij session. "
-                "Start workdash normally, or run it inside Zellij."
-            )
-        pane_title = _zellij_pane_name_for_work_action(work_action, repo_path)
-        pane_id = _launch_zellij_pane(
+        """Launch a ready-to-run command in a Zellij pane."""
+        return self._launch_work_pane(
+            repo_path,
             command,
             context=context,
-            zellij_session=target_session or None,
-            cwd=repo_path,
-            name=pane_title,
-            checked_executable=command[0] if work_action in {"terminal", "diff", "edit"} else None,
-            tab_id=self._group_tab_id(
-                _resolve_zellij_binary(), target_session, group, context=context
-            ),
+            work_action=work_action,
+            zellij_session=zellij_session,
+            group=group,
         )
-        if pane_id is None:
-            raise RuntimeError(f"{context}: the Zellij pane never ran")
-        return ZellijPaneLaunch(
-            session=target_session or None,
-            pane_id=pane_id,
-            pane_title=pane_title,
-            cwd=repo_path,
-        )
+
+    def launch_replacement_pane(
+        self,
+        repo_path: str,
+        shell_argv: list[str],
+        *,
+        zellij_session: str | None,
+        authorize: Callable[[list[dict[str, object]]], list[str]],
+        group: str | None = None,
+    ) -> ZellijPaneLaunch:
+        """Stage prepared shell argv and let ``authorize`` choose which predecessors to close."""
+        context = "Failed to replace coding panes in zellij"
+
+        def authorize_closes(launch: ZellijPaneLaunch) -> list[list[str]]:
+            session = launch.session
+            assert session is not None
+            panes = self.load_zellij_panes(session)
+            staged = find_zellij_pane(panes, launch.pane_id)
+            if (
+                staged is None
+                or not is_live_zellij_pane(staged)
+                or staged.get("title") != launch.pane_title
+            ):
+                raise RuntimeError(f"{context}: could not confirm the replacement pane")
+            predecessors = authorize(
+                [pane for pane in _terminal_zellij_panes(panes) if pane is not staged]
+            )
+            if staged.get("is_floating"):
+                closing = [find_zellij_pane(panes, pane) for pane in predecessors]
+                # Zellij closes the tab (including floating panes) with its last tile.
+                if not any(
+                    pane.get("tab_id") == staged.get("tab_id")
+                    and pane.get("is_selectable")
+                    and not pane.get("is_floating")
+                    and not pane.get("is_suppressed")
+                    and pane not in closing
+                    for pane in panes
+                ):
+                    raise RuntimeError(
+                        f"{context}: no tiled pane would remain in the destination tab"
+                    )
+            return [_close_zellij_pane_command(session, pane) for pane in predecessors]
+
+        def handoff(*, floating: bool = False) -> ZellijPaneLaunch:
+            def launch_staged(command: list[str]) -> ZellijPaneLaunch:
+                return self._launch_work_pane(
+                    repo_path,
+                    command,
+                    context=context,
+                    work_action="code",
+                    zellij_session=zellij_session,
+                    group=group,
+                    staged=True,
+                    floating=floating,
+                )
+
+            return _pane_handoff.handoff(
+                shell_argv,
+                launch_staged=launch_staged,
+                authorize_closes=authorize_closes,
+                context=context,
+                startup_timeout=_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS,
+                ack_timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+
+        try:
+            return handoff()
+        except _ZellijSplitRefused:
+            if group is None:
+                raise
+        # A refused tile may already have connected. Start a new handoff for the retry.
+        return handoff(floating=True)
 
     def launch_pane_and_wait(
         self,
@@ -1532,27 +1623,17 @@ class Zellij:
         :param pane_id: Pane ID to close
         :raises RuntimeError: If the close command fails
         """
-        zellij = _resolve_zellij_binary()
+        command = _close_zellij_pane_command(session, pane_id)
+        remaining_queue_time()
         try:
-            subprocess.run(
-                [
-                    zellij,
-                    "--session",
-                    session,
-                    "action",
-                    "close-pane",
-                    "-p",
-                    pane_id,
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            subprocess.run(command, check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as error:
+            remaining_queue_time(cause=error)
             details = (error.stderr or "").strip() or (error.stdout or "").strip()
             raise RuntimeError(
                 f"Failed to close Zellij pane {pane_id} in {session}: {details or error.returncode}"
             ) from error
+        remaining_queue_time()
 
     @contextmanager
     def prepare_dashboard_session(self, session: str) -> Iterator[None]:
@@ -1663,6 +1744,48 @@ class Zellij:
             f"{context}: the workdash plugin reported the move, but panes were not moved "
             f"to tab {group!r}."
         )
+
+    def _launch_work_pane(
+        self,
+        repo_path: str,
+        command: list[str],
+        *,
+        context: str,
+        work_action: str,
+        zellij_session: str | None,
+        group: str | None,
+        staged: bool = False,
+        floating: bool = False,
+    ) -> ZellijPaneLaunch:
+        target_session = (zellij_session or "").strip()
+        if not target_session and (staged or not os.getenv("ZELLIJ", "").strip()):
+            raise RuntimeError(
+                f"{context}: terminal-backed work actions require an active Zellij session. "
+                "Start workdash normally, or run it inside Zellij."
+            )
+        pane_title = _zellij_pane_name_for_work_action(work_action, repo_path)
+        tab_id = self._group_tab_id(
+            _resolve_zellij_binary(), target_session, group, context=context
+        )
+
+        pane_id = _launch_zellij_pane(
+            command,
+            context=context,
+            zellij_session=target_session or None,
+            cwd=repo_path,
+            name=pane_title,
+            checked_executable=command[0]
+            if staged or work_action in {"terminal", "diff", "edit"}
+            else None,
+            tab_id=tab_id,
+            floating=floating,
+            staged=staged,
+        )
+        if pane_id is None:
+            raise RuntimeError(
+                f"{context}: the {'replacement pane' if staged else 'Zellij pane'} never ran"
+            )
+        return ZellijPaneLaunch(target_session or None, pane_id, pane_title, repo_path)
 
     def _load_missing_workdash_plugin(self, session: str, *, stopped: threading.Event) -> None:
         context = f"Failed to restart Workdash for {session!r}"
@@ -2118,7 +2241,7 @@ class Zellij:
             return None
         if not session:
             raise RuntimeError(f"{context}: grouping requires a selected Zellij session.")
-        with _GROUP_TAB_LOCK:
+        with queue_lock(_GROUP_TAB_LOCK):
             tab_id = next(
                 (
                     pane.get("tab_id")
@@ -2130,7 +2253,7 @@ class Zellij:
             if tab_id is not None:
                 return str(tab_id)
             try:
-                result = subprocess.run(
+                result = run_queue_read(
                     [
                         zellij,
                         "--session",
@@ -2139,10 +2262,7 @@ class Zellij:
                         "new-tab",
                         f"--name={group}",
                         "--no-focus",
-                    ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                    ]
                 )
             except subprocess.CalledProcessError as error:
                 raise RuntimeError(
@@ -2160,6 +2280,10 @@ class Zellij:
             return find_zellij_pane(self.list_workdash_panes(session), pane_id)
         except RuntimeError:
             return None
+
+
+def _close_zellij_pane_command(session: str, pane_id: str) -> list[str]:
+    return [_resolve_zellij_binary(), "--session", session, "action", "close-pane", "-p", pane_id]
 
 
 zellij = Zellij()
