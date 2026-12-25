@@ -2917,6 +2917,8 @@ def test_review_checkout_can_finish_during_root_checkout_hook(tmp_path, checkout
     git(main, "remote", "set-head", "origin", "main")
     git(main, "switch", "-c", "previous-default")
     sha = git(main, "rev-parse", "issue-42")
+    fetch_head = main / ".git/FETCH_HEAD"
+    previous_fetch = fetch_head.read_bytes()
 
     hooks = tmp_path / "hooks"
     hooks.mkdir()
@@ -2948,6 +2950,7 @@ def test_review_checkout_can_finish_during_root_checkout_hook(tmp_path, checkout
                 sleep(0.02)
             assert started.exists(), "the root checkout hook did not start"
             pool.submit(review).result(3)
+            assert fetch_head.read_bytes() == previous_fetch
             assert not refreshing.done()
         finally:
             release.touch()
@@ -3319,6 +3322,64 @@ def test_fork_pr_on_default_branch(tmp_path, monkeypatch, checkout_clone, warm):
         assert existing_worktree_path(workdir, pr) is None
     assert GitHelper().branch_tracks_repository(clone, "main", "fork/repo")
     assert git(clone, "rev-parse", "HEAD") == git(fork, "rev-parse", "HEAD")
+
+
+def test_fork_default_checkout_cannot_switch_during_merge(tmp_path, monkeypatch, checkout_clone):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from workdash.repo_worktree import select_pull_request_checkout
+
+    main, git = checkout_clone
+    fork = tmp_path / "fork.git"
+    git(tmp_path, "clone", "--bare", str(main), str(fork))
+    clone = tmp_path / "fork_repo"
+    git(tmp_path, "clone", str(fork), str(clone))
+    git(clone, "config", f"url.{fork}.insteadOf", "https://github.com/fork/repo.git")
+    git(clone, "remote", "set-url", "origin", "https://github.com/fork/repo.git")
+    hook = clone / ".git/hooks/post-checkout"
+    hook.write_text('#!/bin/sh\n[ "${PWD##*/}" != fork_repo ] || touch unpublished\n')
+    hook.chmod(0o755)
+    git(clone, "config", "--local", "core.hooksPath", str(hook.parent))
+
+    helper = GitHelper()
+    fetched, switch = Event(), Event()
+    fast_forward = helper.fast_forward_default_branch
+
+    def pause_after_fetch(path):
+        fetched.set()
+        assert switch.wait(5)
+        fast_forward(path)
+
+    monkeypatch.setattr(helper, "fast_forward_default_branch", pause_after_fetch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        creating = pool.submit(
+            ensure_worktree, str(tmp_path), make_issue(43, "fork/repo"), git=helper
+        )
+        try:
+            assert fetched.wait(5)
+            checkout = select_pull_request_checkout(
+                str(tmp_path),
+                make_issue(),
+                make_pr(99),
+                ("main", "fork/repo"),
+                explicit=True,
+                git=helper,
+                wait_for_creation=False,
+            )
+            assert checkout is not None and checkout.path == clone
+            with checkout.protect_merge(
+                git(clone, "rev-parse", "HEAD"), is_unclaimed=lambda: True
+            ) as status:
+                assert status == "authorized"
+                switch.set()
+                with pytest.raises(TimeoutError):
+                    creating.result(0.5)
+                assert git(clone, "status", "--porcelain") == ""
+        finally:
+            switch.set()
+        assert creating.result(5) == str(tmp_path / "fork_repo_43")
+    assert git(clone, "status", "--porcelain") == "?? unpublished"
 
 
 @pytest.mark.parametrize("before_creation", [False, True])
@@ -3904,7 +3965,13 @@ def test_sha_inspection_does_not_wait_for_tracking_fetch(tmp_path, monkeypatch, 
     run = subprocess.run
 
     def pause_branch_fetch(command, *args, **kwargs):
-        if command == ["git", "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"]:
+        if command == [
+            "git",
+            "fetch",
+            "--no-write-fetch-head",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ]:
             fetching.set()
             assert release.wait(5)
         return run(command, *args, **kwargs)

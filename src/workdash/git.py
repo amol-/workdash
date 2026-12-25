@@ -705,9 +705,10 @@ class GitHelper:
             )
         refspec = f"+{ref}:refs/remotes/origin/{branch}"
         try:
-            with self._tracking_fetch(main_path, "origin"):
+            # Callers use the tracking ref or a known SHA, so checkout-local work needn't wait.
+            with self._shared_fetch_locks(main_path, "origin"):
                 subprocess.run(
-                    ["git", "fetch", "origin", refspec],
+                    ["git", "fetch", "--no-write-fetch-head", "origin", refspec],
                     cwd=main_path,
                     check=True,
                     capture_output=True,
@@ -859,8 +860,8 @@ class GitHelper:
         try:
             upstream = self.resolve_origin_head(main_path)
             default_branch = upstream.partition("/")[2]
-            # Checkout hooks must not hold up shared Git config writes.
-            with _git_write_lock(main_path.resolve()):
+            # The root clone can itself be the checkout of a PR on the default branch.
+            with self.checkout_refresh_lock(main_path):
                 subprocess.run(
                     ["git", "switch", default_branch],
                     cwd=main_path,
