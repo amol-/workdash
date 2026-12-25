@@ -9,7 +9,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
-from threading import Condition, Lock, RLock
+from threading import Condition, Lock
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
@@ -17,7 +17,7 @@ from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 
 _repository_locks_guard = Lock()
-_repository_locks: WeakValueDictionary[Path | tuple[Path, str], RLock] = WeakValueDictionary()
+_repository_locks: WeakValueDictionary[Path | tuple[Path, str], Lock] = WeakValueDictionary()
 _tracking_refs_changed = Condition()
 _tracking_refs_in_use: dict[Path, set[str | None]] = {}
 
@@ -187,16 +187,16 @@ class GitHelper:
             remote = "origin"
             if (self.remote_repo(Path(worktree), remote) or "").lower() != published_repo.lower():
                 remote = f"https://github.com/{published_repo}.git"
-            with self.checkout_refresh_lock(Path(worktree)):
-                git(
-                    "fetch",
-                    "--no-tags",
-                    "--no-prune",
-                    "--no-prune-tags",
-                    "--refmap=",
-                    remote,
-                    head_sha,
-                )
+            git(
+                "fetch",
+                "--no-write-fetch-head",
+                "--no-tags",
+                "--no-prune",
+                "--no-prune-tags",
+                "--refmap=",
+                remote,
+                head_sha,
+            )
         ancestry = git("merge-base", "--is-ancestor", "HEAD", head_sha, allow_failure=True)
         if ancestry.returncode not in (0, 1):
             raise RuntimeError(f"Failed to inspect {worktree}: {ancestry.stderr.strip()}")
@@ -597,7 +597,7 @@ class GitHelper:
                 f"Failed to clone {url}: {(error.stderr or '').strip() or f'exit code {error.returncode}'}"
             ) from error
 
-    def checkout_refresh_lock(self, worktree: Path) -> RLock:
+    def checkout_refresh_lock(self, worktree: Path) -> Lock:
         """Exclude refresh and keep FETCH_HEAD stable throughout a checkout operation."""
         return _git_write_lock((worktree.resolve(), "FETCH_HEAD"))
 
@@ -1297,9 +1297,9 @@ def _lock_tracking_refs(git_dir: Path, namespace: str | None) -> Iterator[None]:
             _tracking_refs_changed.notify_all()
 
 
-def _git_write_lock(key: Path | tuple[Path, str]) -> RLock:
+def _git_write_lock(key: Path | tuple[Path, str]) -> Lock:
     with _repository_locks_guard:
         lock = _repository_locks.get(key)
         if lock is None:
-            _repository_locks[key] = lock = RLock()
+            _repository_locks[key] = lock = Lock()
         return lock

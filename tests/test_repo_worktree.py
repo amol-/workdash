@@ -3952,6 +3952,9 @@ def test_sha_inspection_does_not_wait_for_tracking_fetch(tmp_path, monkeypatch, 
     git(main, "tag", "local-only")
     checkout = tmp_path / "inspection"
     git(main, "worktree", "add", "--detach", str(checkout), "HEAD")
+    git(checkout, "fetch", "--no-prune", "--no-prune-tags", "origin", "main")
+    fetch_head = GitHelper().get_git_path("FETCH_HEAD", checkout)
+    previous_fetch = fetch_head.read_bytes()
     old = git(main, "rev-parse", "HEAD")
     head = git(
         origin,
@@ -3998,7 +4001,7 @@ def test_sha_inspection_does_not_wait_for_tracking_fetch(tmp_path, monkeypatch, 
         assert refreshing.result(5)
         assert inspecting.result(5) is False
     assert git(checkout, "rev-parse", "HEAD") == old
-    assert git(checkout, "rev-parse", "FETCH_HEAD") == head
+    assert fetch_head.read_bytes() == previous_fetch
     assert git(checkout, "tag") == "local-only"
 
 

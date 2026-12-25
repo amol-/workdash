@@ -20,7 +20,6 @@ from textual.app import App
 from textual.widgets import DataTable, Markdown, OptionList, Static
 
 from pane_launch_fake import install_pane_launch
-from view_fake import fake_gh_view_run
 from workdash import launcher, view, workdash
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig, load_config, save_config
@@ -169,7 +168,7 @@ def _saved_issue_analysis(analysis_dashboard, tmp_path):
 
 @given("the viewer cannot reach GitHub", target_fixture="offline_github")
 def _offline_github():
-    return MagicMock(side_effect=fake_gh_view_run({}, fails=True))
+    return MagicMock(side_effect=RuntimeError("GitHub is offline"))
 
 
 @when(
@@ -251,7 +250,7 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
             return status.render().plain
 
     monkeypatch.setattr(view, "load_config", lambda: config)
-    monkeypatch.setattr(view.subprocess, "run", offline_github)
+    monkeypatch.setattr(view, "_gh_json", offline_github)
     monkeypatch.setattr(
         urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request)
     )
