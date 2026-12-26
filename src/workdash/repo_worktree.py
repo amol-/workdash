@@ -56,6 +56,16 @@ def worktree_path(workdir: str, repo: str, number: int, *, todo: bool = False) -
     return main.parent / GitHelper().worktree_name(repo, number, todo=todo)
 
 
+def require_same_repository_pr(item: WorkItem, head: tuple[str, str]) -> None:
+    """Reject a split PR when its head repository is already known."""
+    _, repo = head
+    if repo.lower() != item.repo.lower():
+        raise RuntimeError(
+            f"{item.repo}#{item.number}: pull requests from another repository ({repo}) "
+            "are unsupported; handle this PR manually."
+        )
+
+
 def existing_worktree_path(
     workdir: str,
     item: WorkItem,
@@ -111,7 +121,9 @@ def worktree_branch(
         # stays in the todo repository, so the branch needs no GitHub lookup.
         return item.todo_target, f"wt-{item.number}"
     if item.item_type == WorkItemType.PR:
-        branch, repo = (github_client or GitHubClient()).fetch_worktree_head(item)
+        head = (github_client or GitHubClient()).fetch_worktree_head(item)
+        require_same_repository_pr(item, head)
+        branch, repo = head
         return repo, branch
     return item.repo, f"issue-{item.number}"
 
@@ -148,6 +160,7 @@ def ensure_worktree(
     git: GitHelper | None = None,
     github_client=None,
     todo_repository: str = "",
+    expected_head: tuple[str, str] | None = None,
 ) -> str:
     """Ensure a worktree exists for the given work item and return its path.
 
@@ -158,7 +171,12 @@ def ensure_worktree(
     :param WorkItem item: The work item to prepare a worktree for.
     """
     checkout = prepare_worktree(
-        workdir, item, git=git, github_client=github_client, todo_repository=todo_repository
+        workdir,
+        item,
+        git=git,
+        github_client=github_client,
+        todo_repository=todo_repository,
+        expected_head=expected_head,
     )
     checkout.refresh()
     return str(checkout.path)
@@ -172,8 +190,6 @@ class PreparedWorktree:
     _git: GitHelper
     _head: tuple[str, str] | None = None
     _reused: bool = False
-    _pr_base: str | None = None
-    _upstream_clone: Path | None = None
     claim_paths: tuple[Path, ...] = ()
 
     def refresh(self) -> None:
@@ -185,15 +201,6 @@ class PreparedWorktree:
             _pull_existing(self.path, git=self._git)
         else:
             self._git.refresh_pr_head(self.path, self._head)
-        if self._pr_base is None:
-            return
-        if self._upstream_clone is not None:
-            self._git.fetch_upstream(self._upstream_clone, self._pr_base)
-            verify_pr_checkout(self.path, self._head, git=self._git)
-        elif not self._git.repository_matches(self.path, self._pr_base):
-            # A fork's base branches are only reachable through the upstream remote.
-            with contextlib.suppress(RuntimeError, subprocess.CalledProcessError, OSError):
-                self._git.fetch_configured_upstream(self.path, self._pr_base)
 
 
 def prepare_worktree(
@@ -292,9 +299,7 @@ class PullRequestCheckout:
         self._git.refresh_pr_head(self.path, self._head)
 
     def has_unpublished_work(self, head_sha: str, *, allow_behind: bool) -> bool:
-        return self._git.has_unpublished_work(
-            self.path, head_sha, published_repo=self._head[1] if allow_behind else None
-        )
+        return self._git.has_unpublished_work(self.path, head_sha, allow_behind=allow_behind)
 
 
 def select_pull_request_checkout(
@@ -308,6 +313,7 @@ def select_pull_request_checkout(
     wait_for_creation: bool = True,
 ) -> PullRequestCheckout | None:
     """Find the PR checkout without reserving it; a nonwaiting caller can defer."""
+    require_same_repository_pr(pr, head)
     repo = issue.todo_target or issue.repo
     canonical = worktree_path(workdir, repo, issue.number, todo=issue.todo_target is not None)
     branch, head_repo = head
@@ -415,11 +421,9 @@ def analysis_worktree(
 
 
 @contextlib.contextmanager
-def review_worktree(
-    checkout: Path, base_repo: str, head: tuple[str, str], head_sha: str, *, git: GitHelper
-):
+def review_worktree(checkout: Path, branch: str, head_sha: str, *, git: GitHelper):
     """Fetch the PR head and open a disposable checkout at the observed commit."""
-    git.fetch_pull_request_head(checkout, base_repo, head)
+    git.fetch_origin_branch(checkout, branch)
     with git.detached_worktree(
         checkout, head_sha, prefix="workdash-review-", name="checkout", warn_on_cleanup_failure=True
     ) as path:
@@ -483,13 +487,17 @@ def _prepare_worktree(
     selected: PullRequestCheckout | None = None,
 ) -> PreparedWorktree:
     is_pr = item.item_type == WorkItemType.PR
-    pr_base = item.repo if is_pr else None
     todo_target = item.todo_target
     if selected is None:
+        if expected_head is not None:
+            require_same_repository_pr(item, expected_head)
         existing = existing_worktree_path(workdir, item, git=git)
         if existing is not None:
-            return PreparedWorktree(existing, git, expected_head, _reused=True, _pr_base=pr_base)
-        repo, branch = worktree_branch(item, github_client=github)
+            return PreparedWorktree(existing, git, expected_head, _reused=True)
+        if expected_head is None:
+            repo, branch = worktree_branch(item, github_client=github)
+        else:
+            branch, repo = expected_head
         path = worktree_path(
             workdir, repo, worktree_item_number(item), todo=todo_target is not None
         )
@@ -511,8 +519,7 @@ def _prepare_worktree(
         return checkout
 
     creation = _CheckoutCreation()
-    upstream_clone = None
-    with contextlib.ExitStack() as upstream, contextlib.ExitStack() as reservation:
+    with contextlib.ExitStack() as reservation:
         if selected is None:
             keys = (*_checkout_keys(path, repo), branch_key)
             reservation.enter_context(_reserve_creation(keys, creation=creation))
@@ -520,11 +527,6 @@ def _prepare_worktree(
             if existing is None:
                 _require_repository_paths(repo, path, git=git)
                 existing = find_existing_branch_checkout(path)
-                if existing is not None:
-                    if pr_base is not None and repo.lower() != pr_base.lower():
-                        upstream_clone = main
-                    else:
-                        pr_base = None
             claim_paths = ()
         else:
             while selected._destination_keys:
@@ -585,9 +587,6 @@ def _prepare_worktree(
                 start_ref = f"origin/{branch}" if is_pr else "origin/HEAD"
             key = _destination_key(path.resolve())
             with _reserve_creation((key,)), _unpublished_path(path, key):
-                if is_pr and repo.lower() != item.repo.lower():
-                    # The reservation must publish before another PR can replace its base.
-                    upstream.enter_context(git.prepared_upstream(main, item.repo))
                 git.create_worktree(
                     main,
                     path,
@@ -599,11 +598,8 @@ def _prepare_worktree(
             creation.published = path.resolve(), item.repo.lower()
             return PreparedWorktree(path, git, expected_head, claim_paths=claim_paths)
 
-    # Sharing a branch does not prove that the caller's PR base was prepared.
     reused = (existing.resolve(), item.repo.lower()) not in creation.joined
-    return PreparedWorktree(
-        existing, git, expected_head, reused, pr_base, upstream_clone, claim_paths
-    )
+    return PreparedWorktree(existing, git, expected_head, reused, claim_paths)
 
 
 def _pull_existing(existing: Path, *, git: GitHelper) -> None:
@@ -734,7 +730,7 @@ def _ensure_clone(
                     if todo_target is not None and ":" in repo:
                         git.clone_repository(repo, main)
                     else:
-                        git.clone_github_repository(repo, main, github_client=github)
+                        github.clone_repository(repo, main)
                 except BaseException:
                     with contextlib.suppress(FileNotFoundError):
                         shutil.rmtree(main)
@@ -752,7 +748,7 @@ def _refresh_checkout_base(main: Path, repo: str, *, is_pr: bool, git: GitHelper
                 f"Cannot determine the remote default branch for {repo} in {main}; "
                 "check origin and retry."
             ) from exc
-    git.fetch_remote(main, "origin")
+    git.fetch_origin(main)
     git.fast_forward_default_branch(main)
 
 

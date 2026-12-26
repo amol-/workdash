@@ -2000,6 +2000,18 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
         state="OPEN", head_sha=head
     )
     session.backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ],
+        check=True,
+    )
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
     entered, release = threading.Event(), threading.Event()
     reviewed = []
@@ -2023,7 +2035,7 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
     }
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        "workdash.control.session.ensure_worktree", lambda *args, **kwargs: str(tmp_path)
+        "workdash.control.session.prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path)
     )
     monkeypatch.setattr("workdash.agent_execution.executor", MagicMock(run_in_pane=reviewer))
     monkeypatch.setattr("workdash.launcher.zellij", MagicMock(load_zellij_panes=lambda _: []))
@@ -2090,7 +2102,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     )
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        "workdash.control.session.ensure_worktree", lambda *args, **kwargs: str(tmp_path)
+        "workdash.control.session.prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path)
     )
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(
@@ -2122,6 +2134,18 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
         ci_status="passing",
     )
     session.backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ],
+        check=True,
+    )
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
 
     def run_review(**kwargs):

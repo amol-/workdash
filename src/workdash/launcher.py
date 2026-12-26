@@ -30,6 +30,7 @@ from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
+from .repo_worktree import require_same_repository_pr
 from .work_instruction import work_prompt_fields
 from .work_state import PullRequestWorkState
 
@@ -1005,10 +1006,14 @@ def launch_branchdiff_context(
 
     branchdiff_command = ["workdash", "branchdiff"]
     if item is not None and item.item_type == WorkItemType.PR:
-        branchdiff_command.append(
-            _resolve_branchdiff_pr_base_ref(item, github_client=github_client)
+        github = github_client if github_client is not None else GitHubClient()
+        base = github.fetch_branchdiff_base(item)
+        require_same_repository_pr(item, base)
+        branch, _ = base
+        # Use the local tracking ref so opening the diff needs no Git transport.
+        branchdiff_command.extend(
+            [f"origin/{branch}", "--pull-request", f"{item.repo}#{item.number}"]
         )
-        branchdiff_command.extend(["--pull-request", f"{item.repo}#{item.number}"])
 
     user_shell = os.environ.get("SHELL", "/bin/sh")
     command = [user_shell, "-ic", shlex.join(branchdiff_command)]
@@ -1018,14 +1023,6 @@ def launch_branchdiff_context(
         context="Failed to launch branchdiff in zellij",
         work_action="diff",
     )
-
-
-def _resolve_branchdiff_pr_base_ref(item: WorkItem, *, github_client=None) -> str:
-    base_ref_name, head_repo = (
-        github_client if github_client is not None else GitHubClient()
-    ).fetch_branchdiff_base(item)
-    remote = "origin" if head_repo == item.repo else "upstream"
-    return f"{remote}/{base_ref_name}"
 
 
 def _read_zellij_panes(

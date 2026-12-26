@@ -9,10 +9,9 @@ full coding session in a dedicated worktree.
 
 ![workdash screenshot](site/img/dashboard.gif)
 
-Linux and macOS (not tested on Windows). Requires Python `>=3.12`, an
-authenticated [`gh`](https://cli.github.com/), [Zellij](https://zellij.dev/) `>=0.46.1`,
-a viewer command for opening links, and at least one agent CLI tool (for example
-`claude`, `codex`, `pi`, or `vibe`).
+Linux and macOS (not tested on Windows). Requires Python `>=3.12`, authenticated
+[`gh`](https://cli.github.com/) `>=2.88.0`, [Zellij](https://zellij.dev/) `>=0.46.1`,
+a link viewer, and at least one agent CLI tool (for example `claude`, `codex`, `pi`, or `vibe`).
 
 ## Installing workdash
 

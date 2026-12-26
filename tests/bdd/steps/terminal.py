@@ -54,7 +54,7 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
         primary_address=("127.0.0.1", 18765),
     )
     session.git = MagicMock()
-    session.git.worktree_proves_item.side_effect = lambda path, candidate: (
+    session.git.worktree_proves_item.side_effect = lambda path, candidate, **kwargs: (
         path == worktree and candidate == item
     )
     session.git.find_worktree_for_branch.return_value = None

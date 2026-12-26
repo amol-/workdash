@@ -1972,8 +1972,19 @@ class GitHubClient:
 
     def clone_repository(self, repo: str, target: Path) -> None:
         try:
+            # Pin Workdash's origin-only contract without overriding other Git config.
             subprocess.run(
-                ["gh", "repo", "clone", repo, str(target)],
+                [
+                    "gh",
+                    "repo",
+                    "clone",
+                    repo,
+                    str(target),
+                    "--no-upstream",
+                    "--",
+                    "--origin",
+                    "origin",
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -1984,6 +1995,8 @@ class GitHubClient:
             ) from exc
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or "").strip()
+            if "unknown flag: --no-upstream" in stderr:
+                stderr = f"{stderr}; upgrade gh to 2.88.0 or later."
             raise RuntimeError(
                 f"Failed to clone {repo}: {stderr or f'exit code {exc.returncode}'}"
             ) from exc

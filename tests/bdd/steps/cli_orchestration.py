@@ -242,7 +242,7 @@ def _run_workdash(
         control_module,
         "GitHelper",
         lambda: SimpleNamespace(
-            worktree_proves_item=lambda path, item: (
+            worktree_proves_item=lambda path, item, **kwargs: (
                 scenario_state.get("git_origins", {}).get(str(path)) == item.repo
             ),
             branch_tracks_repository=lambda path, branch, repo: (

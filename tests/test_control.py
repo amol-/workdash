@@ -2024,7 +2024,7 @@ def test_edit_branchdiff_resolves_the_base_ref_from_the_original_pull_request(
     monkeypatch.setattr(
         session.backend.github_client,
         "fetch_branchdiff_base",
-        lambda item: ("release/2026", item.repo),
+        lambda item: ("release/2026", "owner/repo"),
     )
     launches = []
 
@@ -2891,6 +2891,7 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         replace(
             _work_item(number=7, title="PR", item_type=WorkItemType.PR),
             kind=kind,
+            repo="fork/repo",
         )
     ]
     session.config = replace(session.config, editors={"code": EditorConfig(command="code .")})
@@ -2909,12 +2910,6 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     )
     initial = local_checkout_git(worktree, "rev-parse", "HEAD")
     local_checkout_git(origin, "commit", "--allow-empty", "-qm", "update PR")
-    if authored:
-        base_url = "https://github.com/owner/repo.git"
-        local_checkout_git(fork, "config", "--unset", f"url.{origin}.insteadOf", base_url)
-        local_checkout_git(
-            fork, "config", "--add", f"url.{tmp_path / 'missing-base'}.insteadOf", base_url
-        )
     monkeypatch.setattr(
         session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_: []
     )
@@ -2932,22 +2927,25 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     )
 
     def launch_diff(path, command, **kwargs):
-        assert shlex.split(command[-1])[2] == "upstream/main"
+        assert shlex.split(command[-1])[2] == "origin/main"
+        assert local_checkout_git(path, "rev-parse", "origin/main") == local_checkout_git(
+            origin, "rev-parse", "main"
+        )
         return SimpleNamespace(session=None, pane_id="terminal_40", pane_title="diff", cwd=path)
 
     monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_diff)
-    result = session.edit(target=f"owner/repo#{label}-7", editor=editor)
+    result = session.edit(target=f"fork/repo#{label}-7", editor=editor)
 
     assert result["cwd"] == str(worktree)
+    assert local_checkout_git(worktree, "remote") == "origin"
+    assert local_checkout_git(worktree, "config", "remote.origin.url") == (
+        "https://github.com/fork/repo.git"
+    )
     if authored:
         assert local_checkout_git(worktree, "rev-parse", "HEAD") == initial
-        assert local_checkout_git(worktree, "remote") == "origin"
     else:
         assert local_checkout_git(worktree, "rev-parse", "HEAD") == local_checkout_git(
             origin, "rev-parse", "pr-branch"
-        )
-        assert local_checkout_git(worktree, "rev-parse", "upstream/main") == local_checkout_git(
-            origin, "rev-parse", "main"
         )
     if editor == "code":
         launch.assert_called_once_with(["code", "."], cwd=str(worktree))
@@ -5495,6 +5493,36 @@ def test_item_files_resolve_shared_pr_and_targeted_todo_worktrees(
         assert response.text == expected
 
 
+def test_item_files_ignore_checkout_from_another_repository(tmp_path, local_checkout_git):
+    git = local_checkout_git
+    origin = tmp_path / "origin"
+    git(origin, "branch", "feature")
+    fork = tmp_path / "fork_repo"
+    (tmp_path / "owner_repo").rename(fork)
+    git(fork, "remote", "set-url", "origin", str(origin))
+    git(fork, "fetch", "origin")
+    git(fork, "remote", "set-url", "origin", "https://github.com/fork/repo.git")
+    checkout = tmp_path / "fork_repo_2"
+    git(fork, "worktree", "add", "-b", "feature", str(checkout), "origin/feature")
+    (checkout / ".workdash").mkdir()
+    (checkout / ".workdash/review.md").write_text("Review contents")
+    pr = _work_item(number=2, title="PR", item_type=WorkItemType.PR)
+    backend = MagicMock()
+    session = WorkdashSession(
+        config=WorkdashConfig(workdir=str(tmp_path)),
+        backend=backend,
+        work_items=[pr],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    app = make_control_app(session)
+    url = "/api/items/owner/repo%23PR-2/files/.workdash/review.md"
+
+    assert _local_control_request(url).get_response(app).status_int == 404
+    backend.github_client.fetch_worktree_head.assert_not_called()
+
+
 @pytest.mark.parametrize("suffix", ["", ".workdash/artifact.txt"])
 def test_item_files_reject_worktree_replacement_after_resolution(tmp_path, monkeypatch, suffix):
     checkout = tmp_path / "owner_repo_1"
@@ -7174,19 +7202,13 @@ def test_dispatch_uses_newly_actionable_pr_before_launch(monkeypatch, tmp_path, 
 @pytest.mark.parametrize("branch", ["local-pr-branch", "selected-pr-branch"])
 @pytest.mark.parametrize("mode", ["dispatch", "autostart", "explicit-pr"])
 @pytest.mark.parametrize(
-    ("head_repo", "fork_remote", "tracking_remote", "tracking_branch", "matches"),
+    ("head_repo", "origin_repo", "tracking_branch", "matches"),
     [
-        ("owner/repo", None, "origin", "selected-pr-branch", True),
-        ("testuser/repo", "testuser/repo", "fork", "selected-pr-branch", True),
-        ("testuser/repo", "testuser/repo", "origin", "selected-pr-branch", False),
-        ("testuser/repo", "testuser/repo", "fork", "other-branch", False),
-        ("testuser/repo", "testuser/repo", "fork", "ambiguous", False),
-        ("testuser/repo", "testuser/repo", None, None, False),
-        ("owner/repo", None, None, None, False),
-        ("testuser/repo", "other/repo", None, None, False),
-        ("testuser/repo", "testuser/repo", None, "partial", False),
-        ("testuser/repo", "testuser/repo", None, "missing-ref", False),
-        ("testuser/repo", "other/repo", "fork", "selected-pr-branch", False),
+        ("owner/repo", "owner/repo", "selected-pr-branch", True),
+        ("testuser/repo", "owner/repo", "selected-pr-branch", False),
+        ("owner/repo", "owner/repo", "other-branch", False),
+        ("owner/repo", "owner/repo", "ambiguous", False),
+        ("owner/repo", "owner/repo", None, False),
     ],
 )
 def test_issue_coding_verifies_selected_pr_in_real_worktree(
@@ -7195,8 +7217,7 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
     branch,
     mode,
     head_repo,
-    fork_remote,
-    tracking_remote,
+    origin_repo,
     tracking_branch,
     matches,
 ):
@@ -7219,7 +7240,9 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
         )
     )
     worktree.rmdir()
-    main = tmp_path / "owner_repo"
+    main = repo_worktree.main_repo_path(str(tmp_path), origin_repo)
+    if origin_repo != "owner/repo":
+        worktree = repo_worktree.worktree_path(str(tmp_path), origin_repo, 51)
     subprocess.run(["git", "init", "-q", "-b", "main", str(main)], check=True)
     subprocess.run(["git", "-C", str(main), "config", "user.email", "test@example.com"], check=True)
     subprocess.run(["git", "-C", str(main), "config", "user.name", "Test"], check=True)
@@ -7227,54 +7250,31 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
         ["git", "-C", str(main), "commit", "--allow-empty", "-qm", "initial"], check=True
     )
     subprocess.run(
-        ["git", "-C", str(main), "remote", "add", "origin", "https://github.com/owner/repo.git"],
+        [
+            "git",
+            "-C",
+            str(main),
+            "remote",
+            "add",
+            "origin",
+            f"https://github.com/{origin_repo}.git",
+        ],
         check=True,
     )
-    if fork_remote:
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(main),
-                "remote",
-                "add",
-                "fork",
-                f"https://github.com/{fork_remote}.git",
-            ],
-            check=True,
-        )
     subprocess.run(
         ["git", "-C", str(main), "worktree", "add", "-qb", branch, str(worktree)], check=True
     )
-    if tracking_remote is None and tracking_branch != "missing-ref":
-        remote = "fork" if fork_remote else "origin"
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(main),
-                "update-ref",
-                f"refs/remotes/{remote}/selected-pr-branch",
-                "HEAD",
-            ],
-            check=True,
-        )
-    if tracking_branch == "partial":
-        subprocess.run(
-            ["git", "-C", str(worktree), "config", f"branch.{branch}.remote", "fork"],
-            check=True,
-        )
     ambiguous = tracking_branch == "ambiguous"
     if ambiguous:
         tracking_branch = "selected-pr-branch"
-    if tracking_remote:
+    if tracking_branch:
         subprocess.run(
             [
                 "git",
                 "-C",
                 str(main),
                 "update-ref",
-                f"refs/remotes/{tracking_remote}/{tracking_branch}",
+                f"refs/remotes/origin/{tracking_branch}",
                 "HEAD",
             ],
             check=True,
@@ -7286,18 +7286,18 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
                 str(worktree),
                 "branch",
                 "--set-upstream-to",
-                f"{tracking_remote}/{tracking_branch}",
+                f"origin/{tracking_branch}",
             ],
             check=True,
             capture_output=True,
         )
-    if tracking_remote:
+    if tracking_branch:
         assert (
             subprocess.check_output(
                 ["git", "-C", str(worktree), "rev-parse", "--abbrev-ref", "@{upstream}"],
                 text=True,
             ).strip()
-            == f"{tracking_remote}/{tracking_branch}"
+            == f"origin/{tracking_branch}"
         )
     if ambiguous:
         subprocess.run(
@@ -7327,7 +7327,7 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
     pulls = []
 
     def run_git(command, **kwargs):
-        if command == ["git", "fetch"]:
+        if command == ["git", "-c", "fetch.hideRefs=worktrees/", "fetch", "origin"]:
             pulls.append(kwargs["cwd"])
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         return git_run(command, **kwargs)
@@ -7341,7 +7341,8 @@ def test_issue_coding_verifies_selected_pr_in_real_worktree(
         return session.code(target=target, agent="pi", autostart=True)
 
     if not matches:
-        with pytest.raises(RuntimeError, match="selected-pr-branch"):
+        error = "unsupported" if head_repo != "owner/repo" else "selected-pr-branch"
+        with pytest.raises(RuntimeError, match=error):
             run()
         launch.assert_not_called()
     else:
@@ -7958,8 +7959,7 @@ def test_dispatch_resumes_pushed_targeted_todo_branch(monkeypatch, tmp_path, cas
     assert (worktree / "uncommitted.txt").read_text() == "keep this"
 
 
-@pytest.mark.parametrize("created_from", ["origin", "fork"])
-def test_untracked_pr_branch_requires_upstream(monkeypatch, tmp_path, created_from):
+def test_untracked_pr_branch_requires_upstream(monkeypatch, tmp_path):
     import workdash.repo_worktree as repo_worktree
 
     github = install_fake_github(monkeypatch)
@@ -7982,9 +7982,8 @@ def test_untracked_pr_branch_requires_upstream(monkeypatch, tmp_path, created_fr
     git("config", "user.email", "test@example.com")
     git("config", "user.name", "Test")
     git("commit", "--allow-empty", "-qm", "initial")
-    for remote, repo in (("origin", "owner/repo"), ("fork", "testuser/repo")):
-        git("remote", "add", remote, f"https://github.com/{repo}.git")
-        git("update-ref", f"refs/remotes/{remote}/selected-pr-branch", "HEAD")
+    git("remote", "add", "origin", "https://github.com/owner/repo.git")
+    git("update-ref", "refs/remotes/origin/selected-pr-branch", "HEAD")
     git(
         "worktree",
         "add",
@@ -7992,7 +7991,7 @@ def test_untracked_pr_branch_requires_upstream(monkeypatch, tmp_path, created_fr
         "-qb",
         "selected-pr-branch",
         str(worktree),
-        f"{created_from}/selected-pr-branch",
+        "origin/selected-pr-branch",
     )
     (worktree / "uncommitted.txt").write_text("keep this")
     monkeypatch.setattr(
@@ -8000,7 +7999,7 @@ def test_untracked_pr_branch_requires_upstream(monkeypatch, tmp_path, created_fr
     )
     monkeypatch.setattr(control_module, "prepare_worktree", repo_worktree.prepare_worktree)
     helper = MagicMock()
-    helper.fetch_worktree_head.return_value = ("selected-pr-branch", "testuser/repo")
+    helper.fetch_worktree_head.return_value = ("selected-pr-branch", "owner/repo")
     monkeypatch.setattr(
         session.backend.github_client, "fetch_worktree_head", helper.fetch_worktree_head
     )
@@ -8056,7 +8055,7 @@ def test_dispatch_rejects_unverified_branch_worktree_before_pull(monkeypatch, tm
     git_run = subprocess.run
 
     def run_git(command, **kwargs):
-        if command == ["git", "fetch"]:
+        if command == ["git", "-c", "fetch.hideRefs=worktrees/", "fetch", "origin"]:
             pytest.fail("pulled an unverified PR head")
         return git_run(command, **kwargs)
 
@@ -8290,7 +8289,7 @@ def test_session_uses_its_git_to_identify_worktrees_for_ready_and_panes(monkeypa
     worktree.mkdir()
     item = _work_item(number=1, title="Issue")
     git = MagicMock()
-    git.worktree_proves_item.side_effect = lambda path, item: path == worktree
+    git.worktree_proves_item.side_effect = lambda path, item, **kwargs: path == worktree
     monkeypatch.setattr(control_module, "GitHelper", lambda: git)
     panes = []
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda _: panes)
@@ -8700,7 +8699,7 @@ def test_terminal_lookup_finds_worktree_reused_by_branch(tmp_path, monkeypatch, 
     session.git = MagicMock()
     session.git.find_worktree_for_branch.return_value = worktree
     session.git.repository_matches.return_value = True
-    session.backend.github_client.fetch_worktree_head.return_value = ("pr-branch", "fork/repo")
+    session.backend.github_client.fetch_worktree_head.return_value = ("pr-branch", "owner/repo")
     title = _zellij_pane_name_for_work_action("terminal", str(worktree))
     monkeypatch.setattr(
         control_module.launcher.zellij,
@@ -8710,10 +8709,8 @@ def test_terminal_lookup_finds_worktree_reused_by_branch(tmp_path, monkeypatch, 
         ],
     )
     assert session.get_terminal_panes_for_item(item)[0]["pane_id"] == "terminal_5"
-    repo, branch = (
-        ("fork_repo", "pr-branch") if item_type == WorkItemType.PR else ("owner_repo", "issue-7")
-    )
-    session.git.find_worktree_for_branch.assert_called_once_with(tmp_path / repo, branch)
+    branch = "pr-branch" if item_type == WorkItemType.PR else "issue-7"
+    session.git.find_worktree_for_branch.assert_called_once_with(tmp_path / "owner_repo", branch)
 
 
 def test_terminal_pane_is_reused_unless_it_moved_into_another_worktree(tmp_path, monkeypatch):
@@ -11137,7 +11134,14 @@ def test_merge_guard_rechecks_panes_without_blocking_list_items(
     lookup.side_effect = pause_lookup
 
     def pause_fetch(command, *args, **kwargs):
-        if command[:4] == ["git", "-C", worktree, "fetch"] and command[-2:] == ["origin", head]:
+        if command[:6] == [
+            "git",
+            "-C",
+            worktree,
+            "-c",
+            "fetch.hideRefs=worktrees/",
+            "fetch",
+        ] and command[-2:] == ["origin", head]:
             fetching.set()
             assert release.wait(5)
         return run(command, *args, **kwargs)

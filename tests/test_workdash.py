@@ -853,7 +853,9 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
-    monkeypatch.setattr(control_module, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
+    monkeypatch.setattr(
+        control_module, "prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path)
+    )
     monkeypatch.setattr(control_module, "review_pull_request", blocking_review)
     monkeypatch.setattr(
         subprocess,

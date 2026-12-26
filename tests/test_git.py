@@ -1,11 +1,12 @@
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
 
 import pytest
 
 from workdash.git import BinaryFileError, GitHelper
+
+_FETCH = ["git", "-c", "fetch.hideRefs=worktrees/", "fetch"]
 
 
 def commit_everything(tmp_path: Path, message: str = "initial") -> str:
@@ -99,7 +100,7 @@ def test_repo_from_remote_url_accepts_https_and_ssh_forms() -> None:
     assert GitHelper.repo_from_remote_url("git@github.com:owner/repo.git") == "owner/repo"
 
 
-def test_fetch_remote_runs_git_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_fetch_origin_runs_git_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[tuple[list[str], dict[str, object]]] = []
 
     def fake_run(*args, **kwargs):
@@ -108,22 +109,22 @@ def test_fetch_remote_runs_git_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    GitHelper().fetch_remote(tmp_path, "upstream")
+    GitHelper().fetch_origin(tmp_path)
 
     assert calls[-1] == (
-        ["git", "fetch", "--prune", "--no-write-fetch-head", "upstream"],
+        [*_FETCH, "--prune", "--no-write-fetch-head", "origin"],
         {"cwd": tmp_path, "check": True, "capture_output": True, "text": True},
     )
 
 
-def test_fetch_remote_reports_git_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_fetch_origin_reports_git_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def fake_run(*args, **kwargs):
         raise subprocess.CalledProcessError(128, args[0], stderr="no such remote")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    with pytest.raises(RuntimeError, match="Failed to fetch upstream: no such remote"):
-        GitHelper().fetch_remote(tmp_path, "upstream")
+    with pytest.raises(RuntimeError, match="Failed to fetch origin: no such remote"):
+        GitHelper().fetch_origin(tmp_path)
 
 
 def test_fast_forward_default_branch_reports_git_failure(
@@ -250,137 +251,49 @@ def test_get_file_diff_allows_nul_bytes_beyond_git_binary_scan_window(tmp_path: 
     assert new_content == "a" * 9000 + "\x00" + "b" * 100
 
 
-@pytest.mark.parametrize("overlap", [False, True], ids=["sequential", "overlapping"])
-def test_fork_upstream_fetches_each_requested_base(tmp_path, monkeypatch, overlap):
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    fork = tmp_path / "fork"
-    fork.mkdir()
-    commit_everything(fork)
-    linked = tmp_path / "linked"
-    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(linked)], cwd=fork, check=True)
-    expected = {}
-    for base in ("first", "second"):
-        remote = tmp_path / base
-        remote.mkdir()
-        expected[base] = commit_everything(remote, base)
-        subprocess.run(
-            ["git", "config", f"url.{remote}.insteadOf", f"https://github.com/owner/{base}.git"],
-            cwd=fork,
-            check=True,
-        )
-
-    run = subprocess.run
-    first_fetch = Event()
-    second_started = Event()
-    second_retargeted = Event()
-    fetched = {}
-
-    def observe_fetch(command, **kwargs):
-        if command == ["git", "fetch", "--prune", "--no-write-fetch-head", "upstream"]:
-            base = "first" if kwargs["cwd"] == fork else "second"
-            if base == "first" and overlap:
-                first_fetch.set()
-                assert second_started.wait(5)
-                # Give an unprotected retarget a chance to change the first fetch's URL.
-                second_retargeted.wait(1)
-            result = run(command, **kwargs)
-            fetched[base] = run(
-                ["git", "rev-parse", "refs/remotes/upstream/main"], **kwargs
-            ).stdout.strip()
-            return result
-        result = run(command, **kwargs)
-        if command == [
-            "git",
-            "remote",
-            "set-url",
-            "upstream",
-            "https://github.com/owner/second.git",
-        ]:
-            second_retargeted.set()
-        return result
-
-    monkeypatch.setattr(subprocess, "run", observe_fetch)
-
-    def fetch_second():
-        second_started.set()
-        GitHelper().fetch_upstream(linked, "owner/second")
-
-    if overlap:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            first = pool.submit(GitHelper().fetch_upstream, fork, "owner/first")
-            assert first_fetch.wait(5)
-            second = pool.submit(fetch_second)
-            first.result(timeout=5)
-            second.result(timeout=5)
-    else:
-        GitHelper().fetch_upstream(fork, "owner/first")
-        fetch_second()
-
-    assert fetched == expected
-
-
-@pytest.mark.parametrize("remote", ["upstream", "origin"])
-def test_pull_keeps_its_tracking_remote_stable_during_upstream_retarget(
-    tmp_path, monkeypatch, remote
-):
+@pytest.mark.parametrize("linked", [False, True], ids=["main", "linked"])
+def test_local_pull_ignores_another_worktrees_invalid_head(tmp_path, monkeypatch, linked):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     def git(cwd, *args):
         return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
-    first, second = tmp_path / "first", tmp_path / "second"
-    first.mkdir()
-    commit_everything(first)
-    git(tmp_path, "clone", "-q", str(first), str(second))
-    fork = tmp_path / "fork"
-    git(tmp_path, "clone", "-q", str(first), str(fork))
-    git(fork, "config", "remote.origin.tagOpt", "--no-tags")
-    git(fork, "remote", "add", "upstream", str(first))
-    second_url = "https://github.com/owner/second.git"
-    git(fork, "config", f"url.{second}.insteadOf", second_url)
-    linked = tmp_path / "linked"
-    git(fork, "worktree", "add", "-qb", "issue-42", str(linked), "main")
-    git(linked, "config", "branch.issue-42.remote", remote)
-    git(linked, "config", "branch.issue-42.merge", "refs/heads/main")
-    expected = commit_everything(first, "first update")
-    other = commit_everything(second, "second update")
-
+    version = git(tmp_path, "version").split()[2].split(".")
+    if tuple(map(int, version[:2])) < (2, 41):
+        pytest.skip("requires Git fetch connectivity checks to honor fetch.hideRefs")
+    origin, main = tmp_path / "origin", tmp_path / "main"
+    origin.mkdir()
+    commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(main))
+    checkout = main
+    if linked:
+        checkout = tmp_path / "linked"
+        git(main, "worktree", "add", "--track", "-b", "issue-42", str(checkout), "origin/main")
+    other = tmp_path / "other"
+    git(main, "worktree", "add", "--detach", str(other))
+    helper = GitHelper()
+    other_head = helper.get_git_path("HEAD", other)
+    original_head = other_head.read_bytes()
+    missing_head = b"1" * len(original_head.strip()) + b"\n"
+    (origin / "published").write_text("remote edit\n")
+    published = commit_everything(origin, "remote edit")
     run = subprocess.run
-    pulling, release, retargeting, retargeted = Event(), Event(), Event(), Event()
 
-    def pause_pull(command, **kwargs):
-        if command == ["git", "fetch"]:
-            pulling.set()
-            assert release.wait(5)
+    def invalidate_other_head_after_fetch(command, **kwargs):
         result = run(command, **kwargs)
-        if command == ["git", "remote", "set-url", "upstream", second_url]:
-            retargeted.set()
+        if command == [*_FETCH, "origin"] and kwargs["cwd"] == checkout and result.returncode == 0:
+            other_head.write_bytes(missing_head)
         return result
 
-    def retarget():
-        retargeting.set()
-        GitHelper().fetch_upstream(fork, "owner/second")
-
-    monkeypatch.setattr(subprocess, "run", pause_pull)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        pull = pool.submit(GitHelper().pull_ff_only, linked)
-        try:
-            assert pulling.wait(5)
-            fetch = pool.submit(retarget)
-            assert retargeting.wait(5)
-            if remote == "origin":
-                fetch.result(2)
-            else:
-                retargeted.wait(0.5)
-        finally:
-            release.set()
-        pull.result(5)
-        fetch.result(5)
-
-    assert git(linked, "rev-parse", "HEAD") == expected
-    assert git(fork, "rev-parse", "upstream/main") == other
+    monkeypatch.setattr(subprocess, "run", invalidate_other_head_after_fetch)
+    try:
+        helper.pull_ff_only(checkout)
+        assert other_head.read_bytes() == missing_head
+        assert git(checkout, "rev-parse", "HEAD") == published
+        assert (checkout / "published").read_text() == "remote edit\n"
+    finally:
+        other_head.write_bytes(original_head)
 
 
 def test_pull_fast_forwards_dirty_checkout_with_global_rebase_autostash(tmp_path, monkeypatch):
@@ -615,142 +528,46 @@ def test_pull_honors_recursive_submodule_checkout(tmp_path, monkeypatch, recurse
     assert git(checkout, "status", "--porcelain") == ("" if recurse else "M lib")
 
 
-@pytest.mark.parametrize("tag_mode", ["auto", "prune", "disabled"])
-def test_fetches_coordinate_shared_tags_only_when_enabled(tmp_path, tag_mode):
+def test_origin_fetch_serializes_shared_writes_from_linked_worktrees(tmp_path):
     from time import monotonic, sleep
 
     def git(cwd, *args):
         return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
-    origin, upstream, repo = (tmp_path / name for name in ("origin", "upstream", "repo"))
-    origin.mkdir()
-    old_tip = commit_everything(origin)
-    git(origin, "tag", "shared-tag")
-    git(tmp_path, "clone", "-q", str(origin), str(repo))
-    git(tmp_path, "clone", "-q", str(origin), str(upstream))
-    checkout = tmp_path / "checkout"
-    git(repo, "worktree", "add", "--detach", str(checkout))
-    git(repo, "remote", "add", "upstream", str(upstream))
-    git(repo, "config", "remote.upstream.pruneTags", "true")
-    # Auto-follow can recreate a pruned tag, but it won't overwrite an existing one.
-    git(upstream, "tag", "-d", "shared-tag")
-    origin_tip = commit_everything(origin, "advance origin")
-    git(origin, "tag", "-f", "shared-tag", origin_tip)
-    if tag_mode != "auto":
-        git(repo, "config", "remote.origin.tagOpt", "--no-tags")
-        git(repo, "config", "fetch.pruneTags", "true")
-        if tag_mode == "disabled":
-            git(repo, "config", "remote.origin.pruneTags", "false")
-
-    fetching, release = tmp_path / "fetching", tmp_path / "release"
-    hook = repo / ".git/hooks/reference-transaction"
-    hook.write_text(
-        "#!/bin/sh\n"
-        f'if [ "$1" = prepared ] && grep -q "refs/tags/shared-tag" && mkdir "{fetching}" 2>/dev/null; then\n'
-        f'  while [ ! -f "{release}" ]; do sleep 0.02; done\n'
-        "fi\n"
-    )
-    hook.chmod(0o755)
-    git(repo, "config", "--local", "core.hooksPath", str(hook.parent))
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(GitHelper().fetch_remote, checkout, "upstream")
-        try:
-            deadline = monotonic() + 5
-            while not fetching.exists() and monotonic() < deadline:
-                sleep(0.02)
-            assert fetching.exists(), "upstream did not lock the shared tag"
-            second = pool.submit(GitHelper().fetch_remote, repo, "origin")
-            if tag_mode == "disabled":
-                second.result(2)
-                assert git(repo, "rev-parse", "refs/tags/shared-tag") == old_tip
-            else:
-                with pytest.raises(TimeoutError):
-                    second.result(0.3)
-        finally:
-            release.touch()
-        first.result(5)
-        second.result(5)
-
-    if tag_mode == "disabled":
-        assert not git(repo, "tag", "--list", "shared-tag")
-    else:
-        assert git(repo, "rev-parse", "refs/tags/shared-tag") == origin_tip
-
-
-@pytest.mark.parametrize(
-    "mapping",
-    ["shared", "disjoint", "ambiguous", "explicit-origin", "mapped-pull", "mapped-pull-shared"],
-)
-def test_fetches_coordinate_tracking_namespaces(tmp_path, mapping):
-    from time import monotonic, sleep
-
-    def git(cwd, *args):
-        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
-
-    origin, alternate, repo = (tmp_path / name for name in ("origin", "alternate", "repo"))
+    origin, repo, linked = (tmp_path / name for name in ("origin", "repo", "linked"))
     origin.mkdir()
     commit_everything(origin)
     git(tmp_path, "clone", "-q", str(origin), str(repo))
-    git(tmp_path, "clone", "-q", str(origin), str(alternate))
-    checkout = tmp_path / "checkout"
-    git(repo, "worktree", "add", "--detach", str(checkout))
-    git(repo, "remote", "add", "alternate", str(alternate))
-    for remote in ("origin", "alternate"):
-        git(repo, "config", f"remote.{remote}.tagOpt", "--no-tags")
-    mapped_pull = mapping in ("mapped-pull", "mapped-pull-shared")
-    destination = "alternate" if mapping in ("disjoint", "mapped-pull") else "origin"
-    origin_tip = commit_everything(origin, "advance origin")
-    alternate_tip = commit_everything(alternate, "advance alternate")
-    if mapping == "ambiguous":
-        git(alternate, "branch", "origin/main")
-        git(repo, "config", "remote.alternate.fetch", "+refs/heads/*:refs/remotes/*")
-    else:
-        git(repo, "config", "remote.alternate.fetch", f"+refs/heads/*:refs/remotes/{destination}/*")
-    if mapping == "explicit-origin":
-        git(repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/mapped/*")
-    elif mapped_pull:
-        git(repo, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main")
-    if mapping == "mapped-pull-shared":
-        # Git's ref lock retry must not hide a missing Workdash lock.
-        git(repo, "config", "core.filesRefLockTimeout", "0")
+    git(repo, "worktree", "add", "--detach", str(linked))
+    git(repo, "config", "remote.origin.fetch", "+refs/heads/main:refs/custom/main")
+    tip = commit_everything(origin, "advance origin")
 
     fetching, release = tmp_path / "fetching", tmp_path / "release"
     hook = repo / ".git/hooks/reference-transaction"
     hook.write_text(
         "#!/bin/sh\n"
-        f'if [ "$1" = prepared ] && grep -q "refs/remotes/origin/main" && mkdir "{fetching}" 2>/dev/null; then\n'
+        f'if [ "$1" = prepared ] && grep -q "refs/custom/main"; then\n'
+        f'  touch "{fetching}"\n'
         f'  while [ ! -f "{release}" ]; do sleep 0.02; done\n'
         "fi\n"
     )
     hook.chmod(0o755)
     git(repo, "config", "--local", "core.hooksPath", str(hook.parent))
-    helper = GitHelper()
+    checkout = tmp_path / "issue"
     with ThreadPoolExecutor(max_workers=2) as pool:
-        if mapping == "explicit-origin":
-            first = pool.submit(helper.fetch_origin_branch, repo, "main")
-        elif mapped_pull:
-            first = pool.submit(helper.pull_ff_only, repo)
-        else:
-            first = pool.submit(helper.fetch_remote, repo, "origin")
+        fetch = pool.submit(GitHelper().fetch_origin, repo)
         try:
             deadline = monotonic() + 5
             while not fetching.exists() and monotonic() < deadline:
                 sleep(0.02)
-            assert fetching.exists(), "origin did not lock the shared tracking ref"
-            second = pool.submit(GitHelper().fetch_remote, checkout, "alternate")
-            if destination == "alternate":
-                second.result(2)
-                assert not first.done()
-            else:
-                with pytest.raises(TimeoutError):
-                    second.result(0.3)
+            assert fetching.exists(), "origin did not write the custom tracking ref"
+            create = pool.submit(GitHelper().create_worktree, linked, checkout, "issue", "HEAD")
+            with pytest.raises(TimeoutError):
+                create.result(0.3)
         finally:
             release.touch()
-        first.result(5)
-        second.result(5)
+        fetch.result(5)
+        create.result(5)
 
-    if destination == "alternate":
-        assert git(repo, "rev-parse", "refs/remotes/origin/main") == origin_tip
-    if mapped_pull:
-        assert git(repo, "rev-parse", "HEAD") == origin_tip
-    assert git(repo, "rev-parse", f"refs/remotes/{destination}/main") == alternate_tip
+    assert git(repo, "rev-parse", "refs/custom/main") == tip
+    assert git(checkout, "branch", "--show-current") == "issue"
