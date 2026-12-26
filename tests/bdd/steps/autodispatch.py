@@ -580,6 +580,7 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
     monkeypatch.setattr(
         session.backend.github_client, "fetch_worktree_head", lambda item: ("branch", item.repo)
     )
+    monkeypatch.setattr(session.backend.github_client, "clone_repository", MagicMock())
     session.git = MagicMock()
     session.git.find_worktree_for_branch.return_value = None
     session.git.create_worktree.side_effect = lambda _main, path, *_args, **_kwargs: path.mkdir()

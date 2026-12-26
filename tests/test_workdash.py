@@ -3665,6 +3665,7 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
         asyncio.run(open_diff())
 
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
+    monkeypatch.setattr(workdash_module.GitHubClient, "clone_repository", MagicMock())
     monkeypatch.setattr(workdash_module, "load_config", lambda: config)
     monkeypatch.setattr(
         workdash_module.WorkdashBackend, "load_items", lambda self, **kwargs: ([_issue()], {})

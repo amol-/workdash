@@ -599,7 +599,13 @@ class GitHelper:
         """Exclude refresh and keep FETCH_HEAD stable throughout a checkout operation."""
         return _git_write_lock((worktree.resolve(), "FETCH_HEAD"))
 
-    def pull_ff_only(self, worktree: Path, *, expected_head: tuple[str, str] | None = None) -> None:
+    def pull_ff_only(
+        self,
+        worktree: Path,
+        *,
+        expected_head: tuple[str, str] | None = None,
+        wait_for_fetch: bool = True,
+    ) -> None:
         """Fast-forward, treating the pull as best-effort when verifying a PR head."""
         pull_errors = (
             suppress(subprocess.CalledProcessError, OSError)
@@ -607,9 +613,14 @@ class GitHelper:
             else nullcontext()
         )
         with self.checkout_refresh_lock(worktree), pull_errors:
-            with self._repository_write_lock(worktree):
+            fetch_lock = self._repository_write_lock(worktree)
+            if not fetch_lock.acquire(blocking=wait_for_fetch):
+                return
+            try:
                 verify_pr_checkout(worktree, expected_head, git=self)
                 fetched = self._fetch_for_pull(worktree)
+            finally:
+                fetch_lock.release()
             if fetched.returncode != 0:
                 logging.getLogger(__name__).warning(
                     "Could not fetch updates for %s (git exit %s). Checkout left unchanged. "
@@ -932,8 +943,9 @@ class GitHelper:
                         ) from exc
                 verify_pr_checkout(wt_path, (branch, pr_head_repo), git=self)
             elif start_ref is None and pull_existing:
+                # Publish the usable local branch rather than queue its optional refresh.
                 with suppress(subprocess.CalledProcessError, OSError):
-                    self.pull_ff_only(wt_path)
+                    self.pull_ff_only(wt_path, wait_for_fetch=False)
         except BaseException:
             self._discard_worktree_creation(main_path, wt_path, created_branch)
             raise

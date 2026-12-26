@@ -5681,6 +5681,7 @@ def test_coding_shared_worktree_does_not_report_the_requested_agent(monkeypatch,
     github.add_issue("owner/repo#1")
     github.add_pull_request("owner/repo#51", closes=("owner/repo#1",))
     session, worktree, _ensure, launch, _prepare = _authored_session(monkeypatch, tmp_path)
+    monkeypatch.setattr(session.backend.github_client, "clone_repository", MagicMock())
     worktree.rmdir()
     monkeypatch.setattr(
         control_module, "existing_worktree_path", repo_worktree.existing_worktree_path
@@ -6285,6 +6286,7 @@ def test_coding_pr_ignores_removed_issue_link_without_changing_dashboard(
     github = install_fake_github(monkeypatch)
     github.add_pull_request("owner/repo#51", checks={HEAD_SHA: [check_run("tests", "FAILURE")]})
     session, _, _, _, _ = _authored_session(monkeypatch, tmp_path)
+    monkeypatch.setattr(session.backend.github_client, "clone_repository", MagicMock())
     pr = replace(
         _work_item(number=2, title="PR", item_type=WorkItemType.PR),
         number=51,
@@ -11037,7 +11039,7 @@ def test_merge_guard_defers_during_checkout_creation(
     )
     preparing, release = Event(), Event()
 
-    def pull(path):
+    def pull(path, **_kwargs):
         preparing.set()
         assert release.wait(5)
 

@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 from contextlib import ExitStack
@@ -2420,7 +2419,7 @@ def test_same_branch_waits_for_publication(
     github = MagicMock()
     pulling, release, following = Event(), Event(), Event()
 
-    def pull(path):
+    def pull(path, **_kwargs):
         if path != expected:
             return
         pulling.set()
@@ -2489,7 +2488,7 @@ def test_analysis_uses_disposable_checkout_while_issue_checkout_is_unpublished(
     expected = tmp_path / "owner_repo_42"
     pulling, release = Event(), Event()
 
-    def pull(path):
+    def pull(path, **_kwargs):
         assert path == expected
         pulling.set()
         assert release.wait(5)
@@ -2757,53 +2756,91 @@ def test_analysis_cleans_up_temporary_directory_when_git_remove_fails(
     assert not path.parent.exists()
 
 
-def test_review_fetch_does_not_block_independent_worktree_creation(
+def test_pr_fetch_does_not_block_independent_worktree_creation(
     tmp_path, monkeypatch, checkout_clone
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from workdash.repo_worktree import review_worktree
-
     main, git = checkout_clone
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", str(main), str(origin))
+    issue_head = git(main, "rev-parse", "issue-43")
+    upstream_head = git(
+        origin,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        "issue-43^{tree}",
+        "-p",
+        issue_head,
+        "-m",
+        "upstream update",
+    )
+    git(origin, "update-ref", "refs/heads/issue-43", upstream_head)
+    git(main, "config", f"url.{origin.as_uri()}.insteadOf", "https://github.com/owner/repo.git")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     helper = GitHelper()
+    github = MagicMock()
+    github.fetch_worktree_head.return_value = ("issue-42", "owner/repo")
     started, release = Event(), Event()
-    sha = git(main, "rev-parse", "issue-42")
-
     run = subprocess.run
 
     def hold_fetch(cmd, **kwargs):
-        if cmd[:2] == ["git", "ls-remote"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:4] == _FETCH and cmd[-2] == "origin":
+        if cmd[:4] == _FETCH and "--no-write-fetch-head" in cmd and kwargs["cwd"] == main:
             started.set()
             assert release.wait(5)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return run(cmd, **kwargs)
 
-    def review():
-        with review_worktree(main, "issue-42", sha, git=helper) as path:
-            assert git(path, "rev-parse", "HEAD") == sha
-        assert not Path(path).exists()
-
     monkeypatch.setattr(subprocess, "run", hold_fetch)
-    monkeypatch.setattr(helper, "pull_ff_only", MagicMock())
     with ThreadPoolExecutor(max_workers=2) as pool:
-        reviewing = pool.submit(review)
+        opening_pr = pool.submit(
+            ensure_worktree, str(tmp_path), make_pr(), git=helper, github_client=github
+        )
         try:
             assert started.wait(5)
             creating = pool.submit(
-                ensure_worktree,
-                str(tmp_path),
-                make_issue(43),
-                git=helper,
-                github_client=MagicMock(),
+                ensure_worktree, str(tmp_path), make_issue(43), git=helper, github_client=github
             )
             path = Path(creating.result(2))
+            assert path == tmp_path / "owner_repo_43"
             assert helper.branch_tracks_repository(path, "issue-43", "owner/repo")
+            assert git(path, "rev-parse", "HEAD") == issue_head
+            assert git(path, "rev-parse", "origin/issue-43") == issue_head
+            assert not opening_pr.done()
         finally:
             release.set()
-        reviewing.result(5)
+        assert Path(opening_pr.result(5)) == tmp_path / "owner_repo_42"
+
+
+def test_uncontended_local_issue_worktree_refreshes_before_returning(
+    tmp_path, monkeypatch, checkout_clone
+):
+    main, git = checkout_clone
+    origin = tmp_path / "origin"
+    git(tmp_path, "clone", str(main), str(origin))
+    git(origin, "switch", "issue-43")
+    (origin / "remote.txt").write_text("upstream change\n")
+    git(origin, "add", "remote.txt")
+    git(
+        origin,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "update",
+    )
+    git(main, "config", f"url.{origin.as_uri()}.insteadOf", "https://github.com/owner/repo.git")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+
+    path = ensure_worktree(str(tmp_path), make_issue(43), github_client=MagicMock())
+
+    assert git(path, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
+    assert (Path(path) / "remote.txt").read_text() == "upstream change\n"
 
 
 def test_review_checkout_can_finish_during_root_checkout_hook(tmp_path, checkout_clone):
@@ -3185,7 +3222,7 @@ def test_explicit_resume_does_not_wait_for_unused_fallback(tmp_path, monkeypatch
     git(main, "worktree", "add", str(expected), "issue-42")
     started, release = Event(), Event()
 
-    def fail_pull(path):
+    def fail_pull(path, **_kwargs):
         assert path == tmp_path / "owner_repo_43"
         started.set()
         assert release.wait(5)
@@ -3493,7 +3530,7 @@ def test_explicit_pr_selection_waits_for_issue_checkout(
     started, release = Event(), Event()
     github = MagicMock()
 
-    def pull(path):
+    def pull(path, **_kwargs):
         started.set()
         assert release.wait(5)
 
@@ -3989,22 +4026,7 @@ def test_checkout_progress_during_another_native_worktree_add(
     git(tmp_path, "clone", "--bare", str(main), str(origin))
     git(main, "config", f"url.{origin.as_uri()}.insteadOf", "https://github.com/owner/repo.git")
     sha = git(main, "rev-parse", "HEAD")
-    updating, update = tmp_path / "updating", tmp_path / "update"
     hooking, unhook = tmp_path / "hooking", tmp_path / "unhook"
-    wrapper = tmp_path / "git"
-    real_git = shutil.which("git")
-    # Stop Git's child just before it replaces worktree add's all-zero HEAD.
-    command = "symbolic-ref" if checkout_kind == "named" else "update-ref"
-    wrapper.write_text(
-        "#!/bin/sh\n"
-        f'if [ "${{GIT_WORK_TREE##*/}}:$1:$2" = owner_repo_42:{command}:HEAD ]; then\n'
-        f'  touch "{updating}"\n'
-        f'  while [ ! -f "{update}" ]; do sleep 0.02; done\n'
-        "fi\n"
-        f'exec "{real_git}" "$@"\n'
-    )
-    wrapper.chmod(0o755)
-    monkeypatch.setenv("GIT_EXEC_PATH", str(tmp_path))
     hook = main / ".git/hooks/post-checkout"
     hook.write_text(
         '#!/bin/sh\n[ "${PWD##*/}" = owner_repo_42 ] || exit 0\n'
@@ -4041,16 +4063,18 @@ def test_checkout_progress_during_another_native_worktree_add(
             assert marker.exists(), f"checkout did not reach {marker.name}"
 
         try:
-            wait_for(updating)
-            head = main / ".git/worktrees/owner_repo_42/HEAD"
-            assert head.read_text().strip() == "0" * len(sha)
-            pool.submit(analyze, 43).result(3)
-            update.touch()
             wait_for(hooking)
+            head = main / ".git/worktrees/owner_repo_42/HEAD"
+            saved_head = head.read_bytes()
+            # Recreate Git's temporary HEAD without relying on how Git updates it.
+            head.write_text("0" * len(sha) + "\n")
+            try:
+                pool.submit(analyze, 43).result(3)
+            finally:
+                head.write_bytes(saved_head)
             pool.submit(analyze, 44).result(3)
             assert not adding.done()
         finally:
-            update.touch()
             unhook.touch()
         adding.result(5)
 
