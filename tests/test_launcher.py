@@ -1028,23 +1028,20 @@ def test_pane_launch_rejects_missing_configured_shell(tmp_path, monkeypatch, lau
         launch(str(tmp_path))
 
 
-def test_launch_branchdiff_context_targets_origin_for_same_repo_pr(
+def test_launch_branchdiff_context_passes_selected_pr_and_base_ref(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: list[tuple[list[str], dict[str, object]]] = []
 
     def fake_run(*args, **kwargs):
         command = args[0]
+        assert command[0] != "git", "branchdiff launch should not need Git transport"
         captured.append((command, kwargs))
         if command[:3] == ["gh", "pr", "view"]:
             return subprocess.CompletedProcess(
                 args=command,
                 returncode=0,
-                stdout=(
-                    '{"baseRefName":"release/2026",'
-                    '"headRepository":{"name":"repo"},'
-                    '"headRepositoryOwner":{"login":"owner"}}'
-                ),
+                stdout='{"baseRefName":"release/2026"}',
                 stderr="",
             )
         mark_pane_started(command, "8")
@@ -1089,52 +1086,6 @@ def test_launch_branchdiff_context_targets_origin_for_same_repo_pr(
             "-ic",
             "workdash branchdiff origin/release/2026 --pull-request 'owner/repo#42'",
         ],
-    )
-
-
-def test_launch_branchdiff_context_targets_upstream_for_fork_pr(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[list[str]] = []
-
-    def fake_run(*args, **kwargs):
-        command = args[0]
-        captured.append(command)
-        if command[:3] == ["gh", "pr", "view"]:
-            return subprocess.CompletedProcess(
-                args=command,
-                returncode=0,
-                stdout=(
-                    '{"baseRefName":"main",'
-                    '"headRepository":{"name":"repo"},'
-                    '"headRepositoryOwner":{"login":"contributor"}}'
-                ),
-                stderr="",
-            )
-        mark_pane_started(command, "9")
-        return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
-
-    monkeypatch.setenv("ZELLIJ", "0")
-    monkeypatch.setenv("SHELL", "/bin/bash")
-    monkeypatch.setattr(
-        shutil, "which", lambda name: "/usr/bin/zellij" if name == "zellij" else None
-    )
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    launch_branchdiff_context("/tmp/amol-_repoze.who_52", make_work_item(WorkItemType.PR))
-
-    assert pane_launch(captured[-1]) == (
-        [
-            "/usr/bin/zellij",
-            "action",
-            "new-pane",
-            "--name",
-            "diff_amol-_repoze.who_52",
-            "--cwd",
-            "/tmp/amol-_repoze.who_52",
-            "--close-on-exit",
-        ],
-        ["/bin/bash", "-ic", "workdash branchdiff upstream/main --pull-request 'owner/repo#42'"],
     )
 
 

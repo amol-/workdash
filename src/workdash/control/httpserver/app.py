@@ -8,8 +8,8 @@ from collections.abc import Collection
 from importlib.metadata import version
 from ipaddress import ip_address
 from pathlib import Path
-from socketserver import BaseServer
-from wsgiref.simple_server import make_server
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIServer, make_server
 
 from tg import MinimalApplicationConfigurator, TGController, expose
 from webob.exc import HTTPNotFound
@@ -27,11 +27,12 @@ from .middleware import (
 
 # Every successful server start appends to this diagnostic log.
 SERVER_LOG_PATH = Path.home() / ".config" / "workdash" / "workdash.log"
-# These loggers explain background supervision, so the server records them at INFO.
+# The dashboard log records operational diagnostics at INFO and above.
 _LOGGED_LOGGERS = (
     "workdash.autodispatch",
     "workdash.control",
     "workdash.autoclose",
+    "workdash.git",
     "workdash.github_client",
     "workdash.launcher",
     "workdash.review",
@@ -94,7 +95,7 @@ class WorkdashControlServer:
 
     def __init__(self, session: WorkdashSession) -> None:
         self._session = session
-        self._httpds: list[BaseServer] = []
+        self._httpds: list[_ThreadedWSGIServer] = []
         self._threads: list[threading.Thread] = []
         self._log_handler: logging.Handler | None = None
         self._log_levels: dict[str, int] = {}
@@ -114,11 +115,17 @@ class WorkdashControlServer:
             app = make_control_app(
                 self._session, accepted_ips, server_version=self._session.version
             )
+
+            def threaded_app(environ, start_response):
+                # wsgiref's stock request handler hardcodes this to False.
+                environ["wsgi.multithread"] = True
+                return app(environ, start_response)
+
             for host in [
                 primary_host,
                 *(host for host, _ips in listeners if host != primary_host),
             ]:
-                httpd = make_server(host, port, app)
+                httpd = make_server(host, port, threaded_app, server_class=_ThreadedWSGIServer)
                 self._httpds.append(httpd)
                 if ip_address(httpd.server_address[0]).is_unspecified:
                     raise OSError("Wildcard listener binds are not allowed")
@@ -160,6 +167,9 @@ class WorkdashControlServer:
         self._session.autoclose.stop()
         for httpd in self._httpds[: len(self._threads)]:
             httpd.shutdown()
+        # Let admitted requests finish before stopping the work they may have started.
+        for httpd in self._httpds:
+            httpd.drain_requests()
         self._session.stop_autodispatch_sessions()
         if self._log_handler is not None:
             for name in _LOGGED_LOGGERS:
@@ -175,3 +185,39 @@ class WorkdashControlServer:
             thread.join()
         self._httpds.clear()
         self._threads.clear()
+
+
+class _ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
+    block_on_close = False
+
+    def __init__(self, server_address, request_handler_class):
+        super().__init__(server_address, request_handler_class)
+        self._requests_changed = threading.Condition()
+        self._admitted_requests = 0
+
+    def drain_requests(self) -> None:
+        """After shutdown, wait for admitted requests without closing the listener."""
+        with self._requests_changed:
+            self._requests_changed.wait_for(lambda: self._admitted_requests == 0)
+
+    def process_request(self, request, client_address):
+        # Shutdown must also wait for workers that haven't reached the handler yet.
+        with self._requests_changed:
+            self._admitted_requests += 1
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_finished()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_finished()
+
+    def _request_finished(self) -> None:
+        with self._requests_changed:
+            self._admitted_requests -= 1
+            if self._admitted_requests == 0:
+                self._requests_changed.notify_all()

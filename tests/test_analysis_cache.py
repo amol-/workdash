@@ -32,8 +32,8 @@ def make_work_item(*, item_type: WorkItemType, repo: str, number: int) -> WorkIt
         (" owner name ", "owner_name"),
         ("repo/name", "repo_name"),
         ("repo---name", "repo---name"),
-        ("....", "unknown"),
-        (" / : * ? ", "unknown"),
+        ("....", "...."),
+        (" / : * ? ", "_"),
     ],
 )
 def test_sanitize_cache_filename_component_handles_unsafe_values_predictably(
@@ -116,6 +116,18 @@ def test_cache_save_and_load_roundtrip_with_analysis(tmp_path: Path) -> None:
     assert cache.build_cache_path(item).name == "owner_repo_ISSUE16.json"
     assert cache.build_analysis_path(item).name == "owner_repo_ISSUE-16.md"
     assert cache.build_analysis_path(item).read_text() == "## Summary\nDetailed analysis"
+
+
+def test_cache_keeps_reports_for_dotted_and_plain_repositories_separate(tmp_path: Path) -> None:
+    cache = AnalysisCache(tmp_path)
+    dotted = make_work_item(item_type=WorkItemType.ISSUE, repo="owner/.github", number=42)
+    plain = make_work_item(item_type=WorkItemType.ISSUE, repo="owner/github", number=42)
+
+    cache.save(dotted, "Dotted repository report")
+    cache.save(plain, "Plain repository report")
+
+    assert cache.load_analysis(dotted) == "Dotted repository report"
+    assert cache.load_analysis(plain) == "Plain repository report"
 
 
 def test_cache_load_returns_none_when_item_updated_at_changed(tmp_path: Path) -> None:

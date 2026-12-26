@@ -30,6 +30,7 @@ from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.session import WorkdashSession
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from worktree_fake import install_worktree_fake
 
 # The fake clock steps a minute at a time.
 IDLE_MINUTES = int(autoclose_module.IDLE_SECONDS // 60)
@@ -90,8 +91,9 @@ class Supervision:
         monkeypatch.setattr(
             control_module, "existing_worktree_path", lambda _wd, _item, **kwargs: None
         )
-        monkeypatch.setattr(
-            control_module, "ensure_worktree", lambda *_args, **_kwargs: str(self.worktree)
+        install_worktree_fake(
+            monkeypatch,
+            lambda *a, **kw: str(self.worktree),
         )
         monkeypatch.setattr(
             "workdash.github_client.GitHubClient.fetch_worktree_head",

@@ -9,10 +9,9 @@ full coding session in a dedicated worktree.
 
 ![workdash screenshot](site/img/dashboard.gif)
 
-Linux and macOS (not tested on Windows). Requires Python `>=3.12`, an
-authenticated [`gh`](https://cli.github.com/), [Zellij](https://zellij.dev/) `>=0.46.1`,
-a viewer command for opening links, and at least one agent CLI tool (for example
-`claude`, `codex`, `pi`, or `vibe`).
+Linux and macOS (not tested on Windows). Requires Python `>=3.12`, authenticated
+[`gh`](https://cli.github.com/) `>=2.88.0`, [Zellij](https://zellij.dev/) `>=0.46.1`,
+a link viewer, and at least one agent CLI tool (for example `claude`, `codex`, `pi`, or `vibe`).
 
 ## Installing workdash
 
@@ -186,6 +185,9 @@ values.
 | `editors` | Editors for the edit menu and `workdash edit`. | Map of name → `{"command": cmd, "needs_pane": bool}`; `{worktree}` in the command is the item's worktree path |
 | `listens` | Extra LAN listeners for the control API. | List of `"HOST@IP1,IP2"` entries (trusted clients only) |
 | `max_items` | How many dashboard rows are kept; the oldest discovered work beyond this is dropped. | Positive integer; default `100` |
+
+Use a dedicated `workdir` managed by only one Workdash process. Do not create or move its checkouts
+manually. Keep Git and `gh` configured for the repositories Workdash manages.
 
 Example with customized values:
 

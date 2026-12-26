@@ -41,6 +41,7 @@ from workdash.control.session import WorkdashSession
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.workdash import _print_work_items, _print_work_items_result
+from worktree_fake import install_worktree_fake
 from zellij_pane_launch import mark_pane_started, pane_launch
 
 
@@ -852,7 +853,9 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
-    monkeypatch.setattr(control_module, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
+    monkeypatch.setattr(
+        control_module, "prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path)
+    )
     monkeypatch.setattr(control_module, "review_pull_request", blocking_review)
     monkeypatch.setattr(
         subprocess,
@@ -3104,7 +3107,7 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
-    monkeypatch.setattr(control_module, "ensure_worktree", lambda _wd, _item, **kwargs: "/tmp/wt")
+    install_worktree_fake(monkeypatch, lambda *a, **kw: "/tmp/wt")
     monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
     monkeypatch.setattr(
         control_module,
@@ -3209,7 +3212,7 @@ def test_main_launch_callback_raises_on_unknown_tool(
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
-    monkeypatch.setattr(control_module, "ensure_worktree", lambda _wd, _item, **_kwargs: "/tmp/wt")
+    install_worktree_fake(monkeypatch, lambda _wd, _item, **_kwargs: "/tmp/wt")
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")
@@ -3490,7 +3493,7 @@ def test_startup_serves_each_dashboard_with_its_own_state_and_session(monkeypatc
 
 
 def test_startup_reports_an_occupied_server_address_before_running_tui(monkeypatch, capsys):
-    def bind_occupied(host, port, app):
+    def bind_occupied(host, port, app, **kwargs):
         assert (host, port) == ("127.0.0.1", 18765)
         raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
 
@@ -3643,6 +3646,7 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
     git.local_branch_exists.return_value = True
+    git.create_worktree.side_effect = lambda _main, path, *_args, **_kwargs: path.mkdir()
     launch_pane = MagicMock()
     config = replace(_VALID_CONFIG, workdir=str(tmp_path))
 
@@ -3675,9 +3679,7 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
     cwd, command = launch_pane.call_args.args
     assert cwd == str(worktree)
     assert shlex.split(command[2]) == ["workdash", "branchdiff"]
-    git.create_worktree.assert_called_once_with(
-        tmp_path / "owner_repo", worktree, "issue-1", "origin/HEAD"
-    )
+    assert worktree.is_dir()
 
 
 @pytest.mark.parametrize("failing", [False, True])

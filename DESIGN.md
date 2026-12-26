@@ -81,3 +81,33 @@ Workdash is designed for localhost, LAN, or Tailscale use only. Its control API
 is never called through an internet proxy: requests to a loopback address bypass
 any environment proxy, and a redirect is always an error because the dashboard
 API never redirects. Do not add proxy or internet-reachability handling.
+
+## Workdir ownership
+
+Workdash exclusively manages the clones, checkouts, and worktrees in its
+configured workdir. It assumes it is the only tool that cloned those
+repositories. Each published checkout has exactly one remote: `origin`,
+pointing to the repository it was cloned from. External creation or structural
+changes are unsupported; unexpected checkout state is an error, not something
+Workdash reconciles.
+
+Only one Workdash process may use a workdir at a time. Concurrent processes
+sharing one workdir are unsupported and unpredictable; Workdash does not detect
+or recover from them. Workdash respects valid global Git and gh configuration
+and reports invalid or unsupported configuration rather than working around it.
+
+The checkout helpers serialize creation of clones, checkouts, and worktrees
+within that process. A helper returns a location only once it is fully prepared;
+callers do not coordinate or retry creation races themselves. Refreshing a
+published checkout does not hold a creation reservation.
+
+To avoid reading a linked worktree's temporary `HEAD`, Workdash fetches hide
+other worktrees' private refs from connectivity checks (Git 2.41 or newer).
+Fetch does not update those refs. On older Git, concurrent fetch and worktree
+creation can still fail.
+
+Workdash supports pull request workflows only when the head and base are in the
+same repository. A fork is an ordinary repository: a PR between two branches
+of that fork is supported, but a PR from the fork to its parent is not. When
+Workdash already knows the repositories differ, it reports the operation as
+unsupported; it does not probe for cross-repository PRs or try a fallback.

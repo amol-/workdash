@@ -12,14 +12,10 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
-def test_worktree_uses_supplied_client_for_github_clone(tmp_path, monkeypatch):
+def test_worktree_uses_supplied_client_for_github_clone(tmp_path):
     client = MagicMock()
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
-    git.clone_github_repository.side_effect = lambda repo, path, *, github_client: (
-        github_client.clone_repository(repo, path)
-    )
-    monkeypatch.setattr(repo_worktree, "GitHelper", lambda: git)
     now = datetime.now(UTC)
     item = WorkItem(
         kind=WorkItemKind.ASSIGNED_ISSUE,
@@ -31,7 +27,7 @@ def test_worktree_uses_supplied_client_for_github_clone(tmp_path, monkeypatch):
         created_at=now,
         updated_at=now,
     )
-    repo_worktree.ensure_worktree(str(tmp_path), item, github_client=client)
+    repo_worktree.ensure_worktree(str(tmp_path), item, git=git, github_client=client)
     client.clone_repository.assert_called_once_with("owner/repo", tmp_path / "owner_repo")
 
 

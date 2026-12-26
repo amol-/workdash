@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -836,34 +837,54 @@ def _git_repo_with_upstream(
 
 
 @given("the selected pull request updates the renderer on a release branch")
-def _renderer_pull_request(scenario_state, tmp_path, monkeypatch):
+def _renderer_pull_request(scenario_state, tmp_path, monkeypatch, repo="owner/repo"):
     # Give the default branch a different renderer so comparing against it cannot pass.
     with monkeypatch.context() as checkout:
         _renderer_branch(scenario_state, tmp_path, checkout)
         _release_renderer(scenario_state)
         subprocess.run(["git", "commit", "-qam", "Update the renderer"], check=True)
+        subprocess.run(["git", "branch", "-m", "release", "release/2026"], check=True)
+        base = tmp_path / "base.git"
+        subprocess.run(["git", "clone", "--bare", ".", str(base)], check=True)
         subprocess.run(
-            ["git", "update-ref", "refs/remotes/origin/release/2026", "release"], check=True
+            ["git", "remote", "add", "origin", f"https://github.com/{repo}.git"], check=True
         )
+        subprocess.run(
+            ["git", "config", f"url.{base}.insteadOf", f"https://github.com/{repo}.git"],
+            check=True,
+        )
+        subprocess.run(["git", "fetch", "origin"], check=True)
     scenario_state["diff_item"] = make_work_item(
-        item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9, title="Update renderer"
+        item_type=WorkItemType.PR,
+        kind=WorkItemKind.AUTHORED_PR,
+        number=9,
+        title="Update renderer",
+        repo=repo,
+        url=f"https://github.com/{repo}/pull/9",
     )
 
 
-@given("the selected pull request number 9 updates the renderer from a fork")
+@given(
+    "the selected pull request number 9 updates the renderer on a release branch in its own fork"
+)
 def _fork_renderer_pull_request(scenario_state, tmp_path, monkeypatch):
-    _renderer_pull_request(scenario_state, tmp_path, monkeypatch)
-    checkout = scenario_state["renderer"].parent
-    with monkeypatch.context() as repo_env:
-        repo_env.chdir(checkout)
-        subprocess.run(
-            ["git", "remote", "add", "origin", "https://github.com/contributor/repo.git"],
-            check=True,
-        )
-        subprocess.run(
-            ["git", "update-ref", "refs/remotes/upstream/release/2026", "release"], check=True
-        )
+    _renderer_pull_request(scenario_state, tmp_path, monkeypatch, repo="contributor/repo")
+    subprocess.run(
+        ["git", "branch", "-D", "release/2026"],
+        cwd=scenario_state["renderer"].parent,
+        check=True,
+    )
     scenario_state["fork_pr"] = True
+
+
+@given(
+    "the selected pull request proposes changes from a fork into its parent "
+    "and its linked issue already has a checkout"
+)
+def _cross_repository_renderer_pull_request(scenario_state, tmp_path, monkeypatch):
+    _renderer_pull_request(scenario_state, tmp_path, monkeypatch)
+    scenario_state["diff_item"] = replace(scenario_state["diff_item"], closing_issue_numbers=(42,))
+    scenario_state["head_owner"] = "contributor"
 
 
 @when('I press "e" and choose the branchdiff entry from the edit menu')
@@ -871,6 +892,7 @@ def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request
     panes = []
     fork = scenario_state.get("fork_pr", False)
     item = scenario_state["diff_item"]
+    owner, name = item.repo.split("/")
     scenario_state["selected_pr_title"] = item.title
     scenario_state["selected_pr_status"] = ("SUCCESS", "APPROVED")
     real_run = subprocess.run
@@ -880,9 +902,9 @@ def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request
             if command[-1] == "number,title,url,state,isDraft":
                 repo = command[command.index("--repo") + 1]
                 lookup = command[3]
-                prs = {("owner/repo", "9"): (9, scenario_state["selected_pr_title"])}
+                prs = {(item.repo, "9"): (9, scenario_state["selected_pr_title"])}
                 if fork:
-                    prs["contributor/repo", "feature"] = (10, "Fork renderer")
+                    prs[item.repo, "feature"] = (10, "Another renderer")
                 number, title = prs.get((repo, lookup), (None, None))
                 if title is None:
                     raise subprocess.CalledProcessError(1, command, stderr="no pull requests found")
@@ -899,21 +921,20 @@ def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request
                     ),
                     stderr="",
                 )
+            metadata = {
+                "baseRefName": "release/2026",
+                "headRepository": {"name": name},
+                "headRepositoryOwner": {"login": scenario_state.get("head_owner", owner)},
+            }
             return subprocess.CompletedProcess(
                 command,
                 0,
-                stdout=json.dumps(
-                    {
-                        "baseRefName": "release/2026",
-                        "headRepository": {"name": "repo"},
-                        "headRepositoryOwner": {"login": "contributor" if fork else "owner"},
-                    }
-                ),
+                stdout=json.dumps({field: metadata[field] for field in command[-1].split(",")}),
             )
         if command[:3] == ["gh", "api", "graphql"]:
             query = command[-1]
             status = None
-            if 'repository(owner: "owner", name: "repo") { pullRequest(number: 9)' in query:
+            if f'repository(owner: "{owner}", name: "{name}") {{ pullRequest(number: 9)' in query:
                 status = scenario_state["selected_pr_status"]
             elif fork and (
                 'repository(owner: "contributor", name: "repo") { pullRequest(number: 10)' in query
@@ -952,13 +973,17 @@ def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request
             choice.key for choice in app._edit_choices if choice.name == "branchdiff"
         )
         await pilot.press(branchdiff_key)
-        for _ in range(40):
-            if panes:
-                break
-            await pilot.pause(0.05)
-        assert panes, app.query_one("#status-footer").render().plain
+        footer = app.query_one("#status-footer")
+        async with asyncio.timeout(3):
+            while not panes and not footer.render().plain.startswith("Failed to open diff:"):
+                await pilot.pause(0.05)
+        scenario_state["diff_status"] = footer.render().plain
 
     run_app(work_items=[item], worktree_callback=lambda _: str(checkout), interactions=interactions)
+    scenario_state["diff_opened"] = bool(panes)
+    if "head_owner" in scenario_state:
+        return
+    assert panes, scenario_state["diff_status"]
 
     # Stand in for Zellij executing the captured command, not for the diff viewer.
     [(options, command)] = panes
@@ -997,6 +1022,31 @@ def _refresh_after_status_change(scenario_state):
     _refresh_pull_request_diff(scenario_state, "Refreshed title")
 
 
+@when(
+    'the release branch has incorporated the renderer changes locally and I press "r" in the diff pane'
+)
+def _refresh_after_base_update(scenario_state):
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/release/2026", "HEAD"], check=True)
+    _refresh_pull_request_diff(scenario_state, scenario_state["selected_pr_title"])
+
+
+@then("the renderer is no longer listed as changed and the header still shows pull request #9")
+def _see_updated_base(scenario_state):
+    screen = scenario_state["pr_diff_screen"]
+    assert "renderer.txt" not in screen, screen
+    assert "PR #9 OPEN" in screen, screen
+
+
+@then(
+    "the dashboard reports that the cross-repository pull request is unsupported "
+    "and does not open a diff pane"
+)
+def _see_cross_repository_error(scenario_state):
+    status = scenario_state["diff_status"]
+    assert "owner/repo#9" in status and "contributor/repo" in status and "unsupported" in status
+    assert not scenario_state["diff_opened"]
+
+
 @when('GitHub can no longer find the selected pull request and I press "r" in the diff pane')
 def _refresh_after_lookup_failure(scenario_state):
     _refresh_pull_request_diff(scenario_state, None)
@@ -1030,24 +1080,28 @@ def _see_pull_request_diff(scenario_state):
     assert "old renderer" not in screen
 
 
-@then("the header shows passing CI and approval for pull request #9 from the base repository")
+@then("the header shows passing CI and approval for pull request #9 from the fork")
 def _see_fork_pull_request(scenario_state):
     screen = scenario_state["pr_diff_screen"]
-    assert "PR #9 OPEN ✓✓ Update renderer https://github.com/owner/repo/pull/9" in screen, screen
+    assert "PR #9 OPEN ✓✓ Update renderer https://github.com/contributor/repo/pull/9" in screen, (
+        screen
+    )
 
 
 @then(
     "the header shows the new title, failing CI, and changes requested "
-    "for pull request #9 from the base repository"
+    "for pull request #9 from the fork"
 )
 def _see_refreshed_fork_pull_request(scenario_state):
     screen = scenario_state["pr_diff_screen"]
-    assert "PR #9 OPEN ✗✗ Refreshed title https://github.com/owner/repo/pull/9" in screen, screen
+    assert "PR #9 OPEN ✗✗ Refreshed title https://github.com/contributor/repo/pull/9" in screen, (
+        screen
+    )
 
 
 @then(
     "the header reports that the selected pull request is unavailable "
-    "instead of showing the fork's pull request"
+    "instead of showing another pull request"
 )
 def _see_unavailable_fork_pull_request(scenario_state):
     screen = scenario_state["pr_diff_screen"]
