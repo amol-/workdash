@@ -1664,7 +1664,10 @@ def detach_local_branch(scenario_state):
     origin = checkout.parent / "published"
     git("branch", "main", "branch", cwd=origin)
     git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
-    git("switch", "-c", "main", "origin/branch")
+    # The initial fetch may have cached branch as the remote default.
+    git("fetch", "-q", "origin", "main")
+    git("remote", "set-head", "origin", "main")
+    git("switch", "-c", "main", "origin/main")
     checkout.rename(checkout.with_name("owner_repo"))
 
 
