@@ -4137,15 +4137,10 @@ def test_fork_inspection_checkout_and_unrelated_issue_coexist(
 
     issue = make_issue(42, "fork/repo")
 
-    def open_issue_with_local_upstream():
-        checkout = Path(ensure_worktree(str(tmp_path), issue, github_client=github))
-        assert checkout == tmp_path / "fork_repo_42"
-        git(checkout, "branch", "team-base")
-        git(checkout, "branch", "--set-upstream-to=team-base", "issue-42")
-        return checkout
-
     if issue_first:
-        issue_checkout = open_issue_with_local_upstream()
+        issue_checkout = Path(ensure_worktree(str(tmp_path), issue, github_client=github))
+        git(issue_checkout, "branch", "team-base")
+        git(issue_checkout, "branch", "--set-upstream-to=team-base", "issue-42")
     pr = make_pr(99)
     git_helper = GitHelper()
     checkout, _ = prepare_branch_diff(
@@ -4155,12 +4150,14 @@ def test_fork_inspection_checkout_and_unrelated_issue_coexist(
         checkout / ".git"
     )
     if not issue_first:
-        issue_checkout = open_issue_with_local_upstream()
+        issue_checkout = Path(ensure_worktree(str(tmp_path), issue, github_client=github))
 
-    assert existing_worktree_path(str(tmp_path), issue) == issue_checkout
+    assert (
+        existing_worktree_path(str(tmp_path), issue) == issue_checkout == tmp_path / "fork_repo_42"
+    )
     assert git(issue_checkout, "branch", "--show-current") == "issue-42"
     assert git(issue_checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == (
-        "refs/heads/team-base"
+        "refs/heads/team-base" if issue_first else "refs/remotes/origin/issue-42"
     )
     assert git(checkout, "rev-parse", "HEAD") == git(fork, "rev-parse", "issue-42")
     assert git(checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == (

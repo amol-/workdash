@@ -564,13 +564,15 @@ def _prepare_fork_checkout(
 ) -> PreparedWorktree:
     """Reuse a published checkout that tracks the PR head, or prepare a private clone."""
     branch, repo = head
-    existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
-    if existing is not None and git.branch_tracks_repository(existing, branch, repo):
-        return PreparedWorktree(existing, git, head, _reused=True)
-
     # A private clone keeps this PR's branch out of ordinary worktrees and survives issue linking.
     private = Path(workdir).expanduser() / ".workdash-fork-inspections" / item.repo.lower()
     path = worktree_path(str(private / str(item.number)), repo, item.number)
+    # Keep local edits visible if an ordinary checkout was opened later.
+    if not path.exists():
+        existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
+        if existing is not None and git.branch_tracks_repository(existing, branch, repo):
+            return PreparedWorktree(existing, git, head, _reused=True)
+
     with _clone_destination(path, repo, git=git) as create:
         if create:
             github.clone_repository(repo, path, branch=branch)

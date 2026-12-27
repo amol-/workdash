@@ -2964,8 +2964,12 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         session.backend.github_client, "fetch_branchdiff_base", lambda _: base_branch
     )
 
+    comparison_ref = None
+
     def launch_diff(path, command, **kwargs):
+        nonlocal comparison_ref
         _, _, base_ref, option, pull_request = shlex.split(command[-1])
+        comparison_ref = base_ref
         assert (option, pull_request) == ("--pull-request", f"{base_repo}#7")
         if base_repo == "fork/repo":
             assert base_ref == "origin/main"
@@ -3000,6 +3004,22 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         launch.assert_called_once_with(["code", "."], cwd=str(worktree))
     else:
         launch.assert_not_called()
+
+    if base_repo != "fork/repo":
+        original_base = local_checkout_git(worktree, "rev-parse", comparison_ref)
+        # Git cannot keep release and release/2026 as refs in the same namespace.
+        local_checkout_git(base_remote, "switch", "main")
+        local_checkout_git(base_remote, "branch", "-D", base_branch)
+        base_branch = "release"
+        local_checkout_git(base_remote, "branch", base_branch)
+        path, retargeted_ref = session.prepare_branch_diff(
+            session.work_items[0], refresh_existing_upstream=False
+        )
+        assert path == str(worktree)
+        assert local_checkout_git(path, "rev-parse", retargeted_ref) == local_checkout_git(
+            base_remote, "rev-parse", base_branch
+        )
+        assert local_checkout_git(path, "rev-parse", comparison_ref) == original_base
 
 
 def test_autostart_does_not_launch_where_the_redirected_pull_requests_agent_lives(

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
@@ -733,9 +734,10 @@ class GitHelper:
         return True
 
     def fetch_pull_request_base(self, checkout: Path, repo: str, number: int, branch: str) -> str:
-        """Fetch the selected base into a PR-specific ref without changing remotes."""
-        # GitHub names such as .github aren't valid Git ref components.
-        base_ref = f"refs/workdash/pr-base/{repo.lower().encode().hex()}/{number}"
+        """Fetch the selected base into a private ref without changing remotes."""
+        # Keep open diffs on their original branch without Git ref prefix conflicts.
+        branch_key = sha256(branch.encode()).hexdigest()
+        base_ref = f"refs/workdash/pr-base/{repo.lower().encode().hex()}/{number}-{branch_key}"
         try:
             with self._repository_write_lock(checkout):
                 subprocess.run(
