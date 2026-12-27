@@ -21,6 +21,8 @@ from workdash.repo_worktree import (
     existing_worktree_for_branch,
     existing_worktree_path,
     main_repo_path,
+    prepare_branch_diff,
+    prepare_review_checkout,
     prepare_worktree,
     worktree_path,
 )
@@ -4077,6 +4079,122 @@ def test_checkout_progress_during_another_native_worktree_add(
         finally:
             unhook.touch()
         adding.result(5)
+
+
+def test_fork_inspection_checkout_rolls_back_invalid_tracking(tmp_path, checkout_clone):
+    source, git = checkout_clone
+    github = MagicMock()
+    github.fetch_worktree_head.return_value = ("issue-42", "fork/repo")
+    upstream = "main"
+
+    def clone(repo, path, branch):
+        git(tmp_path, "clone", "--origin", "origin", "--branch", branch, str(source), str(path))
+        git(path, "remote", "set-url", "origin", f"https://github.com/{repo}.git")
+        git(path, "branch", f"--set-upstream-to=origin/{upstream}", branch)
+
+    github.clone_repository.side_effect = clone
+    pr = make_pr(99)
+    helper = GitHelper()
+    path = tmp_path / ".workdash-fork-inspections/owner/repo/99/fork_repo_99"
+
+    with pytest.raises(RuntimeError, match="Cannot verify worktree"):
+        prepare_review_checkout(str(tmp_path), pr, git=helper, github_client=github)
+    assert not path.exists()
+
+    upstream = "issue-42"
+    assert prepare_review_checkout(str(tmp_path), pr, git=helper, github_client=github) == (
+        path,
+        "issue-42",
+    )
+    assert git(path, "rev-parse", "--symbolic-full-name", "@{upstream}") == (
+        "refs/remotes/origin/issue-42"
+    )
+
+
+@pytest.mark.parametrize("issue_first", [False, True])
+def test_fork_inspection_checkout_and_unrelated_issue_coexist(
+    tmp_path, monkeypatch, checkout_clone, issue_first
+):
+    main, git = checkout_clone
+    fork = tmp_path / "fork.git"
+    git(tmp_path, "clone", "--bare", str(main), str(fork))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{fork}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/fork/repo.git")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{main}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "https://github.com/owner/repo.git")
+    github = MagicMock()
+    github.fetch_worktree_head.return_value = ("issue-42", "fork/repo")
+    github.fetch_branchdiff_base.return_value = "main"
+    github.clone_repository.side_effect = lambda repo, path, branch=None: git(
+        tmp_path,
+        "clone",
+        *(["--branch", branch] if branch is not None else []),
+        f"https://github.com/{repo}.git",
+        str(path),
+    )
+
+    issue = make_issue(42, "fork/repo")
+
+    def open_issue_with_local_upstream():
+        checkout = Path(ensure_worktree(str(tmp_path), issue, github_client=github))
+        assert checkout == tmp_path / "fork_repo_42"
+        git(checkout, "branch", "team-base")
+        git(checkout, "branch", "--set-upstream-to=team-base", "issue-42")
+        return checkout
+
+    if issue_first:
+        issue_checkout = open_issue_with_local_upstream()
+    pr = make_linked_pr(99, 42)
+    git_helper = GitHelper()
+    checkout, branch = prepare_review_checkout(
+        str(tmp_path), pr, git=git_helper, github_client=github
+    )
+    assert checkout == tmp_path / ".workdash-fork-inspections/owner/repo/99/fork_repo_42"
+    assert git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir") == str(
+        checkout / ".git"
+    )
+    assert branch == "issue-42"
+    if not issue_first:
+        issue_checkout = open_issue_with_local_upstream()
+
+    assert existing_worktree_path(str(tmp_path), issue) == issue_checkout
+    assert git(issue_checkout, "branch", "--show-current") == "issue-42"
+    assert git(issue_checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == (
+        "refs/heads/team-base"
+    )
+    assert git(checkout, "rev-parse", "HEAD") == git(fork, "rev-parse", "issue-42")
+    assert git(checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == (
+        "refs/remotes/origin/issue-42"
+    )
+
+    initial = git(checkout, "rev-parse", "HEAD")
+    updated = git(
+        fork,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        "-p",
+        initial,
+        "-m",
+        "update PR",
+        f"{initial}^{{tree}}",
+    )
+    git(fork, "update-ref", "refs/heads/issue-42", updated)
+    assert prepare_review_checkout(str(tmp_path), pr, git=git_helper, github_client=github) == (
+        checkout,
+        branch,
+    )
+    assert git(checkout, "rev-parse", "HEAD") == initial
+    diff_checkout, base = prepare_branch_diff(
+        str(tmp_path), pr, git=git_helper, github_client=github, refresh_existing_upstream=True
+    )
+    assert diff_checkout == checkout
+    assert git(checkout, "rev-parse", base) == git(main, "rev-parse", "main")
+    assert git(checkout, "rev-parse", "HEAD") == updated
 
 
 def test_same_repository_pr_in_fork_reuses_origin_only_checkout(

@@ -1912,7 +1912,9 @@ def test_code_dialog_actions_target_the_item_selected_when_the_dialog_opened(
     terminal_calls: list[WorkItem] = []
     app = WorkdashApp(
         session=session,
-        worktree_callback=lambda item: worktree_calls.append(item) or "/tmp/worktree",
+        worktree_callback=lambda item: (
+            worktree_calls.append(item) or ("/tmp/worktree", "origin/main")
+        ),
         terminal_callback=lambda item: terminal_calls.append(item) or {"status": "opened"},
         edit_choices=_DEFAULT_TUI_CONFIG.tui_edit_choices(),
         now_utc=now_utc,
@@ -1961,7 +1963,7 @@ def test_agent_names_with_markup_characters_are_shown_literally() -> None:
     app = WorkdashApp(
         work_items=[work_item],
         code_choices=config.tui_code_choices(),
-        worktree_callback=lambda item: "/tmp/worktree",
+        worktree_callback=lambda item: ("/tmp/worktree", "origin/main"),
         launch_callback=lambda item, tool, autostart=False: {"status": "launched"},
         now_utc=datetime(2026, 2, 26, 0, 0, 0, tzinfo=UTC),
     )
@@ -2006,7 +2008,9 @@ def test_workdash_app_uses_only_configured_tui_agent_choices(
         analyze_callback=lambda item, tool="codex": (
             analyze_calls.append((item, tool)) or "/tmp/analysis.md"
         ),
-        worktree_callback=lambda item: worktree_attempts.append(item) or "/tmp/worktree",
+        worktree_callback=lambda item: (
+            worktree_attempts.append(item) or ("/tmp/worktree", "origin/main")
+        ),
         launch_callback=lambda item, tool="codex", autostart=False: (
             launch_calls.append((item, tool)) or {"status": "launched"}
         ),
@@ -2065,7 +2069,7 @@ def test_workdash_app_reports_shared_analysis_failure_without_opening_viewer() -
     analyze_calls: list[tuple[WorkItem, str]] = []
     worktree_attempts: list[WorkItem] = []
 
-    def worktree_callback(item: WorkItem) -> str:
+    def worktree_callback(item: WorkItem) -> tuple[str, str | None]:
         worktree_attempts.append(item)
         raise RuntimeError("unexpected TUI worktree prep")
 
@@ -5329,7 +5333,8 @@ def test_edit_menu_diff_uses_the_selected_worktree(
 ):
     items = _search_work_items()[:2]
     item = items[item_index]
-    prepare = MagicMock(return_value=str(tmp_path))
+    comparison_ref = "origin/release" if item.item_type == WorkItemType.PR else None
+    prepare = MagicMock(return_value=(str(tmp_path), comparison_ref))
     if preparation_fails:
         prepare.side_effect = RuntimeError("worktree failed")
     launch = MagicMock()
@@ -5351,7 +5356,7 @@ def test_edit_menu_diff_uses_the_selected_worktree(
             if preparation_fails:
                 launch.assert_not_called()
             else:
-                launch.assert_called_once_with(str(tmp_path), item, github_client=None)
+                launch.assert_called_once_with(str(tmp_path), item, comparison_ref=comparison_ref)
             _assert_no_modal_screens(app)
 
     asyncio.run(run())

@@ -103,7 +103,7 @@ def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)
         primary_address=primary_address,
     )
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
-    monkeypatch.setattr(control, "prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path))
+    monkeypatch.setattr(control, "prepare_review_checkout", lambda *a, **k: (tmp_path, "main"))
     backend.github_client.fetch_launch_context.return_value = {
         "state": "OPEN",
         "author": {"login": "me"},
@@ -788,7 +788,7 @@ def test_closed_pr_needs_no_worktree(setup_review, monkeypatch, state):
     session.config.agents.clear()
     session.backend.github_client.fetch_launch_context.return_value = {"state": state}
     worktree = MagicMock(side_effect=RuntimeError("head unavailable"))
-    monkeypatch.setattr(control, "prepare_worktree", worktree)
+    monkeypatch.setattr(control, "prepare_review_checkout", worktree)
     result = session.review(target="owner/repo#PR-2")
     assert result["status"] == "nothing_to_review"
     worktree.assert_not_called()
@@ -875,7 +875,7 @@ def test_review_documents_are_not_staged_in_linked_worktree(setup_review, monkey
     subprocess.run(
         ["git", "-C", str(repo), "worktree", "add", "-qb", "review", str(worktree)], check=True
     )
-    monkeypatch.setattr(control, "prepare_worktree", lambda *a, **k: SimpleNamespace(path=worktree))
+    monkeypatch.setattr(control, "prepare_review_checkout", lambda *a, **k: (worktree, "main"))
     (worktree / "real-change.txt").write_text("change")
     contents = [
         "Review outcome: success\nOutcome: changes requested\nInline comments: fix the race",
@@ -905,7 +905,7 @@ def test_review_documents_are_not_staged_in_linked_worktree(setup_review, monkey
 def test_selected_agent_reviews_the_pr_head_in_a_temporary_worktree(
     setup_review, monkeypatch, tmp_path
 ):
-    from workdash.repo_worktree import prepare_worktree
+    from workdash.repo_worktree import prepare_review_checkout
 
     session, source = setup_review
     install_pane_launch(monkeypatch)
@@ -982,7 +982,7 @@ def test_selected_agent_reviews_the_pr_head_in_a_temporary_worktree(
     session.backend.resolve_analyze_command_tokens.side_effect = (
         session.config.analyze_agent_command_tokens
     )
-    monkeypatch.setattr(control, "prepare_worktree", prepare_worktree)
+    monkeypatch.setattr(control, "prepare_review_checkout", prepare_review_checkout)
     session.backend.github_client.fetch_worktree_head.return_value = ("feature", "owner/repo")
 
     result = session.review(target="owner/repo#PR-2", agent="selected")
@@ -1367,18 +1367,6 @@ def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, c
     assert not document.exists()
 
 
-def test_review_rejects_cross_repository_pr_before_preparing_checkout(setup_review, monkeypatch):
-    session, _ = setup_review
-    session.backend.github_client.fetch_worktree_head.return_value = ("feature", "fork/repo")
-    prepare = MagicMock()
-    monkeypatch.setattr(control, "prepare_worktree", prepare)
-
-    with pytest.raises(RuntimeError, match=r"owner/repo#2.*fork/repo.*unsupported"):
-        session.review(target="owner/repo#PR-2")
-
-    prepare.assert_not_called()
-
-
 def test_shared_review_reports_each_retry_pane(setup_review, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -1565,13 +1553,13 @@ def test_review_checkout_preparation_leaves_session_and_other_reviews_available(
         if item.number == 2:
             preparing.set()
             assert release.wait(10)
-        return SimpleNamespace(path=path)
+        return path, "main"
 
     def review(item, **kwargs):
         return {"status": "reviewed", "document_path": str(kwargs["document"])}
 
     monkeypatch.setattr(control, "Future", ObservedFuture)
-    monkeypatch.setattr(control, "prepare_worktree", prepare)
+    monkeypatch.setattr(control, "prepare_review_checkout", prepare)
     monkeypatch.setattr(control, "review_pull_request", review)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(session.review, target="owner/repo#PR-2")

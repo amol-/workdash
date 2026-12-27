@@ -30,7 +30,6 @@ from .dashboard_record import DashboardRecords
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
-from .repo_worktree import require_same_repository_pr
 from .work_instruction import work_prompt_fields
 from .work_state import PullRequestWorkState
 
@@ -993,27 +992,17 @@ def launch_terminal_context(
 
 
 def launch_branchdiff_context(
-    repo_path: str, item: WorkItem | None = None, *, github_client=None
+    repo_path: str, item: WorkItem | None = None, *, comparison_ref: str | None = None
 ) -> ZellijPaneLaunch:
-    """Open branchdiff TUI in zellij rooted at the given repository path.
-
-    This launches the `workdash branchdiff` command as a standalone subprocess
-    in a new zellij pane. The command will display a side-by-side diff viewer
-    for the git repository at repo_path.
-    """
+    """Open Branch Diff in Zellij with the prepared comparison ref, if any."""
     if not isinstance(repo_path, str) or not repo_path.strip():
         raise ValueError("Repository path must be a non-empty string.")
 
     branchdiff_command = ["workdash", "branchdiff"]
+    if comparison_ref is not None:
+        branchdiff_command.append(comparison_ref)
     if item is not None and item.item_type == WorkItemType.PR:
-        github = github_client if github_client is not None else GitHubClient()
-        base = github.fetch_branchdiff_base(item)
-        require_same_repository_pr(item, base)
-        branch, _ = base
-        # Use the local tracking ref so opening the diff needs no Git transport.
-        branchdiff_command.extend(
-            [f"origin/{branch}", "--pull-request", f"{item.repo}#{item.number}"]
-        )
+        branchdiff_command.extend(["--pull-request", f"{item.repo}#{item.number}"])
 
     user_shell = os.environ.get("SHELL", "/bin/sh")
     command = [user_shell, "-ic", shlex.join(branchdiff_command)]

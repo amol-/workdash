@@ -21,7 +21,7 @@ Feature: Review pull request changes from the dashboard
     Then the header reports that the selected pull request is unavailable instead of showing another pull request
 
   @id:F-TUI-BRANCHDIFF-SPAWN-S003
-  Scenario: Decline a comparison from a fork into its parent
+  Scenario: Compare a contributor's changes with the selected release branch in the parent repository
     Given the selected pull request proposes changes from a fork into its parent and its linked issue already has a checkout
     When I press "e" and choose the branchdiff entry from the edit menu
-    Then the dashboard reports that the cross-repository pull request is unsupported and does not open a diff pane
+    Then the new diff pane shows the parent release renderer and the contributor's proposed renderer side by side

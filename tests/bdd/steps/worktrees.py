@@ -343,6 +343,36 @@ def _leave_issue_work(scenario_state, worktree_remote, tmp_path, monkeypatch):
     scenario_state["panes"].clear()  # The user has exited the previous shell.
 
 
+@given("I closed the terminal for an issue whose branch follows another local branch")
+def _leave_issue_tracking_local_branch(scenario_state, worktree_remote, tmp_path, monkeypatch):
+    _select_new_issue(scenario_state, worktree_remote)
+    _open_from_code_menu("t", scenario_state, tmp_path, monkeypatch)
+    checkout = scenario_state.pop("terminal_cwd")
+    _git(checkout, "branch", "team-base")
+    _git(checkout, "branch", "--set-upstream-to=team-base", "issue-42")
+    scenario_state["original_checkout"] = checkout
+    scenario_state["panes"].clear()
+
+
+@given("the upstream branch has a new commit")
+def _advance_local_branch(scenario_state, tmp_path):
+    checkout = scenario_state["original_checkout"]
+    base = tmp_path / "team-checkout"
+    _git(checkout, "worktree", "add", str(base), "team-base")
+    (base / "source.py").write_text(_REMOTE_EDIT)
+    _git(
+        base,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-am",
+        "Update team base",
+    )
+    scenario_state["upstream_head"] = _git(base, "rev-parse", "HEAD")
+
+
 @given("my authored pull request closes the issue and has review feedback")
 def _add_linked_pr_feedback(scenario_state, monkeypatch):
     github = install_fake_github(monkeypatch)
@@ -739,6 +769,14 @@ def _same_checkout_with_local_edits(scenario_state):
 @then("the latest remote changes are visible in the checkout")
 def _checkout_has_updated_code(scenario_state):
     assert (scenario_state["terminal_cwd"] / "source.py").read_text() == _REMOTE_EDIT
+
+
+@then("the terminal opens in the same checkout with the upstream changes")
+def _checkout_has_local_upstream_code(scenario_state):
+    checkout = scenario_state["terminal_cwd"]
+    assert checkout == scenario_state["original_checkout"]
+    assert _git(checkout, "rev-parse", "HEAD") == scenario_state["upstream_head"]
+    _checkout_has_updated_code(scenario_state)
 
 
 def _git(cwd, *args):

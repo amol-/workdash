@@ -78,6 +78,13 @@ Feature: Start and resume work on the dashboard
     Then the terminal opens in the same checkout with my local changes
     And the latest remote changes are visible in the checkout
 
+  @id:F-WORKTREES-REUSE-S002
+  Scenario: Pick up changes from the issue branch's configured upstream
+    Given I closed the terminal for an issue whose branch follows another local branch
+    And the upstream branch has a new commit
+    When I press "c" and choose "t" from the code menu
+    Then the terminal opens in the same checkout with the upstream changes
+
   @id:F-CODING-LAUNCH-S046
   Scenario: Plan how to continue linked pull request work from the issue checkout
     Given I closed the terminal for an issue after making local edits

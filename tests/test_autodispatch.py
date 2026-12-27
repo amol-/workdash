@@ -2035,7 +2035,7 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
     }
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        "workdash.control.session.prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path)
+        "workdash.control.session.prepare_review_checkout", lambda *a, **k: (tmp_path, "main")
     )
     monkeypatch.setattr("workdash.agent_execution.executor", MagicMock(run_in_pane=reviewer))
     monkeypatch.setattr("workdash.launcher.zellij", MagicMock(load_zellij_panes=lambda _: []))
@@ -2102,7 +2102,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     )
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        "workdash.control.session.prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path)
+        "workdash.control.session.prepare_review_checkout", lambda *a, **k: (tmp_path, "main")
     )
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(

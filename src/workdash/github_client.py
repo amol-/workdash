@@ -141,7 +141,6 @@ _ANALYSIS_PR_CONTEXT_JSON_FIELDS = (
     "comments,reviews"
 )
 _HEAD_METADATA_JSON_FIELDS = "headRefName,headRepository,headRepositoryOwner"
-_BASE_METADATA_JSON_FIELDS = "baseRefName,headRepository,headRepositoryOwner"
 
 
 TODO_LABEL = "workdash-todo"
@@ -1933,7 +1932,7 @@ class GitHubClient:
             )
         return head_ref, self._head_repo_from_payload(payload, item.repo)
 
-    def fetch_branchdiff_base(self, item: WorkItem) -> tuple[str, str]:
+    def fetch_branchdiff_base(self, item: WorkItem) -> str:
         payload = self._run_json_command(
             item=item,
             command=[
@@ -1944,7 +1943,7 @@ class GitHubClient:
                 "--repo",
                 item.repo,
                 "--json",
-                _BASE_METADATA_JSON_FIELDS,
+                "baseRefName",
             ],
             context_label="branchdiff base branch",
         )
@@ -1954,7 +1953,7 @@ class GitHubClient:
                 f"Invalid branchdiff base branch payload for {item.item_type.value} "
                 f"{item.repo}#{item.number}: expected a non-empty baseRefName."
             )
-        return base_ref_name.strip(), self._head_repo_from_payload(payload, item.repo)
+        return base_ref_name.strip()
 
     def create_issue_branch(self, repo: str, number: int, branch: str) -> None:
         """Create a GitHub branch linked to an issue."""
@@ -1970,7 +1969,7 @@ class GitHubClient:
                 f"Failed to create linked branch {branch} for {repo}#{number}."
             ) from exc
 
-    def clone_repository(self, repo: str, target: Path) -> None:
+    def clone_repository(self, repo: str, target: Path, *, branch: str | None = None) -> None:
         try:
             # Pin Workdash's origin-only contract without overriding other Git config.
             subprocess.run(
@@ -1984,6 +1983,7 @@ class GitHubClient:
                     "--",
                     "--origin",
                     "origin",
+                    *(["--branch", branch] if branch is not None else []),
                 ],
                 check=True,
                 capture_output=True,

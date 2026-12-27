@@ -732,6 +732,36 @@ class GitHelper:
             ) from exc
         return True
 
+    def fetch_pull_request_base(self, checkout: Path, repo: str, number: int, branch: str) -> str:
+        """Fetch the selected base into a PR-specific ref without changing remotes."""
+        # GitHub names such as .github aren't valid Git ref components.
+        base_ref = f"refs/workdash/pr-base/{repo.lower().encode().hex()}/{number}"
+        try:
+            with self._repository_write_lock(checkout):
+                subprocess.run(
+                    [
+                        "git",
+                        *_FETCH_CONFIG,
+                        "fetch",
+                        "--no-write-fetch-head",
+                        "--no-tags",
+                        "--no-prune",
+                        "--refmap=",
+                        "--",
+                        f"https://github.com/{repo}.git",
+                        f"+refs/heads/{branch}:{base_ref}",
+                    ],
+                    cwd=checkout,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise RuntimeError(
+                f"Failed to fetch {repo}#{number}'s base branch {branch}: {safe_error(exc)}"
+            ) from exc
+        return base_ref
+
     def refresh_origin_head(self, main_path: Path, *, configure_fetch: bool = True) -> None:
         """Fetch the current default branch and update origin/HEAD."""
         remote_head = subprocess.run(
@@ -1134,14 +1164,25 @@ class GitHelper:
             .stdout.strip()
             .removeprefix("refs/heads/")
         )
+        remote = (
+            subprocess.run(
+                ["git", "config", "--get", f"branch.{branch}.remote"],
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if branch
+            else ""
+        )
+        remote = remote or "origin"
         refspecs = subprocess.run(
-            ["git", "config", "--get-all", "remote.origin.fetch"],
+            ["git", "config", "--get-all", f"remote.{remote}.fetch"],
             cwd=worktree,
             capture_output=True,
             text=True,
         ).stdout.splitlines()
         command = ["git", *_FETCH_CONFIG, "fetch"]
-        fetch_args = ["origin"]
+        fetch_args = [remote]
         branch_ref = f"refs/heads/{branch}"
         identity_map = f"{branch_ref}:{branch_ref}"
         if (
@@ -1164,7 +1205,7 @@ class GitHelper:
                     and not dest.startswith("refs/heads/")
                 ]
                 command.extend(f"--refmap={spec}" for spec in (refspecs or [""]))
-                fetch_args = ["--", "origin", branch_ref]
+                fetch_args = ["--", remote, branch_ref]
         return subprocess.run([*command, *fetch_args], cwd=worktree, capture_output=True, text=True)
 
     def _repository_write_lock(self, repo_path: Path) -> Lock:

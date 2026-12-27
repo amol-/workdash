@@ -854,7 +854,7 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
     monkeypatch.setattr(
-        control_module, "prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path)
+        control_module, "prepare_review_checkout", lambda *a, **k: (tmp_path, "main")
     )
     monkeypatch.setattr(control_module, "review_pull_request", blocking_review)
     monkeypatch.setattr(
@@ -2343,7 +2343,7 @@ def test_main_code_reports_server_error_before_local_worktree(
 
     monkeypatch.setattr(workdash_module, "WorkdashControlClient", FakeControlClient)
     monkeypatch.setattr(
-        workdash_module,
+        control_module,
         "ensure_worktree",
         lambda _workdir, _item: (_ for _ in ()).throw(AssertionError("unexpected worktree")),
     )

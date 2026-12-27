@@ -1029,21 +1029,15 @@ def test_pane_launch_rejects_missing_configured_shell(tmp_path, monkeypatch, lau
 
 
 def test_launch_branchdiff_context_passes_selected_pr_and_base_ref(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    captured: list[tuple[list[str], dict[str, object]]] = []
+    checkout = tmp_path / "owner_repo_42"
+    captured: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
         command = args[0]
-        assert command[0] != "git", "branchdiff launch should not need Git transport"
-        captured.append((command, kwargs))
-        if command[:3] == ["gh", "pr", "view"]:
-            return subprocess.CompletedProcess(
-                args=command,
-                returncode=0,
-                stdout='{"baseRefName":"release/2026"}',
-                stderr="",
-            )
+        assert command[0] not in {"gh", "git"}
+        captured.append(command)
         mark_pane_started(command, "8")
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
@@ -1054,31 +1048,20 @@ def test_launch_branchdiff_context_passes_selected_pr_and_base_ref(
     )
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    launch_branchdiff_context("/tmp/amol-_repoze.who_52", make_work_item(WorkItemType.PR))
+    launch_branchdiff_context(
+        str(checkout), make_work_item(WorkItemType.PR), comparison_ref="origin/release/2026"
+    )
 
-    assert captured[0][0] == [
-        "gh",
-        "pr",
-        "view",
-        "42",
-        "--repo",
-        "owner/repo",
-        "--json",
-        "baseRefName,headRepository,headRepositoryOwner",
-    ]
-    assert captured[0][1]["check"] is True
-    assert captured[0][1]["capture_output"] is True
-    assert captured[0][1]["text"] is True
-    assert len(captured) == 2
-    assert pane_launch(captured[1][0]) == (
+    [command] = captured
+    assert pane_launch(command) == (
         [
             "/usr/bin/zellij",
             "action",
             "new-pane",
             "--name",
-            "diff_amol-_repoze.who_52",
+            "diff_owner_repo_42",
             "--cwd",
-            "/tmp/amol-_repoze.who_52",
+            str(checkout),
             "--close-on-exit",
         ],
         [

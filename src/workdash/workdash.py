@@ -44,7 +44,6 @@ from .launcher import (
     open_markdown,
 )
 from .models import WorkItem, WorkItemType, format_type_label
-from .repo_worktree import ensure_worktree
 from .tui.app import WorkdashApp
 
 
@@ -603,13 +602,7 @@ class WorkdashCommands:
                 session.list_items(refresh=True)
                 and (session.work_items, session.suggestion_markers)
             ),
-            worktree_callback=lambda item: ensure_worktree(
-                config.workdir,
-                item,
-                git=session.git,
-                github_client=backend.github_client,
-                todo_repository=config.todo_repository,
-            ),
+            worktree_callback=session.prepare_branch_diff,
             analyze_callback=lambda item, tool: session.analyze(
                 target=format_work_item_id(item), agent=tool, prefer_cache=(tool == "cached")
             )["path"],

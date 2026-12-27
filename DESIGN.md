@@ -106,8 +106,8 @@ other worktrees' private refs from connectivity checks (Git 2.41 or newer).
 Fetch does not update those refs. On older Git, concurrent fetch and worktree
 creation can still fail.
 
-Workdash supports pull request workflows only when the head and base are in the
-same repository. A fork is an ordinary repository: a PR between two branches
-of that fork is supported, but a PR from the fork to its parent is not. When
-Workdash already knows the repositories differ, it reports the operation as
-unsupported; it does not probe for cross-repository PRs or try a fallback.
+Only autonomous review and Branch Diff support pull requests from a contributor
+fork. They reuse a published checkout only if it tracks the PR head on `origin`;
+otherwise they use a separate inspection clone so they don't occupy an ordinary
+work branch. Branch Diff takes its comparison branch from the base repository
+without adding a remote.

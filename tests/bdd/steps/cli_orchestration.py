@@ -13,6 +13,7 @@ from pytest_bdd import given, parsers, then, when
 
 import workdash.github_client as github_client_module
 from gh_work_state_fake import failure, install_fake_github
+from workdash import repo_worktree as repo_worktree_module
 from workdash.backend import compute_suggestion_markers
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
@@ -170,11 +171,12 @@ def _run_workdash(
         monkeypatch.setattr(workdash_module, "WorkdashControlClient", FakeControlClient)
         install_zellij_agent_fakes(scenario_state, monkeypatch)
         if "known_worktree_path" in scenario_state:
-            monkeypatch.setattr(
-                control_module,
-                "existing_worktree_path",
-                lambda _workdir, _item, **kwargs: scenario_state["known_worktree_path"],
-            )
+            for module in (control_module, repo_worktree_module):
+                monkeypatch.setattr(
+                    module,
+                    "existing_worktree_path",
+                    lambda _workdir, _item, **kwargs: scenario_state["known_worktree_path"],
+                )
         monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
         if not scenario_state.get("real_launch_context"):
             monkeypatch.setattr(
@@ -214,17 +216,6 @@ def _run_workdash(
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: config)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
-    monkeypatch.setattr(
-        workdash_module,
-        "ensure_worktree",
-        lambda workdir, item, **_kwargs: (
-            scenario_state.setdefault("ensure_calls", []).append((workdir, item))
-            or str(Path(workdir) / "owner_repo_1")
-        ),
-    )
-    # Also mock repo_worktree.ensure_worktree for control.py which imports it directly
-    import workdash.repo_worktree as repo_worktree_module
-
     monkeypatch.setattr(
         repo_worktree_module,
         "ensure_worktree",

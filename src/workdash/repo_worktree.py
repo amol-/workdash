@@ -16,7 +16,13 @@ from weakref import WeakValueDictionary
 
 from .git import GitHelper, verify_pr_checkout
 from .github_client import GitHubClient
-from .models import WorkItem, WorkItemType, accepted_worktree_numbers, worktree_item_number
+from .models import (
+    WorkItem,
+    WorkItemKind,
+    WorkItemType,
+    accepted_worktree_numbers,
+    worktree_item_number,
+)
 
 _DestinationKey = tuple[Path]
 _CreationKey = Path | _DestinationKey | tuple[Path, str] | tuple[_DestinationKey, str]
@@ -221,6 +227,109 @@ def prepare_worktree(
         todo_repository=todo_repository,
         expected_head=expected_head,
     )
+
+
+def editor_worktree(
+    workdir: str,
+    item: WorkItem,
+    *,
+    git: GitHelper,
+    github_client: GitHubClient,
+    todo_repository: str = "",
+    expected_head: tuple[str, str] | None = None,
+) -> Path:
+    """Prepare an editor checkout without refreshing one the editor can reuse."""
+    existing = existing_worktree_path(workdir, item, git=git)
+    if existing is None and item.item_type == WorkItemType.PR:
+        expected_head = expected_head or github_client.fetch_worktree_head(item)
+        require_same_repository_pr(item, expected_head)
+        if item.kind == WorkItemKind.AUTHORED_PR:
+            branch, repo = expected_head
+            existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
+            if existing is not None:
+                verify_pr_checkout(existing, expected_head, git=git)
+    if existing is not None:
+        return existing
+    return Path(
+        ensure_worktree(
+            workdir,
+            item,
+            git=git,
+            github_client=github_client,
+            todo_repository=todo_repository,
+            expected_head=expected_head,
+        )
+    )
+
+
+def prepare_review_checkout(
+    workdir: str,
+    item: WorkItem,
+    *,
+    git: GitHelper,
+    github_client: GitHubClient,
+    todo_repository: str = "",
+) -> tuple[Path, str]:
+    """Find the PR's checkout without refreshing its working branch for detached review."""
+    head = github_client.fetch_worktree_head(item)
+    branch, repo = head
+    if repo.lower() != item.repo.lower():
+        path, _ = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
+    else:
+        path = prepare_worktree(
+            workdir,
+            item,
+            git=git,
+            github_client=github_client,
+            todo_repository=todo_repository,
+            expected_head=head,
+        ).path
+    return path, branch
+
+
+def prepare_branch_diff(
+    workdir: str,
+    item: WorkItem,
+    *,
+    git: GitHelper,
+    github_client: GitHubClient,
+    todo_repository: str = "",
+    refresh_existing_upstream: bool,
+) -> tuple[Path, str | None]:
+    """Prepare the checkout and comparison ref before opening Branch Diff."""
+    head = github_client.fetch_worktree_head(item) if item.item_type == WorkItemType.PR else None
+    base = github_client.fetch_branchdiff_base(item) if head is not None else None
+    if head is not None and head[1].lower() != item.repo.lower():
+        path, reused = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
+        if reused:
+            git.refresh_pr_head(path, head)
+        assert base is not None
+        return path, git.fetch_pull_request_base(path, item.repo, item.number, base)
+
+    if refresh_existing_upstream:
+        checkout = prepare_worktree(
+            workdir,
+            item,
+            git=git,
+            github_client=github_client,
+            todo_repository=todo_repository,
+            expected_head=head,
+        )
+        if checkout._reused:
+            # The dashboard follows the checkout's own upstream, even for a linked issue.
+            _pull_existing(checkout.path, git=git)
+        path = checkout.path
+    else:
+        path = editor_worktree(
+            workdir,
+            item,
+            git=git,
+            github_client=github_client,
+            todo_repository=todo_repository,
+            expected_head=head,
+        )
+    # Same-repository diffs use the local tracking ref without fetching the base.
+    return path, f"origin/{base}" if base is not None else None
 
 
 @dataclass(frozen=True)
@@ -442,6 +551,30 @@ def issue_branch_number(branch: str) -> int | None:
     """Return the issue number of a branch named the way ``ensure_worktree`` names an issue's."""
     match = _ISSUE_BRANCH_RE.match(branch)
     return int(match.group(1)) if match else None
+
+
+def _prepare_fork_checkout(
+    workdir: str,
+    item: WorkItem,
+    head: tuple[str, str],
+    *,
+    git: GitHelper,
+    github: GitHubClient,
+) -> tuple[Path, bool]:
+    """Reuse a published checkout that tracks the PR head, or prepare a private clone."""
+    branch, repo = head
+    existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
+    if existing is not None and git.branch_tracks_repository(existing, branch, repo):
+        return existing, True
+
+    # A private clone keeps this PR's branch out of the fork's ordinary worktrees.
+    private = Path(workdir).expanduser() / ".workdash-fork-inspections" / item.repo.lower()
+    path = worktree_path(str(private / str(item.number)), repo, worktree_item_number(item))
+    with _clone_destination(path, repo, git=git) as create:
+        if create:
+            github.clone_repository(repo, path, branch=branch)
+        verify_pr_checkout(path, head, git=git)
+    return path, not create
 
 
 @dataclass
@@ -717,26 +850,38 @@ def _ensure_clone(
     main: Path, repo: str, todo_target: str | None, *, git: GitHelper, github, create: bool = True
 ) -> bool:
     """Ensure the backing clone is ready and report whether this call created it."""
-    _probe_workdir_case(main.parent.resolve())
-    key = _destination_key(main.resolve())
+    with _clone_destination(main, repo, git=git, create=create) as clone:
+        if clone:
+            if todo_target is not None and ":" in repo:
+                git.clone_repository(repo, main)
+            else:
+                github.clone_repository(repo, main)
+    return clone
+
+
+@contextlib.contextmanager
+def _clone_destination(
+    path: Path, repo: str, *, git: GitHelper, create: bool = True
+) -> Iterator[bool]:
+    """Reserve a destination until its clone is published or rolled back."""
+    _probe_workdir_case(path.parent.resolve())
+    key = _destination_key(path.resolve())
     with _reserve_creation((key,)):
-        if main.exists():
-            _require_repository_paths(repo, main, git=git)
-        elif create:
-            with _unpublished_path(main, key):
+        if path.exists():
+            _require_repository_paths(repo, path, git=git)
+            yield False
+        elif not create:
+            yield False
+        else:
+            with _unpublished_path(path, key):
                 # Git's path-conditional config and hooks need the final destination.
-                main.mkdir(parents=True)
+                path.mkdir(parents=True)
                 try:
-                    if todo_target is not None and ":" in repo:
-                        git.clone_repository(repo, main)
-                    else:
-                        github.clone_repository(repo, main)
+                    yield True
                 except BaseException:
                     with contextlib.suppress(FileNotFoundError):
-                        shutil.rmtree(main)
+                        shutil.rmtree(path)
                     raise
-            return True
-    return False
 
 
 def _refresh_checkout_base(main: Path, repo: str, *, is_pr: bool, git: GitHelper) -> None:

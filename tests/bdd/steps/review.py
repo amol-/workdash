@@ -7,7 +7,6 @@ import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,7 +20,7 @@ import workdash.workdash as cli
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.session import format_work_item_id
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.repo_worktree import prepare_worktree
+from workdash.repo_worktree import prepare_review_checkout
 from workdash.tui.app import BusyScreen, CodeDialog
 from workdash.tui.dialogs import ReviewDialog
 
@@ -103,7 +102,7 @@ def review_state(monkeypatch, tmp_path):
         "worktree": tmp_path,
         "head": head,
     }
-    monkeypatch.setattr(control, "prepare_worktree", lambda *a, **k: SimpleNamespace(path=tmp_path))
+    monkeypatch.setattr(control, "prepare_review_checkout", lambda *a, **k: (tmp_path, "main"))
 
     def run_in_pane(*, prompt, cwd=None, **kwargs):
         path = re.search(r"completion document at (\S+)", prompt).group(1)
@@ -125,27 +124,30 @@ def pr_available(review_state):
     pass
 
 
-@given("an open pull request in a fork closes an issue whose worktree is on a different branch")
+@given(
+    "an open pull request from a contributor fork closes an issue in the parent repository "
+    "whose worktree is on a different branch"
+)
 def fork_pr_with_linked_worktree(review_state, monkeypatch):
     session = review_state["session"]
     repo = review_state["worktree"]
     workdir = repo / "work"
     workdir.mkdir()
-    issue_checkout = workdir / "fork_repo_1"
+    issue_checkout = workdir / "owner_repo_1"
     session.config = replace(session.config, workdir=str(workdir))
-    session.work_items[0] = replace(
-        session.work_items[0],
-        kind=WorkItemKind.AUTHORED_PR,
-        repo="fork/repo",
-        url="https://github.com/fork/repo/pull/2",
-        closing_issue_numbers=(1,),
+    session.work_items[0] = replace(session.work_items[0], closing_issue_numbers=(1,))
+    fork = repo / "fork"
+    url = "https://github.com/contributor/repo.git"
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{fork}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+    subprocess.run(
+        ["git", "worktree", "add", "-qb", "issue-1", str(issue_checkout)], cwd=repo, check=True
     )
-    with monkeypatch.context() as checkout:
-        checkout.chdir(repo)
-        subprocess.run(
-            ["git", "worktree", "add", "-qb", "issue-1", str(issue_checkout)], check=True
-        )
-        subprocess.run(["git", "switch", "-qc", "feature"], check=True)
+    subprocess.run(["git", "clone", "-q", str(repo), str(fork)], check=True)
+    subprocess.run(["git", "switch", "-qc", "feature"], cwd=fork, check=True)
+    for message in ("Observed contributor commit", "Later contributor commit"):
         subprocess.run(
             [
                 "git",
@@ -156,19 +158,23 @@ def fork_pr_with_linked_worktree(review_state, monkeypatch):
                 "commit",
                 "--allow-empty",
                 "-qm",
-                "Feature",
+                message,
             ],
+            cwd=fork,
             check=True,
         )
-        url = "https://github.com/fork/repo.git"
-        subprocess.run(["git", "remote", "set-url", "origin", url], check=True)
-        subprocess.run(["git", "config", f"url.{repo}.insteadOf", url], check=True)
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=fork, text=True).strip()
     monkeypatch.delattr(session.git, "fetch_origin_branch")
-    monkeypatch.setattr(control, "prepare_worktree", prepare_worktree)
-    session.backend.github_client.fetch_worktree_head.return_value = ("feature", "fork/repo")
-    session.backend.github_client.work_pull_request.return_value.head_sha = head
+    monkeypatch.setattr(control, "prepare_review_checkout", prepare_review_checkout)
+    github = session.backend.github_client
+    github.fetch_worktree_head.return_value = ("feature", "contributor/repo")
+    github.work_pull_request.return_value.head_sha = head
+
+    def clone(repo_name, path, *, branch):
+        assert repo_name == "contributor/repo"
+        subprocess.run(["git", "clone", "-q", "--branch", branch, url, str(path)], check=True)
+
+    github.clone_repository.side_effect = clone
     review_state.update(worktree=issue_checkout, head=head)
 
 
@@ -278,4 +284,4 @@ def worktree_keeps_local_changes(review_state):
         ).strip()
         == "issue-1"
     )
-    assert Path(review_state["document"]).is_relative_to(worktree)
+    assert "Review started: owner/repo#PR-2" in review_state["output"]

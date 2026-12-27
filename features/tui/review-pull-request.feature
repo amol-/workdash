@@ -12,9 +12,9 @@ Feature: Review a pull request from the dashboard
     And the dashboard reports the reviewed pull request with the agent that reviewed it
 
   @id:F-CODING-REVIEW-S009
-  Scenario: Review a pull request within a fork without disturbing earlier issue work
-    Given an open pull request in a fork closes an issue whose worktree is on a different branch
+  Scenario: Review a contributor's pull request without disturbing earlier issue work
+    Given an open pull request from a contributor fork closes an issue in the parent repository whose worktree is on a different branch
     And the issue worktree has uncommitted local changes
-    When the user runs `workdash review fork/repo#PR-2`
+    When the user runs `workdash review owner/repo#PR-2`
     Then the review runs in a temporary worktree at the pull request head
     And the issue worktree stays on its branch and keeps its local changes

@@ -53,10 +53,13 @@ from ..repo_resolver import dashboard_items, validate_repository_selectors
 from ..repo_worktree import (
     PullRequestCheckout,
     analysis_worktree,
+    editor_worktree,
     ensure_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
     get_merge_base,
+    prepare_branch_diff,
+    prepare_review_checkout,
     prepare_worktree,
     require_same_repository_pr,
     review_worktree,
@@ -794,25 +797,20 @@ class WorkdashSession:
                     )
                 selected_group = group or _default_group(item)
                 github = self.backend.github_client
-                review_head = None
+                review_branch = None
                 if isinstance(target, _ResumedPullRequestTarget):
                     checkout = self._select_resumed_checkout(target)
                     assert checkout is not None
                     cwd = checkout.prepare(github_client=github)
                 else:
-                    # Reject a known split PR before preparing its development checkout.
-                    review_head = github.fetch_worktree_head(item)
-                    require_same_repository_pr(item, review_head)
-                    # Detached review does not need to refresh the development branch.
-                    checkout = prepare_worktree(
+                    path, review_branch = prepare_review_checkout(
                         self.config.workdir,
                         item,
                         git=self.git,
                         github_client=github,
                         todo_repository=self.config.todo_repository,
-                        expected_head=review_head,
                     )
-                    cwd = str(checkout.path)
+                    cwd = str(path)
                 tokens = self.backend.resolve_analyze_command_tokens(selected)
         except BaseException as error:
             if owner:
@@ -880,14 +878,11 @@ class WorkdashSession:
                 )
                 if not state or state.state != "OPEN" or not state.head_sha:
                     raise RuntimeError("Cannot determine the pull request head before review.")
-                head = review_head
-                if head is None:
-                    head = self.backend.github_client.fetch_worktree_head(item)
-                    require_same_repository_pr(item, head)
+                branch = review_branch
+                if branch is None:
+                    _, branch = worktree_branch(item, github_client=self.backend.github_client)
                 # Review the observed head without detaching the development checkout.
-                with review_worktree(
-                    Path(cwd), head[0], state.head_sha, git=self.git
-                ) as review_cwd:
+                with review_worktree(Path(cwd), branch, state.head_sha, git=self.git) as review_cwd:
                     result = review_pull_request(
                         item,
                         context=context,
@@ -1307,35 +1302,24 @@ class WorkdashSession:
                 item_id = format_work_item_id(item)
             elif item.closing_issue_numbers:
                 item = replace(item, closing_issue_numbers=())
-        head = None
-        existing = existing_worktree_path(self.config.workdir, item, git=self.git)
-        if existing is None and item.item_type == WorkItemType.PR:
-            head = self.backend.github_client.fetch_worktree_head(item)
-            require_same_repository_pr(item, head)
-            if item.kind == WorkItemKind.AUTHORED_PR:
-                branch, repo = head
-                existing = existing_worktree_for_branch(
-                    self.config.workdir, repo, branch, git=self.git
-                )
-                if existing is not None:
-                    verify_pr_checkout(existing, head, git=self.git)
-        if existing is not None:
-            repo_path = str(existing)
-        else:
-            repo_path = ensure_worktree(
-                self.config.workdir,
-                item,
-                git=self.git,
-                github_client=self.backend.github_client,
-                todo_repository=self.config.todo_repository,
-                expected_head=head,
-            )
         launch: ZellijPaneLaunch | None
         if selected_editor == BRANCHDIFF_EDITOR:
+            repo_path, comparison_ref = self.prepare_branch_diff(
+                item, refresh_existing_upstream=False
+            )
             launch = launcher.launch_branchdiff_context(
-                repo_path, item, github_client=self.backend.github_client
+                repo_path, item, comparison_ref=comparison_ref
             )
         else:
+            repo_path = str(
+                editor_worktree(
+                    self.config.workdir,
+                    item,
+                    git=self.git,
+                    github_client=self.backend.github_client,
+                    todo_repository=self.config.todo_repository,
+                )
+            )
             command_tokens = self.config.editor_command_tokens(selected_editor, repo_path)
             if self.config.editors[selected_editor].needs_pane:
                 launch = launcher.zellij.launch_pane(
@@ -1357,6 +1341,19 @@ class WorkdashSession:
             "pane_title": launch.pane_title if launch is not None else None,
             "pane_id": launch.pane_id if launch is not None else None,
         }
+
+    def prepare_branch_diff(
+        self, item: WorkItem, *, refresh_existing_upstream: bool = True
+    ) -> tuple[str, str | None]:
+        path, comparison_ref = prepare_branch_diff(
+            self.config.workdir,
+            item,
+            git=self.git,
+            github_client=self.backend.github_client,
+            todo_repository=self.config.todo_repository,
+            refresh_existing_upstream=refresh_existing_upstream,
+        )
+        return str(path), comparison_ref
 
     def _launch_resumed_work(
         self,
