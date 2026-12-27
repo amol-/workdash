@@ -579,8 +579,11 @@ def _prepare_fork_checkout(
     if not path.exists():
         existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
         if existing is not None and git.branch_tracks_repository(existing, branch, repo):
-            # The CLI leaves authored work at its current revision.
-            if refresh_existing_upstream or item.kind != WorkItemKind.AUTHORED_PR:
+            # The CLI preserves authored work and checkouts already named for this PR.
+            if refresh_existing_upstream or (
+                item.kind != WorkItemKind.AUTHORED_PR
+                and existing.name.lower() != git.worktree_name(repo, item.number).lower()
+            ):
                 git.refresh_pr_head(existing, head)
             return existing
 
