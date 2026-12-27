@@ -298,8 +298,11 @@ def prepare_branch_diff(
     refresh_existing_upstream: bool,
 ) -> tuple[Path, str | None]:
     """Prepare the checkout and comparison ref before opening Branch Diff."""
-    head = github_client.fetch_worktree_head(item) if item.item_type == WorkItemType.PR else None
-    base = github_client.fetch_branchdiff_base(item) if head is not None else None
+    base, head = (
+        github_client.fetch_branchdiff_comparison(item)
+        if item.item_type == WorkItemType.PR
+        else (None, None)
+    )
     if head is not None and head[1].lower() != item.repo.lower():
         checkout, found_by_branch = _prepare_fork_checkout(
             workdir, item, head, git=git, github=github_client

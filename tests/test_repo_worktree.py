@@ -4126,7 +4126,7 @@ def test_fork_inspection_checkout_and_unrelated_issue_coexist(
     monkeypatch.setenv("GIT_CONFIG_VALUE_1", "https://github.com/owner/repo.git")
     github = MagicMock()
     github.fetch_worktree_head.return_value = ("issue-42", "fork/repo")
-    github.fetch_branchdiff_base.return_value = "main"
+    github.fetch_branchdiff_comparison.return_value = ("main", ("issue-42", "fork/repo"))
     github.clone_repository.side_effect = lambda repo, path, branch=None: git(
         tmp_path,
         "clone",

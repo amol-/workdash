@@ -1932,7 +1932,7 @@ class GitHubClient:
             )
         return head_ref, self._head_repo_from_payload(payload, item.repo)
 
-    def fetch_branchdiff_base(self, item: WorkItem) -> str:
+    def fetch_branchdiff_comparison(self, item: WorkItem) -> tuple[str, tuple[str, str]]:
         payload = self._run_json_command(
             item=item,
             command=[
@@ -1943,17 +1943,22 @@ class GitHubClient:
                 "--repo",
                 item.repo,
                 "--json",
-                "baseRefName",
+                f"baseRefName,{_HEAD_METADATA_JSON_FIELDS}",
             ],
-            context_label="branchdiff base branch",
+            context_label="branchdiff comparison",
         )
+        head_ref = payload.get("headRefName")
+        if not isinstance(head_ref, str):
+            raise RuntimeError(
+                f"Missing or invalid headRefName in gh output for {item.repo}#{item.number}"
+            )
         base_ref_name = payload.get("baseRefName")
         if not isinstance(base_ref_name, str) or not base_ref_name.strip():
             raise RuntimeError(
                 f"Invalid branchdiff base branch payload for {item.item_type.value} "
                 f"{item.repo}#{item.number}: expected a non-empty baseRefName."
             )
-        return base_ref_name.strip()
+        return base_ref_name.strip(), (head_ref, self._head_repo_from_payload(payload, item.repo))
 
     def create_issue_branch(self, repo: str, number: int, branch: str) -> None:
         """Create a GitHub branch linked to an issue."""

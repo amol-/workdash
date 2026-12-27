@@ -2022,11 +2022,26 @@ def test_edit_branchdiff_reuses_the_original_pr_worktree_without_refreshing(
         "fetch_linked_issues_for_pull_request",
         lambda _repo, _number: [("owner/repo", 1)],
     )
-    head = MagicMock(return_value=("feature", pr.repo))
-    monkeypatch.setattr(session.backend.github_client, "fetch_worktree_head", head)
-    monkeypatch.setattr(
-        session.backend.github_client, "fetch_branchdiff_base", lambda _: "release/2026"
-    )
+    metadata_requests = []
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        if command[:3] != ["gh", "pr", "view"]:
+            return real_run(command, *args, **kwargs)
+        assert command[3:-1] == ["7", "--repo", pr.repo, "--json"]
+        fields = command[-1].split(",")
+        metadata_requests.append(set(fields))
+        data = {
+            "baseRefName": "release/2026",
+            "headRefName": "feature",
+            "headRepository": {"name": "repo"},
+            "headRepositoryOwner": {"login": "owner"},
+        }
+        return subprocess.CompletedProcess(
+            command, 0, stdout=json.dumps({field: data[field] for field in fields})
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
     launches = []
 
     def fake_launch_pane(
@@ -2052,7 +2067,9 @@ def test_edit_branchdiff_reuses_the_original_pr_worktree_without_refreshing(
     assert repo_path == str(pr_worktree)
     assert result["cwd"] == str(pr_worktree)
     assert git(pr_worktree, "rev-parse", "HEAD") == initial
-    head.assert_called_once_with(pr)
+    assert metadata_requests == [
+        {"baseRefName", "headRefName", "headRepository", "headRepositoryOwner"}
+    ]
     assert work_action == "diff"
     assert shlex.split(command[-1]) == [
         "workdash",
@@ -2953,12 +2970,11 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_: []
     )
     head = MagicMock(return_value=("pr-branch", "fork/repo"))
+    comparison = MagicMock(side_effect=lambda _: (base_branch, ("pr-branch", "fork/repo")))
     monkeypatch.setattr(session.backend.github_client, "fetch_worktree_head", head)
+    monkeypatch.setattr(session.backend.github_client, "fetch_branchdiff_comparison", comparison)
     launch = MagicMock()
     monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch)
-    monkeypatch.setattr(
-        session.backend.github_client, "fetch_branchdiff_base", lambda _: base_branch
-    )
 
     comparison_ref = None
 
@@ -2978,7 +2994,8 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     result = session.edit(target=f"{base_repo}#{label}-7", editor=editor)
 
     assert result["cwd"] == str(worktree)
-    head.assert_called_once_with(session.work_items[0])
+    lookup = head if editor == "code" else comparison
+    lookup.assert_called_once_with(session.work_items[0])
     if base_repo != "fork/repo":
         assert local_checkout_git(tmp_path / "fork_repo_7", "branch", "--show-current") == "issue-7"
     assert local_checkout_git(worktree, "remote") == "origin"
