@@ -1835,7 +1835,12 @@ class Zellij:
         deadline = time.monotonic() + _WORKDASH_PLUGIN_TIMEOUT_SECONDS
         try:
             while (remaining := deadline - time.monotonic()) > 0:
-                panes = _read_zellij_panes(session, timeout=remaining)
+                try:
+                    panes = _read_zellij_panes(session, timeout=remaining)
+                except RuntimeError as error:
+                    if isinstance(error.__cause__, subprocess.TimeoutExpired):
+                        raise error.__cause__ from None
+                    raise
                 if find_zellij_pane(panes, plugin_id) is None:
                     raise RuntimeError(
                         f"{context}: the Zellij workdash plugin closed before permission was "
@@ -1867,7 +1872,8 @@ class Zellij:
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(
                 f"{context}: timed out waiting for the Zellij workdash plugin. "
-                "Check whether the panes moved before retrying."
+                "Check whether the panes moved before retrying. If permission is pending, "
+                "select the dashboard tab, press Space there, approve the prompt, and retry."
             ) from error
         except subprocess.CalledProcessError as error:
             details = error.stderr.strip() or error.stdout.strip() or str(error.returncode)
@@ -2385,9 +2391,7 @@ class Zellij:
                 "workdash assistant",
                 "workdash agent",
             ):
-                if pane.get("title") != "workdash agent" and (
-                    pane.get("exited") is True or pane.get("is_held") is True
-                ):
+                if pane.get("exited") is True or pane.get("is_held") is True:
                     Zellij.close_zellij_pane(session, f"terminal_{pane['id']}")
                     continue
                 if pane.get("title") in (

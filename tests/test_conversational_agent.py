@@ -1034,3 +1034,40 @@ def test_authorized_reattach_moves_work_before_opening_client_in_real_zellij(tmp
             binary, name, [binary, "attach", name], str(dashboard["id"])
         )
         assert checked
+
+
+@pytest.mark.parametrize("title", ["workdash agent", "workdash assistant"])
+@pytest.mark.parametrize("state", ["is_held", "exited"])
+def test_reattach_closes_suspended_reserved_assistant(monkeypatch, tmp_path, title, state):
+    from workdash import launcher
+    from workdash.control.client import WorkdashControlClient
+
+    panes = [
+        {"id": 4, "tab_id": 1, "tab_name": "dashboard", "title": "workdash tui"},
+        {"id": 5, "tab_id": 1, "title": title, state: True, "pane_command": "chat"},
+    ]
+    closed, moved, launches = [], [], []
+    monkeypatch.setattr(launcher.Zellij, "load_zellij_panes", lambda session: panes)
+    monkeypatch.setattr(launcher, "_find_workdash_plugin", lambda *a: {})
+    monkeypatch.setattr(launcher.Zellij, "close_zellij_pane", lambda s, p: closed.append(p))
+    monkeypatch.setattr(
+        launcher.zellij, "move_live_panes_to_group_tab", lambda *a, **k: moved.append(a)
+    )
+    monkeypatch.setattr(launcher, "_run_launch_command", lambda *a, **k: None)
+    monkeypatch.setattr(
+        launcher, "_launch_zellij_pane", lambda *a, **k: launches.append(k) or "terminal_6"
+    )
+    monkeypatch.setattr(
+        WorkdashControlClient,
+        "request",
+        lambda *a: {
+            "conversational_agent_command": ["chat"],
+            "workdir": str(tmp_path),
+        },
+    )
+
+    launcher.Zellij._restore_dashboard_assistant("session", "127.0.0.1:1", "4")
+
+    assert closed == ["terminal_5"]
+    assert moved == []
+    assert len(launches) == 1 and launches[0]["name"] == "workdash assistant"

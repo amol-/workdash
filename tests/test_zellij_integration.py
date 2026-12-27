@@ -1419,6 +1419,30 @@ def test_move_live_panes_with_visible_approved_plugin(tmp_path, monkeypatch, pre
         assert [p["id"] for p in _workdash_plugin_panes(panes)] == [plugin_id]
 
 
+@pytest.mark.parametrize("timeout_at", ["listing", "pipe"])
+def test_move_plugin_timeout_gives_safe_retry_and_permission_guidance(monkeypatch, timeout_at):
+    from workdash import launcher
+
+    def list_panes(*args, **kwargs):
+        if timeout_at == "listing":
+            raise RuntimeError("listing timed out") from subprocess.TimeoutExpired("list", 1)
+        return [{"id": 1, "is_plugin": True}]
+
+    monkeypatch.setattr(launcher, "_read_zellij_panes", list_panes)
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "zellij")
+
+    def timed_out(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+    with pytest.raises(
+        RuntimeError, match=r"Check whether the panes moved.*approve the prompt.*retry"
+    ):
+        launcher.zellij._move_panes_with_workdash_plugin(
+            "session", ["terminal_1"], "2", plugin_id="plugin_1", context="test"
+        )
+
+
 @pytest.mark.private_zellij_server
 def test_move_live_panes_to_group_tab_pending_permission_requires_retry(tmp_path, monkeypatch):
     from workdash import launcher as launcher_module
@@ -3657,25 +3681,19 @@ def running_dashboard_return(
             time.sleep(0.01)
 
     def attach(*, refresh=False):
-        nonlocal returning_fd, returning_client
+        nonlocal returning_fd
         args = ["-m", "workdash"]
         if refresh or new_last_input:
             args.append("--refresh")
         child, returning_fd = start_terminal(returning_output, sys.executable, *args)
         sessions.append((name, child, returning_fd))
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            result = action("list-clients", check=False)
-            if result.returncode == 0:
-                rows = result.stdout.splitlines()[1:]
-                new_clients = [
-                    row.split() for row in rows if last_detach or row.split()[0] != client_id
-                ]
-                if len(new_clients) == 1:
-                    returning_client = new_clients[0][0]
-                    return returning_output
+        while b"Attaching..." not in returning_output:
+            assert time.monotonic() < deadline, (
+                f"attach did not start: {returning_output[-3000:]!r}"
+            )
             time.sleep(0.01)
-        pytest.fail(f"new client did not attach: {result!r}; CLI PTY: {returning_output[-3000:]!r}")
+        return returning_output
 
     def send_input_before_focus():
         deadline = time.monotonic() + 5
@@ -3703,11 +3721,24 @@ def running_dashboard_return(
         )
 
     def press_filter():
-        wait_for_client_on_pane(dashboard_pane, client=returning_client)
+        # The returning PTY's rendered dashboard identifies the client, unlike
+        # list-clients, which also briefly includes action-command clients.
+        deadline = time.monotonic() + 10
+        marker = (
+            f"\x1b]0;{name} | workdash tui\x07".encode() if last_detach else b"Loaded 0 item(s)."
+        )
+        while marker not in returning_output:
+            assert time.monotonic() < deadline, (
+                f"dashboard not rendered: {returning_output[-3000:]!r}"
+            )
+            time.sleep(0.01)
         os.write(returning_fd, b"/")
 
     def verify_original_dashboard():
-        wait_for_screen(dashboard_pane, "Filter items by type")
+        wait_for_screen(dashboard_pane, "(Enter to confirm, Esc to cancel)")
+        os.write(returning_fd, b"uniquefilterproof")
+        wait_for_screen(dashboard_pane, "uniquefilterproof")
+        os.write(returning_fd, b"\x1b")
         live_panes = wait_for(bool)
         assert [p["id"] for p in live_panes if p["title"] == "workdash tui"] == [pane["id"]]
 
@@ -3719,7 +3750,7 @@ def running_dashboard_return(
         press_filter()
         verify_original_dashboard()
 
-    returning_fd = returning_client = None
+    returning_fd = None
     try:
         pid, fd = start_terminal(output, zellij, "--session", name)
         sessions.append((name, pid, fd))

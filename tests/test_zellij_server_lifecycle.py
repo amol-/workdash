@@ -754,6 +754,20 @@ def test_resurrected_dashboard_keeps_its_pending_permission_prompt(tmp_path, ins
     )
     with _private_socket_dir() as sockets:
         script, env = _dashboard_startup_environment(tmp_path, sockets)
+        repairs = tmp_path / "completed-repairs"
+        script.write_text(
+            script.read_text().replace(
+                "raise SystemExit(cli.main())",
+                "from workdash.launcher import Zellij\n"
+                "import os\n"
+                "restore = Zellij._restore_dashboard_assistant\n"
+                "def record_restore(*args):\n"
+                "    restore(*args)\n"
+                f"    with open({str(repairs)!r}, 'a') as f: f.write(str(os.getpid()) + '\\n')\n"
+                "Zellij._restore_dashboard_assistant = staticmethod(record_restore)\n"
+                "raise SystemExit(cli.main())",
+            )
+        )
         env["PYTHONPATH"] = str(installed)
         imported = subprocess.check_output(
             [sys.executable, "-c", "from workdash import launcher; print(launcher.__file__)"],
@@ -834,6 +848,13 @@ def test_resurrected_dashboard_keeps_its_pending_permission_prompt(tmp_path, ins
                 assert pending["plugin_url"] in saved.read_text()
 
                 start()
+                # Restoration changes focus, so select the pending prompt only after it finishes.
+                deadline = time.monotonic() + 15
+                while not (
+                    repairs.exists() and str(clients[-1][0]) in repairs.read_text().splitlines()
+                ):
+                    assert time.monotonic() < deadline, "Dashboard restoration did not finish"
+                    time.sleep(0.1)
                 _approve_workdash_plugin(action)
                 screen = action("dump-screen").stdout
                 assert "ERROR IN PLUGIN" not in screen, screen
@@ -846,7 +867,7 @@ def test_resurrected_dashboard_keeps_its_pending_permission_prompt(tmp_path, ins
 
 
 @pytest.fixture
-def exited_dashboard(tmp_path):
+def exited_dashboard(tmp_path, request):
     from workdash.control.client import WorkdashControlClient
     from workdash.control.session import WorkdashControlError
 
@@ -974,6 +995,21 @@ def exited_dashboard(tmp_path):
                 )
                 assert closed.returncode == 0, closed.stderr
                 assert "workdash.wasm" not in run("--session", name, "action", "dump-layout").stdout
+                if getattr(request, "param", None) == "legacy-assistant":
+                    panes = json.loads(
+                        run("--session", name, "action", "list-panes", "--json", "--all").stdout
+                    )
+                    assistant = next(p for p in panes if p["title"] == "workdash assistant")
+                    renamed = run(
+                        "--session",
+                        name,
+                        "action",
+                        "rename-pane",
+                        "-p",
+                        f"terminal_{assistant['id']}",
+                        "workdash agent",
+                    )
+                    assert renamed.returncode == 0, renamed.stderr
                 stop_for_resurrection(pane_pid=saved_pid)
                 assert saved_pid in live_processes(), (
                     "the saved pane did not survive the session stop"
@@ -1566,3 +1602,16 @@ def _hold_probe(request, paths):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline and _running_pids(parents) == parents:
         time.sleep(0.1)
+
+
+@pytest.mark.parametrize("exited_dashboard", ["legacy-assistant"], indirect=True)
+def test_resurrected_legacy_assistant_is_replaced(exited_dashboard):
+    session = exited_dashboard
+    session.reopen()
+    panes = json.loads(
+        session.run("--session", session.name, "action", "list-panes", "--json", "--all").stdout
+    )
+    assert not any(p["title"] == "workdash agent" for p in panes), panes
+    assistants = [p for p in panes if p["title"] == "workdash assistant"]
+    assert len(assistants) == 1, panes
+    assert not assistants[0]["is_held"], panes
