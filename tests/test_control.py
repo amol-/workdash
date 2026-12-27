@@ -2898,140 +2898,128 @@ def test_edit_reuses_the_existing_worktree_without_a_new_checkout(monkeypatch, t
 
 
 @pytest.mark.parametrize(
-    ("kind", "label", "editor", "base_repo"),
-    [
-        (WorkItemKind.AUTHORED_PR, "PR", "code", "fork/repo"),
-        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "code", "fork/repo"),
-        (WorkItemKind.AUTHORED_PR, "PR", "branchdiff", "fork/repo"),
-        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "branchdiff", "fork/repo"),
-        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "branchdiff", "owner/.github"),
-    ],
+    ("kind", "label"),
+    [(WorkItemKind.AUTHORED_PR, "PR"), (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW")],
 )
-def test_edit_reuses_a_fork_checkout_found_by_branch(
-    monkeypatch, tmp_path, local_checkout_git, kind, label, editor, base_repo
+def test_edit_reuses_a_same_repository_checkout_found_by_branch(
+    monkeypatch, tmp_path, local_checkout_git, kind, label
 ):
-    authored = kind == WorkItemKind.AUTHORED_PR
     session, _, _, _ = _coding_session(monkeypatch, tmp_path, [])
-    session.work_items = [
-        replace(
-            _work_item(number=7, title="PR", item_type=WorkItemType.PR),
-            kind=kind,
-            repo=base_repo,
-        )
-    ]
+    pr = replace(_work_item(number=7, title="PR", item_type=WorkItemType.PR), kind=kind)
+    session.work_items = [pr]
     session.config = replace(session.config, editors={"code": EditorConfig(command="code .")})
-    origin = tmp_path / "origin"
-    fork = tmp_path / "fork_repo"
-    (tmp_path / "owner_repo").rename(fork)
-    worktree = tmp_path / "fork_repo_8"
-    local_checkout_git(
-        fork,
-        "config",
-        "--replace-all",
-        f"url.{origin}.insteadOf",
-        "https://github.com/fork/repo.git",
-    )
-    local_checkout_git(fork, "remote", "set-url", "origin", "https://github.com/fork/repo.git")
-    local_checkout_git(origin, "switch", "-c", "pr-branch")
-    local_checkout_git(origin, "commit", "--allow-empty", "-qm", "Initial proposal")
-    local_checkout_git(fork, "fetch", "origin")
-    local_checkout_git(
-        fork, "worktree", "add", "-b", "pr-branch", str(worktree), "origin/pr-branch"
-    )
-    initial = local_checkout_git(worktree, "rev-parse", "HEAD")
-    (origin / "proposal.txt").write_text("proposed change\n")
-    local_checkout_git(origin, "add", "proposal.txt")
-    local_checkout_git(origin, "commit", "-qm", "Update PR")
-    base_remote, base_branch = origin, "main"
-    if base_repo != "fork/repo":
-        # The fork has its own issue #7, unrelated to the parent's pull request #7.
-        other_worktree = tmp_path / "fork_repo_7"
-        local_checkout_git(origin, "branch", "issue-7", initial)
-        local_checkout_git(fork, "fetch", "origin")
-        local_checkout_git(
-            fork, "worktree", "add", "-b", "issue-7", str(other_worktree), "origin/issue-7"
-        )
-        base_remote, base_branch = tmp_path / "parent", "release/2026"
-        local_checkout_git(tmp_path, "clone", "-b", "main", str(origin), str(base_remote))
-        local_checkout_git(base_remote, "switch", "-c", base_branch)
-        (base_remote / "renderer.txt").write_text("parent release renderer\n")
-        local_checkout_git(base_remote, "add", "renderer.txt")
-        local_checkout_git(base_remote, "config", "user.name", "Test")
-        local_checkout_git(base_remote, "config", "user.email", "test@example.com")
-        local_checkout_git(base_remote, "commit", "-qm", "Parent release")
-        local_checkout_git(
-            fork,
-            "config",
-            "--add",
-            f"url.{base_remote}.insteadOf",
-            f"https://github.com/{base_repo}.git",
-        )
-    monkeypatch.setattr(
-        session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_: []
-    )
-    head = MagicMock(return_value=("pr-branch", "fork/repo"))
-    comparison = MagicMock(
-        side_effect=lambda item: (
-            base_branch,
-            ("issue-7" if item.number == 8 else "pr-branch", "fork/repo"),
-        )
-    )
-    monkeypatch.setattr(session.backend.github_client, "fetch_worktree_head", head)
-    monkeypatch.setattr(session.backend.github_client, "fetch_branchdiff_comparison", comparison)
+    main, origin = tmp_path / "owner_repo", tmp_path / "origin"
+    worktree = tmp_path / "owner_repo_8"
+    git = local_checkout_git
+    git(origin, "switch", "-c", "proposal")
+    git(main, "fetch", "origin")
+    git(main, "worktree", "add", "-b", "proposal", str(worktree), "origin/proposal")
+    initial = git(worktree, "rev-parse", "HEAD")
+    git(origin, "commit", "--allow-empty", "-qm", "Update PR")
+    github = session.backend.github_client
+    monkeypatch.setattr(github, "fetch_linked_issues_for_pull_request", lambda *_: [])
+    monkeypatch.setattr(github, "fetch_worktree_head", lambda _: ("proposal", "owner/repo"))
     launch = MagicMock()
     monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch)
 
-    comparison_ref = None
-    selected_number = 7
-
-    def launch_diff(path, command, **kwargs):
-        nonlocal comparison_ref
-        _, _, base_ref, option, pull_request = shlex.split(command[-1])
-        comparison_ref = base_ref
-        assert (option, pull_request) == ("--pull-request", f"{base_repo}#{selected_number}")
-        if base_repo == "fork/repo":
-            assert base_ref == "origin/main"
-        assert local_checkout_git(path, "rev-parse", base_ref) == local_checkout_git(
-            base_remote, "rev-parse", base_branch
-        )
-        return SimpleNamespace(session=None, pane_id="terminal_40", pane_title="diff", cwd=path)
-
-    monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_diff)
-    result = session.edit(target=f"{base_repo}#{label}-7", editor=editor)
+    result = session.edit(target=f"owner/repo#{label}-7", editor="code")
 
     assert result["cwd"] == str(worktree)
-    lookup = head if editor == "code" else comparison
-    lookup.assert_called_once_with(session.work_items[0])
-    if base_repo != "fork/repo":
-        assert local_checkout_git(other_worktree, "branch", "--show-current") == "issue-7"
-    assert local_checkout_git(worktree, "remote") == "origin"
-    assert local_checkout_git(worktree, "config", "remote.origin.url") == (
-        "https://github.com/fork/repo.git"
-    )
-    updated = local_checkout_git(origin, "rev-parse", "pr-branch")
-    assert local_checkout_git(worktree, "rev-parse", "HEAD") == (
-        initial if authored or base_repo != "fork/repo" else updated
-    )
-    if editor == "code":
-        launch.assert_called_once_with(["code", "."], cwd=str(worktree))
-    else:
-        launch.assert_not_called()
+    launch.assert_called_once_with(["code", "."], cwd=str(worktree))
+    expected = initial if kind == WorkItemKind.AUTHORED_PR else git(origin, "rev-parse", "HEAD")
+    assert git(worktree, "rev-parse", "HEAD") == expected
 
-    if base_repo != "fork/repo":
-        assert not (worktree / "proposal.txt").exists()
-        assert session.prepare_branch_diff(session.work_items[0])[0] == str(worktree)
-        assert local_checkout_git(worktree, "rev-parse", "HEAD") == updated
-        assert (worktree / "proposal.txt").read_text() == "proposed change\n"
-        original_comparison = comparison_ref
-        assert session.git.get_changed_files(original_comparison, worktree) == ["proposal.txt"]
-        local_checkout_git(base_remote, "merge", "--no-edit", "origin/pr-branch")
-        selected_number = 8
-        session.work_items.append(replace(session.work_items[0], number=selected_number))
-        assert session.edit(target=f"{base_repo}#{label}-8", editor=editor)["cwd"] == str(
-            other_worktree
-        )
-        assert session.git.get_changed_files(original_comparison, worktree) == []
-        assert comparison_ref == original_comparison
+
+def test_fork_branchdiff_reuses_a_clean_checkout_without_refreshing_it_from_cli(
+    monkeypatch, tmp_path, local_checkout_git
+):
+    session, _, _, _ = _coding_session(monkeypatch, tmp_path, [])
+    pr = replace(
+        _work_item(number=7, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.REVIEW_REQUESTED_PR,
+        repo="owner/.github",
+    )
+    session.work_items = [pr]
+    main, origin, parent = tmp_path / "owner_repo", tmp_path / "origin", tmp_path / "parent"
+    worktree = tmp_path / "owner_repo_8"
+    git = local_checkout_git
+    git(tmp_path, "clone", str(origin), str(parent))
+    git(main, "config", f"url.{parent}.insteadOf", "https://github.com/owner/.github.git")
+    git(origin, "switch", "-c", "proposal")
+    git(main, "fetch", "origin")
+    git(main, "worktree", "add", "-b", "proposal", str(worktree), "origin/proposal")
+    # The fork's issue with the same number is not the selected proposal.
+    git(main, "worktree", "add", "-b", "issue-7", str(tmp_path / "owner_repo_7"), "origin/main")
+    initial = git(worktree, "rev-parse", "HEAD")
+    (origin / "proposal.txt").write_text("proposed change\n")
+    git(origin, "add", "proposal.txt")
+    git(origin, "commit", "-qm", "Update PR")
+    monkeypatch.setattr(
+        session.backend.github_client,
+        "fetch_branchdiff_comparison",
+        lambda _: ("main", ("proposal", "owner/repo")),
+    )
+    monkeypatch.setattr(
+        control_module.launcher.zellij,
+        "launch_pane",
+        lambda path, *args, **kwargs: SimpleNamespace(
+            session=None, pane_id="terminal_40", pane_title="diff", cwd=path
+        ),
+    )
+
+    assert session.edit(target="owner/.github#REVIEW-7", editor="branchdiff")["cwd"] == str(
+        worktree
+    )
+    assert git(worktree, "rev-parse", "HEAD") == initial
+    assert not (worktree / "proposal.txt").exists()
+
+    assert session.prepare_branch_diff(pr)[0] == str(worktree)
+    assert git(worktree, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
+    assert (worktree / "proposal.txt").read_text() == "proposed change\n"
+
+
+def test_fork_branchdiff_shares_a_base_ref_between_pull_requests_in_the_same_clone(
+    monkeypatch, tmp_path, local_checkout_git
+):
+    session, _, _, _ = _coding_session(monkeypatch, tmp_path, [])
+    first = replace(
+        _work_item(number=7, title="PR", item_type=WorkItemType.PR), repo="owner/.github"
+    )
+    second = replace(first, number=8)
+    main, origin, parent = tmp_path / "owner_repo", tmp_path / "origin", tmp_path / "parent"
+    first_checkout, second_checkout = tmp_path / "owner_repo_7", tmp_path / "owner_repo_8"
+    git = local_checkout_git
+    git(origin, "branch", "other-proposal")
+    git(origin, "switch", "-c", "proposal")
+    (origin / "proposal.txt").write_text("proposed change\n")
+    git(origin, "add", "proposal.txt")
+    git(origin, "commit", "-qm", "Update PR")
+    git(tmp_path, "clone", "-b", "main", str(origin), str(parent))
+    git(main, "config", f"url.{parent}.insteadOf", "https://github.com/owner/.github.git")
+    git(main, "fetch", "origin")
+    git(main, "worktree", "add", "-b", "proposal", str(first_checkout), "origin/proposal")
+    git(
+        main,
+        "worktree",
+        "add",
+        "-b",
+        "other-proposal",
+        str(second_checkout),
+        "origin/other-proposal",
+    )
+    monkeypatch.setattr(
+        session.backend.github_client,
+        "fetch_branchdiff_comparison",
+        lambda item: ("main", ({7: "proposal", 8: "other-proposal"}[item.number], "owner/repo")),
+    )
+
+    path, base_ref = session.prepare_branch_diff(first)
+    assert path == str(first_checkout)
+    assert session.git.get_changed_files(base_ref, first_checkout) == ["proposal.txt"]
+
+    git(parent, "merge", "--ff-only", "origin/proposal")
+    assert session.prepare_branch_diff(second) == (str(second_checkout), base_ref)
+    assert session.git.get_changed_files(base_ref, first_checkout) == []
 
 
 def test_autostart_does_not_launch_where_the_redirected_pull_requests_agent_lives(
