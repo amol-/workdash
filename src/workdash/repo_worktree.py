@@ -198,12 +198,13 @@ class PreparedWorktree:
     _reused: bool = False
     claim_paths: tuple[Path, ...] = ()
 
-    def refresh(self) -> None:
-        """Check the expected head and refresh only worktrees reused from earlier work."""
+    def refresh(self, *, reused: Literal["default", "upstream", "skip"] = "default") -> None:
+        """Verify new worktrees; for reused ones, refresh the expected head by default."""
         if not self._reused:
             verify_pr_checkout(self.path, self._head, git=self._git)
+        elif reused == "skip":
             return
-        if self._head is None:
+        elif reused == "upstream" or self._head is None:
             _pull_existing(self.path, git=self._git)
         else:
             self._git.refresh_pr_head(self.path, self._head)
@@ -274,17 +275,17 @@ def prepare_review_checkout(
     head = github_client.fetch_worktree_head(item)
     branch, repo = head
     if repo.lower() != item.repo.lower():
-        path, _ = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
+        checkout = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
     else:
-        path = prepare_worktree(
+        checkout = prepare_worktree(
             workdir,
             item,
             git=git,
             github_client=github_client,
             todo_repository=todo_repository,
             expected_head=head,
-        ).path
-    return path, branch
+        )
+    return checkout.path, branch
 
 
 def prepare_branch_diff(
@@ -300,11 +301,12 @@ def prepare_branch_diff(
     head = github_client.fetch_worktree_head(item) if item.item_type == WorkItemType.PR else None
     base = github_client.fetch_branchdiff_base(item) if head is not None else None
     if head is not None and head[1].lower() != item.repo.lower():
-        path, reused = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
-        if reused and refresh_existing_upstream:
-            git.refresh_pr_head(path, head)
+        checkout = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
+        checkout.refresh(reused="default" if refresh_existing_upstream else "skip")
         assert base is not None
-        return path, git.fetch_pull_request_base(path, item.repo, item.number, base)
+        return checkout.path, git.fetch_pull_request_base(
+            checkout.path, item.repo, item.number, base
+        )
 
     if refresh_existing_upstream:
         checkout = prepare_worktree(
@@ -315,9 +317,8 @@ def prepare_branch_diff(
             todo_repository=todo_repository,
             expected_head=head,
         )
-        if checkout._reused:
-            # The dashboard follows the checkout's own upstream, even for a linked issue.
-            _pull_existing(checkout.path, git=git)
+        # The dashboard follows the checkout's own upstream, even for a linked issue.
+        checkout.refresh(reused="upstream")
         path = checkout.path
     else:
         path = editor_worktree(
@@ -560,12 +561,12 @@ def _prepare_fork_checkout(
     *,
     git: GitHelper,
     github: GitHubClient,
-) -> tuple[Path, bool]:
+) -> PreparedWorktree:
     """Reuse a published checkout that tracks the PR head, or prepare a private clone."""
     branch, repo = head
     existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
     if existing is not None and git.branch_tracks_repository(existing, branch, repo):
-        return existing, True
+        return PreparedWorktree(existing, git, head, _reused=True)
 
     # A private clone keeps this PR's branch out of ordinary worktrees and survives issue linking.
     private = Path(workdir).expanduser() / ".workdash-fork-inspections" / item.repo.lower()
@@ -573,8 +574,9 @@ def _prepare_fork_checkout(
     with _clone_destination(path, repo, git=git) as create:
         if create:
             github.clone_repository(repo, path, branch=branch)
+        # Reject invalid tracking before publishing a clone, including for callers that skip refresh.
         verify_pr_checkout(path, head, git=git)
-    return path, not create
+    return PreparedWorktree(path, git, head, _reused=not create)
 
 
 @dataclass
