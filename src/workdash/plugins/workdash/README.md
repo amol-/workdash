@@ -5,7 +5,7 @@
 
 ## Build
 
-The supported pair is Zellij **0.46.1** (server and CLI) and `zellij-tile`
+The supported pair is Zellij **0.46.2** (server and CLI) and `zellij-tile`
 **0.46.1**. The crate pins Rust 1.100.1 and the `wasm32-wasip1` target in
 `rust-toolchain.toml` and dependencies in `Cargo.lock`.
 
@@ -41,13 +41,12 @@ ID from Zellij.
 
 | Command | Fields | Effect |
 | --- | --- | --- |
+| `readiness` | none | Confirm the plugin can receive commands. |
 | `move_panes` | `pane_ids` (typed `terminal_N` or `plugin_N` IDs), `target_tab_id` (stable Zellij tab ID) | Move existing panes without restarting them. |
 
-Errors include `invalid_request`, `unknown_command`, `target_missing`, and
-`target_diverged`. Zellij 0.46.1's move-by-ID shim passes the stable ID where a
-position is expected. To preserve safe behavior after tab closures, Workdash
-refuses a move if the target ID and position differ. The caller re-lists panes
-to verify the move rather than trusting the instruction acknowledgment.
+Errors include `invalid_request`, `unknown_command`, and `target_missing`.
+The caller re-lists panes to verify the move rather than trusting the instruction
+acknowledgment.
 
 ## Loading and permissions
 

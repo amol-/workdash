@@ -208,6 +208,7 @@ class WorkdashSession:
         primary_address: tuple[str, int],
         zellij_session_id: str | None = None,
         zellij_socket_namespace: str | None = None,
+        dashboard_pane_id: str | None = None,
         items_changed_callback: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
@@ -217,6 +218,7 @@ class WorkdashSession:
         self.zellij_session = zellij_session
         self._zellij_session_id = zellij_session_id
         self._zellij_socket_namespace = zellij_socket_namespace
+        self._dashboard_pane_id = dashboard_pane_id
         self.version = version("workdash")
         self.primary_address = primary_address
         self.listeners = config.listener_addresses()
@@ -307,6 +309,7 @@ class WorkdashSession:
                 "session": self.zellij_session,
                 "session_id": self._zellij_session_id,
                 "socket_namespace": self._zellij_socket_namespace,
+                "pane_id": self._dashboard_pane_id,
                 "primary_address": f"{primary_host}:{port}",
                 "addresses": [
                     f"{host}:{port}"
@@ -2626,8 +2629,14 @@ def show_config_payload(config: WorkdashConfig, *, address: tuple[str, int]) -> 
             "analyze": config.configured_analyze_agents(),
             "code": config.configured_code_agents(),
         },
+        "conversational_agent_command": (
+            config.code_agent_launch_command_tokens(config.conversational_agent)
+            if config.conversational_agent
+            else []
+        ),
         "editors": config.configured_editors(),
         "server": {"host": host, "port": port},
+        "workdir": config.workdir,
     }
 
 

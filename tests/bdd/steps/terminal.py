@@ -61,6 +61,8 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
     session.git.create_worktree.side_effect = lambda _main, path, *_: path.mkdir()
 
     def launch_pane(command, **_kwargs):
+        if "list-tabs" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
         if "new-tab" in command:
             name = next(arg.removeprefix("--name=") for arg in command if arg.startswith("--name="))
             scenario_state.setdefault("terminal_tabs", []).append(name)

@@ -859,6 +859,20 @@ def exited_dashboard(tmp_path):
     command.chmod(0o755)
     with _private_socket_dir() as sockets:
         script, env = _dashboard_startup_environment(tmp_path, sockets)
+        repairs = tmp_path / "completed-repairs"
+        script.write_text(
+            script.read_text().replace(
+                "raise SystemExit(cli.main())",
+                "from workdash.launcher import Zellij\n"
+                "import os\n"
+                "restore = Zellij._restore_dashboard_assistant\n"
+                "def record_restore(*args):\n"
+                "    restore(*args)\n"
+                f"    with open({str(repairs)!r}, 'a') as f: f.write(str(os.getpid()) + '\\n')\n"
+                "Zellij._restore_dashboard_assistant = staticmethod(record_restore)\n"
+                "raise SystemExit(cli.main())",
+            )
+        )
         address = env.pop("WORKDASH_HOST")
         name = _session_name_for_address(address)
         env.pop("ZELLIJ_CONFIG_FILE")
@@ -900,9 +914,15 @@ def exited_dashboard(tmp_path):
                 try:
                     info = client.request("info")
                     assert info["session"] == name
-                    return
+                    pid = clients[-1][0]
+                    # A responding server precedes completion of the launcher's attach repair.
+                    if len(clients) == 1 or (
+                        repairs.exists() and str(pid) in repairs.read_text().splitlines()
+                    ):
+                        return
                 except WorkdashControlError:
-                    time.sleep(0.1)
+                    pass
+                time.sleep(0.1)
             output = bytearray()
             try:
                 while chunk := os.read(clients[-1][1], 65536):
