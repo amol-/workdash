@@ -447,6 +447,29 @@ def test_pull_with_local_fetch_mappings_preserves_divergent_and_linked_checkouts
     assert git(linked, "status", "--porcelain") == ""
 
 
+def test_pull_fetches_only_origin_when_branch_names_another_repository(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout, other = (tmp_path / name for name in ("origin", "checkout", "other"))
+    origin.mkdir()
+    initial = commit_everything(origin)
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(tmp_path, "clone", str(origin), str(other))
+    git(checkout, "config", "branch.main.remote", str(other))
+    unexpected = commit_everything(other, "unrelated repository update")
+    published = commit_everything(origin, "origin update")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "origin/main") == published
+    assert git(checkout, "rev-parse", "HEAD") == initial
+    assert subprocess.run(["git", "cat-file", "-e", unexpected], cwd=checkout).returncode != 0
+
+
 def test_pull_logs_fetch_failure_without_raw_git_output(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")

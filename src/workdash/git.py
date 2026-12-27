@@ -1166,17 +1166,17 @@ class GitHelper:
             .stdout.strip()
             .removeprefix("refs/heads/")
         )
-        remote = (
-            subprocess.run(
+        remote = "origin"
+        if branch:
+            configured_remote = subprocess.run(
                 ["git", "config", "--get", f"branch.{branch}.remote"],
                 cwd=worktree,
                 capture_output=True,
                 text=True,
             ).stdout.strip()
-            if branch
-            else ""
-        )
-        remote = remote or "origin"
+            # Local upstreams are supported without allowing other fetch targets.
+            if configured_remote == ".":
+                remote = "."
         refspecs = subprocess.run(
             ["git", "config", "--get-all", f"remote.{remote}.fetch"],
             cwd=worktree,

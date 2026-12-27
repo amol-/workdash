@@ -22,10 +22,13 @@ Feature: Review pull request changes from the dashboard
 
   @id:F-TUI-BRANCHDIFF-SPAWN-S003
   Scenario: Compare a contributor's changes with the selected release branch in the parent repository
-    Opening another comparison with the same base branch updates the base seen
-    when refreshing the original pane. Opening a comparison with a different base
-    branch does not switch the original pane to that branch.
-
     Given the selected pull request proposes changes from a fork into its parent and its linked issue already has a checkout
     When I press "e" and choose the branchdiff entry from the edit menu
     Then the new diff pane shows the parent release renderer and the contributor's proposed renderer side by side
+    When the parent release branch incorporates the renderer changes and I open another comparison with that branch
+    And I press "r" in the original diff pane
+    Then the renderer is no longer listed as changed and the header still shows pull request #9
+    When I open another comparison after the pull request is retargeted to the parent default branch
+    Then that pane shows the default renderer and the contributor's proposed renderer side by side
+    When I press "r" in the original diff pane
+    Then the renderer is no longer listed as changed and the header still shows pull request #9

@@ -3031,13 +3031,6 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         assert session.git.get_changed_files(original_comparison, worktree) == []
         assert comparison_ref == original_comparison
 
-        selected_number = 7
-        base_branch = "main"
-        assert session.edit(target=f"{base_repo}#{label}-7", editor=editor)["cwd"] == str(worktree)
-        assert comparison_ref != original_comparison
-        assert session.git.get_changed_files(comparison_ref, worktree) == ["proposal.txt"]
-        assert session.git.get_changed_files(original_comparison, worktree) == []
-
 
 def test_autostart_does_not_launch_where_the_redirected_pull_requests_agent_lives(
     monkeypatch, tmp_path
