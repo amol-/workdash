@@ -8,6 +8,9 @@
   is modified.
 - **BDD is for user-facing behavior only.** Scenarios describe behavior that a user, API client, or external observer can verify. Implementation details, corner cases, and internal mechanisms belong in normal unit/integration tests, not in BDD feature files.
 - **Tests must pass.** Run `PYTHONPATH=src pytest` from the repository root.
+- **Testing practices live in [`tests/TESTING.md`](tests/TESTING.md).** Read it
+  before writing or changing tests: it defines which journeys belong in BDD
+  scenarios and which belong in plain tests under `tests/`.
 - **Match the existing style.** Run `ruff check src tests` and
   `ruff format src tests` before submitting.
 - **Keep changes focused.** One logical change per pull request.
