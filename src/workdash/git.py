@@ -1,5 +1,6 @@
 """Git command helpers for Workdash-owned repositories."""
 
+import hashlib
 import logging
 import os
 import re
@@ -732,9 +733,11 @@ class GitHelper:
             ) from exc
         return True
 
-    def fetch_pull_request_base(self, checkout: Path, repo: str, number: int, branch: str) -> str:
-        """Fetch the selected base and return its commit SHA without changing remotes."""
-        base_ref = f"refs/workdash/pr-base/{repo.lower().encode().hex()}/{number}"
+    def fetch_pull_request_base(self, checkout: Path, repo: str, branch: str) -> str:
+        """Fetch the selected base into a shared comparison ref without changing remotes."""
+        # A flat key avoids ref path conflicts and keeps panes on their selected branch.
+        base_key = hashlib.sha256(f"{repo.lower()}:{branch}".encode()).hexdigest()
+        base_ref = f"refs/workdash/base/{base_key}"
         try:
             with self._repository_write_lock(checkout):
                 subprocess.run(
@@ -755,18 +758,11 @@ class GitHelper:
                     capture_output=True,
                     text=True,
                 )
-                # Pin the pane's comparison before another fetch can replace the PR's ref.
-                return subprocess.run(
-                    ["git", "rev-parse", "--verify", base_ref],
-                    cwd=checkout,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
         except (subprocess.CalledProcessError, OSError) as exc:
             raise RuntimeError(
-                f"Failed to fetch {repo}#{number}'s base branch {branch}: {safe_error(exc)}"
+                f"Failed to fetch base branch {repo}:{branch}: {safe_error(exc)}"
             ) from exc
+        return base_ref
 
     def refresh_origin_head(self, main_path: Path, *, configure_fetch: bool = True) -> None:
         """Fetch the current default branch and update origin/HEAD."""

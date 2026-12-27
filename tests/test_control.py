@@ -2939,26 +2939,26 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         fork, "worktree", "add", "-b", "pr-branch", str(worktree), "origin/pr-branch"
     )
     initial = local_checkout_git(worktree, "rev-parse", "HEAD")
-    local_checkout_git(origin, "commit", "--allow-empty", "-qm", "Update PR")
+    (origin / "proposal.txt").write_text("proposed change\n")
+    local_checkout_git(origin, "add", "proposal.txt")
+    local_checkout_git(origin, "commit", "-qm", "Update PR")
     base_remote, base_branch = origin, "main"
     if base_repo != "fork/repo":
-        # The fork has its own issue #7, unrelated to owner/repo's pull request #7.
-        local_checkout_git(fork, "worktree", "add", "-b", "issue-7", str(tmp_path / "fork_repo_7"))
+        # The fork has its own issue #7, unrelated to the parent's pull request #7.
+        other_worktree = tmp_path / "fork_repo_7"
+        local_checkout_git(origin, "branch", "issue-7", initial)
+        local_checkout_git(fork, "fetch", "origin")
+        local_checkout_git(
+            fork, "worktree", "add", "-b", "issue-7", str(other_worktree), "origin/issue-7"
+        )
         base_remote, base_branch = tmp_path / "parent", "release/2026"
         local_checkout_git(tmp_path, "clone", "-b", "main", str(origin), str(base_remote))
         local_checkout_git(base_remote, "switch", "-c", base_branch)
         (base_remote / "renderer.txt").write_text("parent release renderer\n")
         local_checkout_git(base_remote, "add", "renderer.txt")
-        local_checkout_git(
-            base_remote,
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-qm",
-            "Parent release",
-        )
+        local_checkout_git(base_remote, "config", "user.name", "Test")
+        local_checkout_git(base_remote, "config", "user.email", "test@example.com")
+        local_checkout_git(base_remote, "commit", "-qm", "Parent release")
         local_checkout_git(
             fork,
             "config",
@@ -2970,22 +2970,30 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         session.backend.github_client, "fetch_linked_issues_for_pull_request", lambda *_: []
     )
     head = MagicMock(return_value=("pr-branch", "fork/repo"))
-    comparison = MagicMock(side_effect=lambda _: (base_branch, ("pr-branch", "fork/repo")))
+    comparison = MagicMock(
+        side_effect=lambda item: (
+            base_branch,
+            ("issue-7" if item.number == 8 else "pr-branch", "fork/repo"),
+        )
+    )
     monkeypatch.setattr(session.backend.github_client, "fetch_worktree_head", head)
     monkeypatch.setattr(session.backend.github_client, "fetch_branchdiff_comparison", comparison)
     launch = MagicMock()
     monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch)
 
     comparison_ref = None
+    selected_number = 7
 
     def launch_diff(path, command, **kwargs):
         nonlocal comparison_ref
         _, _, base_ref, option, pull_request = shlex.split(command[-1])
         comparison_ref = base_ref
-        assert (option, pull_request) == ("--pull-request", f"{base_repo}#7")
-        expected_base = local_checkout_git(base_remote, "rev-parse", base_branch)
-        assert base_ref == ("origin/main" if base_repo == "fork/repo" else expected_base)
-        assert local_checkout_git(path, "rev-parse", base_ref) == expected_base
+        assert (option, pull_request) == ("--pull-request", f"{base_repo}#{selected_number}")
+        if base_repo == "fork/repo":
+            assert base_ref == "origin/main"
+        assert local_checkout_git(path, "rev-parse", base_ref) == local_checkout_git(
+            base_remote, "rev-parse", base_branch
+        )
         return SimpleNamespace(session=None, pane_id="terminal_40", pane_title="diff", cwd=path)
 
     monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_diff)
@@ -2995,7 +3003,7 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     lookup = head if editor == "code" else comparison
     lookup.assert_called_once_with(session.work_items[0])
     if base_repo != "fork/repo":
-        assert local_checkout_git(tmp_path / "fork_repo_7", "branch", "--show-current") == "issue-7"
+        assert local_checkout_git(other_worktree, "branch", "--show-current") == "issue-7"
     assert local_checkout_git(worktree, "remote") == "origin"
     assert local_checkout_git(worktree, "config", "remote.origin.url") == (
         "https://github.com/fork/repo.git"
@@ -3013,19 +3021,22 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
 
     if base_repo != "fork/repo":
         original_comparison = comparison_ref
-        base_refs = "refs/workdash/pr-base/"
-        (base_ref,) = local_checkout_git(
-            worktree, "for-each-ref", "--format=%(refname)", base_refs
-        ).splitlines()
+        assert session.git.get_changed_files(original_comparison, worktree) == ["proposal.txt"]
+        local_checkout_git(base_remote, "merge", "--no-edit", "origin/pr-branch")
+        selected_number = 8
+        session.work_items.append(replace(session.work_items[0], number=selected_number))
+        assert session.edit(target=f"{base_repo}#{label}-8", editor=editor)["cwd"] == str(
+            other_worktree
+        )
+        assert session.git.get_changed_files(original_comparison, worktree) == []
+        assert comparison_ref == original_comparison
+
+        selected_number = 7
         base_branch = "main"
         assert session.edit(target=f"{base_repo}#{label}-7", editor=editor)["cwd"] == str(worktree)
         assert comparison_ref != original_comparison
-        assert local_checkout_git(
-            worktree, "for-each-ref", "--format=%(refname) %(objectname)", base_refs
-        ).splitlines() == [f"{base_ref} {comparison_ref}"]
-        assert local_checkout_git(worktree, "show", f"{original_comparison}:renderer.txt") == (
-            "parent release renderer"
-        )
+        assert session.git.get_changed_files(comparison_ref, worktree) == ["proposal.txt"]
+        assert session.git.get_changed_files(original_comparison, worktree) == []
 
 
 def test_autostart_does_not_launch_where_the_redirected_pull_requests_agent_lives(

@@ -317,9 +317,7 @@ def prepare_branch_diff(
             else "skip"
         )
         assert base is not None
-        return checkout.path, git.fetch_pull_request_base(
-            checkout.path, item.repo, item.number, base
-        )
+        return checkout.path, git.fetch_pull_request_base(checkout.path, item.repo, base)
 
     if refresh_existing_upstream:
         checkout = prepare_worktree(
