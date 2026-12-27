@@ -271,20 +271,22 @@ def prepare_review_checkout(
     github_client: GitHubClient,
     todo_repository: str = "",
 ) -> tuple[Path, str]:
-    """Find the PR's checkout without refreshing its working branch for detached review."""
+    """Find a checkout for detached review without refreshing its working branch."""
     head = github_client.fetch_worktree_head(item)
     branch, repo = head
     if repo.lower() != item.repo.lower():
-        checkout, _ = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
-    else:
-        checkout = prepare_worktree(
-            workdir,
-            item,
-            git=git,
-            github_client=github_client,
-            todo_repository=todo_repository,
-            expected_head=head,
-        )
+        # Detached review doesn't need a working branch or a Branch Diff checkout.
+        main = main_repo_path(workdir, repo)
+        _ensure_clone(main, repo, None, git=git, github=github_client)
+        return main, branch
+    checkout = prepare_worktree(
+        workdir,
+        item,
+        git=git,
+        github_client=github_client,
+        todo_repository=todo_repository,
+        expected_head=head,
+    )
     return checkout.path, branch
 
 

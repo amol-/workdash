@@ -107,7 +107,8 @@ Fetch does not update those refs. On older Git, concurrent fetch and worktree
 creation can still fail.
 
 Only autonomous review and Branch Diff support pull requests from a contributor
-fork. They reuse a published checkout only if it tracks the PR head on `origin`;
-otherwise they use a separate inspection clone so they don't occupy an ordinary
-work branch. Branch Diff takes its comparison branch from the base repository
-without adding a remote.
+fork. Autonomous review uses a disposable checkout backed by the fork's regular
+clone. Branch Diff reuses a published working checkout only if it tracks the PR
+head on `origin`; otherwise it uses a separate inspection clone so it doesn't
+occupy an ordinary work branch. Branch Diff takes its comparison branch from
+the base repository without adding a remote.

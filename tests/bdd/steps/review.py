@@ -170,9 +170,9 @@ def fork_pr_with_linked_worktree(review_state, monkeypatch):
     github.fetch_worktree_head.return_value = ("feature", "contributor/repo")
     github.work_pull_request.return_value.head_sha = head
 
-    def clone(repo_name, path, *, branch):
+    def clone(repo_name, path):
         assert repo_name == "contributor/repo"
-        subprocess.run(["git", "clone", "-q", "--branch", branch, url, str(path)], check=True)
+        subprocess.run(["git", "clone", "-q", url, str(path)], check=True)
 
     github.clone_repository.side_effect = clone
     review_state.update(worktree=issue_checkout, head=head)

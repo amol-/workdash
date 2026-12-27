@@ -24,6 +24,7 @@ from workdash.repo_worktree import (
     prepare_branch_diff,
     prepare_review_checkout,
     prepare_worktree,
+    review_worktree,
     worktree_path,
 )
 
@@ -4081,40 +4082,8 @@ def test_checkout_progress_during_another_native_worktree_add(
         adding.result(5)
 
 
-def test_fork_inspection_checkout_rolls_back_invalid_tracking(tmp_path, checkout_clone):
-    source, git = checkout_clone
-    github = MagicMock()
-    github.fetch_worktree_head.return_value = ("issue-42", "fork/repo")
-    upstream = "main"
-
-    def clone(repo, path, branch):
-        git(tmp_path, "clone", "--origin", "origin", "--branch", branch, str(source), str(path))
-        git(path, "remote", "set-url", "origin", f"https://github.com/{repo}.git")
-        git(path, "branch", f"--set-upstream-to=origin/{upstream}", branch)
-
-    github.clone_repository.side_effect = clone
-    pr = make_pr(99)
-    helper = GitHelper()
-    path = tmp_path / ".workdash-fork-inspections/owner/repo/99/fork_repo_99"
-
-    with pytest.raises(RuntimeError, match="Cannot verify worktree"):
-        prepare_review_checkout(str(tmp_path), pr, git=helper, github_client=github)
-    assert not path.exists()
-
-    upstream = "issue-42"
-    assert prepare_review_checkout(str(tmp_path), pr, git=helper, github_client=github) == (
-        path,
-        "issue-42",
-    )
-    assert git(path, "rev-parse", "--symbolic-full-name", "@{upstream}") == (
-        "refs/remotes/origin/issue-42"
-    )
-
-
-@pytest.mark.parametrize("issue_first", [False, True])
-def test_fork_inspection_checkout_and_unrelated_issue_coexist(
-    tmp_path, monkeypatch, checkout_clone, issue_first
-):
+@pytest.fixture
+def fork_comparison(tmp_path, monkeypatch, checkout_clone):
     main, git = checkout_clone
     fork = tmp_path / "fork.git"
     git(tmp_path, "clone", "--bare", str(main), str(fork))
@@ -4134,7 +4103,64 @@ def test_fork_inspection_checkout_and_unrelated_issue_coexist(
         f"https://github.com/{repo}.git",
         str(path),
     )
+    return main, fork, git, github
 
+
+def test_fork_inspection_checkout_rolls_back_invalid_tracking(tmp_path, fork_comparison):
+    _, _, git, github = fork_comparison
+    clone = github.clone_repository.side_effect
+
+    def clone_with_wrong_upstream(repo, path, branch):
+        clone(repo, path, branch)
+        git(path, "branch", "--set-upstream-to=origin/main", branch)
+
+    github.clone_repository.side_effect = clone_with_wrong_upstream
+    pr = make_pr(99)
+    helper = GitHelper()
+    path = tmp_path / ".workdash-fork-inspections/owner/repo/99/fork_repo_99"
+
+    with pytest.raises(RuntimeError, match="Cannot verify worktree"):
+        prepare_branch_diff(
+            str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+        )
+    assert not path.exists()
+
+    github.clone_repository.side_effect = clone
+    checkout, _ = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+    )
+    assert checkout == path
+    assert git(checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == (
+        "refs/remotes/origin/issue-42"
+    )
+
+
+def test_fork_branch_diff_shows_ordinary_checkout_edits_after_review(tmp_path, fork_comparison):
+    _, fork, git, github = fork_comparison
+    pr = make_pr(99)
+    helper = GitHelper()
+    checkout, branch = prepare_review_checkout(str(tmp_path), pr, git=helper, github_client=github)
+    head = git(fork, "rev-parse", "issue-42")
+    with review_worktree(checkout, branch, head, git=helper) as path:
+        assert git(path, "rev-parse", "HEAD") == head
+        assert git(path, "branch", "--show-current") == ""
+
+    issue = make_issue(42, "fork/repo")
+    issue_checkout = Path(ensure_worktree(str(tmp_path), issue, git=helper, github_client=github))
+    (issue_checkout / "renderer.txt").write_text("local renderer edit\n")
+    git(issue_checkout, "add", "renderer.txt")
+
+    diff_checkout, base = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+    )
+    assert "+local renderer edit" in git(diff_checkout, "diff", base, "--", "renderer.txt")
+
+
+@pytest.mark.parametrize("issue_first", [False, True])
+def test_fork_inspection_checkout_and_unrelated_issue_coexist(
+    tmp_path, fork_comparison, issue_first
+):
+    main, fork, git, github = fork_comparison
     issue = make_issue(42, "fork/repo")
 
     if issue_first:
@@ -4188,11 +4214,6 @@ def test_fork_inspection_checkout_and_unrelated_issue_coexist(
     assert diff_checkout == checkout
     assert "+local renderer edit" in git(diff_checkout, "diff", base, "--", "renderer.txt")
     assert git(diff_checkout, "rev-parse", "HEAD") == initial
-    assert prepare_review_checkout(str(tmp_path), pr, git=git_helper, github_client=github) == (
-        checkout,
-        "issue-42",
-    )
-    assert git(checkout, "rev-parse", "HEAD") == initial
     diff_checkout, base = prepare_branch_diff(
         str(tmp_path), pr, git=git_helper, github_client=github, refresh_existing_upstream=True
     )
