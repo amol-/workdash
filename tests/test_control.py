@@ -2378,7 +2378,7 @@ def test_autostart_full_briefing_publishes(monkeypatch, tmp_path, conflict):
         assert "force-push unless the repository's explicit policy authorizes it" not in prompt
 
 
-def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
+def test_autostart_cycles_the_simplification_suggestion_over_review_rounds(
     monkeypatch, tmp_path
 ) -> None:
     github = install_fake_github(monkeypatch)
@@ -2404,21 +2404,28 @@ def test_autostart_escalates_the_simplification_suggestion_over_review_rounds(
         closes=("owner/repo#1",),
         reviews=[review("reviewer", "CHANGES_REQUESTED", created=AFTER_PUSH)],
     )
-    for _ in range(4):
+    for _ in range(5):
         result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
         assert result["status"] == "launched"
         prompts.append(_launched_prompt(launch_agent))
         panes.clear()
 
     # The issue and the pull request carrying its work share one round count.
-    assert session._implement_rounds == {"owner/repo#ISSUE-1": 5}
+    assert session._implement_rounds == {"owner/repo#ISSUE-1": 6}
     assert "review round" not in prompts[0]
-    assert "review round" not in prompts[1]
+    assert "This is review round 2 for this work item." in prompts[1]
+    assert "Seriously evaluate opportunities for simplification" in prompts[1]
+    assert "Recurring findings strongly suggest" not in prompts[1]
     assert "This is review round 3 for this work item." in prompts[2]
-    assert "Stop and rethink" not in prompts[2]
+    assert "Recurring findings strongly suggest the design itself is overcomplicated." in prompts[2]
     assert "This is review round 4 for this work item." in prompts[3]
-    assert "Stop and rethink" not in prompts[3]
+    assert "Seriously evaluate opportunities for simplification" not in prompts[3]
+    assert "Recurring findings strongly suggest" not in prompts[3]
+    # The cycle repeats: round 5 is mild again and round 6 strong again.
     assert "This is review round 5 for this work item." in prompts[4]
+    assert "Seriously evaluate opportunities for simplification" in prompts[4]
+    assert "This is review round 6 for this work item." in prompts[5]
+    assert "Recurring findings strongly suggest the design itself is overcomplicated." in prompts[5]
 
 
 def test_a_failed_launch_does_not_count_as_a_review_round(monkeypatch, tmp_path) -> None:
@@ -2509,7 +2516,7 @@ def test_review_rounds_share_one_count_across_the_issues_a_pull_request_closes(
 
     assert session._implement_rounds == {"owner/repo#ISSUE-1": 5, "owner/repo#ISSUE-2": 5}
     assert "review round" not in prompts[0]
-    assert "review round" not in prompts[1]
+    assert "This is review round 2 for this work item." in prompts[1]
     assert "This is review round 3 for this work item." in prompts[2]
     assert "This is review round 4 for this work item." in prompts[3]
     assert "This is review round 5 for this work item." in prompts[4]
@@ -2549,8 +2556,8 @@ def test_review_rounds_continue_on_a_successor_pull_request(monkeypatch, tmp_pat
     assert result["status"] == "launched"
     prompt = _launched_prompt(launch_agent)
     assert "This is review round 6 for this work item." in prompt
-    assert "Stop and rethink the design before making further changes." in prompt
-    assert "Simplify the implementation to reduce the risk of bugs" in prompt
+    assert "Recurring findings strongly suggest the design itself is overcomplicated." in prompt
+    assert "Strongly evaluate opportunities for a simpler design" in prompt
     assert session._implement_rounds == {"owner/repo#ISSUE-1": 6}
 
 
@@ -2653,7 +2660,7 @@ def test_an_unread_merge_lookup_keeps_a_co_owner_issue_out_of_the_shared_count(
     result = session.code(target="owner/repo#ISSUE-1", agent="pi", autostart=True)
     assert result["status"] == "launched"
     prompt = _launched_prompt(launch_agent)
-    assert "review round" not in prompt
+    assert "This is review round 2 for this work item." in prompt
     assert session._implement_rounds == {"owner/repo#ISSUE-1": 2, "owner/repo#ISSUE-2": 2}
     panes.clear()
 

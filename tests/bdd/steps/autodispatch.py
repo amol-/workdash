@@ -1494,6 +1494,7 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
 
     def run_agent(*, prompt, **kwargs):
         assert "https://github.com/owner/repo/pull/9" in prompt
+        scenario_state.setdefault("review_prompts", []).append(prompt)
         document = Path(re.search(r"completion document at (\S+)", prompt).group(1))
         scenario_state["review_worktree"] = Path(kwargs["cwd"])
         if "git" in scenario_state:
@@ -1883,25 +1884,57 @@ def latest_briefing_names_no_round(scenario_state):
     assert "review round" not in prompt
 
 
-@then(parsers.parse("the latest briefing says this is review round {number}"))
-def latest_briefing_names_round(scenario_state, number):
+@then(
+    parsers.parse(
+        "the latest briefing says this is review round {number} "
+        "and suggests considering a simpler approach"
+    )
+)
+def latest_briefing_suggests_simpler_approach(scenario_state, number):
     prompt = _latest_review_briefing(scenario_state)
     assert f"This is review round {number} for this work item." in prompt
-    assert "Consider whether a simpler approach would satisfy the reviewers" in prompt
-    assert "Stop and rethink" not in prompt
+    assert "Seriously evaluate opportunities for simplification" in prompt
+    assert "Recurring findings strongly suggest" not in prompt
+
+
+@then(parsers.parse("the latest briefing says this is review round {number} and nothing more"))
+def latest_briefing_names_round_only(scenario_state, number):
+    prompt = _latest_review_briefing(scenario_state)
+    assert f"This is review round {number} for this work item." in prompt
+    assert "Seriously evaluate opportunities for simplification" not in prompt
+    assert "Recurring findings strongly suggest" not in prompt
 
 
 @then(
     parsers.parse(
-        "the review round {number} briefing directs the agent to stop and rethink the design "
-        "before making further changes, simplify the implementation, and reduce the risk of bugs"
+        "the review round {number} briefing directs the agent to strongly evaluate a simpler "
+        "design before patching further symptoms"
     )
 )
-def latest_briefing_directs_agent_to_rethink_design(scenario_state, number):
+def latest_briefing_directs_agent_to_evaluate_simpler_design(scenario_state, number):
     prompt = _latest_review_briefing(scenario_state)
     assert f"This is review round {number} for this work item." in prompt
-    assert "Stop and rethink the design before making further changes." in prompt
-    assert "Simplify the implementation to reduce the risk of bugs" in prompt
+    assert "Recurring findings strongly suggest the design itself is overcomplicated." in prompt
+    assert "Strongly evaluate opportunities for a simpler design" in prompt
+
+
+@then("no review briefing names a review loop yet")
+def no_review_briefing_names_loop(scenario_state):
+    wait_for(lambda: len(scenario_state.get("review_prompts", [])) >= 2)
+    assert all("review loop" not in prompt for prompt in scenario_state["review_prompts"])
+
+
+@then(
+    parsers.parse(
+        "the review briefing points out this is review loop {number} "
+        "and to focus only on important issues"
+    )
+)
+def review_briefing_points_out_loop(scenario_state, number):
+    wait_for(lambda: len(scenario_state.get("review_prompts", [])) >= int(number))
+    prompt = scenario_state["review_prompts"][int(number) - 1]
+    assert f"This is already review loop {number} for this pull request." in prompt
+    assert "Focus only on important issues; skip nits and minor findings." in prompt
 
 
 @then("the session waits without merging the pull request")

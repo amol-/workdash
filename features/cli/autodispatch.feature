@@ -286,16 +286,21 @@ Feature: Run and monitor autodispatch from the command line
     When the agent requests re-review and exits
     And the Workdash review passes
     And a reviewer requests changes again
-    Then the latest briefing names no review round
+    Then the latest briefing says this is review round 2 and suggests considering a simpler approach
     When the agent requests re-review and exits
     And a reviewer requests changes again
-    Then the latest briefing says this is review round 3
+    Then the review round 3 briefing directs the agent to strongly evaluate a simpler design before patching further symptoms
+    And no review briefing names a review loop yet
     When the agent requests re-review and exits
     And a reviewer requests changes again
-    Then the latest briefing says this is review round 4
+    Then the review briefing points out this is review loop 3 and to focus only on important issues
+    And the latest briefing says this is review round 4 and nothing more
     When the agent requests re-review and exits
     And a reviewer requests changes again
-    Then the review round 5 briefing directs the agent to stop and rethink the design before making further changes, simplify the implementation, and reduce the risk of bugs
+    Then the latest briefing says this is review round 5 and suggests considering a simpler approach
+    When the agent requests re-review and exits
+    And a reviewer requests changes again
+    Then the review round 6 briefing directs the agent to strongly evaluate a simpler design before patching further symptoms
     When the agent requests re-review and exits
     Then the session waits without merging the pull request
     When the requested reviewer approves the pull request
