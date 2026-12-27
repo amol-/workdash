@@ -3,6 +3,8 @@ Feature: Open an editor for a work item from the command line
 
   Use `workdash edit` to open a configured editor on a work item's worktree
   in a running Workdash session, locally or on a remote dashboard.
+  When Branch Diff reuses a fork checkout, it compares the files as they are
+  without updating the checkout to the latest proposal.
 
   @id:F-CLI-EDIT-S001
   Scenario: Open a terminal editor in a Zellij pane for an issue

@@ -2898,18 +2898,17 @@ def test_edit_reuses_the_existing_worktree_without_a_new_checkout(monkeypatch, t
 
 
 @pytest.mark.parametrize(
-    ("kind", "label", "editor", "base_repo", "checkout_number"),
+    ("kind", "label", "editor", "base_repo"),
     [
-        (WorkItemKind.AUTHORED_PR, "PR", "code", "fork/repo", 8),
-        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "code", "fork/repo", 8),
-        (WorkItemKind.AUTHORED_PR, "PR", "branchdiff", "fork/repo", 8),
-        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "branchdiff", "fork/repo", 8),
-        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "branchdiff", "owner/.github", 8),
-        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "branchdiff", "owner/.github", 7),
+        (WorkItemKind.AUTHORED_PR, "PR", "code", "fork/repo"),
+        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "code", "fork/repo"),
+        (WorkItemKind.AUTHORED_PR, "PR", "branchdiff", "fork/repo"),
+        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "branchdiff", "fork/repo"),
+        (WorkItemKind.REVIEW_REQUESTED_PR, "REVIEW", "branchdiff", "owner/.github"),
     ],
 )
 def test_edit_reuses_a_fork_checkout_found_by_branch(
-    monkeypatch, tmp_path, local_checkout_git, kind, label, editor, base_repo, checkout_number
+    monkeypatch, tmp_path, local_checkout_git, kind, label, editor, base_repo
 ):
     authored = kind == WorkItemKind.AUTHORED_PR
     session, _, _, _ = _coding_session(monkeypatch, tmp_path, [])
@@ -2924,7 +2923,7 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     origin = tmp_path / "origin"
     fork = tmp_path / "fork_repo"
     (tmp_path / "owner_repo").rename(fork)
-    worktree = tmp_path / f"fork_repo_{checkout_number}"
+    worktree = tmp_path / "fork_repo_8"
     local_checkout_git(
         fork,
         "config",
@@ -2944,7 +2943,7 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     local_checkout_git(origin, "add", "proposal.txt")
     local_checkout_git(origin, "commit", "-qm", "Update PR")
     base_remote, base_branch = origin, "main"
-    if base_repo != "fork/repo" and checkout_number != 7:
+    if base_repo != "fork/repo":
         # The fork has its own issue #7, unrelated to the parent's pull request #7.
         other_worktree = tmp_path / "fork_repo_7"
         local_checkout_git(origin, "branch", "issue-7", initial)
@@ -2952,7 +2951,6 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         local_checkout_git(
             fork, "worktree", "add", "-b", "issue-7", str(other_worktree), "origin/issue-7"
         )
-    if base_repo != "fork/repo":
         base_remote, base_branch = tmp_path / "parent", "release/2026"
         local_checkout_git(tmp_path, "clone", "-b", "main", str(origin), str(base_remote))
         local_checkout_git(base_remote, "switch", "-c", base_branch)
@@ -3004,7 +3002,7 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     assert result["cwd"] == str(worktree)
     lookup = head if editor == "code" else comparison
     lookup.assert_called_once_with(session.work_items[0])
-    if base_repo != "fork/repo" and checkout_number != 7:
+    if base_repo != "fork/repo":
         assert local_checkout_git(other_worktree, "branch", "--show-current") == "issue-7"
     assert local_checkout_git(worktree, "remote") == "origin"
     assert local_checkout_git(worktree, "config", "remote.origin.url") == (
@@ -3012,19 +3010,18 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     )
     updated = local_checkout_git(origin, "rev-parse", "pr-branch")
     assert local_checkout_git(worktree, "rev-parse", "HEAD") == (
-        initial if authored or checkout_number == 7 else updated
+        initial if authored or base_repo != "fork/repo" else updated
     )
     if editor == "code":
         launch.assert_called_once_with(["code", "."], cwd=str(worktree))
     else:
         launch.assert_not_called()
 
-    if checkout_number == 7:
+    if base_repo != "fork/repo":
         assert not (worktree / "proposal.txt").exists()
         assert session.prepare_branch_diff(session.work_items[0])[0] == str(worktree)
         assert local_checkout_git(worktree, "rev-parse", "HEAD") == updated
         assert (worktree / "proposal.txt").read_text() == "proposed change\n"
-    elif base_repo != "fork/repo":
         original_comparison = comparison_ref
         assert session.git.get_changed_files(original_comparison, worktree) == ["proposal.txt"]
         local_checkout_git(base_remote, "merge", "--no-edit", "origin/pr-branch")
