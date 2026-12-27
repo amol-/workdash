@@ -40,7 +40,6 @@ from workdash.control.httpserver.app import WorkdashControlServer
 from workdash.control.session import WorkdashSession
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.repo_worktree import ReviewCheckout
 from workdash.workdash import _print_work_items, _print_work_items_result
 from worktree_fake import install_worktree_fake
 from zellij_pane_launch import mark_pane_started, pane_launch
@@ -793,26 +792,7 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     release_review = threading.Event()
     review_finished = threading.Event()
 
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(tmp_path),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "initial",
-        ],
-        check=True,
-    )
-    head = subprocess.check_output(
-        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
-    ).strip()
+    head = "observed-head"
 
     class FakeBackend:
         def toggle_pin(self, item):
@@ -857,16 +837,9 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     monkeypatch.setattr(
         control_module,
         "prepare_review_checkout",
-        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
+        lambda *a, **k: SimpleNamespace(path=tmp_path, detached=lambda _sha: nullcontext(tmp_path)),
     )
     monkeypatch.setattr(control_module, "review_pull_request", blocking_review)
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **kwargs: SimpleNamespace(
-            stdout=head if "rev-parse" in cmd else "", returncode=0
-        ),
-    )
     monkeypatch.setenv("ZELLIJ", "0")
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")

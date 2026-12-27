@@ -2379,6 +2379,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         primary_address=("127.0.0.1", 18765),
     )
     session.git = FakeGit()
+    stub_review_git(monkeypatch, session, worktree)
     try:
         assert session.ready(scope="owner/repo")["items"][0]["action"] == "implement"
         session.start_autodispatch(scope="owner/repo", agent="fake")
