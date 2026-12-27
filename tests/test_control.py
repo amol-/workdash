@@ -2983,11 +2983,9 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         _, _, base_ref, option, pull_request = shlex.split(command[-1])
         comparison_ref = base_ref
         assert (option, pull_request) == ("--pull-request", f"{base_repo}#7")
-        if base_repo == "fork/repo":
-            assert base_ref == "origin/main"
-        assert local_checkout_git(path, "rev-parse", base_ref) == local_checkout_git(
-            base_remote, "rev-parse", base_branch
-        )
+        expected_base = local_checkout_git(base_remote, "rev-parse", base_branch)
+        assert base_ref == ("origin/main" if base_repo == "fork/repo" else expected_base)
+        assert local_checkout_git(path, "rev-parse", base_ref) == expected_base
         return SimpleNamespace(session=None, pane_id="terminal_40", pane_title="diff", cwd=path)
 
     monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_diff)
@@ -3014,20 +3012,13 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         launch.assert_not_called()
 
     if base_repo != "fork/repo":
-        original_base = local_checkout_git(worktree, "rev-parse", comparison_ref)
-        # Git cannot keep release and release/2026 as refs in the same namespace.
-        local_checkout_git(base_remote, "switch", "main")
-        local_checkout_git(base_remote, "branch", "-D", base_branch)
-        base_branch = "release"
-        local_checkout_git(base_remote, "branch", base_branch)
-        path, retargeted_ref = session.prepare_branch_diff(
-            session.work_items[0], refresh_existing_upstream=False
+        original_comparison = comparison_ref
+        base_branch = "main"
+        assert session.edit(target=f"{base_repo}#{label}-7", editor=editor)["cwd"] == str(worktree)
+        assert comparison_ref != original_comparison
+        assert local_checkout_git(worktree, "show", f"{original_comparison}:renderer.txt") == (
+            "parent release renderer"
         )
-        assert path == str(worktree)
-        assert local_checkout_git(path, "rev-parse", retargeted_ref) == local_checkout_git(
-            base_remote, "rev-parse", base_branch
-        )
-        assert local_checkout_git(path, "rev-parse", comparison_ref) == original_base
 
 
 def test_autostart_does_not_launch_where_the_redirected_pull_requests_agent_lives(

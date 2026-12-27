@@ -299,7 +299,7 @@ def prepare_branch_diff(
     todo_repository: str = "",
     refresh_existing_upstream: bool,
 ) -> tuple[Path, str | None]:
-    """Prepare the checkout and comparison ref before opening Branch Diff."""
+    """Prepare the checkout and comparison revision before opening Branch Diff."""
     base, head = (
         github_client.fetch_branchdiff_comparison(item)
         if item.item_type == WorkItemType.PR
