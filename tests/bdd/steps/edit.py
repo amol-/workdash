@@ -201,6 +201,7 @@ def _session_vscode_editor(scenario_state, monkeypatch):
 
 @given("my fork pull request targets the parent repository's release branch")
 def _authored_fork_pull_request(scenario_state, tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
     fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
     install_pull_request_diff_github(scenario_state, monkeypatch)
     scenario_state["github_lookup_installed"] = True
