@@ -32,8 +32,8 @@ def make_work_item(*, item_type: WorkItemType, repo: str, number: int) -> WorkIt
         (" owner name ", "owner_name"),
         ("repo/name", "repo_name"),
         ("repo---name", "repo---name"),
-        ("....", "...."),
-        (" / : * ? ", "_"),
+        ("....", "unknown"),
+        (" / : * ? ", "unknown"),
     ],
 )
 def test_sanitize_cache_filename_component_handles_unsafe_values_predictably(
@@ -118,16 +118,17 @@ def test_cache_save_and_load_roundtrip_with_analysis(tmp_path: Path) -> None:
     assert cache.build_analysis_path(item).read_text() == "## Summary\nDetailed analysis"
 
 
-def test_cache_keeps_reports_for_dotted_and_plain_repositories_separate(tmp_path: Path) -> None:
+def test_cache_reads_existing_report_for_dotted_repository(tmp_path: Path) -> None:
     cache = AnalysisCache(tmp_path)
+    legacy_report = tmp_path / "analyses/owner_github_ISSUE-42.md"
+    legacy_report.parent.mkdir()
+    legacy_report.write_text("Existing dotted repository report")
     dotted = make_work_item(item_type=WorkItemType.ISSUE, repo="owner/.github", number=42)
-    plain = make_work_item(item_type=WorkItemType.ISSUE, repo="owner/github", number=42)
 
-    cache.save(dotted, "Dotted repository report")
-    cache.save(plain, "Plain repository report")
+    legacy_metadata = tmp_path / "analyses/owner_github_ISSUE42.json"
+    legacy_metadata.write_text(json.dumps(cache.build_cache_document(dotted)))
 
-    assert cache.load_analysis(dotted) == "Dotted repository report"
-    assert cache.load_analysis(plain) == "Plain repository report"
+    assert cache.load_analysis(dotted) == "Existing dotted repository report"
 
 
 def test_cache_load_returns_none_when_item_updated_at_changed(tmp_path: Path) -> None:

@@ -182,7 +182,7 @@ def _run_workdash(
         if not scenario_state.get("real_launch_context"):
             monkeypatch.setattr(
                 control_module,
-                "prepare_launch_agent_prompt",
+                "build_launch_agent_prompt",
                 lambda *args, **kwargs: "PROMPT",
             )
         monkeypatch.setattr(
@@ -219,14 +219,6 @@ def _run_workdash(
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
     if not real_worktree:
         monkeypatch.setattr(
-            repo_worktree_module,
-            "ensure_worktree",
-            lambda workdir, item, **_kwargs: (
-                scenario_state.setdefault("ensure_calls", []).append((workdir, item))
-                or str(Path(workdir) / "owner_repo_1")
-            ),
-        )
-        monkeypatch.setattr(
             "workdash.github_client.GitHubClient.fetch_worktree_head",
             lambda self, item: ("pr-branch", item.repo),
         )
@@ -262,9 +254,7 @@ def _run_workdash(
         monkeypatch.setattr(
             control_module,
             "analysis_worktree",
-            lambda *args, **kwargs: nullcontext(
-                control_module.inspection_worktree(*args, **kwargs)
-            ),
+            lambda *args, **kwargs: nullcontext(control_module.ensure_worktree(*args, **kwargs)),
         )
     monkeypatch.setattr(
         workdash_module.launcher.zellij,
@@ -358,13 +348,16 @@ def _contributor_pull_request(scenario_state, work_items, tmp_path, monkeypatch)
         check=True,
     )
 
-    def clone(repo, target, *, branch):
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    for i, repo in enumerate(("contributor/repo", "owner/repo")):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", f"url.{source}.insteadOf")
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", f"https://github.com/{repo}.git")
+
+    def clone(repo, target):
         assert repo == "contributor/repo"
-        subprocess.run(["git", "clone", "-q", "-b", branch, str(source), str(target)], check=True)
         subprocess.run(
-            ["git", "remote", "set-url", "origin", f"https://github.com/{repo}.git"],
-            cwd=target,
-            check=True,
+            ["git", "clone", "-q", f"https://github.com/{repo}.git", str(target)], check=True
         )
 
     github = session.backend.github_client

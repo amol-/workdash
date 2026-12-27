@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from io import StringIO
 from pathlib import Path
-from threading import Event
 from typing import Any
 from wsgiref.simple_server import make_server
 
@@ -22,6 +22,7 @@ from textual.widgets import Static
 from gh_work_state_fake import AFTER_PUSH, comment, install_fake_github, thread
 from workdash import workdash as cli
 from workdash.backend import WorkdashBackend
+from workdash.control import session as control_session
 from workdash.control.httpserver.app import make_control_app
 from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.models import WorkItemKind, WorkItemType
@@ -112,14 +113,16 @@ def _install_fake_git(
             "refs/remotes/origin/main",
         ]:
             return subprocess.CompletedProcess(cmd, 0, stdout="abc123\nabc123\n", stderr="")
-        if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
+        if cmd[:4] == ["git", "rev-parse", "--path-format=absolute", "--git-path"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git" / cmd[-1]))
+        if cmd == ["git", "reset", "--hard", "--no-recurse-submodules"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:2] == ["git", "show-ref"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[:3] == ["git", "worktree", "list"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=_porcelain(), stderr="")
         if cmd[:3] == ["git", "worktree", "add"]:
-            wt_path = Path(cmd[4] if "--detach" in cmd else cmd[3])
+            wt_path = Path(cmd[-2])
             wt_path.mkdir(parents=True, exist_ok=True)
             if source_repository is not None and (
                 cloned_repositories.get(kwargs["cwd"]) == source_repository
@@ -187,13 +190,12 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
             case ["gh", "api", "repos/owner/repo"]:
                 payload = json.dumps({"default_branch": _git(remote, "branch", "--show-current")})
             case ["gh", "repo", "clone"]:
-                assert command[3] in {"owner/repo", "contributor/repo"}
-                assert command[5:] == ["--no-upstream", "--", "--origin", "origin"]
+                assert command[3] == "owner/repo"
+                assert not command[5:]
                 return run(
                     [
                         "git",
                         "clone",
-                        *command[7:],
                         f"https://github.com/{command[3]}.git",
                         command[4],
                     ],
@@ -215,16 +217,12 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
                 if "headRepositoryOwner" in command[-1]:
                     if scenario_state.get("github_unavailable"):
                         return subprocess.CompletedProcess(command, 1, "", "GitHub unavailable")
-                    if fork_branches := scenario_state.get("fork_pr_branches"):
-                        branch, owner = fork_branches[int(command[3])], "contributor"
-                    else:
-                        assert command[3] == "73"
-                        branch, owner = scenario_state["pr_branch"], "owner"
+                    assert command[3] == "73"
                     payload = json.dumps(
                         dict(
-                            headRefName=branch,
+                            headRefName=scenario_state["pr_branch"],
                             headRepository={"name": "repo"},
-                            headRepositoryOwner={"login": owner},
+                            headRepositoryOwner={"login": "owner"},
                         )
                     )
                 else:
@@ -260,7 +258,7 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
                 mark_pane_started(command, str(pane_id))
                 payload = ""
             case _:
-                assert command[0] == "git", command
+                assert command[0] in ("git", str(tmp_path / "hooks" / "post-checkout")), command
                 return run(command, **kwargs)
         return subprocess.CompletedProcess(command, 0, stdout=payload, stderr="")
 
@@ -277,31 +275,6 @@ def _select_new_issue(scenario_state, worktree_remote):
 def _two_dashboard_issues(scenario_state, worktree_remote):
     _select_new_issue(scenario_state, worktree_remote)
     scenario_state["other_item"] = make_work_item(number=43, title="Improve help text")
-
-
-@given("pull requests #42 and #43 target a base branch in their own fork")
-def _two_fork_pull_requests(scenario_state, worktree_remote, tmp_path, monkeypatch):
-    fork = tmp_path / "fork"
-    _git(tmp_path, "clone", str(worktree_remote), str(fork))
-    _git(fork, "config", "user.name", "Contributor")
-    _git(fork, "config", "user.email", "contributor@example.com")
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
-    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{fork}.insteadOf")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "https://github.com/contributor/repo.git")
-    scenario_state["fork_pr_branches"] = {42: "shortcuts", 43: "help-text"}
-    for number, branch in scenario_state["fork_pr_branches"].items():
-        _git(fork, "switch", "-c", branch, "main")
-        (fork / "source.py").write_text(f"Proposed changes for #{number}\n")
-        _git(fork, "commit", "-am", f"Proposed changes for #{number}")
-        key = "dashboard_item" if number == 42 else "other_item"
-        scenario_state[key] = make_work_item(
-            number=number,
-            title=branch,
-            item_type=WorkItemType.PR,
-            kind=WorkItemKind.TRACKED_PR,
-            repo="contributor/repo",
-        )
 
 
 @given("a pull request by another author is selected")
@@ -389,7 +362,7 @@ def _add_linked_pr_feedback(scenario_state, monkeypatch):
     )
 
 
-@given("my same-repository pull request from that branch now replaces the issue on the dashboard")
+@given("my pull request from that branch now replaces the issue on the dashboard")
 def _authored_pr_replaces_issue(scenario_state, worktree_remote):
     issue = scenario_state["dashboard_item"]
     branch = _git(scenario_state["original_checkout"], "branch", "--show-current")
@@ -401,7 +374,6 @@ def _authored_pr_replaces_issue(scenario_state, worktree_remote):
     pr = make_work_item(number=73, item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR)
     pr.closing_issue_numbers = (issue.number,)
     # The dashboard already loaded the PR metadata before GitHub went offline.
-    pr.is_cross_repository = False
     scenario_state["dashboard_item"] = pr
 
 
@@ -491,75 +463,90 @@ def _back_out_of_autostart_prompt(choice, scenario_state):
         "open terminals for #43 and then #42"
     )
 )
-@when(
-    parsers.parse(
-        '`workdash terminal {target}` is waiting for its checkout and I press "c" then "t" on #43'
-    )
-)
-def _open_terminals_during_checkout(target, scenario_state, tmp_path, monkeypatch):
+def _open_terminals_during_checkout(
+    target, scenario_state, tmp_path, monkeypatch, observe_checkout_wait
+):
     first = scenario_state["dashboard_item"]
     second = scenario_state["other_item"]
-    reopen_first = first.item_type == WorkItemType.ISSUE
-    first_branch = "issue-42" if reopen_first else scenario_state["fork_pr_branches"][42]
     items = [first, second]
     config, session = _make_session(first, tmp_path, monkeypatch)
     session.work_items = items
-    preparing, release, dashboard_requested = Event(), Event(), Event()
+    checkout = Path(config.workdir) / "owner_repo_42"
+    follower_waiting = observe_checkout_wait(checkout)
+    launch_terminal = control_session.launch_terminal_context
+
+    def launch(cwd, **kwargs):
+        if Path(cwd) == checkout:
+            assert (Path(cwd) / "generated.txt").read_text() == "ready\n"
+        return launch_terminal(cwd, **kwargs)
+
+    monkeypatch.setattr(control_session, "launch_terminal_context", launch)
     output = StringIO()
     monkeypatch.setattr(cli, "print", partial(print, file=output), raising=False)
-    run = subprocess.run
-
-    def slow_checkout(command, **kwargs):
-        result = run(command, **kwargs)
-        if command[:3] == ["git", "worktree", "add"] and command[-1] == first_branch:
-            preparing.set()
-            assert release.wait(10), "checkout was not released"
-        return result
-
-    monkeypatch.setattr(subprocess, "run", slow_checkout)
 
     def open_dashboard_terminal(item):
-        if item.number == first.number:
-            dashboard_requested.set()
         result = session.terminal(target=format_work_item_id(item))
         scenario_state[f"dashboard_checkout_{item.number}"] = Path(result["cwd"])
         return result
 
     async def interactions(app, pilot):
         footer = app.query_one("#status-footer", Static)
+        terminal_status = asyncio.Event()
+        update_status = app.update_status
+
+        def observe_status(message):
+            update_status(message)
+            if message.startswith(("Opened terminal", "Terminal failed")):
+                terminal_status.set()
+
+        monkeypatch.setattr(app, "update_status", observe_status)
 
         async def open_terminal(direction, item):
-            status = f"Opened terminal for {item.item_type.value} {item.repo}#{item.number}."
+            terminal_status.clear()
             async with asyncio.timeout(5):
                 await pilot.press(direction, "c", "t")
-                while footer.render().plain != status:
-                    assert not footer.render().plain.startswith("Terminal failed"), (
-                        footer.render().plain
-                    )
-                    await asyncio.sleep(0.01)
+                await terminal_status.wait()
+            assert footer.render().plain == (
+                f"Opened terminal for {item.item_type.value} {item.repo}#{item.number}."
+            )
 
         command = asyncio.create_task(
             asyncio.to_thread(cli.main, ["terminal", target, "--host", host])
         )
-        try:
-            assert await asyncio.to_thread(preparing.wait, 5), "CLI never began preparing #42"
-            await open_terminal("down", second)
-            scenario_state["command_still_waiting"] = not command.done()
-
-            if reopen_first:
-                same_issue = asyncio.create_task(open_terminal("up", first))
-                assert await asyncio.to_thread(dashboard_requested.wait, 5), (
-                    "dashboard never requested #42"
+        connection, _ = await asyncio.to_thread(gate.accept)
+        async with asyncio.TaskGroup() as terminals:
+            try:
+                await open_terminal("down", second)
+                scenario_state["command_still_waiting"] = not command.done()
+                terminals.create_task(open_terminal("up", first))
+                assert await asyncio.to_thread(follower_waiting.wait, 5), (
+                    "dashboard terminal did not wait for publication"
                 )
-                done, _ = await asyncio.wait({same_issue}, timeout=0.2)
-                assert not done, "dashboard did not wait for issue #42's checkout"
-        finally:
-            release.set()
-        if reopen_first:
-            await same_issue
+            finally:
+                connection.close()
         assert await asyncio.wait_for(command, 5) == 0
 
-    with make_server("127.0.0.1", 0, make_control_app(session)) as server:
+    with socket.socket() as gate, make_server("127.0.0.1", 0, make_control_app(session)) as server:
+        gate.bind(("127.0.0.1", 0))
+        gate.listen()
+        gate.settimeout(5)
+        hooks = tmp_path / "hooks"
+        hooks.mkdir()
+        hook = hooks / "post-checkout"
+        # An open connection keeps #42 unpublished without polling or pausing #43.
+        hook.write_text(
+            "#!/usr/bin/env python3\n"
+            "import socket\n"
+            "from pathlib import Path\n"
+            f"if Path.cwd() == Path({str(checkout)!r}):\n"
+            f"    with socket.create_connection({gate.getsockname()!r}, timeout=15) as gate:\n"
+            "        gate.recv(1)\n"
+            "    Path('generated.txt').write_text('ready\\n')\n"
+        )
+        hook.chmod(0o755)
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+        monkeypatch.setenv("GIT_CONFIG_KEY_1", "core.hooksPath")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_1", str(hooks))
         host = f"127.0.0.1:{server.server_port}"
         with ThreadPoolExecutor(max_workers=1) as pool:
             serving = pool.submit(server.serve_forever)
@@ -581,10 +568,7 @@ def _open_terminals_during_checkout(target, scenario_state, tmp_path, monkeypatc
 def _other_terminal_opens_first(scenario_state):
     assert scenario_state["command_still_waiting"]
     checkout = scenario_state["dashboard_checkout_43"]
-    if scenario_state["other_item"].item_type == WorkItemType.PR:
-        assert (checkout / "source.py").read_text() == "Proposed changes for #43\n"
-    else:
-        assert _git(checkout, "branch", "--show-current") == "issue-43"
+    assert _git(checkout, "branch", "--show-current") == "issue-43"
 
 
 @then("the dashboard terminal and the command for #42 both open in the same ready checkout")
@@ -594,6 +578,8 @@ def _terminal_requests_share_ready_checkout(scenario_state):
     assert _git(checkout, "branch", "--show-current") == "issue-42"
     assert _git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-42"
     assert (checkout / "source.py").read_text() == _DEFAULT_CODE
+    registered = _git(checkout, "worktree", "list", "--porcelain").splitlines()
+    assert registered.count("branch refs/heads/issue-42") == 1
 
 
 def _make_session(item, tmp_path, monkeypatch):

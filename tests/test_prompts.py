@@ -310,7 +310,7 @@ MULTI_REASON_STATE = replace(
 
 
 class StubGitHub:
-    """Answers the pull request state lookup a briefing makes with one fixed answer."""
+    """Provides fixed GitHub facts for the launch prompt cases."""
 
     def __init__(self, state: PullRequestWorkState | None = None) -> None:
         self._state = state

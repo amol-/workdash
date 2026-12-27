@@ -20,7 +20,7 @@ import workdash.workdash as cli
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.session import format_work_item_id
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.repo_worktree import prepare_review_checkout
+from workdash.repo_worktree import ReviewCheckout, prepare_review_checkout
 from workdash.tui.app import BusyScreen, CodeDialog
 from workdash.tui.dialogs import ReviewDialog
 
@@ -102,7 +102,11 @@ def review_state(monkeypatch, tmp_path):
         "worktree": tmp_path,
         "head": head,
     }
-    monkeypatch.setattr(control, "prepare_review_checkout", lambda *a, **k: (tmp_path, "main"))
+    monkeypatch.setattr(
+        control,
+        "prepare_review_checkout",
+        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
+    )
 
     def run_in_pane(*, prompt, cwd=None, **kwargs):
         path = re.search(r"completion document at (\S+)", prompt).group(1)
@@ -139,9 +143,11 @@ def fork_pr_with_linked_worktree(review_state, monkeypatch):
     fork = repo / "fork"
     url = "https://github.com/contributor/repo.git"
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{fork}.insteadOf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{repo}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "https://github.com/owner/repo.git")
     subprocess.run(
         ["git", "worktree", "add", "-qb", "issue-1", str(issue_checkout)], cwd=repo, check=True
     )
@@ -261,6 +267,7 @@ def review_reports_completion(review_state):
     assert review_state["review_status"] == "Reviewed pr owner/repo#2 with agent."
 
 
+@given("the pull request's worktree has uncommitted local changes")
 @given("the issue worktree has uncommitted local changes")
 def worktree_has_local_changes(review_state):
     (Path(review_state["worktree"]) / "local.txt").write_text("local work")
@@ -272,6 +279,11 @@ def review_runs_in_temporary_worktree(review_state):
     assert cwd != Path(review_state["worktree"])
     assert cwd.parent.name.startswith("workdash-review-")
     assert review_state["review_head"] == review_state["head"]
+
+
+@then("the pull request's worktree keeps its local changes")
+def pr_worktree_keeps_local_changes(review_state):
+    assert (Path(review_state["worktree"]) / "local.txt").read_text() == "local work"
 
 
 @then("the issue worktree stays on its branch and keeps its local changes")

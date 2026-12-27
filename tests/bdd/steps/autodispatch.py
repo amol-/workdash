@@ -591,7 +591,7 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
     install_worktree_fake(monkeypatch, lambda *args, **kwargs: str(worktree))
     monkeypatch.setattr(control_module, "get_merge_base", lambda *args, **kwargs: None)
     monkeypatch.setattr(
-        control_module, "prepare_launch_agent_prompt", launcher_module.prepare_launch_agent_prompt
+        control_module, "build_launch_agent_prompt", launcher_module.build_launch_agent_prompt
     )
     monkeypatch.setattr(session.backend.github_client, "fetch_launch_context", lambda _item: {})
     monkeypatch.setattr(session.autoclose, "supervise", lambda **kwargs: None)

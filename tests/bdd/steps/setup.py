@@ -64,7 +64,7 @@ def setup_cli(tmp_path, monkeypatch, capsys):
             )
         elif command == "gh":
             script.write_text(
-                '#!/bin/sh\ncase "$*" in ("--version") echo "gh version 2.88.0 (2026-03-19)";; '
+                '#!/bin/sh\ncase "$*" in ("--version") echo "gh test version";; '
                 '("auth status") exit 0;; (*) exit 1;; esac\n'
             )
         script.chmod(0o755)
@@ -247,38 +247,20 @@ def path_zellij_without_managed(setup_cli, monkeypatch):
     _fake_zellij_download(setup_cli, monkeypatch)
 
 
-@given("GitHub CLI 2.45.0 is on PATH")
-def outdated_github_cli(setup_cli):
-    gh = setup_cli["bin"] / "gh"
-    managed_gh = setup_cli["path"].parent / "bin" / "gh"
-    shutil.copy2(gh, managed_gh)
-    gh.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh version 2.45.0 (2024-12-10)"\n')
-
-
 @when("the user runs `workdash --dependencies`")
 def install_dependencies(setup_cli):
-    setup_cli["status"], setup_cli["output"] = setup_cli["run"](["--dependencies"])
-
-
-@then(
-    "Workdash identifies the outdated executable and tells the user to upgrade to GitHub CLI 2.88.0 or newer"
-)
-def reports_outdated_github_cli(setup_cli):
-    assert setup_cli["status"] != 0, setup_cli["output"]
-    for expected in (str(setup_cli["bin"] / "gh"), "2.45.0", "Upgrade", "2.88.0"):
-        assert expected in setup_cli["output"]
+    status, setup_cli["output"] = setup_cli["run"](["--dependencies"])
+    assert status == 0, setup_cli["output"]
 
 
 @then("Workdash reports usable local installations of Zellij and GitHub CLI")
 def reports_installed_dependencies(setup_cli):
-    assert setup_cli["status"] == 0, setup_cli["output"]
     reports_installation(setup_cli, "Zellij")
     reports_installation(setup_cli, "GitHub CLI")
 
 
 @then("Workdash reports a usable local installation of Zellij")
 def reports_installed_zellij(setup_cli):
-    assert setup_cli["status"] == 0, setup_cli["output"]
     reports_installation(setup_cli, "Zellij")
 
 
@@ -563,7 +545,7 @@ def _missing_dependency(setup_cli, monkeypatch, command):
     else:
         # The release service is faked, not the installation. This artifact can
         # be executed after the real installer extracts and installs it.
-        payload = b'#!/bin/sh\n[ "$1" = --version ] || exit 1\necho "gh version 2.88.0"\n'
+        payload = f'#!/bin/sh\n[ "$1" = --version ] || exit 1\necho "{command} fixture"\n'.encode()
     if command == "zellij":
         # Zellij resolution uses the managed binary, not the PATH copy.
         (setup_cli["path"].parent / "bin" / "zellij").unlink(missing_ok=True)

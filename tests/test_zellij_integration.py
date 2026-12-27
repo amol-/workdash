@@ -17,6 +17,7 @@ import termios
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -343,14 +344,15 @@ def test_two_server_dashboards_use_their_own_real_zellij_sessions(tmp_path, zell
         "repo='owner/repo', number=1, title=os.environ['ZELLIJ_SESSION_NAME'], "
         "created_at=datetime.now(UTC), updated_at=datetime.now(UTC), url='https://example.com/1')\n"
         "from workdash.repo_worktree import PreparedWorktree\n"
-        f"control.inspection_worktree = lambda *_args, **_kwargs: {str(tmp_path)!r}\n"
+        f"control.ensure_worktree = lambda *_args, **_kwargs: {str(tmp_path)!r}\n"
         f"control.prepare_worktree = lambda *_args, **kw: PreparedWorktree(Path({str(tmp_path)!r}), kw['git'])\n"
         "control.get_merge_base = lambda *_args, **_kwargs: None\n"
         f"app.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
         "from workdash.github_client import GitHubClient\n"
         "GitHubClient.linked_authored_open_pull_request_context = lambda *_args, **_kwargs: None\n"
         "GitHubClient.fetch_launch_context = lambda *_args, **_kwargs: {}\n"
-        "control.prepare_launch_agent_prompt = lambda *_args, **_kwargs: 'test prompt'\n"
+        "GitHubClient.default_branch = lambda *_args, **_kwargs: 'main'\n"
+        "control.build_launch_agent_prompt = lambda *_args, **_kwargs: 'test prompt'\n"
         "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
@@ -634,27 +636,44 @@ def test_branchdiff_cleans_up_gh_on_quit_during_refresh(tmp_path, quit_branchdif
 @pytest.mark.parametrize("tab_name", ["epic", "-foo"])
 def test_grouped_agent_launches_in_new_and_existing_tabs(tmp_path, monkeypatch, tab_name):
     from workdash.agent_execution import executor
+    from workdash.launcher import find_zellij_pane, launch_terminal_context
     from workdash.launcher import zellij as zellij_client
 
+    for repo in ("first", "second", "third"):
+        (tmp_path / repo).mkdir()
+
     with live_zellij_session(monkeypatch) as name:
-        for repo, group in [("first", tab_name), ("second", tab_name), ("third", None)]:
-            path = tmp_path / repo
-            path.mkdir()
-            launch = executor.launch(
-                str(path), "hello", ["/bin/sh", "-c", "sleep 120"], zellij_session=name, group=group
-            )
-            panes = zellij_client.load_zellij_panes(name)
-            pane = next(
-                p
-                for p in panes
-                if p.get("id") == int(launch.pane_id.removeprefix("terminal_"))
-                and not p.get("is_plugin")
-            )
+        starting = threading.Barrier(2, timeout=5)
+
+        def code(repo, group):
             if group:
-                assert pane["tab_name"] == group
-            else:
-                assert pane["tab_name"] != tab_name
+                starting.wait()
+            return executor.launch(
+                str(tmp_path / repo),
+                "hello",
+                ["/bin/sh", "-c", "sleep 120"],
+                zellij_session=name,
+                group=group,
+            )
+
+        def terminal():
+            starting.wait()
+            return launch_terminal_context(
+                str(tmp_path / "second"), zellij_session=name, group=tab_name
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            agent = pool.submit(code, "first", tab_name)
+            shell = pool.submit(terminal)
+            grouped = (agent.result(10), shell.result(10))
+        ungrouped = code("third", None)
+        panes = zellij_client.load_zellij_panes(name)
+        for launch in grouped:
+            pane = find_zellij_pane(panes, launch.pane_id)
+            assert pane is not None and pane["tab_name"] == tab_name
         assert len({p["tab_id"] for p in panes if p.get("tab_name") == tab_name}) == 1
+        pane = find_zellij_pane(panes, ungrouped.pane_id)
+        assert pane is not None and pane["tab_name"] != tab_name
 
 
 def _workdash_plugin_panes(panes: list[dict[str, object]]) -> list[dict[str, object]]:

@@ -9,9 +9,10 @@ full coding session in a dedicated worktree.
 
 ![workdash screenshot](site/img/dashboard.gif)
 
-Linux and macOS (not tested on Windows). Requires Python `>=3.12`, authenticated
-[`gh`](https://cli.github.com/) `>=2.88.0`, [Zellij](https://zellij.dev/) `>=0.46.1`,
-a link viewer, and at least one agent CLI tool (for example `claude`, `codex`, `pi`, or `vibe`).
+Linux and macOS (not tested on Windows). Requires Python `>=3.12`, an
+authenticated [`gh`](https://cli.github.com/), [Zellij](https://zellij.dev/) `>=0.46.1`,
+a viewer command for opening links, and at least one agent CLI tool (for example
+`claude`, `codex`, `pi`, or `vibe`).
 
 ## Installing workdash
 
@@ -72,8 +73,8 @@ the conversational agent, the working directory for per-item worktrees, the repo
 with `workdash --configure`.
 
 To prepare tools without running the wizard or signing in, run `workdash --dependencies`.
-It installs or updates the managed Zellij and installs a missing `gh` under `~/.config/workdash/bin`.
-If the `gh` on `PATH` is too old, setup reports its location; upgrade that executable before opening a checkout.
+It installs the pinned Zellij under `~/.config/workdash/bin` when missing or outdated and a missing
+`gh`, never touching a global Zellij; Workdash resolves the managed Zellij before any `PATH` executable.
 
 ## Using workdash
 

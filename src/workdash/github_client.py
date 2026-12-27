@@ -141,6 +141,7 @@ _ANALYSIS_PR_CONTEXT_JSON_FIELDS = (
     "comments,reviews"
 )
 _HEAD_METADATA_JSON_FIELDS = "headRefName,headRepository,headRepositoryOwner"
+_COMPARISON_METADATA_JSON_FIELDS = f"baseRefName,{_HEAD_METADATA_JSON_FIELDS}"
 
 
 TODO_LABEL = "workdash-todo"
@@ -425,11 +426,6 @@ def _extract_unresolved_comments(entry: dict[str, object]) -> bool:
     return any(not thread["isResolved"] for thread in review_threads["nodes"])
 
 
-def _extract_cross_repository(entry: dict[str, object]) -> bool | None:
-    value = entry.get("isCrossRepository")
-    return value if isinstance(value, bool) else None
-
-
 def _is_unresolvable_item_error(message: str) -> bool:
     """Report whether a GraphQL error says GitHub cannot resolve the queried item.
 
@@ -614,7 +610,6 @@ class AuthoredPullRequest(TypedDict):
     review_decision: str | None
     review_requested: bool
     has_unresolved_comments: bool
-    is_cross_repository: NotRequired[bool]
 
 
 class ReviewRequestedPullRequest(TypedDict):
@@ -691,7 +686,6 @@ def normalize_authored_pull_request(item: AuthoredPullRequest) -> WorkItem:
         review_decision=item["review_decision"],
         review_requested=item["review_requested"],
         has_unresolved_comments=item["has_unresolved_comments"],
-        is_cross_repository=item.get("is_cross_repository"),
     )
 
 
@@ -1932,14 +1926,10 @@ class GitHubClient:
             ],
             context_label="PR head info",
         )
-        head_ref = payload.get("headRefName")
-        if not isinstance(head_ref, str):
-            raise RuntimeError(
-                f"Missing or invalid headRefName in gh output for {item.repo}#{item.number}"
-            )
-        return head_ref, self._head_repo_from_payload(payload, item.repo)
+        return self._head_from_payload(payload, item)
 
     def fetch_branchdiff_comparison(self, item: WorkItem) -> tuple[str, tuple[str, str]]:
+        """Return the base branch and head checkout facts for the selected PR."""
         payload = self._run_json_command(
             item=item,
             command=[
@@ -1950,22 +1940,17 @@ class GitHubClient:
                 "--repo",
                 item.repo,
                 "--json",
-                f"baseRefName,{_HEAD_METADATA_JSON_FIELDS}",
+                _COMPARISON_METADATA_JSON_FIELDS,
             ],
-            context_label="branchdiff comparison",
+            context_label="branchdiff base branch",
         )
-        head_ref = payload.get("headRefName")
-        if not isinstance(head_ref, str):
-            raise RuntimeError(
-                f"Missing or invalid headRefName in gh output for {item.repo}#{item.number}"
-            )
         base_ref_name = payload.get("baseRefName")
         if not isinstance(base_ref_name, str) or not base_ref_name.strip():
             raise RuntimeError(
                 f"Invalid branchdiff base branch payload for {item.item_type.value} "
                 f"{item.repo}#{item.number}: expected a non-empty baseRefName."
             )
-        return base_ref_name.strip(), (head_ref, self._head_repo_from_payload(payload, item.repo))
+        return base_ref_name.strip(), self._head_from_payload(payload, item)
 
     def create_issue_branch(self, repo: str, number: int, branch: str) -> None:
         """Create a GitHub branch linked to an issue."""
@@ -1981,22 +1966,10 @@ class GitHubClient:
                 f"Failed to create linked branch {branch} for {repo}#{number}."
             ) from exc
 
-    def clone_repository(self, repo: str, target: Path, *, branch: str | None = None) -> None:
+    def clone_repository(self, repo: str, target: Path) -> None:
         try:
-            # Pin Workdash's origin-only contract without overriding other Git config.
             subprocess.run(
-                [
-                    "gh",
-                    "repo",
-                    "clone",
-                    repo,
-                    str(target),
-                    "--no-upstream",
-                    "--",
-                    "--origin",
-                    "origin",
-                    *(["--branch", branch] if branch is not None else []),
-                ],
+                ["gh", "repo", "clone", repo, str(target)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -2007,8 +1980,6 @@ class GitHubClient:
             ) from exc
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or "").strip()
-            if "unknown flag: --no-upstream" in stderr:
-                stderr = f"{stderr}; upgrade gh to 2.88.0 or later."
             raise RuntimeError(
                 f"Failed to clone {repo}: {stderr or f'exit code {exc.returncode}'}"
             ) from exc
@@ -2031,8 +2002,7 @@ class GitHubClient:
 
         pull_requests = [(item["repo"], item["number"]) for item in parsed_items]
         aliases = _pull_request_aliases(
-            pull_requests,
-            f"{_AUTHORED_CI_SELECTION} {_UNRESOLVED_THREADS_SELECTION} isCrossRepository",
+            pull_requests, f"{_AUTHORED_CI_SELECTION} {_UNRESOLVED_THREADS_SELECTION}"
         )
         ci_command = ["gh", "api", "graphql", "-f", f"query={{ {aliases} }}"]
         failure_message_prefix = f"Failed to inspect authored PR CI for {author_login!r} via gh"
@@ -2092,9 +2062,6 @@ class GitHubClient:
             item["review_decision"] = pull_request.get("reviewDecision")
             item["review_requested"] = _extract_pending_review_request(pull_request)
             item["has_unresolved_comments"] = _extract_unresolved_comments(pull_request)
-            cross_repository = _extract_cross_repository(pull_request)
-            if cross_repository is not None:
-                item["is_cross_repository"] = cross_repository
             authored_pull_requests.append(item)
         return authored_pull_requests
 
@@ -2520,7 +2487,7 @@ class GitHubClient:
             f"query={{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
             f"{{ nameWithOwner issueOrPullRequest(number: {number}) {{ __typename "
             f"... on Issue {{ {_ISSUE_FIELDS} body }} "
-            f"... on PullRequest {{ {fields} state isCrossRepository {_AUTHORED_CI_SELECTION} "
+            f"... on PullRequest {{ {fields} state {_AUTHORED_CI_SELECTION} "
             f"{_UNRESOLVED_THREADS_SELECTION} {_CLOSING_ISSUES_SELECTION} }} }} }} }}",
         ]
         failure_message_prefix = f"Failed to look up {subject} via gh"
@@ -2600,7 +2567,6 @@ class GitHubClient:
             review_decision=node.get("reviewDecision"),
             review_requested=_extract_pending_review_request(node),
             has_unresolved_comments=_extract_unresolved_comments(node),
-            is_cross_repository=_extract_cross_repository(node),
             closing_issue_numbers=tuple(
                 sorted(
                     issue_number
@@ -2732,7 +2698,7 @@ class GitHubClient:
             "--repo",
             parsed_url.repo,
             "--json",
-            "number,title,url,createdAt,updatedAt,state,author,isCrossRepository",
+            "number,title,url,createdAt,updatedAt,state,author",
         ]
         try:
             completed = _run_gh_command_with_retry(
@@ -2803,7 +2769,6 @@ class GitHubClient:
             updated_at=updated_at_parsed,
             url=url,
             included=True,
-            is_cross_repository=_extract_cross_repository(payload),
         )
 
     def add_issue_blocker(self, issue: WorkItem, blocker: WorkItem) -> str:
@@ -3435,12 +3400,17 @@ class GitHubClient:
         return payload
 
     @staticmethod
-    def _head_repo_from_payload(payload: dict[str, Any], fallback_repo: str) -> str:
+    def _head_from_payload(payload: dict[str, Any], item: WorkItem) -> tuple[str, str]:
+        head_ref = payload.get("headRefName")
+        if not isinstance(head_ref, str):
+            raise RuntimeError(
+                f"Missing or invalid headRefName in gh output for {item.repo}#{item.number}"
+            )
         head_repo_owner = payload.get("headRepositoryOwner", {})
         head_repo_info = payload.get("headRepository", {})
         owner_login = head_repo_owner.get("login", "") if isinstance(head_repo_owner, dict) else ""
         repo_name = head_repo_info.get("name", "") if isinstance(head_repo_info, dict) else ""
-        return f"{owner_login}/{repo_name}" if owner_login and repo_name else fallback_repo
+        return head_ref, f"{owner_login}/{repo_name}" if owner_login and repo_name else item.repo
 
     def _fetch_review_status(
         self,

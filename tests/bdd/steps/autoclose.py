@@ -66,7 +66,7 @@ def _install_supervision(
         scenario_state["api_session"].git = control_module.GitHelper()
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *_, **_kwargs: None)
     monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
-    monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", lambda *a, **k: "PROMPT")
+    monkeypatch.setattr(control_module, "build_launch_agent_prompt", lambda *a, **k: "PROMPT")
 
     clock = scenario_state.setdefault("clock", {"now": 0.0})
     panes = scenario_state.setdefault("panes", [])

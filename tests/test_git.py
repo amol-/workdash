@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from workdash import git as git_module
 from workdash.git import BinaryFileError, GitHelper
 
 _FETCH = ["git", "-c", "fetch.hideRefs=worktrees/", "fetch"]
@@ -123,7 +124,7 @@ def test_fetch_origin_reports_git_failure(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    with pytest.raises(RuntimeError, match="Failed to fetch origin: no such remote"):
+    with pytest.raises(RuntimeError, match=r"Failed to fetch origin.*exit 128"):
         GitHelper().fetch_origin(tmp_path)
 
 
@@ -385,7 +386,7 @@ def test_pull_honors_head_upstream_with_an_unrelated_local_mapping(
     assert (checkout / "published").read_text() == "remote update\n"
 
 
-@pytest.mark.parametrize("local_mapping", [False, True])
+@pytest.mark.parametrize("local_mapping", ["absent", "included", "excluded"])
 def test_pull_updates_a_custom_upstream_ref(tmp_path, monkeypatch, local_mapping):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -398,16 +399,25 @@ def test_pull_updates_a_custom_upstream_ref(tmp_path, monkeypatch, local_mapping
     base = commit_everything(origin)
     git(tmp_path, "clone", str(origin), str(checkout))
     git(checkout, "config", "remote.origin.fetch", "+refs/heads/main:refs/custom/main")
-    if local_mapping:
+    if local_mapping != "absent":
         git(checkout, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main")
+    if local_mapping == "excluded":
+        git(checkout, "config", "--add", "remote.origin.fetch", "^refs/heads/main")
+    git(checkout, "config", "--add", "remote.origin.fetch", "+refs/heads/side:refs/custom/side")
     git(checkout, "update-ref", "refs/custom/main", base)
-    assert git(checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == "refs/custom/main"
+    if local_mapping != "excluded":
+        assert (
+            git(checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == "refs/custom/main"
+        )
     published = commit_everything(origin, "remote advance")
+    git(origin, "branch", "side", base)
 
     GitHelper().pull_ff_only(checkout)
 
-    assert git(checkout, "rev-parse", "HEAD") == published
-    assert git(checkout, "rev-parse", "@{upstream}") == published
+    expected = base if local_mapping == "excluded" else published
+    assert git(checkout, "rev-parse", "HEAD") == expected
+    assert git(checkout, "rev-parse", "refs/custom/main") == expected
+    assert git(checkout, "rev-parse", "refs/custom/side") == base
 
 
 def test_pull_with_local_fetch_mappings_preserves_divergent_and_linked_checkouts(
@@ -442,12 +452,13 @@ def test_pull_with_local_fetch_mappings_preserves_divergent_and_linked_checkouts
     GitHelper().pull_ff_only(checkout)
 
     assert git(checkout, "rev-parse", "origin/main") == published
+    assert git(checkout, "rev-parse", "origin/issue-42") == published
     assert (git(checkout, "rev-parse", "HEAD"), git(linked, "rev-parse", "HEAD")) == (local, base)
     assert (checkout / "unpublished").read_text() == "local work\n"
     assert git(linked, "status", "--porcelain") == ""
 
 
-def test_pull_fetches_only_origin_when_branch_names_another_repository(tmp_path, monkeypatch):
+def test_pull_uses_configured_tracking_remote(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
@@ -459,15 +470,44 @@ def test_pull_fetches_only_origin_when_branch_names_another_repository(tmp_path,
     initial = commit_everything(origin)
     git(tmp_path, "clone", str(origin), str(checkout))
     git(tmp_path, "clone", str(origin), str(other))
-    git(checkout, "config", "branch.main.remote", str(other))
+    git(checkout, "remote", "add", "upstream", str(other))
+    git(checkout, "config", "branch.main.remote", "upstream")
     unexpected = commit_everything(other, "unrelated repository update")
-    published = commit_everything(origin, "origin update")
+    commit_everything(origin, "origin update")
 
     GitHelper().pull_ff_only(checkout)
 
-    assert git(checkout, "rev-parse", "origin/main") == published
+    assert git(checkout, "rev-parse", "origin/main") == initial
+    assert git(checkout, "rev-parse", "upstream/main") == unexpected
+    assert git(checkout, "rev-parse", "HEAD") == unexpected
+
+
+@pytest.mark.parametrize("operation", ["unpublished-check", "review"])
+def test_use_the_configured_fork_head_without_advancing_checkout(tmp_path, operation):
+    from workdash.repo_worktree import ReviewCheckout
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    initial = commit_everything(parent)
+    checkout, fork = tmp_path / "checkout", tmp_path / "fork"
+    git(tmp_path, "clone", str(parent), str(checkout))
+    git(tmp_path, "clone", str(parent), str(fork))
+    git(checkout, "remote", "add", "fork", str(fork))
+    git(checkout, "config", "branch.main.remote", "fork")
+    head = commit_everything(fork, "published fork update")
+
+    helper = GitHelper()
+    if operation == "review":
+        with ReviewCheckout(checkout, "main", "fork", helper).detached(head) as review:
+            assert git(review, "rev-parse", "HEAD") == head
+            assert git(review, "branch", "--show-current") == ""
+        assert not Path(review).exists()
+    else:
+        assert not helper.has_unpublished_work(checkout, head, allow_behind=True)
     assert git(checkout, "rev-parse", "HEAD") == initial
-    assert subprocess.run(["git", "cat-file", "-e", unexpected], cwd=checkout).returncode != 0
 
 
 def test_pull_logs_fetch_failure_without_raw_git_output(tmp_path, monkeypatch, caplog):
@@ -551,7 +591,9 @@ def test_pull_honors_recursive_submodule_checkout(tmp_path, monkeypatch, recurse
     assert git(checkout, "status", "--porcelain") == ("" if recurse else "M lib")
 
 
-def test_origin_fetch_serializes_shared_writes_from_linked_worktrees(tmp_path):
+def test_origin_fetch_serializes_shared_writes_from_linked_worktrees(
+    tmp_path, observe_lock_contention
+):
     from time import monotonic, sleep
 
     def git(cwd, *args):
@@ -577,6 +619,9 @@ def test_origin_fetch_serializes_shared_writes_from_linked_worktrees(tmp_path):
     hook.chmod(0o755)
     git(repo, "config", "--local", "core.hooksPath", str(hook.parent))
     checkout = tmp_path / "issue"
+    wait_for_write = observe_lock_contention(
+        git_module._repository_locks, (repo / ".git").resolve()
+    )
     with ThreadPoolExecutor(max_workers=2) as pool:
         fetch = pool.submit(GitHelper().fetch_origin, repo)
         try:
@@ -585,8 +630,7 @@ def test_origin_fetch_serializes_shared_writes_from_linked_worktrees(tmp_path):
                 sleep(0.02)
             assert fetching.exists(), "origin did not write the custom tracking ref"
             create = pool.submit(GitHelper().create_worktree, linked, checkout, "issue", "HEAD")
-            with pytest.raises(TimeoutError):
-                create.result(0.3)
+            assert wait_for_write(), "linked worktree did not contend on the common Git write lock"
         finally:
             release.touch()
         fetch.result(5)

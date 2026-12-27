@@ -2310,9 +2310,7 @@ def test_terminal_opens_when_zellij_cannot_list_existing_panes(monkeypatch, tmp_
 
     asyncio.run(exercise())
     list_panes.assert_called_once_with("workdash")
-    launch.assert_called_once_with(
-        str(worktree), zellij_session="workdash", group="repo", pane_title=None
-    )
+    launch.assert_called_once_with(str(worktree), zellij_session="workdash", group="repo")
 
 
 @pytest.mark.parametrize(
@@ -2399,7 +2397,7 @@ def test_code_selection_handles_launch_failures_and_late_claims(
         prepare.side_effect = RuntimeError("worktree failed")
     install_worktree_fake(monkeypatch, prepare)
     monkeypatch.setattr(control_module, "get_merge_base", lambda *a, **k: None)
-    monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", lambda *a, **k: "Briefing")
+    monkeypatch.setattr(control_module, "build_launch_agent_prompt", lambda *a, **k: "Briefing")
     launch = MagicMock(side_effect=RuntimeError("coding launch failed"))
     monkeypatch.setattr(control_module.agent_execution.executor, "launch", launch)
     focus = MagicMock()

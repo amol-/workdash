@@ -69,7 +69,9 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
     )
     session.git.find_worktree_for_branch.return_value = None
     session.git.create_worktree.side_effect = lambda _main, path, *_args, **_kwargs: path.mkdir()
+    session.git.local_branch_exists.return_value = False
     if fork_head:
+        worktree = tmp_path / "contributor_repo_42"
         session.backend.github_client.fetch_worktree_head.return_value = fork_head
         session.git.branch_tracks_repository.return_value = True
 
@@ -104,6 +106,7 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
             "pane_cwd": str(tmp_path.parent),
         }
         launches.clear()
+        session.git.create_worktree.reset_mock()
     focus = MagicMock()
     monkeypatch.setattr(zellij, "focus_zellij_pane", focus)
     agent_launch = MagicMock()

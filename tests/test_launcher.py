@@ -1028,8 +1028,9 @@ def test_pane_launch_rejects_missing_configured_shell(tmp_path, monkeypatch, lau
         launch(str(tmp_path))
 
 
+@pytest.mark.parametrize("comparison_ref", ["origin/release/2026", "upstream/main"])
 def test_launch_branchdiff_context_passes_selected_pr_and_base_ref(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, comparison_ref: str
 ) -> None:
     checkout = tmp_path / "owner_repo_42"
     captured: list[list[str]] = []
@@ -1049,7 +1050,7 @@ def test_launch_branchdiff_context_passes_selected_pr_and_base_ref(
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     launch_branchdiff_context(
-        str(checkout), make_work_item(WorkItemType.PR), comparison_ref="origin/release/2026"
+        str(checkout), make_work_item(WorkItemType.PR), comparison_ref=comparison_ref
     )
 
     [command] = captured
@@ -1067,7 +1068,7 @@ def test_launch_branchdiff_context_passes_selected_pr_and_base_ref(
         [
             "/bin/bash",
             "-ic",
-            "workdash branchdiff origin/release/2026 --pull-request 'owner/repo#42'",
+            f"workdash branchdiff {comparison_ref} --pull-request 'owner/repo#42'",
         ],
     )
 

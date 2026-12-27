@@ -40,6 +40,7 @@ from workdash.control.httpserver.app import WorkdashControlServer
 from workdash.control.session import WorkdashSession
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.repo_worktree import ReviewCheckout
 from workdash.workdash import _print_work_items, _print_work_items_result
 from worktree_fake import install_worktree_fake
 from zellij_pane_launch import mark_pane_started, pane_launch
@@ -724,6 +725,7 @@ def test_main_tui_analyze_callback_uses_worktree_and_backend(
 
         def __init__(self, config=None, **kwargs) -> None:
             self.github_client = object()
+            self.analysis_cache = SimpleNamespace(build_analysis_path=lambda _item: analysis_path)
 
         def load_items(self, progress_callback=None):
             assert progress_callback is not None
@@ -853,7 +855,9 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
     monkeypatch.setattr(
-        control_module, "prepare_review_checkout", lambda *a, **k: (tmp_path, "main")
+        control_module,
+        "prepare_review_checkout",
+        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
     )
     monkeypatch.setattr(control_module, "review_pull_request", blocking_review)
     monkeypatch.setattr(
@@ -1116,9 +1120,6 @@ def test_cancelled_setup_exits_without_saving_or_reporting_success(
     monkeypatch.setattr(workdash_module, "CONFIG_PATH", path)
     monkeypatch.setattr(workdash_module.launcher, "_WORKDASH_LOCAL_BIN", tmp_path / "bin")
     monkeypatch.setenv("PATH", str(tmp_path))
-    gh = tmp_path / "gh"
-    gh.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh version 2.88.0"\n')
-    gh.chmod(0o755)
 
     def cancel(prompt):
         raise KeyboardInterrupt
@@ -1130,7 +1131,7 @@ def test_cancelled_setup_exits_without_saving_or_reporting_success(
             config_module.configure,
             path,
             input_fn=cancel,
-            which_fn=lambda command: str(gh) if command == "gh" else f"/usr/bin/{command}",
+            which_fn=lambda command: f"/usr/bin/{command}",
             install_zellij_fn=lambda: str(path.parent / "bin" / "zellij"),
         ),
     )
@@ -1150,9 +1151,6 @@ def test_automatic_setup_does_not_report_success_if_another_run_saves_first(
     monkeypatch.setattr(workdash_module, "CONFIG_PATH", path)
     monkeypatch.setattr(workdash_module.launcher, "_WORKDASH_LOCAL_BIN", tmp_path / "bin")
     monkeypatch.setenv("PATH", str(tmp_path))
-    gh = tmp_path / "gh"
-    gh.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh version 2.88.0"\n')
-    gh.chmod(0o755)
 
     def answer(prompt):
         if prompt.startswith("GitHub username"):
@@ -1168,7 +1166,7 @@ def test_automatic_setup_does_not_report_success_if_another_run_saves_first(
             config_module.configure,
             path,
             input_fn=answer,
-            which_fn=lambda command: str(gh) if command == "gh" else f"/usr/bin/{command}",
+            which_fn=lambda command: f"/usr/bin/{command}",
             install_zellij_fn=lambda: str(path.parent / "bin" / "zellij"),
         ),
     )
@@ -1190,10 +1188,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
     local_zellij = tmp_path / "bin" / "zellij"
     session_marker = tmp_path / "session"
     gh = tmp_path / "gh"
-    gh.write_text(
-        '#!/bin/sh\ncase "$*" in ("--version") echo "gh version 2.88.0";; '
-        '("auth status") exit 0;; (*) exit 1;; esac\n'
-    )
+    gh.write_text('#!/bin/sh\n[ "$*" = "auth status" ]\n')
     gh.chmod(0o755)
 
     def install_zellij():
@@ -1339,12 +1334,7 @@ def test_first_run_replaces_private_gh_without_a_system_install(
     def run_mock(command, **kwargs):
         if command[1:] == ["--version"]:
             return subprocess.CompletedProcess(
-                command,
-                0,
-                stdout="gh version 2.88.0\n"
-                if command[0] == str(gh)
-                else f"zellij {ZELLIJ_VERSION}\n",
-                stderr="",
+                command, 0, stdout=f"zellij {ZELLIJ_VERSION}\n", stderr=""
             )
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
@@ -1382,7 +1372,6 @@ def test_first_run_replaces_private_gh_without_a_system_install(
     assert [call.args[0] for call in list_sessions.call_args_list] == [
         [str(private_bin / "zellij"), "list-sessions", "--no-formatting"],
         [str(private_bin / "zellij"), "--version"],
-        [str(gh), "--version"],
     ]
 
 
@@ -3125,7 +3114,7 @@ def test_main_launch_callback_dispatches_agent_command_tokens_per_tool(
     monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
     monkeypatch.setattr(
         control_module,
-        "prepare_launch_agent_prompt",
+        "build_launch_agent_prompt",
         lambda *args, **kwargs: "PROMPT",
     )
 

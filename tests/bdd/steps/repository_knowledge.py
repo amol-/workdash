@@ -5,13 +5,14 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from wsgiref.simple_server import make_server
 
 import pytest
 from pytest_bdd import given, then, when
 
 from workdash.control.httpserver.app import make_control_app
-from workdash.launcher import build_launch_agent_prompt
+from workdash.launcher import prepare_launch_agent_prompt
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 
@@ -88,7 +89,9 @@ def notes_available(knowledge):
         updated_at=now,
         url="https://github.com/owner/repo/issues/1",
     )
-    prompt = build_launch_agent_prompt(item=item, github_context={}, repo_path="/checkout")
+    github = MagicMock()
+    github.default_branch.return_value = "main"
+    prompt = prepare_launch_agent_prompt(item, "/checkout", github_context={}, github_client=github)
     notes_line = next(
         line for line in prompt.splitlines() if line.startswith("- repository notes: ")
     )

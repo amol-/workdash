@@ -85,11 +85,8 @@ API never redirects. Do not add proxy or internet-reachability handling.
 ## Workdir ownership
 
 Workdash exclusively manages the clones, checkouts, and worktrees in its
-configured workdir. It assumes it is the only tool that cloned those
-repositories. Each published checkout has exactly one remote: `origin`,
-pointing to the repository it was cloned from. External creation or structural
-changes are unsupported; unexpected checkout state is an error, not something
-Workdash reconciles.
+configured workdir. External creation or structural changes are unsupported; unexpected checkout
+state is an error, not something Workdash reconciles.
 
 Only one Workdash process may use a workdir at a time. Concurrent processes
 sharing one workdir are unsupported and unpredictable; Workdash does not detect
@@ -100,18 +97,6 @@ The checkout helpers serialize creation of clones, checkouts, and worktrees
 within that process. A helper returns a location only once it is fully prepared;
 callers do not coordinate or retry creation races themselves. Refreshing a
 published checkout does not hold a creation reservation.
-
-To avoid reading a linked worktree's temporary `HEAD`, Workdash fetches hide
-other worktrees' private refs from connectivity checks (Git 2.41 or newer).
-Fetch does not update those refs. On older Git, concurrent fetch and worktree
-creation can still fail.
-
-Terminal, Analyze, Branch Diff, and autonomous review support pull requests
-from a contributor fork. Autonomous review uses a disposable checkout backed by
-the fork's regular clone. The other actions reuse a published working checkout
-only if it tracks the PR head on `origin`; otherwise they use a separate
-inspection clone so they don't occupy an ordinary work branch. Branch Diff
-takes its comparison branch from the base repository without adding a remote.
 
 When a pre-existing PR branch has diverged from its head, Workdash keeps the
 verified checkout and reports that reconciliation is needed before retrying.

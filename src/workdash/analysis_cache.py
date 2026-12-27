@@ -36,8 +36,7 @@ class AnalysisCacheDocument(TypedDict):
 def sanitize_cache_filename_component(component: str) -> str:
     """Map an arbitrary text component to a filesystem-safe cache token."""
 
-    # This token is embedded in a filename, so edge punctuation need not be stripped.
-    sanitized = _UNSAFE_FILENAME_CHARS.sub("_", component.strip())
+    sanitized = _UNSAFE_FILENAME_CHARS.sub("_", component.strip()).strip("._-")
     return sanitized or "unknown"
 
 

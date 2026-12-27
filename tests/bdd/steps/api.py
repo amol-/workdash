@@ -85,7 +85,8 @@ def _install_code_fakes(scenario_state: dict[str, Any], monkeypatch: pytest.Monk
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda _path, **kwargs: None)
 
     monkeypatch.setattr(
-        "workdash.control.session.prepare_launch_agent_prompt", lambda *_a, **_kw: "PROMPT"
+        "workdash.control.session.build_launch_agent_prompt",
+        lambda *_a, **_kw: "PROMPT",
     )
     install_zellij_agent_fakes(scenario_state, monkeypatch)
 

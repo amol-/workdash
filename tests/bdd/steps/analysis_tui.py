@@ -72,8 +72,14 @@ def analysis_dashboard(tmp_path, monkeypatch):
         check=True,
         capture_output=True,
     )
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{source}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
     github.clone_repository.side_effect = lambda repo, path: subprocess.run(
-        ["git", "clone", str(source), str(path)], check=True, capture_output=True
+        ["git", "clone", f"https://github.com/{repo}.git", str(path)],
+        check=True,
+        capture_output=True,
     )
     agent = tmp_path / "agent.py"
     agent.write_text(

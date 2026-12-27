@@ -871,16 +871,9 @@ def _renderer_pull_request(scenario_state, tmp_path, monkeypatch, repo="owner/re
     )
 
 
-@given(
-    "the selected pull request number 9 updates the renderer on a release branch in its own fork"
-)
+@given("the selected pull request number 9 updates the renderer from a fork")
 def _fork_renderer_pull_request(scenario_state, tmp_path, monkeypatch):
-    _renderer_pull_request(scenario_state, tmp_path, monkeypatch, repo="contributor/repo")
-    subprocess.run(
-        ["git", "branch", "-D", "release/2026"],
-        cwd=scenario_state["renderer"].parent,
-        check=True,
-    )
+    fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
     scenario_state["fork_pr"] = True
 
 
@@ -940,7 +933,7 @@ def install_pull_request_diff_github(scenario_state, monkeypatch):
                 lookup = command[3]
                 prs = {(item.repo, "9"): (9, scenario_state["selected_pr_title"])}
                 if fork:
-                    prs[item.repo, "feature"] = (10, "Another renderer")
+                    prs["contributor/repo", "feature"] = (10, "Another renderer")
                 number, title = prs.get((repo, lookup), (None, None))
                 if title is None:
                     raise subprocess.CalledProcessError(1, command, stderr="no pull requests found")
@@ -995,7 +988,7 @@ def install_pull_request_diff_github(scenario_state, monkeypatch):
         if command[:3] == ["gh", "repo", "clone"]:
             assert command[3] == "contributor/repo"
             return real_run(
-                ["git", "clone", *command[7:], f"https://github.com/{command[3]}.git", command[4]],
+                ["git", "clone", f"https://github.com/{command[3]}.git", command[4]],
                 *args,
                 **kwargs,
             )
@@ -1119,7 +1112,10 @@ def _see_cross_repository_diff(scenario_state):
     _see_pull_request_diff(scenario_state)
     assert "PR #9 OPEN" in scenario_state["pr_diff_screen"]
     assert "wrong fork renderer" not in scenario_state["pr_diff_screen"]
-    assert subprocess.check_output(["git", "remote"], text=True).splitlines() == ["origin"]
+    assert subprocess.check_output(["git", "remote"], text=True).splitlines() == [
+        "origin",
+        "upstream",
+    ]
     assert (
         subprocess.check_output(["git", "config", "--get", "remote.origin.url"], text=True).strip()
         == "https://github.com/contributor/repo.git"
@@ -1194,28 +1190,24 @@ def _see_pull_request_diff(scenario_state):
     assert "old renderer" not in screen
 
 
-@then("the header shows passing CI and approval for pull request #9 from the fork")
+@then("the header shows passing CI and approval for pull request #9 from the base repository")
 def _see_fork_pull_request(scenario_state):
     screen = scenario_state["pr_diff_screen"]
-    assert "PR #9 OPEN ✓✓ Update renderer https://github.com/contributor/repo/pull/9" in screen, (
-        screen
-    )
+    assert "PR #9 OPEN ✓✓ Update renderer https://github.com/owner/repo/pull/9" in screen, screen
 
 
 @then(
     "the header shows the new title, failing CI, and changes requested "
-    "for pull request #9 from the fork"
+    "for pull request #9 from the base repository"
 )
 def _see_refreshed_fork_pull_request(scenario_state):
     screen = scenario_state["pr_diff_screen"]
-    assert "PR #9 OPEN ✗✗ Refreshed title https://github.com/contributor/repo/pull/9" in screen, (
-        screen
-    )
+    assert "PR #9 OPEN ✗✗ Refreshed title https://github.com/owner/repo/pull/9" in screen, screen
 
 
 @then(
     "the header reports that the selected pull request is unavailable "
-    "instead of showing another pull request"
+    "instead of showing the fork's pull request"
 )
 def _see_unavailable_fork_pull_request(scenario_state):
     screen = scenario_state["pr_diff_screen"]

@@ -110,7 +110,7 @@ class Supervision:
         )
         monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
         self.prepare = MagicMock(return_value="PROMPT")
-        monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", self.prepare)
+        monkeypatch.setattr(control_module, "build_launch_agent_prompt", self.prepare)
         monkeypatch.setattr(control_module.agent_execution.executor, "launch", self._launch)
         monkeypatch.setattr(control_module, "_LAUNCH_VISIBILITY_INTERVAL_SECONDS", 0)
 

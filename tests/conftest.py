@@ -7,16 +7,132 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event, Lock, Semaphore
 from unittest.mock import AsyncMock, Mock
 from wsgiref.simple_server import WSGIServer
 
 import pytest
 
 from zellij_test_teardown import shared_zellij_socket_dir, watch_zellij_run
+
+
+@pytest.fixture
+def pause_first_fetch(tmp_path, monkeypatch):
+    """Pause the first pack sent by a local upload-pack until the test releases it."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        hook = tmp_path / "pause-pack.py"
+        # Gate pack transfer, not ls-remote discovery, and let other fetches proceed.
+        hook.write_text(
+            "import os, socket, sys\n"
+            "try:\n"
+            f"    os.mkdir({str(tmp_path / 'pack-started')!r})\n"
+            "except FileExistsError:\n"
+            "    pass\n"
+            "else:\n"
+            f"    with socket.create_connection({listener.getsockname()!r}, timeout=10) as gate:\n"
+            "        gate.recv(1)\n"
+            "os.execvp(sys.argv[1], sys.argv[1:])\n"
+        )
+        # Git only honors this server hook from protected configuration.
+        config = tmp_path / "fetch.gitconfig"
+        subprocess.run(
+            [
+                "git",
+                "config",
+                "--file",
+                str(config),
+                "uploadpack.packObjectsHook",
+                shlex.join([sys.executable, str(hook)]),
+            ],
+            check=True,
+        )
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+
+        @contextmanager
+        def wait_for_pack():
+            connection, _ = listener.accept()
+            with connection:
+                yield
+
+        yield wait_for_pack
+
+
+@pytest.fixture
+def observe_checkout_wait(monkeypatch):
+    """Signal when a follower waits on the completion for this checkout's creator."""
+    from workdash import repo_worktree
+
+    def observe(worktree):
+        waiting = Event()
+        destination = worktree.resolve()
+        reserve_creation = repo_worktree._reserve_creation
+        observed = False
+
+        @contextmanager
+        def observe_reservation(keys, **kwargs):
+            nonlocal observed
+            with reserve_creation(keys, **kwargs) as completion:
+                if not observed and destination in keys:
+                    observed = True
+                    result = completion.result
+
+                    def observe_wait(timeout=None):
+                        assert not completion.done()
+                        waiting.set()
+                        return result(timeout)
+
+                    monkeypatch.setattr(completion, "result", observe_wait)
+                yield completion
+
+        monkeypatch.setattr(repo_worktree, "_reserve_creation", observe_reservation)
+        return waiting
+
+    return observe
+
+
+@pytest.fixture
+def observe_lock_contention(monkeypatch):
+    """Observe blocked acquisitions without changing how callers select a keyed lock."""
+
+    def observe(locks, key):
+        lock = Lock()
+        contenders = Semaphore(0)
+
+        class ObservedLock:
+            def acquire(self, blocking=True):
+                if lock.acquire(blocking=False):
+                    return True
+                if not blocking:
+                    return False
+                contenders.release()
+                return lock.acquire()
+
+            def release(self):
+                lock.release()
+
+            def __enter__(self):
+                self.acquire()
+
+            def __exit__(self, *_):
+                self.release()
+
+            def wait_for_contention(self):
+                return contenders.acquire(timeout=5)
+
+        guard = ObservedLock()
+        monkeypatch.setitem(locks, key, guard)
+        return guard.wait_for_contention
+
+    return observe
 
 
 @pytest.fixture(autouse=True)

@@ -57,16 +57,10 @@ Feature: Start and resume work on the dashboard
     When I press "c" and choose "t" from the code menu
     Then the terminal opens on the pull request's branch with its proposed changes
 
-  @id:F-WORKTREES-PR-S005
-  Scenario: Inspect another pull request while a fork checkout is being prepared
-    Given pull requests #42 and #43 target a base branch in their own fork
-    When `workdash terminal https://github.com/contributor/repo/pull/42` is waiting for its checkout and I press "c" then "t" on #43
-    Then the terminal for #43 opens before the command for #42 finishes
-
   @id:F-WORKTREES-PR-S004
   Scenario: Continue issue work from the pull request that closes it
     Given I started work from an issue and left local changes in its checkout
-    And my same-repository pull request from that branch now replaces the issue on the dashboard
+    And my pull request from that branch now replaces the issue on the dashboard
     And GitHub is temporarily unavailable
     When I press "c" and choose "t" from the code menu
     Then the terminal opens in the same checkout with my local changes

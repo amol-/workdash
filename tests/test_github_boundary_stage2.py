@@ -73,10 +73,10 @@ def test_configure_bootstraps_binaries_using_supplied_github_client(tmp_path, mo
 
     import workdash.config as config
 
-    gh = b'#!/bin/sh\n[ "$1" = --version ] && echo "gh version 2.88.0"\n'
     archive = BytesIO()
     with tarfile.open(fileobj=archive, mode="w:gz") as tar:
-        for name, data in (("gh", gh), ("zellij", b"zellij")):
+        for name in ("gh", "zellij"):
+            data = name.encode()
             info = tarfile.TarInfo(name)
             info.size = len(data)
             tar.addfile(info, BytesIO(data))
@@ -91,7 +91,7 @@ def test_configure_bootstraps_binaries_using_supplied_github_client(tmp_path, mo
         which_fn=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("xdg-open", "claude") else None,
         github_client=client,
     )
-    assert (tmp_path / "bin/gh").read_bytes() == gh
+    assert (tmp_path / "bin/gh").read_bytes() == b"gh"
     assert (tmp_path / "bin/zellij").read_bytes() == b"zellij"
     client.release_asset_url.assert_called_once()
     assert client.download_release.call_count == 2

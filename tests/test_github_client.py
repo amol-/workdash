@@ -18,7 +18,6 @@ from workdash.github_client import (
     GitHubClient,
     ParsedGitHubItemURL,
     TransientFetchError,
-    normalize_authored_pull_requests,
     parse_github_item_url,
 )
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
@@ -267,7 +266,6 @@ def test_list_open_authored_prs_returns_open_prs_including_drafts_and_forks(
                                             {"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}
                                         ]
                                     },
-                                    "isCrossRepository": False,
                                     "reviewDecision": "APPROVED",
                                     "reviewRequests": {"totalCount": 0},
                                     "reviewThreads": {"nodes": [{"isResolved": True}]},
@@ -311,7 +309,6 @@ def test_list_open_authored_prs_returns_open_prs_including_drafts_and_forks(
     assert "number: 10" in ci_command[4]
     assert "number: 11" in ci_command[4]
     assert "statusCheckRollup { state }" in ci_command[4]
-    assert "isCrossRepository" in ci_command[4]
     assert "reviewThreads(first: 100) { nodes { isResolved } }" in ci_command[4]
     assert ci_command[4].count("{") == ci_command[4].count("}")
     assert result == [
@@ -328,7 +325,6 @@ def test_list_open_authored_prs_returns_open_prs_including_drafts_and_forks(
             "review_decision": "APPROVED",
             "review_requested": False,
             "has_unresolved_comments": False,
-            "is_cross_repository": False,
         },
         {
             "id": "B",
@@ -344,10 +340,6 @@ def test_list_open_authored_prs_returns_open_prs_including_drafts_and_forks(
             "review_requested": True,
             "has_unresolved_comments": True,
         },
-    ]
-    assert [item.is_cross_repository for item in normalize_authored_pull_requests(result)] == [
-        False,
-        None,
     ]
 
 
@@ -1812,7 +1804,6 @@ def test_fetch_item_by_url_classifies_a_pull_request_by_its_author(
                     "updatedAt": "2026-01-02T00:00:00Z",
                     "state": "OPEN",
                     "author": {"login": author_login},
-                    "isCrossRepository": False,
                 }
             ),
             stderr="",
@@ -1825,9 +1816,7 @@ def test_fetch_item_by_url_classifies_a_pull_request_by_its_author(
     assert item is not None
     assert item.kind is expected_kind
     assert item.included is True
-    assert item.is_cross_repository is False
     assert "author" in captured_commands[0][-1]
-    assert "isCrossRepository" in captured_commands[0][-1]
 
 
 def test_fetch_item_by_url_raises_transient_for_malformed_timestamp(
@@ -2094,11 +2083,7 @@ def test_fetch_item_reads_an_authored_pull_request_and_its_own_repository_closin
     ]
     payload = _item_lookup_payload(
         "owner/repo",
-        {
-            "__typename": "PullRequest",
-            "closingIssuesReferences": {"nodes": closing},
-            "isCrossRepository": True,
-        },
+        {"__typename": "PullRequest", "closingIssuesReferences": {"nodes": closing}},
     )
     monkeypatch.setattr(subprocess, "run", _item_lookup_run(payload))
 
@@ -2114,7 +2099,6 @@ def test_fetch_item_reads_an_authored_pull_request_and_its_own_repository_closin
         5,
     )
     assert item.closing_issue_numbers == (3, 9)
-    assert item.is_cross_repository is True
 
 
 def test_linked_authored_open_pull_request_returns_only_the_newest_created(monkeypatch):

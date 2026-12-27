@@ -34,6 +34,7 @@ from workdash.control.session import (
 from workdash.git import GitHelper
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.repo_worktree import ReviewCheckout
 from workdash.tui.app import WorkdashApp
 from workdash.tui.autodispatch import _MAX_PROGRESS_ERROR_WIDTH
 from workdash.work_state import ReadyWork, ScopedReadyWork
@@ -573,7 +574,9 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
 
     monkeypatch.setattr(client, "fetch_launch_context", lambda _: {})
     monkeypatch.setattr(client, "fetch_worktree_head", fetch_head)
-    worktree = str(tmp_path / "owner_repo_1")
+    checkout = tmp_path / ("owner_repo_todo_1" if targeted_todo else "owner_repo_1")
+    checkout.mkdir()
+    worktree = str(checkout)
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
     install_worktree_fake(monkeypatch, lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
@@ -582,7 +585,7 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
 
     def launch(repo, prompt, **kwargs):
         prompts.append(prompt)
-        panes.append({"id": 1, "title": "code_owner_repo_1", "pane_cwd": str(repo)})
+        panes.append({"id": 1, "title": f"code_{checkout.name}", "pane_cwd": str(repo)})
         return SimpleNamespace(
             session="workdash", pane_id="terminal_1", pane_title=panes[0]["title"], cwd=str(repo)
         )
@@ -2035,7 +2038,8 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
     }
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        "workdash.control.session.prepare_review_checkout", lambda *a, **k: (tmp_path, "main")
+        "workdash.control.session.prepare_review_checkout",
+        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
     )
     monkeypatch.setattr("workdash.agent_execution.executor", MagicMock(run_in_pane=reviewer))
     monkeypatch.setattr("workdash.launcher.zellij", MagicMock(load_zellij_panes=lambda _: []))
@@ -2102,7 +2106,8 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     )
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        "workdash.control.session.prepare_review_checkout", lambda *a, **k: (tmp_path, "main")
+        "workdash.control.session.prepare_review_checkout",
+        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
     )
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(

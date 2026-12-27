@@ -20,6 +20,7 @@ from pane_launch_fake import install_pane_launch
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.httpserver.app import make_control_app
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.repo_worktree import ReviewCheckout
 
 
 def install_agent(monkeypatch, run):
@@ -103,7 +104,11 @@ def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)
         primary_address=primary_address,
     )
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
-    monkeypatch.setattr(control, "prepare_review_checkout", lambda *a, **k: (tmp_path, "main"))
+    monkeypatch.setattr(
+        control,
+        "prepare_review_checkout",
+        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
+    )
     backend.github_client.fetch_launch_context.return_value = {
         "state": "OPEN",
         "author": {"login": "me"},
@@ -548,8 +553,8 @@ def test_issue_resolves_pr_not_on_dashboard(setup_review, monkeypatch):
     assert session.work_items == [issue]
 
 
-def test_missing_document_fails_after_retries(setup_review, monkeypatch):
-    session, tmp_path = setup_review
+def test_missing_document_fails_after_retries(tmp_path, monkeypatch):
+    session, tmp_path = _setup_review(monkeypatch, tmp_path / "owner_repo_2")
     (tmp_path / ".workdash/reviews").mkdir(parents=True)
     (tmp_path / ".workdash/reviews/old.md").write_text("user notes")
     (tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md").write_text(
@@ -561,9 +566,10 @@ def test_missing_document_fails_after_retries(setup_review, monkeypatch):
     with pytest.raises(RuntimeError, match="missing or empty"):
         session.review(target="owner/repo#PR-2")
     assert run.call_count == 10
-    assert (
-        tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md"
-    ).read_text() == "old review"
+    assert not (tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md").exists()
+    document = Path(re.search(r"completion document at (\S+)", run.call_args.kwargs["prompt"])[1])
+    assert document.parent == tmp_path / ".workdash/reviews"
+    assert re.fullmatch(r"review-[0-9a-f]{32}\.md", document.name)
     assert (tmp_path / ".workdash/reviews/review-notes.md").read_text() == "user review notes"
     assert (tmp_path / ".workdash/reviews/old.md").read_text() == "user notes"
 
@@ -877,7 +883,11 @@ def test_review_documents_are_not_staged_in_linked_worktree(setup_review, monkey
     subprocess.run(
         ["git", "-C", str(repo), "worktree", "add", "-qb", "review", str(worktree)], check=True
     )
-    monkeypatch.setattr(control, "prepare_review_checkout", lambda *a, **k: (worktree, "main"))
+    monkeypatch.setattr(
+        control,
+        "prepare_review_checkout",
+        lambda *a, **k: ReviewCheckout(worktree, "main", "origin", k["git"]),
+    )
     (worktree / "real-change.txt").write_text("change")
     contents = [
         "Review outcome: success\nOutcome: changes requested\nInline comments: fix the race",
@@ -902,6 +912,92 @@ def test_review_documents_are_not_staged_in_linked_worktree(setup_review, monkey
         ["git", "-C", str(worktree), "diff", "--cached", "--name-only"], text=True
     ).splitlines()
     assert staged == [".workdash/reviews/notes.md", "real-change.txt"]
+
+
+@pytest.mark.parametrize("configured_fork", [True, False])
+def test_review_fetches_fork_head(setup_review, monkeypatch, configured_fork):
+    from dataclasses import replace
+
+    from workdash.repo_worktree import prepare_review_checkout
+
+    session, parent = setup_review
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    fork = parent / "fork"
+    git(parent, "clone", str(parent), str(fork))
+    git(fork, "switch", "-c", "feature")
+    commit = (
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+    )
+    git(fork, *commit, "Observed proposal")
+    observed = git(fork, "rev-parse", "HEAD")
+    git(fork, *commit, "Unobserved update")
+    git(fork, "switch", "-")
+    workdir = parent / "work"
+    workdir.mkdir()
+    session.config = replace(session.config, workdir=str(workdir))
+    github = session.backend.github_client
+    github.fetch_worktree_head.return_value = ("feature", "fork/repo")
+    github.work_pull_request.return_value.head_sha = observed
+    if configured_fork:
+        report_checkout = workdir / "owner_repo_1"
+        session.work_items[1] = replace(
+            session.work_items[1], kind=WorkItemKind.AUTHORED_PR, closing_issue_numbers=(1,)
+        )
+        git(parent, "worktree", "add", "-b", "issue-1", str(report_checkout))
+        url = "git@github.com:fork/repo.git"
+        git(report_checkout, "remote", "add", "private-fork", url)
+        git(report_checkout, "config", f"url.{fork}.insteadOf", url)
+        local = report_checkout / "unpublished.txt"
+        local.write_text("keep this")
+        original_head = git(report_checkout, "rev-parse", "HEAD")
+    else:
+        report_checkout = workdir / "fork_repo_2"
+        url = "https://github.com/fork/repo.git"
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{fork}.insteadOf")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+        monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{parent}.insteadOf")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_1", "https://github.com/owner/repo.git")
+        github.clone_repository.side_effect = lambda repo, dest: git(
+            parent, "clone", f"https://github.com/{repo}.git", str(dest)
+        )
+    monkeypatch.delattr(session.git, "fetch_origin_branch")
+    monkeypatch.setattr(control, "prepare_review_checkout", prepare_review_checkout)
+
+    def run(*, item, prompt, command_tokens, cwd):
+        assert git(cwd, "rev-parse", "HEAD") == observed
+        assert git(cwd, "branch", "--show-current") == ""
+        checkouts.append(Path(cwd))
+        report = Path(re.search(r"completion document at (\S+)", prompt).group(1))
+        report.write_text("Review outcome: success\nReviewed contributor changes")
+        return ""
+
+    checkouts = []
+    install_agent(monkeypatch, run)
+    result = session.review(target="owner/repo#PR-2")
+    assert result["head_sha"] == observed
+    report = Path(result["document_path"])
+    assert report.parent == report_checkout / ".workdash/reviews"
+    assert re.fullmatch(r"review-[0-9a-f]{32}\.md", report.name)
+    assert report.read_text().endswith("Reviewed contributor changes")
+    assert len(checkouts) == 1 and not checkouts[0].exists()
+    assert str(checkouts[0]) not in git(report_checkout, "worktree", "list", "--porcelain")
+    if configured_fork:
+        github.clone_repository.assert_not_called()
+        assert local.read_text() == "keep this"
+        assert git(report_checkout, "branch", "--show-current") == "issue-1"
+        assert git(report_checkout, "rev-parse", "HEAD") == original_head
+    else:
+        assert git(report_checkout, "branch", "--show-current") == "feature"
 
 
 def test_selected_agent_reviews_the_pr_head_in_a_temporary_worktree(
@@ -1127,11 +1223,15 @@ def test_concurrent_reviews_reuse_same_pr_but_allow_other_pr(setup_review, monke
     assert session.review(target="owner/repo#PR-2")["status"] == "reviewed"
 
 
-def test_review_cleans_up_only_its_own_pr_reports_in_a_shared_clone(setup_review, monkeypatch):
+@pytest.mark.parametrize("checkout_name", ["owner_repo", "owner_repo_1"])
+def test_new_review_replaces_completed_reports_in_its_checkout(
+    tmp_path, monkeypatch, checkout_name
+):
     from dataclasses import replace
 
-    session, _ = setup_review  # The checkout fake returns one backing clone for both PRs.
-    session.work_items.append(replace(session.work_items[1], number=3))
+    session, _ = _setup_review(monkeypatch, tmp_path / checkout_name)
+    pr = replace(session.work_items[1], kind=WorkItemKind.AUTHORED_PR, closing_issue_numbers=(1,))
+    session.work_items[1:] = [pr, replace(pr, number=3)]
 
     def run(*, item, prompt, command_tokens, cwd):
         path = Path(re.search(r"completion document at (\S+)", prompt).group(1))
@@ -1140,15 +1240,13 @@ def test_review_cleans_up_only_its_own_pr_reports_in_a_shared_clone(setup_review
 
     install_agent(monkeypatch, run)
     first = session.review(target="owner/repo#PR-2")
-    other = session.review(target="owner/repo#PR-3")
     old_report = Path(first["document_path"])
     assert old_report.read_text() == "Review outcome: success\nreview 2"
 
-    rerun = session.review(target="owner/repo#PR-2")
+    other = session.review(target="owner/repo#PR-3")
 
     assert not old_report.exists()
     assert Path(other["document_path"]).read_text() == "Review outcome: success\nreview 3"
-    assert Path(rerun["document_path"]).read_text() == "Review outcome: success\nreview 2"
 
 
 def test_new_review_preserves_active_review_document(setup_review, monkeypatch):
@@ -1579,7 +1677,7 @@ def test_review_checkout_preparation_leaves_session_and_other_reviews_available(
         if item.number == 2:
             preparing.set()
             assert release.wait(10)
-        return path, "main"
+        return ReviewCheckout(path, "main", "origin", kwargs["git"])
 
     def review(item, **kwargs):
         return {"status": "reviewed", "document_path": str(kwargs["document"])}
