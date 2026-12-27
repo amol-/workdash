@@ -15,6 +15,8 @@ import workdash.control.client as client_module
 import workdash.control.httpserver.app as app_module
 import workdash.control.session as control
 import workdash.github_client as github_client
+from conftest import stub_review_git
+from gh_work_state_fake import HEAD_SHA
 from pane_launch_fake import install_pane_launch
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.httpserver.app import make_control_app
@@ -37,8 +39,14 @@ def setup_review(monkeypatch, tmp_path):
     return _setup_review(monkeypatch, tmp_path)
 
 
+@pytest.fixture
+def review_without_git(monkeypatch, tmp_path):
+    session = _review_session(monkeypatch, tmp_path, HEAD_SHA)
+    stub_review_git(monkeypatch, session, tmp_path)
+    return session, tmp_path
+
+
 def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)):
-    monkeypatch.setattr("workdash.review.time.sleep", lambda _: None)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(
         [
@@ -59,6 +67,13 @@ def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)
     head = subprocess.check_output(
         ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
     ).strip()
+    session = _review_session(monkeypatch, tmp_path, head, primary_address=primary_address)
+    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *_: None)
+    return session, tmp_path
+
+
+def _review_session(monkeypatch, tmp_path, head, *, primary_address=("127.0.0.1", 18765)):
+    monkeypatch.setattr("workdash.review.time.sleep", lambda _: None)
     now = datetime.now(UTC)
     issue = WorkItem(
         WorkItemKind.TRACKED_ISSUE,
@@ -96,14 +111,13 @@ def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)
         zellij_session="workdash-main",
         primary_address=primary_address,
     )
-    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
     monkeypatch.setattr(control, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
     backend.github_client.fetch_launch_context.return_value = {
         "state": "OPEN",
         "author": {"login": "me"},
     }
     backend.github_client.linked_open_pull_request.return_value = ("owner/repo", 2)
-    return session, tmp_path
+    return session
 
 
 def test_ordinary_review_uses_the_github_head_and_leaves_local_work_alone(
@@ -431,8 +445,8 @@ def test_review_checkout_parent_dir_leftover_is_logged_and_preserves_the_review_
     checkout.parent.rmdir()
 
 
-def test_issue_resolves_pr_and_retries_with_existing_threads(setup_review, monkeypatch):
-    session, tmp_path = setup_review
+def test_issue_resolves_pr_and_retries_with_existing_threads(review_without_git, monkeypatch):
+    session, tmp_path = review_without_git
     prompts = []
 
     def run(*, item, prompt, command_tokens, cwd):
@@ -453,8 +467,8 @@ def test_issue_resolves_pr_and_retries_with_existing_threads(setup_review, monke
     assert "inline review comments" in prompts[0]
 
 
-def test_issue_finds_open_pr_after_first_page(setup_review, monkeypatch):
-    session, _ = setup_review
+def test_issue_finds_open_pr_after_first_page(review_without_git, monkeypatch):
+    session, _ = review_without_git
     queries = []
 
     def graphql(command, **kwargs):
@@ -523,8 +537,8 @@ def test_review_runs_with_dirty_worktree_and_live_coding_pane(setup_review, monk
     claim.assert_not_called()
 
 
-def test_issue_resolves_pr_not_on_dashboard(setup_review, monkeypatch):
-    session, _ = setup_review
+def test_issue_resolves_pr_not_on_dashboard(review_without_git, monkeypatch):
+    session, _ = review_without_git
     issue, pr = session.work_items
     session.work_items = [issue]
     session.backend.github_client.fetch_item.return_value = pr
@@ -546,8 +560,8 @@ def test_issue_resolves_pr_not_on_dashboard(setup_review, monkeypatch):
     assert session.work_items == [issue]
 
 
-def test_missing_document_fails_after_retries(setup_review, monkeypatch):
-    session, tmp_path = setup_review
+def test_missing_document_fails_after_retries(review_without_git, monkeypatch):
+    session, tmp_path = review_without_git
     (tmp_path / ".workdash/reviews").mkdir(parents=True)
     (tmp_path / ".workdash/reviews/old.md").write_text("user notes")
     (tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md").write_text(
@@ -573,8 +587,8 @@ def test_missing_document_fails_after_retries(setup_review, monkeypatch):
         " ",
     ],
 )
-def test_unconfirmed_review_fails(setup_review, monkeypatch, content):
-    session, _ = setup_review
+def test_unconfirmed_review_fails(review_without_git, monkeypatch, content):
+    session, _ = review_without_git
     attempts = []
 
     def run(*, item, prompt, command_tokens, cwd):
@@ -591,8 +605,8 @@ def test_unconfirmed_review_fails(setup_review, monkeypatch, content):
 
 
 @pytest.mark.parametrize("final_error", [False, True])
-def test_exhausted_review_reports_only_final_attempt(setup_review, monkeypatch, final_error):
-    session, _ = setup_review
+def test_exhausted_review_reports_only_final_attempt(review_without_git, monkeypatch, final_error):
+    session, _ = review_without_git
     attempts = 0
 
     def run(*, item, prompt, command_tokens, cwd):
@@ -622,8 +636,8 @@ def test_exhausted_review_reports_only_final_attempt(setup_review, monkeypatch, 
 
 
 @pytest.mark.parametrize("eventually_succeeds", [False, True])
-def test_empty_document_retries(setup_review, monkeypatch, eventually_succeeds):
-    session, _ = setup_review
+def test_empty_document_retries(review_without_git, monkeypatch, eventually_succeeds):
+    session, _ = review_without_git
     attempts = []
 
     def run(*, item, prompt, command_tokens, cwd):
@@ -649,8 +663,8 @@ def test_empty_document_retries(setup_review, monkeypatch, eventually_succeeds):
     assert "Check existing review threads" in attempts[1]
 
 
-def test_agent_failure_retries_and_cleans_context(setup_review, monkeypatch):
-    session, _ = setup_review
+def test_agent_failure_retries_and_cleans_context(review_without_git, monkeypatch):
+    session, _ = review_without_git
     context_files = []
 
     def run(*, item, prompt, command_tokens, cwd):
@@ -712,8 +726,8 @@ def test_one_shot_command_gets_prompt_as_final_shell_argument(setup_review, monk
     )
 
 
-def test_review_without_a_zellij_session_starts_no_agent(setup_review, monkeypatch):
-    session, _ = setup_review
+def test_review_without_a_zellij_session_starts_no_agent(review_without_git, monkeypatch):
+    session, _ = review_without_git
     session.zellij_session = None
     run = MagicMock()
     install_agent(monkeypatch, run)
@@ -726,8 +740,8 @@ def test_review_without_a_zellij_session_starts_no_agent(setup_review, monkeypat
 
 
 @pytest.mark.parametrize("group", ["", "   "])
-def test_review_rejects_an_empty_group(setup_review, group):
-    session, _ = setup_review
+def test_review_rejects_an_empty_group(review_without_git, group):
+    session, _ = review_without_git
 
     with pytest.raises(control.WorkdashControlError) as error:
         session.review(target="owner/repo#PR-2", group=group)
@@ -735,22 +749,22 @@ def test_review_rejects_an_empty_group(setup_review, group):
     assert (error.value.code, error.value.status) == ("bad_request", 400)
 
 
-def test_issue_without_pr_needs_no_agent(setup_review, monkeypatch):
-    session, _ = setup_review
+def test_issue_without_pr_needs_no_agent(review_without_git, monkeypatch):
+    session, _ = review_without_git
     session.config.agents.clear()
     session.backend.github_client.linked_open_pull_request.return_value = None
     assert session.review(target="owner/repo#1")["status"] == "nothing_to_review"
 
 
-def test_open_pr_still_requires_agent(setup_review):
-    session, _ = setup_review
+def test_open_pr_still_requires_agent(review_without_git):
+    session, _ = review_without_git
     session.config.agents.clear()
     with pytest.raises(control.WorkdashControlError, match="No analysis agents"):
         session.review(target="owner/repo#PR-2")
 
 
-def test_issue_with_only_closed_pr_reports_nothing(setup_review, monkeypatch):
-    session, _ = setup_review
+def test_issue_with_only_closed_pr_reports_nothing(review_without_git, monkeypatch):
+    session, _ = review_without_git
     data = {
         "repository": {
             "issue": {
@@ -781,8 +795,8 @@ def test_issue_with_only_closed_pr_reports_nothing(setup_review, monkeypatch):
 
 
 @pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
-def test_closed_pr_needs_no_worktree(setup_review, monkeypatch, state):
-    session, _ = setup_review
+def test_closed_pr_needs_no_worktree(review_without_git, monkeypatch, state):
+    session, _ = review_without_git
     session.config.agents.clear()
     session.backend.github_client.fetch_launch_context.return_value = {"state": state}
     worktree = MagicMock(side_effect=RuntimeError("head unavailable"))
@@ -792,8 +806,8 @@ def test_closed_pr_needs_no_worktree(setup_review, monkeypatch, state):
     worktree.assert_not_called()
 
 
-def test_review_prompt_instructs_agent_how_to_submit(setup_review, monkeypatch):
-    session, _ = setup_review
+def test_review_prompt_instructs_agent_how_to_submit(review_without_git, monkeypatch):
+    session, _ = review_without_git
     session.backend.github_client.fetch_launch_context.return_value["author"] = {"login": "other"}
     prompts = []
 
@@ -1468,8 +1482,8 @@ def test_shared_review_reports_each_retry_pane(setup_review, monkeypatch):
     assert first_panes == shared_panes == ["terminal_1", None, "terminal_2", None]
 
 
-def test_failed_review_retries_without_reusing_stale_document(setup_review, monkeypatch):
-    session, _ = setup_review
+def test_failed_review_retries_without_reusing_stale_document(review_without_git, monkeypatch):
+    session, _ = review_without_git
     attempts = []
     delays = []
     monkeypatch.setattr("workdash.review.time.sleep", delays.append)
@@ -1493,8 +1507,8 @@ def test_failed_review_retries_without_reusing_stale_document(setup_review, monk
     )
 
 
-def test_failed_review_attempts_are_logged(setup_review, monkeypatch, caplog):
-    session, _ = setup_review
+def test_failed_review_attempts_are_logged(review_without_git, monkeypatch, caplog):
+    session, _ = review_without_git
     attempts = []
 
     def run(*, item, prompt, command_tokens, cwd):
@@ -1515,9 +1529,9 @@ def test_failed_review_attempts_are_logged(setup_review, monkeypatch, caplog):
 
 
 def test_failed_review_attempt_logs_the_agent_error_through_safe_error(
-    setup_review, monkeypatch, caplog
+    review_without_git, monkeypatch, caplog
 ):
-    session, _ = setup_review
+    session, _ = review_without_git
 
     def run(*, item, prompt, command_tokens, cwd):
         raise RuntimeError("agent failed")

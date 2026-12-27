@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from wsgiref.simple_server import WSGIServer
 
@@ -132,6 +133,18 @@ def _no_answering_dashboard(monkeypatch):
     monkeypatch.setattr(
         "workdash.control.client.probe_dashboard_session", lambda address, **_kwargs: None
     )
+
+
+@pytest.fixture
+def manual_autodispatch_poll(monkeypatch):
+    """Drive real panel refreshes without racing the periodic refresh."""
+
+    def disable_periodic_poll(app):
+        panel = app.autodispatch_panel
+        monkeypatch.setattr(panel, "set_interval", Mock())
+        return panel._poll_autodispatch_progress
+
+    return disable_periodic_poll
 
 
 @pytest.fixture
@@ -305,6 +318,29 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
             return fullscreen, panes() == tiled
 
     return quit_while_loading
+
+
+def stub_review_git(monkeypatch, session, worktree):
+    """Use a distinct checkout directory when the test is not about Git worktrees."""
+    from workdash.control import session as control
+
+    def run(command, *, cwd, **kwargs):
+        assert cwd == str(worktree)
+        if command[:4] == ["git", "worktree", "add", "--detach"]:
+            Path(command[4]).mkdir()
+        else:
+            assert command[:4] == ["git", "worktree", "remove", "--force"]
+            shutil.rmtree(command[4])
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    (worktree / "info").mkdir()
+    monkeypatch.setattr(session.git, "get_git_path", lambda path, repo: repo / path)
+    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *_: None)
+    monkeypatch.setattr(
+        control,
+        "subprocess",
+        SimpleNamespace(run=run, CalledProcessError=subprocess.CalledProcessError),
+    )
 
 
 def stub_session_dispatch(monkeypatch, session):
