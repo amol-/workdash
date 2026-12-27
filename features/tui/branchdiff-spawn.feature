@@ -1,5 +1,6 @@
 @feature:F-TUI-BRANCHDIFF-SPAWN
 Feature: Review pull request changes from the dashboard
+  Reopen a comparison from the dashboard to see changes against the latest available release branch.
 
   @id:F-TUI-BRANCHDIFF-SPAWN-S001
   Scenario: Compare the selected pull request with its release branch

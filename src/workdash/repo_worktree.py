@@ -327,6 +327,8 @@ def prepare_branch_diff(
         # The dashboard follows the checkout's own upstream, even for a linked issue.
         checkout.refresh(reused="upstream")
         path = checkout.path
+        if base is not None:
+            git.refresh_same_repository_diff_base(path, base)
     else:
         path = editor_worktree(
             workdir,
@@ -336,7 +338,6 @@ def prepare_branch_diff(
             todo_repository=todo_repository,
             expected_head=head,
         )
-    # Same-repository diffs use the local tracking ref without fetching the base.
     return path, f"origin/{base}" if base is not None else None
 
 

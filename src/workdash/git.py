@@ -733,31 +733,33 @@ class GitHelper:
             ) from exc
         return True
 
+    def refresh_same_repository_diff_base(self, checkout: Path, base: str) -> None:
+        """Best-effort refresh of the comparison base when the pull only fetches locally."""
+        try:
+            branch = self.get_current_branch(checkout)
+            remote = subprocess.run(
+                ["git", "config", "--get", f"branch.{branch}.remote"],
+                cwd=checkout,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if remote == ".":
+                self._fetch_comparison_ref(checkout, "origin", base, f"refs/remotes/origin/{base}")
+        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning(
+                "Could not refresh comparison base origin/%s for %s: %s",
+                base,
+                checkout,
+                safe_error(exc),
+            )
+
     def fetch_pull_request_base(self, checkout: Path, repo: str, branch: str) -> str:
         """Fetch the selected base into a shared comparison ref without changing remotes."""
         # A flat key avoids ref path conflicts and keeps panes on their selected branch.
         base_key = hashlib.sha256(f"{repo.lower()}:{branch}".encode()).hexdigest()
         base_ref = f"refs/workdash/base/{base_key}"
         try:
-            with self._repository_write_lock(checkout):
-                subprocess.run(
-                    [
-                        "git",
-                        *_FETCH_CONFIG,
-                        "fetch",
-                        "--no-write-fetch-head",
-                        "--no-tags",
-                        "--no-prune",
-                        "--refmap=",
-                        "--",
-                        f"https://github.com/{repo}.git",
-                        f"+refs/heads/{branch}:{base_ref}",
-                    ],
-                    cwd=checkout,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
+            self._fetch_comparison_ref(checkout, f"https://github.com/{repo}.git", branch, base_ref)
         except (subprocess.CalledProcessError, OSError) as exc:
             raise RuntimeError(
                 f"Failed to fetch base branch {repo}:{branch}: {safe_error(exc)}"
@@ -1209,6 +1211,27 @@ class GitHelper:
                 command.extend(f"--refmap={spec}" for spec in (refspecs or [""]))
                 fetch_args = ["--", remote, branch_ref]
         return subprocess.run([*command, *fetch_args], cwd=worktree, capture_output=True, text=True)
+
+    def _fetch_comparison_ref(self, checkout: Path, remote: str, branch: str, target: str) -> None:
+        with self._repository_write_lock(checkout):
+            subprocess.run(
+                [
+                    "git",
+                    *_FETCH_CONFIG,
+                    "fetch",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "--no-prune",
+                    "--refmap=",
+                    "--",
+                    remote,
+                    f"+refs/heads/{branch}:{target}",
+                ],
+                cwd=checkout,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
     def _repository_write_lock(self, repo_path: Path) -> Lock:
         """Serialize even disjoint writes rather than classify Git refspecs and tags."""

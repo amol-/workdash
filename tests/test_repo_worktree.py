@@ -4082,6 +4082,52 @@ def test_checkout_progress_during_another_native_worktree_add(
         adding.result(5)
 
 
+def test_dashboard_diff_refreshes_release_base_and_local_upstream(
+    tmp_path, monkeypatch, checkout_clone
+):
+    main, git = checkout_clone
+    helper = GitHelper()
+    checkout = worktree_path(str(tmp_path), "owner/repo", 42)
+    git(main, "worktree", "add", str(checkout), "issue-42")
+    git(main, "config", "user.name", "Test")
+    git(main, "config", "user.email", "test@example.com")
+    git(main, "branch", "release/2026")
+    (checkout / "renderer.txt").write_text("proposed renderer\n")
+    git(checkout, "add", "renderer.txt")
+    git(checkout, "commit", "-m", "Update renderer")
+    git(main, "switch", "-c", "team-base", "issue-42")
+    git(checkout, "branch", "--set-upstream-to=team-base")
+
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", str(main), str(origin))
+    git(main, "config", f"url.{origin.as_uri()}.insteadOf", "https://github.com/owner/repo.git")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git(main, "fetch", "origin")
+    github = MagicMock()
+    github.fetch_branchdiff_comparison.return_value = ("release/2026", ("issue-42", "owner/repo"))
+    pr = make_linked_pr(99, 42)
+
+    offline = origin.rename(tmp_path / "offline.git")
+    path, base = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True
+    )
+    assert path == checkout
+    assert helper.get_changed_files(base, path) == ["renderer.txt"]
+
+    offline.rename(origin)
+    git(origin, "update-ref", "refs/heads/release/2026", "refs/heads/issue-42")
+    (main / "notes.txt").write_text("local upstream work\n")
+    git(main, "add", "notes.txt")
+    git(main, "commit", "-m", "Continue local work")
+
+    path, base = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True
+    )
+    assert path == checkout
+    assert git(path, "rev-parse", "HEAD") == git(main, "rev-parse", "team-base")
+    assert helper.get_changed_files(base, path) == ["notes.txt"]
+
+
 @pytest.fixture
 def fork_comparison(tmp_path, monkeypatch, checkout_clone):
     main, git = checkout_clone
