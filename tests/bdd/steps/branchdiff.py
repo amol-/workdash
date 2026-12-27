@@ -889,18 +889,30 @@ def _fork_renderer_pull_request(scenario_state, tmp_path, monkeypatch):
     "and its linked issue already has a checkout"
 )
 def _cross_repository_renderer_pull_request(scenario_state, tmp_path, monkeypatch):
-    _renderer_pull_request(scenario_state, tmp_path, monkeypatch)
+    fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
     scenario_state["diff_item"] = replace(scenario_state["diff_item"], closing_issue_numbers=(42,))
-    scenario_state["head_owner"] = "contributor"
-    parent = scenario_state["renderer"].parent
-    workdir = tmp_path / "work"
-    fork = tmp_path / "fork.git"
     subprocess.run(
-        ["git", "worktree", "add", "-qb", "issue-42", str(workdir / "owner_repo_42"), "main"],
-        cwd=parent,
+        [
+            "git",
+            "worktree",
+            "add",
+            "-qb",
+            "issue-42",
+            str(tmp_path / "work" / "owner_repo_42"),
+            "main",
+        ],
+        cwd=scenario_state["renderer"].parent,
         check=True,
     )
-    subprocess.run(["git", "switch", "-q", "release/2026"], cwd=parent, check=True)
+
+
+def fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch):
+    _renderer_pull_request(scenario_state, tmp_path, monkeypatch)
+    scenario_state["head_owner"] = "contributor"
+    parent = scenario_state["renderer"].parent
+    fork = tmp_path / "fork.git"
+    # The fork release must not share the parent release's merge base with the proposal.
+    subprocess.run(["git", "switch", "-qC", "release/2026", "main"], cwd=parent, check=True)
     scenario_state["renderer"].write_text("wrong fork renderer\n")
     subprocess.run(["git", "commit", "-qam", "Change the fork release"], cwd=parent, check=True)
     subprocess.run(["git", "switch", "-q", "main"], cwd=parent, check=True)
@@ -910,12 +922,10 @@ def _cross_repository_renderer_pull_request(scenario_state, tmp_path, monkeypatc
     for i, (owner, remote) in enumerate((("owner", tmp_path / "base.git"), ("contributor", fork))):
         monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", f"url.{remote}.insteadOf")
         monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", f"https://github.com/{owner}/repo.git")
-    scenario_state["diff_workdir"] = workdir
+    scenario_state["diff_workdir"] = tmp_path / "work"
 
 
-@when('I press "e" and choose the branchdiff entry from the edit menu')
-def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request):
-    panes = []
+def install_pull_request_diff_github(scenario_state, monkeypatch):
     fork = scenario_state.get("fork_pr", False)
     item = scenario_state["diff_item"]
     owner, name = item.repo.split("/")
@@ -989,6 +999,18 @@ def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request
                 *args,
                 **kwargs,
             )
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@when('I press "e" and choose the branchdiff entry from the edit menu')
+def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request):
+    install_pull_request_diff_github(scenario_state, monkeypatch)
+    panes = []
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
         if command[0] == "/test/zellij":
             assert command[1:3] == ["action", "new-pane"], command
             panes.append(pane_launch(command))
@@ -1019,23 +1041,29 @@ def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request
     session = WorkdashSession(
         config=config,
         backend=WorkdashBackend(config=config, cache_root=workdir.parent / "cache"),
-        work_items=[item],
+        work_items=[scenario_state["diff_item"]],
         suggestion_markers={},
         zellij_session=None,
         primary_address=("127.0.0.1", 0),
     )
 
     run_app(
-        work_items=[item],
+        work_items=session.work_items,
         session=session,
         worktree_callback=session.prepare_branch_diff,
         interactions=interactions,
     )
     assert panes, scenario_state["diff_status"]
 
-    # Stand in for Zellij executing the captured command, not for the diff viewer.
     [(options, command)] = panes
-    monkeypatch.chdir(options[options.index("--cwd") + 1])
+    render_opened_pull_request_diff(
+        options[options.index("--cwd") + 1], command, scenario_state, monkeypatch, request
+    )
+
+
+def render_opened_pull_request_diff(cwd, command, scenario_state, monkeypatch, request):
+    # Stand in for Zellij executing the captured command, not for the diff viewer.
+    monkeypatch.chdir(cwd)
     monkeypatch.delenv("ZELLIJ_PANE_ID", raising=False)
     monkeypatch.setenv("COLORTERM", "truecolor")
 
@@ -1047,9 +1075,7 @@ def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request
     def capture_viewer(app):
         async def capture():
             pilot = await viewer.enter_async_context(app.run_test(size=(100, 20)))
-            async with asyncio.timeout(3):
-                while "new renderer" not in _screen_text(app):
-                    await pilot.pause(0.05)
+            await _wait_for_diff_screen(pilot, lambda screen: "renderer.txt" in screen)
             scenario_state.update(runner=runner, pilot=pilot)
             scenario_state["pr_diff_screen"] = await _render_pull_request_diff(pilot)
 

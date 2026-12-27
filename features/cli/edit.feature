@@ -3,8 +3,6 @@ Feature: Open an editor for a work item from the command line
 
   Use `workdash edit` to open a configured editor on a work item's worktree
   in a running Workdash session, locally or on a remote dashboard.
-  For a pull request from a contributor fork, `--editor branchdiff` shows an
-  existing checkout of the pull request branch without updating it first.
 
   @id:F-CLI-EDIT-S001
   Scenario: Open a terminal editor in a Zellij pane for an issue
@@ -36,3 +34,11 @@ Feature: Open an editor for a work item from the command line
     And the current Workdash items include an assigned issue
     When the user runs `workdash edit owner/repo#ISSUE-1 --editor emacs`
     Then the command reports that `emacs` is not a configured editor
+
+  @id:F-CLI-EDIT-S005
+  Scenario: Compare a checked-out contributor proposal with its parent release branch
+    Given a server-backed Workdash session is running
+    And a contributor's pull request targets the parent repository's release branch
+    And the contributor has published a newer renderer than the one in my checkout
+    When the user runs `workdash edit owner/repo#PR-9 --editor branchdiff`
+    Then the diff pane shows the parent release renderer beside my checked-out renderer, not the newer renderer

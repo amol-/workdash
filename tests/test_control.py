@@ -2916,17 +2916,13 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     )
     local_checkout_git(fork, "remote", "set-url", "origin", "https://github.com/fork/repo.git")
     local_checkout_git(origin, "switch", "-c", "pr-branch")
-    (origin / "renderer.txt").write_text("checked-out proposal\n")
-    local_checkout_git(origin, "add", "renderer.txt")
-    local_checkout_git(origin, "commit", "-qm", "Initial proposal")
+    local_checkout_git(origin, "commit", "--allow-empty", "-qm", "Initial proposal")
     local_checkout_git(fork, "fetch", "origin")
     local_checkout_git(
         fork, "worktree", "add", "-b", "pr-branch", str(worktree), "origin/pr-branch"
     )
     initial = local_checkout_git(worktree, "rev-parse", "HEAD")
-    (origin / "renderer.txt").write_text("newer proposal\n")
-    local_checkout_git(origin, "add", "renderer.txt")
-    local_checkout_git(origin, "commit", "-qm", "update PR")
+    local_checkout_git(origin, "commit", "--allow-empty", "-qm", "Update PR")
     base_remote, base_branch = origin, "main"
     if base_repo != "fork/repo":
         # The fork has its own issue #7, unrelated to owner/repo's pull request #7.
@@ -2976,11 +2972,6 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
         assert local_checkout_git(path, "rev-parse", base_ref) == local_checkout_git(
             base_remote, "rev-parse", base_branch
         )
-        if base_repo != "fork/repo":
-            patch = local_checkout_git(path, "diff", base_ref, "--", "renderer.txt")
-            assert "-parent release renderer" in patch
-            assert "+checked-out proposal" in patch
-            assert "+newer proposal" not in patch
         return SimpleNamespace(session=None, pane_id="terminal_40", pane_title="diff", cwd=path)
 
     monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_diff)

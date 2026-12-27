@@ -224,11 +224,11 @@ def _run_workdash(
             or str(Path(workdir) / "owner_repo_1")
         ),
     )
-    # Mock control_module.ensure_worktree since control.py imports it
-    monkeypatch.setattr(
-        "workdash.github_client.GitHubClient.fetch_worktree_head",
-        lambda self, item: ("pr-branch", item.repo),
-    )
+    if not real_worktree:
+        monkeypatch.setattr(
+            "workdash.github_client.GitHubClient.fetch_worktree_head",
+            lambda self, item: ("pr-branch", item.repo),
+        )
     monkeypatch.setattr(
         control_module,
         "GitHelper",
