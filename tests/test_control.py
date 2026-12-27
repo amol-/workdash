@@ -2877,13 +2877,25 @@ def test_code_on_a_live_authored_pr_reports_its_pane_during_github_outage(
     assert github.operations == []
 
 
-def test_edit_reuses_the_existing_worktree_without_a_new_checkout(monkeypatch, tmp_path) -> None:
-    install_fake_github(monkeypatch).add_issue("owner/repo#1")
-    session, worktree, ensure, _launch_agent = _coding_session(monkeypatch, tmp_path, [])
-    monkeypatch.setattr(repo_worktree, "existing_worktree_path", lambda *a, **k: worktree)
-    session.config = replace(
-        session.config,
-        editors={"code": EditorConfig(command="code --new-window {worktree}", needs_pane=False)},
+def test_edit_reuses_the_existing_issue_worktree_without_refreshing(
+    monkeypatch, tmp_path, local_checkout_git
+) -> None:
+    git = local_checkout_git
+    main, origin = tmp_path / "owner_repo", tmp_path / "origin"
+    worktree = tmp_path / "owner_repo_1"
+    git(main, "worktree", "add", "--track", "-b", "issue-1", str(worktree), "origin/main")
+    initial = git(worktree, "rev-parse", "HEAD")
+    git(origin, "commit", "--allow-empty", "-qm", "Update upstream")
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            workdir=str(tmp_path),
+            editors={"code": EditorConfig(command="code --new-window {worktree}")},
+        ),
+        backend=MagicMock(github_client=GitHubClient()),
+        work_items=[_work_item(number=1, title="Issue")],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
     )
     launch_editor = MagicMock()
     monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch_editor)
@@ -2891,10 +2903,10 @@ def test_edit_reuses_the_existing_worktree_without_a_new_checkout(monkeypatch, t
     result = session.edit(target="owner/repo#ISSUE-1", editor="code")
 
     assert (result["status"], result["cwd"]) == ("launched", str(worktree))
-    ensure.assert_not_called()
     launch_editor.assert_called_once_with(
         ["code", "--new-window", str(worktree)], cwd=str(worktree)
     )
+    assert git(worktree, "rev-parse", "HEAD") == initial
 
 
 @pytest.mark.parametrize(
