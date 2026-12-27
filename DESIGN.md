@@ -98,5 +98,15 @@ within that process. A helper returns a location only once it is fully prepared;
 callers do not coordinate or retry creation races themselves. Refreshing a
 published checkout does not hold a creation reservation.
 
+Git registration commands are serialized within a clone. Hooks that Git runs
+as part of registration can delay other registration commands in that clone,
+but not in another clone. Checkout and merge hooks that run after registration
+or shared ref updates do not hold the registration guard.
+
+When the source uses configured `post-checkout` hooks, the linked worktree must
+select the same configured hooks and the same executable `post-checkout` file
+hook, if any. If they differ, Workdash rolls back creation; make the hook
+settings and executable hook visible to all linked worktrees and retry.
+
 When a pre-existing PR branch has diverged from its head, Workdash keeps the
 verified checkout and reports that reconciliation is needed before retrying.

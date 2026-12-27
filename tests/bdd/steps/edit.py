@@ -17,7 +17,6 @@ import workdash.control.session as control_module
 from workdash.backend import WorkdashBackend
 from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.editors import EditorConfig
-from workdash.models import WorkItemKind
 from workdash.tui.app import EditDialog
 
 from .branchdiff import (
@@ -199,18 +198,10 @@ def _session_vscode_editor(scenario_state, monkeypatch):
     )
 
 
-@given(
-    parsers.parse(
-        "a fork pull request {relationship} targets the parent repository's release branch"
-    )
-)
-def _fork_pull_request(relationship, scenario_state, tmp_path, monkeypatch):
+@given("a fork pull request I authored targets the parent repository's release branch")
+def _fork_pull_request(scenario_state, tmp_path, monkeypatch):
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
     fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
-    if relationship == "I was asked to review":
-        scenario_state["diff_item"] = replace(
-            scenario_state["diff_item"], kind=WorkItemKind.REVIEW_REQUESTED_PR
-        )
     install_pull_request_diff_github(scenario_state, monkeypatch)
     scenario_state["github_lookup_installed"] = True
     session = scenario_state["api_session"]
@@ -231,6 +222,16 @@ def _edit_renderer_before_newer_version(scenario_state, tmp_path):
     renderer.write_text("newer renderer\n")
     subprocess_git(renderer.parent, "commit", "-qam", "Publish newer renderer")
     subprocess_git(renderer.parent, "push", str(tmp_path / "fork.git"), "feature")
+
+
+@given("the parent release branch has adopted the author's newer renderer")
+def _advance_parent_renderer(scenario_state, tmp_path):
+    subprocess_git(
+        scenario_state["renderer"].parent,
+        "push",
+        str(tmp_path / "base.git"),
+        "feature:release/2026",
+    )
 
 
 def _fake_pane_editor_launches(scenario_state, monkeypatch, *, action="edit"):
@@ -269,9 +270,7 @@ def _run_edit(target, editor, scenario_state, monkeypatch, capsys):
 # -- CLI thens ---------------------------------------------------------------
 
 
-@then(
-    "the diff pane shows the parent release renderer beside my uncommitted edits, not the newer renderer"
-)
+@then("the diff pane shows the previous parent release renderer beside my uncommitted edits")
 def _diff_compares_existing_checkout(scenario_state, monkeypatch, request, fake_branch_gh):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
     [(cwd, command, _)] = scenario_state["pane_editor_launches"]

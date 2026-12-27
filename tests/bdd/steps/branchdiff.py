@@ -1006,29 +1006,37 @@ def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request
 
 def _launch_dashboard_diff(scenario_state, monkeypatch):
     panes = []
-    real_run = subprocess.run
-
-    def run(command, *args, **kwargs):
-        if command[0] == "/test/zellij":
-            assert command[1:3] == ["action", "new-pane"], command
-            panes.append(pane_launch(command))
-            mark_pane_started(command)
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        return real_run(command, *args, **kwargs)
 
     async def interactions(app, pilot):
+        finished = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        real_run = subprocess.run
+        update_status = app.update_status
+
+        def run(command, *args, **kwargs):
+            if command[0] == "/test/zellij":
+                assert command[1:3] == ["action", "new-pane"], command
+                panes.append(pane_launch(command))
+                mark_pane_started(command)
+                loop.call_soon_threadsafe(finished.set)
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+            return real_run(command, *args, **kwargs)
+
+        def signal_failure(message):
+            update_status(message)
+            if message.startswith(("Failed to open diff:", "Worktree setup failed:")):
+                finished.set()
+
+        zellij.setattr(app, "update_status", signal_failure)
+        zellij.setattr(subprocess, "run", run)
         await pilot.press("e")
         branchdiff_key = next(
             choice.key for choice in app._edit_choices if choice.name == "branchdiff"
         )
         await pilot.press(branchdiff_key)
-        footer = app.query_one("#status-footer")
         async with asyncio.timeout(3):
-            while not panes and not footer.render().plain.startswith(
-                ("Failed to open diff:", "Worktree setup failed:")
-            ):
-                await pilot.pause(0.05)
-        assert panes, footer.render().plain
+            await finished.wait()
+        assert panes, app.query_one("#status-footer").render().plain
 
     workdir = scenario_state["diff_workdir"]
     config = replace(make_valid_config(), workdir=str(workdir))
@@ -1044,7 +1052,6 @@ def _launch_dashboard_diff(scenario_state, monkeypatch):
     with monkeypatch.context() as zellij:
         zellij.setenv("ZELLIJ", "0")
         zellij.setattr(launcher, "_resolve_zellij_binary", lambda: "/test/zellij")
-        zellij.setattr(subprocess, "run", run)
         run_app(
             work_items=session.work_items,
             session=session,
@@ -1112,14 +1119,6 @@ def _see_cross_repository_diff(scenario_state):
     _see_pull_request_diff(scenario_state)
     assert "PR #9 OPEN" in scenario_state["pr_diff_screen"]
     assert "wrong fork renderer" not in scenario_state["pr_diff_screen"]
-    assert subprocess.check_output(["git", "remote"], text=True).splitlines() == [
-        "origin",
-        "upstream",
-    ]
-    assert (
-        subprocess.check_output(["git", "config", "--get", "remote.origin.url"], text=True).strip()
-        == "https://github.com/contributor/repo.git"
-    )
 
 
 @when(

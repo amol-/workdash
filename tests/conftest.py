@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock, Semaphore
@@ -68,36 +69,58 @@ def pause_first_fetch(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def observe_checkout_wait(monkeypatch):
-    """Signal when a follower waits on the completion for this checkout's creator."""
-    from workdash import repo_worktree
-
-    def observe(worktree):
-        waiting = Event()
-        destination = worktree.resolve()
-        reserve_creation = repo_worktree._reserve_creation
-        observed = False
+def pause_git_hook():
+    """Use a socket so the real hook can signal arrival and block without polling."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        command = shlex.join(
+            [
+                sys.executable,
+                "-c",
+                "import socket\n"
+                f"with socket.create_connection({listener.getsockname()!r}, timeout=10) as gate:\n"
+                "    gate.recv(1)\n",
+            ]
+        )
 
         @contextmanager
-        def observe_reservation(keys, **kwargs):
-            nonlocal observed
-            with reserve_creation(keys, **kwargs) as completion:
-                if not observed and destination in keys:
-                    observed = True
-                    result = completion.result
+        def wait_for_hook(message, *, worker=None):
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                if worker is not None and worker.done():
+                    worker.result()
+                pytest.fail(message)
+            finally:
+                listener.close()
+            with connection:
+                yield connection.close
 
-                    def observe_wait(timeout=None):
-                        assert not completion.done()
-                        waiting.set()
-                        return result(timeout)
+        yield command, wait_for_hook
 
-                    monkeypatch.setattr(completion, "result", observe_wait)
-                yield completion
 
-        monkeypatch.setattr(repo_worktree, "_reserve_creation", observe_reservation)
-        return waiting
+@pytest.fixture
+def observe_checkout_wait(monkeypatch):
+    """Signal when a caller reaches an unfinished checkout completion."""
+    waiting = Event()
 
-    return observe
+    def create_completion():
+        completion = Future()
+        result = completion.result
+
+        def observe_wait(timeout=None):
+            if not completion.done():
+                waiting.set()
+            return result(timeout)
+
+        completion.result = observe_wait
+        return completion
+
+    # Keep executor result collection out of the wait observation.
+    monkeypatch.setattr("workdash.repo_worktree.Future", create_completion)
+    return waiting
 
 
 @pytest.fixture

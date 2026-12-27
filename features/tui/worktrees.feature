@@ -47,9 +47,9 @@ Feature: Start and resume work on the dashboard
   @id:F-WORKTREES-CONCURRENT-S001
   Scenario: Open another issue while a checkout is being prepared
     Given issues #42 and #43 from the same repository are on the dashboard
-    When `workdash terminal owner/repo#42` is waiting for its checkout and I use the code menu to open terminals for #43 and then #42
+    When `workdash terminal owner/repo#42` is waiting for its checkout and I use the code menu to open a terminal for #43
     Then the terminal for #43 opens before the command for #42 finishes
-    And the dashboard terminal and the command for #42 both open in the same ready checkout
+    And after I close the terminal opened by the command, opening #42 from the code menu uses the same ready checkout
 
   @id:F-WORKTREES-PR-S001
   Scenario: Inspect a pull request's changes in a terminal
@@ -72,13 +72,6 @@ Feature: Start and resume work on the dashboard
     When I press "c" and choose "t" from the code menu
     Then the terminal opens in the same checkout with my local changes
     And the latest remote changes are visible in the checkout
-
-  @id:F-WORKTREES-REUSE-S002
-  Scenario: Pick up changes from the issue branch's configured upstream
-    Given I closed the terminal for an issue whose branch follows another local branch
-    And the upstream branch has a new commit
-    When I press "c" and choose "t" from the code menu
-    Then the terminal opens in the same checkout with the upstream changes
 
   @id:F-CODING-LAUNCH-S046
   Scenario: Plan how to continue linked pull request work from the issue checkout

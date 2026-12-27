@@ -962,18 +962,22 @@ def test_review_fetches_fork_head(setup_review, monkeypatch, configured_fork):
     github = session.backend.github_client
     github.fetch_worktree_head.return_value = ("feature", "fork/repo")
     github.work_pull_request.return_value.head_sha = observed
+    pr = session.work_items[1]
+    session.work_items[1] = replace(
+        pr,
+        kind=WorkItemKind.AUTHORED_PR if configured_fork else pr.kind,
+        closing_issue_numbers=(1,),
+    )
+    issue_checkout = workdir / "owner_repo_1"
+    git(parent, "worktree", "add", "-b", "issue-1", str(issue_checkout))
+    local = issue_checkout / "unpublished.txt"
+    local.write_text("keep this")
+    original_head = git(issue_checkout, "rev-parse", "HEAD")
     if configured_fork:
-        report_checkout = workdir / "owner_repo_1"
-        session.work_items[1] = replace(
-            session.work_items[1], kind=WorkItemKind.AUTHORED_PR, closing_issue_numbers=(1,)
-        )
-        git(parent, "worktree", "add", "-b", "issue-1", str(report_checkout))
+        report_checkout = issue_checkout
         url = "git@github.com:fork/repo.git"
         git(report_checkout, "remote", "add", "private-fork", url)
         git(report_checkout, "config", f"url.{fork}.insteadOf", url)
-        local = report_checkout / "unpublished.txt"
-        local.write_text("keep this")
-        original_head = git(report_checkout, "rev-parse", "HEAD")
     else:
         report_checkout = workdir / "fork_repo_2"
         url = "https://github.com/fork/repo.git"
@@ -1006,12 +1010,13 @@ def test_review_fetches_fork_head(setup_review, monkeypatch, configured_fork):
     assert report.read_text().endswith("Reviewed contributor changes")
     assert len(checkouts) == 1 and not checkouts[0].exists()
     assert str(checkouts[0]) not in git(report_checkout, "worktree", "list", "--porcelain")
+    assert local.read_text() == "keep this"
+    assert git(issue_checkout, "branch", "--show-current") == "issue-1"
+    assert git(issue_checkout, "rev-parse", "HEAD") == original_head
     if configured_fork:
         github.clone_repository.assert_not_called()
-        assert local.read_text() == "keep this"
-        assert git(report_checkout, "branch", "--show-current") == "issue-1"
-        assert git(report_checkout, "rev-parse", "HEAD") == original_head
     else:
+        github.clone_repository.assert_called_once_with("fork/repo", workdir / "fork_repo")
         assert git(report_checkout, "branch", "--show-current") == "feature"
 
 
@@ -1238,13 +1243,10 @@ def test_concurrent_reviews_reuse_same_pr_but_allow_other_pr(setup_review, monke
     assert session.review(target="owner/repo#PR-2")["status"] == "reviewed"
 
 
-@pytest.mark.parametrize("checkout_name", ["owner_repo", "owner_repo_1"])
-def test_new_review_replaces_completed_reports_in_its_checkout(
-    tmp_path, monkeypatch, checkout_name
-):
+def test_new_review_replaces_completed_reports_in_its_checkout(review_without_git, monkeypatch):
     from dataclasses import replace
 
-    session, _ = _setup_review(monkeypatch, tmp_path / checkout_name)
+    session, _ = review_without_git
     pr = replace(session.work_items[1], kind=WorkItemKind.AUTHORED_PR, closing_issue_numbers=(1,))
     session.work_items[1:] = [pr, replace(pr, number=3)]
 
@@ -1671,13 +1673,13 @@ def test_stopped_review_does_not_retry_after_running_pane_finishes(setup_review,
 
 
 def test_review_checkout_preparation_leaves_session_and_other_reviews_available(
-    setup_review, monkeypatch
+    review_without_git, monkeypatch
 ):
     from concurrent.futures import Future, ThreadPoolExecutor
     from dataclasses import replace
     from threading import Event
 
-    session, path = setup_review
+    session, path = review_without_git
     session.work_items.append(replace(session.work_items[1], number=3))
     preparing, release, joined = Event(), Event(), Event()
     preparations = []

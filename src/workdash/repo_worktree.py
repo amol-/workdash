@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Lock
 from typing import Literal
@@ -99,13 +99,13 @@ def existing_worktree_for_branch(
     """
     git = git if git is not None else GitHelper()
     main = main_repo_path(workdir, repo)
-    if not main.is_dir() or not _is_published(main):
+    if not _is_published(main) or not main.is_dir():
         return None
     worktree = git.find_worktree_for_branch(main, branch)
     if (
         worktree is None
-        or not main.is_dir()
         or not _is_published(main)
+        or not main.is_dir()
         or not _is_published(worktree)
         or not worktree.is_dir()
     ):
@@ -152,33 +152,24 @@ class PreparedWorktree:
     _head: tuple[str, str] | None = None
     _refresh: bool = False
     claim_paths: tuple[Path, ...] = ()
-    _parent_to_refresh: str | None = None
+    _refresh_upstream: bool = False
 
     def refresh(self) -> None:
         """Refresh the working branch and best-effort fork comparison refs."""
         self._refresh_branch()
-        with contextlib.suppress(RuntimeError):
-            self._refresh_parent()
+        if self._refresh_upstream:
+            with contextlib.suppress(RuntimeError):
+                self._git.fetch_upstream(self.path)
 
-    def refresh_for_diff(self, *, pull_working_branch: bool) -> None:
-        """Refresh required comparison refs without pulling working files for CLI Edit."""
-        if pull_working_branch:
-            self._refresh_branch()
-        self._refresh_parent()
-
-    def _refresh_parent(self) -> None:
-        if self._parent_to_refresh is not None:
-            self._git.fetch_upstream(self.path, self._parent_to_refresh)
-
-    def _refresh_branch(self) -> None:
+    def _refresh_branch(self) -> bool:
         """Apply the action's tracking requirement, even after joining a creator."""
         if self._head is not None:
             if self._refresh:
-                self._git.refresh_pr_head(self.path, self._head)
-            else:
-                verify_pr_checkout(self.path, self._head, git=self._git)
+                return self._git.refresh_pr_head(self.path, self._head)
+            verify_pr_checkout(self.path, self._head, git=self._git)
         elif self._refresh:
-            _pull_existing(self.path, git=self._git)
+            return _pull_existing(self.path, git=self._git)
+        return False
 
 
 def prepare_worktree(
@@ -191,15 +182,15 @@ def prepare_worktree(
     expected_head: tuple[str, str] | None = None,
 ) -> PreparedWorktree:
     """Resolve or create a worktree without refreshing an existing checkout."""
-    return _prepare_worktree(
+    checkout = _prepare_item_worktree(
         workdir,
         item,
         git=git if git is not None else GitHelper(),
         github=github_client if github_client is not None else GitHubClient(),
         todo_repository=todo_repository,
         head=expected_head,
-        exact=expected_head is not None,
     )
+    return replace(checkout, _head=expected_head) if expected_head is not None else checkout
 
 
 def existing_terminal_worktree(
@@ -259,7 +250,7 @@ def prepare_review_checkout(
         path = Path(selection.prepare(github_client=github_client))
         remote, branch = git.get_tracking_branch(path) or ("origin", branch)
     else:
-        path = _prepare_worktree(
+        path = _prepare_item_worktree(
             workdir,
             item,
             git=git,
@@ -283,26 +274,38 @@ def prepare_branch_diff(
     """Prepare the checkout and comparison revision before opening Branch Diff."""
     if item.item_type == WorkItemType.PR:
         base, head = github_client.fetch_branchdiff_comparison(item)
-        remote = "origin" if head[1].lower() == item.repo.lower() else "upstream"
-        checkout = _prepare_worktree(
+        branch, repo = head
+        same_repo = repo.lower() == item.repo.lower()
+
+        def supplies_working_files(path: Path) -> bool:
+            # A same-repo linked issue supplies files even on a different branch.
+            return git.repository_matches(path, repo) and (
+                same_repo
+                or git.get_current_branch(path) == branch
+                or git.branch_tracks_repository(path, branch, repo)
+            )
+
+        checkout = _prepare_item_worktree(
             workdir,
             item,
             git=git,
             github=github_client,
             todo_repository=todo_repository,
             head=head,
-            match_head_checkout=True,
+            accepts=supplies_working_files,
         )
-        checkout.refresh_for_diff(pull_working_branch=refresh_existing_upstream)
-        if refresh_existing_upstream and remote == "origin":
-            git.refresh_same_repository_diff_base(checkout.path, base)
-        return checkout.path, f"{remote}/{base}"
+        if not same_repo:
+            if refresh_existing_upstream:
+                checkout.refresh()
+            return checkout.path, f"upstream/{base}"
+        if refresh_existing_upstream and not checkout._refresh_branch():
+            git.refresh_same_repository_diff_base(checkout.path)
+        return checkout.path, f"origin/{base}"
     checkout = prepare_worktree(
         workdir, item, git=git, github_client=github_client, todo_repository=todo_repository
     )
-    if refresh_existing_upstream:
-        checkout.refresh()
-        git.refresh_same_repository_diff_base(checkout.path, None)
+    if refresh_existing_upstream and not checkout._refresh_branch():
+        git.refresh_same_repository_diff_base(checkout.path)
     return checkout.path, None
 
 
@@ -326,15 +329,35 @@ class PullRequestCheckout:
         return str(checkout.path)
 
     def resolve(self, *, github_client: GitHubClient) -> PreparedWorktree:
-        return _prepare_worktree(
-            self._workdir,
-            self._pr,
-            git=self._git,
-            github=github_client,
-            head=self._head,
-            exact=True,
-            selected=self,
-        )
+        canonical = self.claim_paths[0]
+        selection = self
+        creation = _CheckoutCreation()
+        if self.path != canonical or not self._published:
+            # A canonical creator can hold its reservation before any files exist.
+            issue_repo = self._issue.todo_target or self._issue.repo
+            with _reserve_creation(_checkout_keys(canonical, issue_repo), creation=creation):
+                selection = self._current_selection()
+        if selection._published:
+            selection.verify()
+            checkout = _reuse_worktree(selection.path, self._pr, self._git, creation)
+        else:
+
+            def recheck() -> tuple[Path, Path | None]:
+                current = self._current_selection()
+                return current.path, current.path if current._published else None
+
+            checkout = _prepare_worktree(
+                self._workdir,
+                self._pr,
+                self._head,
+                selection.path,
+                recheck,
+                git=self._git,
+                github=github_client,
+            )
+            verify_pr_checkout(checkout.path, self._head, git=self._git)
+        claims = (canonical,) if checkout.path == canonical else (canonical, checkout.path)
+        return replace(checkout, _head=self._head, claim_paths=claims)
 
     def exists(self) -> bool:
         return _is_published(self.path) and self.path.is_dir()
@@ -365,14 +388,7 @@ class PullRequestCheckout:
                     yield "defer"
                     return
                 locks.callback(refresh.release)
-            current = select_pull_request_checkout(
-                self._workdir,
-                self._issue,
-                self._pr,
-                self._head,
-                explicit=self._explicit,
-                git=self._git,
-            )
+            current = self._current_selection()
             if current != self or not _is_published(current.path):
                 yield "defer"
                 return
@@ -404,6 +420,11 @@ class PullRequestCheckout:
     def has_unpublished_work(self, head_sha: str, *, allow_behind: bool) -> bool:
         return self._git.has_unpublished_work(self.path, head_sha, allow_behind=allow_behind)
 
+    def _current_selection(self) -> "PullRequestCheckout":
+        return select_pull_request_checkout(
+            self._workdir, self._issue, self._pr, self._head, explicit=self._explicit, git=self._git
+        )
+
     def _merge_keys(self) -> tuple[_CreationKey, ...]:
         branch, repo = self._head
         main = main_repo_path(self._workdir, repo)
@@ -430,8 +451,11 @@ def select_pull_request_checkout(
     branch, head_repo = head
     alternate = worktree_path(workdir, head_repo, pr.number) if explicit else None
     path = _select_pull_request_path(canonical, alternate, repo, head, git=git)
-    if not (_is_published(path) and path.exists()):
-        path = existing_worktree_for_branch(workdir, head_repo, branch, git=git) or path
+    # Exact resume must join a private checkout rather than treat it as missing.
+    if _is_published(path) and not path.exists():
+        fallback = existing_worktree_for_branch(workdir, head_repo, branch, git=git)
+        if fallback is not None and _is_published(path) and not path.exists():
+            path = fallback
     paths = (canonical,) if path == canonical else (canonical, path)
     return PullRequestCheckout(
         path, paths, pr, head, workdir, git, issue, explicit, _is_published(path) and path.exists()
@@ -452,18 +476,23 @@ def analysis_worktree(
     repo, branch = worktree_branch(item, github_client=github_client)
     main = main_repo_path(workdir, repo)
     wt = worktree_path(workdir, repo, worktree_item_number(item), todo=item.todo_target is not None)
-    # Only an occupied, published path can be unexpected. Check before discovery.
-    occupied = wt.exists() and _is_published(wt)
-    existing = existing_worktree_path(workdir, item, git=git) or existing_worktree_for_branch(
-        workdir, repo, branch, git=git
-    )
+
+    def find_existing() -> Path | None:
+        return existing_worktree_path(workdir, item, git=git) or existing_worktree_for_branch(
+            workdir, repo, branch, git=git
+        )
+
+    existing = find_existing()
+    if existing is None and wt.exists() and _is_published(wt):
+        # The creator may have published after discovery skipped the private path.
+        existing = find_existing()
+        if existing is None and wt.exists() and _is_published(wt) and wt.exists():
+            _require_repository_paths(repo, wt, git=git)
+            raise RuntimeError(f"Worktree path {wt} is already occupied.")
     if existing is not None:
         _pull_existing(existing, git=git)
         yield str(existing)
         return
-    if occupied:
-        _require_repository_paths(repo, wt, git=git)
-        raise RuntimeError(f"Worktree path {wt} is already occupied.")
     _ensure_clone(main, repo, item.todo_target, git=git, github=github_client)
     try:
         git.refresh_origin_head(main, configure_fetch=False)
@@ -507,8 +536,8 @@ def _select_pull_request_path(
     branch, _ = head
     if (
         alternate is not None
-        and canonical.exists()
         and _is_published(canonical)
+        and canonical.exists()
         and git.is_worktree_root(canonical)
         and not git.branch_tracks_repository(canonical, *head)
     ):
@@ -522,100 +551,120 @@ def _select_pull_request_path(
     return canonical
 
 
-def _prepare_worktree(
+def _prepare_item_worktree(
     workdir: str,
     item: WorkItem,
     *,
     git: GitHelper,
     github: GitHubClient,
-    todo_repository: str = "",
+    todo_repository: str,
     head: tuple[str, str] | None = None,
-    exact: bool = False,
-    match_head_checkout: bool = False,
-    selected: PullRequestCheckout | None = None,
+    accepts: Callable[[Path], bool] | None = None,
 ) -> PreparedWorktree:
-    is_pr = item.item_type == WorkItemType.PR
-    todo_target = item.todo_target
-    creation = _CheckoutCreation()
-    parent_fetched = False
-
-    def existing_item() -> Path | None:
-        if not match_head_checkout or head is None:
+    def find_existing() -> Path | None:
+        if accepts is None:
             return existing_worktree_path(workdir, item, git=git)
+        return _existing_worktree_path(workdir, item, git=git, accepts=accepts)
+
+    if (existing := find_existing()) is not None:
+        return _reuse_worktree(existing, item, git)
+
+    if head is None:
+        repo, branch = worktree_branch(item, github_client=github)
+    else:
         branch, repo = head
-
-        def matches_head(path: Path) -> bool:
-            # A same-repo linked issue supplies working files even on a different branch.
-            return git.repository_matches(path, repo) and (
-                repo.lower() == item.repo.lower()
-                or git.get_current_branch(path) == branch
-                or git.branch_tracks_repository(path, branch, repo)
-            )
-
-        return _existing_worktree_path(workdir, item, git=git, accepts=matches_head)
-
-    def prepared(path: Path, *, claims: tuple[Path, ...] = ()) -> PreparedWorktree:
-        resolved = path.resolve()
-        # Only skip the parent refresh if this action already fetched it during setup.
-        parent = (
-            item.repo
-            if is_pr and not parent_fetched and not git.repository_matches(path, item.repo)
-            else None
-        )
-        return PreparedWorktree(
-            path,
-            git,
-            head if exact else None,
-            resolved != creation.published and resolved not in creation.joined,
-            claims,
-            parent,
-        )
-
-    if selected is not None and selected._published:
-        selected.verify()
-        return prepared(selected.path, claims=selected.claim_paths)
-    if selected is None and (existing := existing_item()) is not None:
-        return prepared(existing)
-
-    repo, branch = (head[1], head[0]) if head else worktree_branch(item, github_client=github)
-    main = main_repo_path(workdir, repo)
+    destination_number = worktree_item_number(item)
     destination = worktree_path(
-        workdir, repo, worktree_item_number(item), todo=todo_target is not None
+        workdir, repo, destination_number, todo=item.todo_target is not None
     )
+
+    def recheck() -> tuple[Path, Path | None]:
+        return destination, find_existing()
+
+    return _prepare_worktree(
+        workdir,
+        item,
+        (branch, repo),
+        destination,
+        recheck,
+        git=git,
+        github=github,
+        todo_repository=todo_repository,
+        linked_issues=tuple(
+            number
+            for number in accepted_worktree_numbers(item)
+            if number not in (item.number, destination_number)
+        )
+        if repo.lower() == item.repo.lower()
+        else (),
+    )
+
+
+def _prepare_worktree(
+    workdir: str,
+    item: WorkItem,
+    branch_repo: tuple[str, str],
+    destination: Path,
+    recheck: Callable[[], tuple[Path, Path | None]],
+    *,
+    git: GitHelper,
+    github: GitHubClient,
+    todo_repository: str = "",
+    linked_issues: tuple[int, ...] = (),
+) -> PreparedWorktree:
+    """Reserve the preferred path and branch, then recheck for a published checkout."""
+    branch, repo = branch_repo
+    main = main_repo_path(workdir, repo)
+    creation = _CheckoutCreation()
     _probe_workdir_case(main.parent.resolve())
-    if selected is None and _is_published(destination):
-        _require_repository_paths(repo, destination, git=git)
-    _ensure_clone(main, repo, todo_target, git=git, github=github)
-
-    def select() -> tuple[Path, bool, tuple[Path, ...]]:
-        if selected is not None:
-            current = select_pull_request_checkout(
-                workdir, selected._issue, item, selected._head, explicit=selected._explicit, git=git
-            )
-            return current.path, current._published, current.claim_paths
-        existing = existing_item()
-        if existing is None:
-            if _is_published(destination):
+    if not main.is_dir() and destination.exists():
+        # Reject an occupied destination without cloning just to discover the conflict.
+        with _reserve_creation(_checkout_keys(destination, repo), creation=creation):
+            current, existing = recheck()
+            if existing is not None:
+                return _reuse_worktree(existing, item, git, creation)
+            if current == destination:
                 _require_repository_paths(repo, destination, git=git)
-            existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
-        return existing or destination, existing is not None, ()
-
+    is_pr = item.item_type == WorkItemType.PR
     parent = item.repo if is_pr and repo.lower() != item.repo.lower() else None
+    _ensure_clone(main, repo, item.todo_target, git=git, github=github)
+
+    path = destination
     while True:
-        path, published, claims = select()
-        if published:
-            break
         # A PR and an issue can request the same branch under different directory names.
         keys = (*_checkout_keys(path, repo), *_branch_keys(main, repo, branch))
-        with _reserve_creation(keys, creation=creation):
-            current, published, claims = select()
+        with contextlib.ExitStack() as reservation:
+            reservation.enter_context(_reserve_creation(keys, creation=creation))
+            # Capture the publication before lookup so a newly ready path cannot slip past both.
+            active = (
+                _active_linked_issue_creation(workdir, repo, main, linked_issues)
+                if linked_issues
+                else None
+            )
+            current, existing = recheck()
+            if existing is not None:
+                break
             if current != path:
+                path = current
                 continue
-            if published:
+            if active is not None:
+                # Reuse the published lookup after waiting, without holding fallback keys.
+                reservation.close()
+                if (published := active.result()) is not None:
+                    creation.joined.add(published)
+                continue
+            _require_repository_paths(repo, path, git=git)
+            existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
+            if existing is not None:
+                if (
+                    parent is not None
+                    and (git.remote_repo(main, "upstream") or "").lower() != parent.lower()
+                ):
+                    git.fetch_upstream(main, parent)
                 break
             if path.exists():
                 raise RuntimeError(f"Worktree path {path} is already occupied.")
-            ordinary_issue = not is_pr and todo_target is None
+            ordinary_issue = not is_pr and item.todo_target is None
             local = git.local_branch_exists(main, branch)
             if not ordinary_issue or not local:
                 _refresh_checkout_base(main, repo, is_pr=is_pr, git=git)
@@ -623,7 +672,6 @@ def _prepare_worktree(
                     continue
             if parent is not None:
                 git.fetch_upstream(main, parent)
-                parent_fetched = True
             if local:
                 start_ref = None
             elif ordinary_issue:
@@ -647,16 +695,28 @@ def _prepare_worktree(
                 f"Failed to update {branch} from origin/{branch} in {path}; "
                 "reconcile the local branch with the pull request head before retrying."
             )
-        break
+        return PreparedWorktree(path, git)
 
-    if selected is not None:
-        verify_pr_checkout(path, head, git=git)
-    return prepared(path, claims=claims)
+    return _reuse_worktree(existing, item, git, creation)
 
 
-def _pull_existing(existing: Path, *, git: GitHelper) -> None:
+def _reuse_worktree(
+    path: Path, item: WorkItem, git: GitHelper, creation: _CheckoutCreation | None = None
+) -> PreparedWorktree:
+    return PreparedWorktree(
+        path,
+        git,
+        _refresh=creation is None or path.resolve() not in creation.joined,
+        _refresh_upstream=(
+            item.item_type == WorkItemType.PR and not git.repository_matches(path, item.repo)
+        ),
+    )
+
+
+def _pull_existing(existing: Path, *, git: GitHelper) -> bool:
     with contextlib.suppress(subprocess.CalledProcessError, OSError):
-        git.pull_ff_only(existing)
+        return git.pull_ff_only(existing)
+    return False
 
 
 def _checkout_keys(path: Path, repo: str) -> tuple[_CreationKey, ...]:
@@ -670,6 +730,26 @@ def _checkout_keys(path: Path, repo: str) -> tuple[_CreationKey, ...]:
 
 def _branch_keys(main: Path, repo: str, branch: str) -> tuple[_CreationKey, ...]:
     return tuple((key, branch) for key in _checkout_keys(main, repo))
+
+
+def _active_linked_issue_creation(
+    workdir: str, repo: str, main: Path, numbers: tuple[int, ...]
+) -> Future[Path | None] | None:
+    candidates = [
+        (
+            _checkout_keys(worktree_path(workdir, repo, number), repo),
+            _branch_keys(main, repo, f"issue-{number}"),
+        )
+        for number in numbers
+    ]
+    with _creation_lock:
+        for paths, branches in candidates:
+            for path, branch in zip(paths, branches, strict=True):
+                # A path collision alone may be a clone or another repository.
+                active = _creating.get(path)
+                if active is not None and _creating.get(branch) is active:
+                    return active
+    return None
 
 
 @contextlib.contextmanager
@@ -761,11 +841,22 @@ def _probe_workdir_case(workdir: Path) -> None:
 
 
 def _ensure_clone(
-    main: Path, repo: str, todo_target: str | None, *, git: GitHelper, github
+    main: Path,
+    repo: str,
+    todo_target: str | None,
+    *,
+    git: GitHelper,
+    github,
 ) -> None:
     """Publish the clone at its final name so path-conditional config and hooks work."""
-    if main.is_dir() and _is_published(main):
-        _require_repository_paths(repo, main, git=git)
+    # Rollback can clear the publication marker after the directory disappeared.
+    if (
+        main.is_dir()
+        and _is_published(main)
+        and git.repository_matches(main, repo)
+        and _is_published(main)
+        and main.is_dir()
+    ):
         return
     _probe_workdir_case(main.parent.resolve())
     key = _destination_key(main.resolve())

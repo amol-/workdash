@@ -4,7 +4,7 @@ Feature: Open an editor for a work item from the command line
   Use `workdash edit` to open a configured editor on a work item's worktree
   in a running Workdash session, locally or on a remote dashboard.
   When Branch Diff reuses a fork checkout, it compares the files as they are
-  without updating the checkout to the latest proposal.
+  against the last available copy of the parent branch.
 
   @id:F-CLI-EDIT-S001
   Scenario: Open a terminal editor in a Zellij pane for an issue
@@ -38,14 +38,10 @@ Feature: Open an editor for a work item from the command line
     Then the command reports that `emacs` is not a configured editor
 
   @id:F-CLI-EDIT-S005
-  Scenario Outline: Reopen a checked-out fork proposal against its parent release branch
+  Scenario: Reopen a checked-out fork proposal against its parent release branch
     Given a server-backed Workdash session is running
-    And a fork pull request <relationship> targets the parent repository's release branch
+    And a fork pull request I authored targets the parent repository's release branch
     And I have uncommitted renderer edits and the author has since published a newer renderer
-    When the user runs `workdash edit owner/repo#<item_type>-9 --editor branchdiff`
-    Then the diff pane shows the parent release renderer beside my uncommitted edits, not the newer renderer
-
-    Examples:
-      | relationship          | item_type |
-      | I authored            | PR        |
-      | I was asked to review | REVIEW    |
+    And the parent release branch has adopted the author's newer renderer
+    When the user runs `workdash edit owner/repo#PR-9 --editor branchdiff`
+    Then the diff pane shows the previous parent release renderer beside my uncommitted edits

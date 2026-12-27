@@ -18,13 +18,13 @@ import pytest
 import workdash.launcher as launcher_module
 from workdash.agent_execution import executor
 from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig
+from workdash.github_client import GitHubClient
 from workdash.launcher import (
     build_launch_agent_prompt,
     launch_branchdiff_context,
     launch_terminal_context,
     open_in_browser,
     open_markdown,
-    prepare_launch_agent_prompt,
 )
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.work_state import PullRequestWorkState
@@ -1999,7 +1999,7 @@ def test_build_launch_agent_prompt_omits_the_decompose_briefing_unless_asked() -
     assert "workdash create" not in prompt
 
 
-def test_prepare_launch_agent_prompt_collects_gh_context_and_builds_prompt(
+def test_pr_launch_prompt_includes_relevant_github_discussion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[list[str]] = []
@@ -2090,8 +2090,11 @@ def test_prepare_launch_agent_prompt_collects_gh_context_and_builds_prompt(
 
     launch_pane = MagicMock()
     monkeypatch.setattr(launcher_module.zellij, "launch_pane", launch_pane)
+    item = make_work_item(WorkItemType.PR)
     repo_path = "/tmp/repo"
-    briefing = prepare_launch_agent_prompt(make_work_item(WorkItemType.PR), repo_path)
+    briefing = build_launch_agent_prompt(
+        item=item, repo_path=repo_path, github_context=GitHubClient().fetch_launch_context(item)
+    )
     executor.launch(repo_path, briefing, agent_command_tokens=["pi"])
 
     launch_pane.assert_called_once()
@@ -2118,79 +2121,6 @@ def test_prepare_launch_agent_prompt_collects_gh_context_and_builds_prompt(
     assert "Buy followers" not in prompt
     assert "Buy likes" not in prompt
     assert "This approach was superseded." in prompt
-
-
-def test_prepare_launch_agent_prompt_collects_issue_gh_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[list[str]] = []
-
-    def fake_run(*args, **kwargs):
-        command = args[0]
-        calls.append(command)
-        if command[:2] == ["gh", "api"]:
-            return subprocess.CompletedProcess(
-                command, 0, stdout='{"default_branch":"main"}', stderr=""
-            )
-        return subprocess.CompletedProcess(
-            args=command,
-            returncode=0,
-            stdout=(
-                '{"number":42,"title":"Implement launch prompt","state":"OPEN",'
-                '"author":{"login":"testuser"},"assignees":[],"labels":[],'
-                '"createdAt":"2026-02-20T10:00:00Z","updatedAt":"2026-02-21T10:00:00Z",'
-                '"comments":[{"author":{"login":"reporter"},"body":"Repro steps"}]}'
-            ),
-            stderr="",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    prompt = prepare_launch_agent_prompt(make_work_item(WorkItemType.ISSUE), "/tmp/repo")
-
-    assert calls == [
-        ["gh", "api", "repos/owner/repo"],
-        [
-            "gh",
-            "issue",
-            "view",
-            "42",
-            "--repo",
-            "owner/repo",
-            "--json",
-            "number,title,body,author,assignees,labels,url,state,createdAt,updatedAt,comments",
-        ],
-    ]
-    assert "- type: issue" in prompt
-    assert "Repro steps" in prompt
-
-
-def test_prepare_launch_agent_prompt_raises_clear_error_when_gh_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fake_run(*args, **kwargs):
-        raise FileNotFoundError("gh")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    with pytest.raises(RuntimeError, match="gh CLI is not installed or not on PATH"):
-        prepare_launch_agent_prompt(make_work_item(WorkItemType.PR), "/tmp/repo")
-
-
-def test_prepare_launch_agent_prompt_raises_clear_error_when_gh_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fake_run(*args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=1,
-            cmd=args[0],
-            stderr="permission denied",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    with pytest.raises(RuntimeError, match="Failed to gather launch context for pr owner/repo#42"):
-        prepare_launch_agent_prompt(make_work_item(WorkItemType.PR), "/tmp/repo")
 
 
 def test_launch_editor_context_spawns_the_command_detached(
@@ -3128,17 +3058,6 @@ def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):
     client.wait.assert_called_once()
 
 
-def test_new_issue_prompt_names_github_default_branch():
-    github = MagicMock()
-    github.fetch_launch_context.return_value = {}
-    github.default_branch.return_value = "development"
-    prompt = prepare_launch_agent_prompt(
-        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github
-    )
-    assert "development" in prompt
-    assert "base" in prompt
-
-
 def test_existing_pr_prompt_preserves_its_base():
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.ISSUE),
@@ -3148,14 +3067,3 @@ def test_existing_pr_prompt_preserves_its_base():
     )
     assert "preserve" in prompt.lower()
     assert "release" in prompt
-
-
-def test_new_issue_prompt_requests_github_default_when_lookup_fails():
-    github = MagicMock()
-    github.fetch_launch_context.return_value = {}
-    github.default_branch.side_effect = RuntimeError("unavailable")
-    prompt = prepare_launch_agent_prompt(
-        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github
-    )
-    assert "GitHub's default branch" in prompt
-    assert "base" in prompt

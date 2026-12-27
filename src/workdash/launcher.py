@@ -27,7 +27,6 @@ import nh3
 from .agent_context import render_github_context
 from .config import CONFIG_PATH, LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
 from .dashboard_record import DashboardRecords
-from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
 from .work_instruction import work_prompt_fields
@@ -808,12 +807,6 @@ def find_zellij_pane(
     )
 
 
-def collect_launch_github_context(item: WorkItem) -> dict[str, Any]:
-    """Collect key GitHub context for launching an interactive Codex session."""
-
-    return GitHubClient().fetch_launch_context(item)
-
-
 # The TASK line and the sentence naming it, per work action. A launch without an
 # action is interactive, so the template states that it plans instead.
 _REPORT_STATUS = ("REPORT STATUS", "This pull request is waiting on others; report its state.")
@@ -924,52 +917,6 @@ def build_launch_agent_prompt(
     # The action paragraph's url is the url of the work, which is the item's own.
     values.update(work_prompt_fields(work) if work is not None else {})
     return render_prompt(template_name, **values)
-
-
-def prepare_launch_agent_prompt(
-    item: WorkItem,
-    repo_path: str,
-    analysis_path: str | None = None,
-    merge_base: str | None = None,
-    github_client=None,
-    *,
-    linked_pr_context: dict[str, Any] | None = None,
-    github_context: dict[str, Any] | None = None,
-    work_action: str | None = None,
-    work: WorkItem | PullRequestWorkState | None = None,
-    todo: bool = False,
-    decompose: bool = False,
-    item_id: str = "",
-    review_round: int = 0,
-) -> str:
-    """Collect GitHub context and return the launch prompt text for a coding agent."""
-
-    default_branch = None
-    if item.item_type == WorkItemType.ISSUE and linked_pr_context is None:
-        with suppress(RuntimeError):
-            default_branch = (github_client or GitHubClient()).default_branch(display_repo(item))
-
-    return build_launch_agent_prompt(
-        default_branch=default_branch,
-        item=item,
-        github_context=(
-            github_context
-            if github_context is not None
-            else github_client.fetch_launch_context(item)
-            if github_client is not None
-            else collect_launch_github_context(item)
-        ),
-        repo_path=repo_path,
-        analysis_path=analysis_path,
-        merge_base=merge_base,
-        linked_pr_context=linked_pr_context,
-        work_action=work_action,
-        work=work,
-        todo=todo,
-        decompose=decompose,
-        item_id=item_id,
-        review_round=review_round,
-    )
 
 
 def launch_terminal_context(

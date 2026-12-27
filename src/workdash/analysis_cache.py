@@ -9,7 +9,9 @@ import re
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import TypedDict
+from weakref import WeakValueDictionary
 
 from .models import WorkItem, WorkItemType
 
@@ -57,6 +59,8 @@ class AnalysisCache:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self._publication_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
+        self._lock = Lock()
 
     def build_cache_path(self, item: WorkItem) -> Path:
         """Return the cache file path for a work item."""
@@ -138,56 +142,65 @@ class AnalysisCache:
     def is_valid(self, item: WorkItem) -> bool:
         """Check whether a valid cache entry exists for a work item."""
 
-        return self._load_cached_payload(item)
+        with self._publication_guard(item):
+            return self._load_cached_payload(item)
 
     def load_analysis_date(self, item: WorkItem) -> datetime | None:
         """Return the modification time of the analysis markdown file, if valid."""
 
-        if not self._load_cached_payload(item):
-            return None
-        md_path = self.build_analysis_path(item)
-        if not md_path.exists():
-            return None
-        try:
-            mtime = md_path.stat().st_mtime
-        except OSError:
-            return None
+        with self._publication_guard(item):
+            if not self._load_cached_payload(item):
+                return None
+            try:
+                mtime = self.build_analysis_path(item).stat().st_mtime
+            except OSError:
+                return None
         return datetime.fromtimestamp(mtime, tz=UTC)
 
     def load_analysis(self, item: WorkItem) -> str | None:
-        if not self._load_cached_payload(item):
-            return None
-        md_path = self.build_analysis_path(item)
-        if not md_path.exists():
-            return None
-        try:
-            content = md_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return None
+        with self._publication_guard(item):
+            if not self._load_cached_payload(item):
+                return None
+            try:
+                content = self.build_analysis_path(item).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return None
         return content if content.strip() else None
 
     def save(self, item: WorkItem, analysis: str | None = None) -> None:
-        path = self.build_cache_path(item)
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        file_descriptor, temporary_path = tempfile.mkstemp(
-            prefix=f"{path.name}.",
-            suffix=".tmp",
-            dir=path.parent,
-        )
-        try:
-            with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
-                json.dump(
-                    self.build_cache_document(item),
-                    handle,
-                    ensure_ascii=True,
-                    indent=2,
-                )
-            os.replace(temporary_path, path)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.unlink(temporary_path)
-            raise
-
+        metadata = self.build_cache_path(item)
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        files = [
+            (metadata, json.dumps(self.build_cache_document(item), ensure_ascii=True, indent=2))
+        ]
         if analysis:
-            self.build_analysis_path(item).write_text(analysis, encoding="utf-8")
+            files.append((self.build_analysis_path(item), analysis))
+
+        # Keep the previous pair readable while the new files are written.
+        staged = []
+        try:
+            for path, content in files:
+                fd, temporary_path = tempfile.mkstemp(
+                    prefix=f"{path.name}.", suffix=".tmp", dir=path.parent
+                )
+                staged.append((temporary_path, path))
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+            with self._publication_guard(item):
+                os.replace(*staged[0])
+                if analysis:
+                    try:
+                        os.replace(*staged[1])
+                    except OSError:
+                        metadata.unlink()
+                        raise
+        finally:
+            for temporary_path, _ in staged:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temporary_path)
+
+    def _publication_guard(self, item: WorkItem) -> Lock:
+        # Distinct item names can share these files; the guard covers only cache I/O.
+        destination = self.build_analysis_path(item).resolve()
+        with self._lock:
+            return self._publication_locks.setdefault(destination, Lock())

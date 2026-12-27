@@ -1,5 +1,7 @@
 """Git command helpers for Workdash-owned repositories."""
 
+from __future__ import annotations
+
 import logging
 import os
 import re
@@ -7,7 +9,8 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from errno import ENOEXEC
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
@@ -419,10 +422,10 @@ class GitHelper:
             return False
         if origin_repo.lower() == item.repo.lower():
             return True
-        if item.item_type == WorkItemType.PR:
-            upstream = self.remote_repo(directory or candidate, "upstream")
-            return upstream is not None and upstream.lower() == item.repo.lower()
-        return False
+        if item.item_type != WorkItemType.PR:
+            return False
+        upstream = self.remote_repo(directory or candidate, "upstream")
+        return upstream is not None and upstream.lower() == item.repo.lower()
 
     def is_worktree_root(self, candidate: Path) -> bool:
         try:
@@ -623,22 +626,17 @@ class GitHelper:
         *,
         expected_head: tuple[str, str] | None = None,
         wait_for_fetch: bool = True,
-    ) -> None:
-        """Fast-forward, treating the pull as best-effort when verifying a PR head."""
+    ) -> bool:
+        """Fast-forward and report whether the configured origin fetch ran successfully."""
         pull_errors = (
             suppress(subprocess.CalledProcessError, OSError)
             if expected_head is not None
             else nullcontext()
         )
         with self.checkout_refresh_lock(worktree), pull_errors:
-            fetch_lock = self._repository_write_lock(worktree)
-            if not fetch_lock.acquire(blocking=wait_for_fetch):
-                return
-            try:
-                verify_pr_checkout(worktree, expected_head, git=self)
-                merge_head = self._fetch_for_pull(worktree)
-            finally:
-                fetch_lock.release()
+            merge_head, fetched_origin = self._fetch_for_pull(
+                worktree, expected_head=expected_head, wait_for_fetch=wait_for_fetch
+            )
             if merge_head:
                 # Let pull honor Git's checkout settings without fetching shared refs again.
                 subprocess.run(
@@ -660,10 +658,12 @@ class GitHelper:
                     capture_output=True,
                     text=True,
                 )
+            return fetched_origin
+        return False
 
-    def refresh_pr_head(self, worktree: Path, head: tuple[str, str]) -> None:
+    def refresh_pr_head(self, worktree: Path, head: tuple[str, str]) -> bool:
         """Best-effort fast-forward only after verifying the PR's tracking branch."""
-        self.pull_ff_only(worktree, expected_head=head)
+        return self.pull_ff_only(worktree, expected_head=head)
 
     def fetch_origin(self, main_path: Path) -> None:
         """Refresh and prune origin tracking refs without reserving the checkout."""
@@ -673,26 +673,31 @@ class GitHelper:
         except (subprocess.CalledProcessError, OSError) as exc:
             raise RuntimeError(f"Failed to fetch origin in {main_path}: {safe_error(exc)}") from exc
 
-    def fetch_upstream(self, checkout: Path, repo: str) -> None:
-        """Set up and refresh the parent repository of a fork without retargeting it."""
+    def fetch_upstream(self, checkout: Path, repo: str | None = None) -> None:
+        """Set the fork's parent when preparing a checkout, then fetch its base refs."""
         with self._repository_write_lock(checkout):
-            url = self.remote_url(checkout, "upstream")
-            try:
-                if url is None:
+            if repo is not None:
+                url = f"https://github.com/{repo}.git"
+                try:
+                    existing = subprocess.run(
+                        ["git", "remote", "get-url", "upstream"],
+                        cwd=checkout,
+                        capture_output=True,
+                        text=True,
+                    )
+                    action = "set-url" if existing.returncode == 0 else "add"
                     subprocess.run(
-                        ["git", "remote", "add", "upstream", f"https://github.com/{repo}.git"],
+                        ["git", "remote", action, "upstream", url],
                         cwd=checkout,
                         check=True,
                         capture_output=True,
                         text=True,
                     )
-                elif (self.remote_repo(checkout, "upstream") or "").lower() != repo.lower():
-                    raise RuntimeError(f"Upstream in {checkout} does not match {repo}.")
-                self._fetch_remote(checkout, "upstream")
-            except (subprocess.CalledProcessError, OSError) as exc:
-                raise RuntimeError(
-                    f"Cannot configure upstream for {repo} in {checkout}: {safe_error(exc)}"
-                ) from exc
+                except (subprocess.CalledProcessError, OSError) as exc:
+                    raise RuntimeError(
+                        f"Cannot configure upstream for {repo} in {checkout}: {safe_error(exc)}"
+                    ) from exc
+            self._fetch_remote(checkout, "upstream")
 
     def fetch_origin_branch(
         self, main_path: Path, branch: str, *, missing_ok: bool = False
@@ -773,36 +778,13 @@ class GitHelper:
                 f"Failed to fetch the published commit in {worktree}: {safe_error(exc)}"
             ) from exc
 
-    def refresh_same_repository_diff_base(self, checkout: Path, base: str | None) -> None:
-        """Best-effort refresh of the comparison base when the pull only fetches locally."""
+    def refresh_same_repository_diff_base(self, checkout: Path) -> None:
+        """Refresh comparison refs using origin's configured fetch policy."""
         try:
-            branch = self.get_current_branch(checkout)
-            remote = subprocess.run(
-                ["git", "config", "--get", f"branch.{branch}.remote"],
-                cwd=checkout,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-            if remote != ".":
-                return
-            if base is None:
-                # Refresh the ref the viewer already uses without changing the default branch.
-                ref = subprocess.run(
-                    ["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-                    cwd=checkout,
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
-                if not ref.startswith("refs/remotes/origin/"):
-                    return
-                base = ref.removeprefix("refs/remotes/origin/")
-            self._fetch_comparison_ref(checkout, "origin", base, f"refs/remotes/origin/{base}")
-        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+            self.fetch_origin(checkout)
+        except RuntimeError as exc:
             logging.getLogger(__name__).warning(
-                "Could not refresh comparison base origin/%s for %s: %s",
-                base or "HEAD",
-                checkout,
-                safe_error(exc),
+                "Could not refresh origin comparison refs for %s: %s", checkout, safe_error(exc)
             )
 
     def refresh_origin_head(self, main_path: Path, *, configure_fetch: bool = True) -> None:
@@ -887,42 +869,59 @@ class GitHelper:
         The root clone is exclusively managed by Workdash and must always stay
         on the default branch; item branches live in dedicated worktrees.
         """
-        try:
+
+        def default_branch_state() -> tuple[str, bool, bool]:
             upstream = self.resolve_origin_head(main_path)
-            default_branch = upstream.partition("/")[2]
-            local_ref = f"refs/heads/{default_branch}"
-            # The root clone can itself be the checkout of a PR on the default branch.
+            local_ref = f"refs/heads/{upstream.removeprefix('origin/')}"
+            branch = subprocess.run(
+                ["git", "symbolic-ref", "--quiet", "HEAD"],
+                cwd=main_path,
+                capture_output=True,
+                text=True,
+            )
+            if branch.returncode != 0 or branch.stdout.strip() != local_ref:
+                return upstream, False, False
+            shas = subprocess.run(
+                ["git", "show-ref", "--hash", "--verify", local_ref, f"refs/remotes/{upstream}"],
+                cwd=main_path,
+                capture_output=True,
+                text=True,
+            )
+            commits = shas.stdout.splitlines()
+            return (
+                upstream,
+                True,
+                shas.returncode == 0 and len(commits) == 2 and commits[0] == commits[1],
+            )
+
+        branch_description = "the default branch"
+        try:
+            # The ref may already be current while another request's post-merge hook runs.
+            upstream, _, current = default_branch_state()
+            if current:
+                return
+            branch_description = f"the default branch ({upstream.removeprefix('origin/')})"
             with self.checkout_refresh_lock(main_path):
-                branch = subprocess.run(
-                    ["git", "symbolic-ref", "--quiet", "HEAD"],
-                    cwd=main_path,
-                    capture_output=True,
-                    text=True,
-                )
-                if branch.returncode == 0 and branch.stdout.strip() == local_ref:
-                    shas = subprocess.run(
-                        [
-                            "git",
-                            "show-ref",
-                            "--hash",
-                            "--verify",
-                            local_ref,
-                            f"refs/remotes/{upstream}",
-                        ],
+                upstream, on_default, current = default_branch_state()
+                if current:
+                    return
+                default_branch = upstream.removeprefix("origin/")
+                branch_description = f"the default branch ({default_branch})"
+                if on_default:
+                    # Unlike switch, merge can advance HEAD during a staged revert resolution.
+                    if self.get_git_path("REVERT_HEAD", main_path).exists():
+                        raise RuntimeError(
+                            f"Failed to fast-forward {branch_description} in {main_path}: "
+                            "finish or abort the in-progress revert before retrying."
+                        )
+                else:
+                    subprocess.run(
+                        ["git", "switch", default_branch],
                         cwd=main_path,
+                        check=True,
                         capture_output=True,
                         text=True,
                     )
-                    commits = shas.stdout.splitlines()
-                    if shas.returncode == 0 and len(commits) == 2 and commits[0] == commits[1]:
-                        return
-                subprocess.run(
-                    ["git", "switch", default_branch],
-                    cwd=main_path,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
                 subprocess.run(
                     ["git", "merge", "--ff-only", upstream],
                     cwd=main_path,
@@ -932,13 +931,12 @@ class GitHelper:
                 )
         except FileNotFoundError as exc:
             raise RuntimeError(
-                "Failed to fast-forward the default branch: git is not installed or not on PATH."
+                f"Failed to fast-forward {branch_description} in {main_path}: "
+                "git is not installed or not on PATH."
             ) from exc
         except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or "").strip()
             raise RuntimeError(
-                "Failed to fast-forward the default branch: "
-                f"{stderr or f'exit code {exc.returncode}'}"
+                f"Failed to fast-forward {branch_description} in {main_path}: {safe_error(exc)}"
             ) from exc
 
     def create_worktree(
@@ -1020,14 +1018,9 @@ class GitHelper:
                                 text=True,
                             )
                     except (subprocess.CalledProcessError, OSError) as exc:
-                        detail = (
-                            (exc.stderr or "").strip()
-                            if isinstance(exc, subprocess.CalledProcessError)
-                            else str(exc)
-                        )
                         raise RuntimeError(
                             f"Failed to update {branch} from origin/{branch} in {wt_path}: "
-                            f"{detail or exc}"
+                            f"{safe_error(exc)}"
                         ) from exc
                 # Keep a verified checkout available for reconciliation on retry.
                 verify_pr_checkout(wt_path, head, git=self)
@@ -1160,7 +1153,15 @@ class GitHelper:
     def _fetch_remote(self, checkout: Path, remote: str) -> None:
         try:
             subprocess.run(
-                ["git", *_FETCH_CONFIG, "fetch", "--prune", "--no-write-fetch-head", remote],
+                [
+                    "git",
+                    *_FETCH_CONFIG,
+                    "fetch",
+                    "--atomic",
+                    "--prune",
+                    "--no-write-fetch-head",
+                    remote,
+                ],
                 cwd=checkout,
                 check=True,
                 capture_output=True,
@@ -1184,9 +1185,8 @@ class GitHelper:
                         text=True,
                     )
         except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or "").strip() or f"exit code {exc.returncode}"
             raise RuntimeError(
-                f"Failed to configure tracking for {branch} in {wt_path}: {detail}"
+                f"Failed to configure tracking for {branch} in {wt_path}: {safe_error(exc)}"
             ) from exc
 
     def _add_worktree(self, repo_path: Path, path: Path, ref: str, *, detach: bool = False) -> None:
@@ -1214,18 +1214,95 @@ class GitHelper:
             capture_output=True,
             text=True,
         )
-        hook = self.get_git_path("hooks/post-checkout", path)
-        if hook.is_file() and os.access(hook, os.X_OK):
-            sha = self.get_head_sha(path)
-            # Unlike native add, `git hook run` exports GIT_DIR in a linked worktree.
-            # Run the Git-selected hook directly so it can also use Git in other repos.
+        # Native add resolves the file hook in the source checkout but runs it in the new one.
+        hook = self._post_checkout_file(repo_path)
+        configured = self._post_checkout_config(repo_path)
+        env = None
+        if configured:
+            # Use the destination's dispatcher only when it selects the same hooks;
+            # command-line config overrides would also affect Git run by those hooks.
+            if configured != self._post_checkout_config(path) or hook != self._post_checkout_file(
+                path
+            ):
+                raise RuntimeError(
+                    f"Cannot run post-checkout in {path} with different Git hook settings "
+                    f"from {repo_path}. Make the same post-checkout hooks visible to all "
+                    "linked worktrees and retry."
+                )
+            command = ["git", "hook", "run"]
+            # Native worktree add runs hooks serially. Git 2.54 has configured
+            # hooks but no jobs option; inspect help without dispatching a hook.
+            help_output = subprocess.run(
+                [*command, "-h"], cwd=path, capture_output=True, env={**os.environ, "LC_ALL": "C"}
+            ).stdout
+            if b"--jobs" in help_output:
+                command.append("--jobs=1")
+            command.extend(("--ignore-missing", "post-checkout", "--"))
+        elif hook is not None:
+            command = [str(hook)]
+            exec_path = subprocess.run(
+                ["git", "--exec-path"], cwd=repo_path, check=True, capture_output=True, text=True
+            ).stdout.rstrip("\n")
+            env = os.environ.copy()
+            # Native add clears the source context so Git discovers the new worktree.
+            env.pop("GIT_DIR", None)
+            env.pop("GIT_WORK_TREE", None)
+            env["PATH"] = os.pathsep.join((exec_path, env.get("PATH", os.defpath)))
+        else:
+            return
+        sha = self.get_head_sha(path)
+        command.extend(("0" * len(sha), sha, "1"))
+        try:
             subprocess.run(
-                [str(hook), "0" * len(sha), sha, "1"],
+                command,
                 cwd=path,
                 check=True,
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                env=env,
             )
+        except OSError as exc:
+            if configured or exc.errno != ENOEXEC:
+                raise
+            # Native Git runs executable hooks without a shebang through the shell.
+            subprocess.run(
+                ["/bin/sh", *command],
+                cwd=path,
+                check=True,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+
+    def _post_checkout_file(self, checkout: Path) -> Path | None:
+        hook = self.get_git_path("hooks/post-checkout", checkout)
+        return hook if hook.is_file() and os.access(hook, os.X_OK) else None
+
+    def _post_checkout_config(self, checkout: Path) -> list[bytes]:
+        """Compare relevant settings as-is; only Git interprets them."""
+        result = subprocess.run(
+            ["git", "config", "--null", "--get-regexp", r"^hook\..+\.(event|command|enabled)$"],
+            cwd=checkout,
+            capture_output=True,
+        )
+        if result.returncode != 1:
+            result.check_returncode()
+        entries = result.stdout.rstrip(b"\0").split(b"\0")
+        names = {
+            key.removesuffix(b".event")
+            for key, _, value in (entry.partition(b"\n") for entry in entries)
+            if key.endswith(b".event") and value == b"post-checkout"
+        }
+        if not names:
+            return []
+        return [
+            entry
+            for entry in entries
+            if (key := entry.partition(b"\n")[0]) == b"hook.post-checkout.enabled"
+            or key.rpartition(b".")[0] in names
+        ]
 
     def _remove_worktree(self, repo_path: Path, path: Path) -> None:
         with self._registration_lock(repo_path):
@@ -1277,128 +1354,102 @@ class GitHelper:
                 f"Could not discard incomplete worktree {path}: {safe_error(exc)}"
             ) from exc
 
-    def _fetch_for_pull(self, worktree: Path) -> str | None:
-        """Fetch the configured upstream and return the single merge candidate."""
-        branch = (
-            subprocess.run(
-                ["git", "symbolic-ref", "--quiet", "HEAD"],
-                cwd=worktree,
-                capture_output=True,
-                text=True,
+    def _fetch_for_pull(
+        self, worktree: Path, *, expected_head: tuple[str, str] | None, wait_for_fetch: bool
+    ) -> tuple[str | None, bool]:
+        """Fetch the upstream and report the merge candidate and configured origin fetch status."""
+        fetch_lock = self._repository_write_lock(worktree)
+        if not fetch_lock.acquire(blocking=wait_for_fetch):
+            return None, False
+        write_guard = ExitStack()
+        write_guard.callback(fetch_lock.release)
+        try:
+            verify_pr_checkout(worktree, expected_head, git=self)
+            branch = (
+                subprocess.run(
+                    ["git", "symbolic-ref", "--quiet", "HEAD"],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                )
+                .stdout.strip()
+                .removeprefix("refs/heads/")
             )
-            .stdout.strip()
-            .removeprefix("refs/heads/")
-        )
-        remote = "origin"
-        if branch:
-            configured_remote = subprocess.run(
-                ["git", "config", "--get", f"branch.{branch}.remote"],
-                cwd=worktree,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-            remote = configured_remote or remote
-        refspecs = subprocess.run(
-            ["git", "config", "--get-all", f"remote.{remote}.fetch"],
-            cwd=worktree,
-            capture_output=True,
-            text=True,
-        ).stdout.splitlines()
-        command = ["git", *_FETCH_CONFIG, "fetch"]
-        branch_ref = f"refs/heads/{branch}"
-        identity_map = f"{branch_ref}:{branch_ref}"
-        candidate_ref = None
-        if branch and {identity_map, f"+{identity_map}"}.intersection(refspecs):
-            merge_refs = subprocess.run(
-                ["git", "config", "--get-all", f"branch.{branch}.merge"],
+            remote = "origin"
+            if branch:
+                configured_remote = subprocess.run(
+                    ["git", "config", "--get", f"branch.{branch}.remote"],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                remote = configured_remote or remote
+            refspecs = subprocess.run(
+                ["git", "config", "--get-all", f"remote.{remote}.fetch"],
                 cwd=worktree,
                 capture_output=True,
                 text=True,
             ).stdout.splitlines()
-            if set(merge_refs) == {branch_ref}:
-                checked_out = subprocess.check_output(
-                    [
-                        "git",
-                        "for-each-ref",
-                        "--format=%(if)%(worktreepath)%(then)%(refname)%(end)",
-                        "refs/heads/",
-                    ],
+            # Keep pruning and updates in Git's transaction if a mapping is refused.
+            command = ["git", *_FETCH_CONFIG, "fetch", "--atomic"]
+            branch_ref = f"refs/heads/{branch}"
+            identity_map = f"{branch_ref}:{branch_ref}"
+            current_head_mappings = {identity_map, f"+{identity_map}"}
+            candidate_ref = None
+            if branch and current_head_mappings.intersection(refspecs):
+                merge_refs = subprocess.run(
+                    ["git", "config", "--get-all", f"branch.{branch}.merge"],
                     cwd=worktree,
+                    capture_output=True,
                     text=True,
-                ).split()
-                direct_writes = {
-                    f"{force}{ref}:{ref}" for ref in checked_out for force in ("", "+")
-                }
-                candidate_ref = f"refs/worktree/workdash-pull/{uuid4().hex}"
-                # Set aside the merge candidate rather than fetch into a checked-out branch.
-                # Git still applies all other mappings, including exclusions.
-                command += [
-                    "--no-write-fetch-head",
-                    "--refmap=",
-                    "--",
-                    remote,
-                    *(spec for spec in refspecs if spec not in direct_writes),
-                    f"{branch_ref}:{candidate_ref}",
-                ]
-        if candidate_ref is None:
-            command.append(remote)
-
-        try:
-            fetched = subprocess.run(command, cwd=worktree, capture_output=True, text=True)
-            if fetched.returncode != 0:
-                logging.getLogger(__name__).warning(
-                    "Could not fetch updates for %s (git exit %s). Checkout left unchanged. "
-                    "Check remote access and fetch configuration.",
-                    worktree,
-                    fetched.returncode,
-                )
-                return None
-            if candidate_ref is not None:
-                return (
-                    subprocess.run(
-                        ["git", "rev-parse", "--verify", "--quiet", candidate_ref],
+                ).stdout.splitlines()
+                if set(merge_refs) == {branch_ref}:
+                    # Only the fast-forward check may move HEAD; leave other mappings to Git.
+                    candidate_ref = f"refs/worktree/workdash-pull/{uuid4().hex}"
+                    write_guard.callback(
+                        subprocess.run,
+                        ["git", "update-ref", "-d", candidate_ref],
                         cwd=worktree,
+                        check=True,
                         capture_output=True,
                         text=True,
-                    ).stdout.strip()
-                    or None
-                )
+                    )
+                    command += [
+                        "--no-write-fetch-head",
+                        "--refmap=",
+                        "--",
+                        remote,
+                        *(spec for spec in refspecs if spec not in current_head_mappings),
+                        f"{branch_ref}:{candidate_ref}",
+                    ]
+            if candidate_ref is None:
+                command.append(remote)
+            subprocess.run(command, cwd=worktree, capture_output=True, check=True)
+            if candidate_ref is not None:
+                merge_head = subprocess.run(
+                    ["git", "rev-parse", "--verify", "--quiet", candidate_ref],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                return merge_head or None, False
             merge_heads = [
                 fields[0].decode("ascii")
                 for line in self.get_git_path("FETCH_HEAD", worktree).read_bytes().splitlines()
                 if len(fields := line.split(b"\t", 2)) == 3 and not fields[1]
             ]
-            return merge_heads[0] if len(merge_heads) == 1 else None
-        finally:
-            if candidate_ref is not None:
-                subprocess.run(
-                    ["git", "update-ref", "-d", candidate_ref],
-                    cwd=worktree,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-
-    def _fetch_comparison_ref(self, checkout: Path, remote: str, branch: str, target: str) -> None:
-        with self._repository_write_lock(checkout):
-            subprocess.run(
-                [
-                    "git",
-                    *_FETCH_CONFIG,
-                    "fetch",
-                    "--no-write-fetch-head",
-                    "--no-tags",
-                    "--no-prune",
-                    "--refmap=",
-                    "--",
-                    remote,
-                    f"+refs/heads/{branch}:{target}",
-                ],
-                cwd=checkout,
-                check=True,
-                capture_output=True,
-                text=True,
+            # A configured origin fetch already applied its mappings and exclusions.
+            return (merge_heads[0] if len(merge_heads) == 1 else None), remote == "origin"
+        except subprocess.CalledProcessError as exc:
+            logging.getLogger(__name__).warning(
+                "Could not fetch updates for %s (git exit %s). Checkout left unchanged. "
+                "Check remote access and fetch configuration.",
+                worktree,
+                exc.returncode,
             )
+            return None, False
+        finally:
+            write_guard.close()
 
     def _repository_write_lock(self, repo_path: Path) -> Lock:
         """Serialize even disjoint writes rather than classify Git refspecs and tags."""

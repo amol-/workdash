@@ -113,7 +113,7 @@ def test_fetch_origin_runs_git_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     GitHelper().fetch_origin(tmp_path)
 
     assert calls[-1] == (
-        [*_FETCH, "--prune", "--no-write-fetch-head", "origin"],
+        [*_FETCH, "--atomic", "--prune", "--no-write-fetch-head", "origin"],
         {"cwd": tmp_path, "check": True, "capture_output": True, "text": True},
     )
 
@@ -128,18 +128,60 @@ def test_fetch_origin_reports_git_failure(monkeypatch: pytest.MonkeyPatch, tmp_p
         GitHelper().fetch_origin(tmp_path)
 
 
-def test_fast_forward_default_branch_reports_git_failure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    def fake_run(*args, **kwargs):
-        raise subprocess.CalledProcessError(128, args[0], stderr="not a git repository")
+def test_fetch_origin_rolls_back_ref_updates_and_pruning_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
-    with pytest.raises(
-        RuntimeError, match="Failed to fast-forward the default branch: not a git repository"
-    ):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    base = commit_everything(origin)
+    git(origin, "branch", "stale")
+    git(origin, "branch", "topic")
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(origin, "branch", "-D", "stale")
+    published = commit_everything(origin, "remote advance")
+    git(origin, "branch", "-f", "topic", published)
+    # Block the topic update at ref-write time, without invalidating the fetch mappings.
+    (checkout / ".git/refs/remotes/origin/topic.lock").touch()
+
+    with pytest.raises(RuntimeError, match="Failed to fetch origin") as failure:
+        GitHelper().fetch_origin(checkout)
+
+    assert isinstance(failure.value.__cause__, subprocess.CalledProcessError)
+    assert "cannot lock ref 'refs/remotes/origin/topic'" in failure.value.__cause__.stderr
+    assert git(checkout, "show-ref", "origin/main", "origin/stale").splitlines() == [
+        f"{base} refs/remotes/origin/main",
+        f"{base} refs/remotes/origin/stale",
+    ]
+
+
+def test_fast_forward_default_branch_reports_failure_without_hook_stderr(tmp_path):
+    head = commit_everything(tmp_path)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("update-ref", "refs/remotes/origin/main", head)
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git("switch", "-c", "other")
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "post-checkout"
+    hook.write_text("#!/bin/sh\necho synthetic-hook-output >&2\nexit 1\n")
+    hook.chmod(0o755)
+    git("config", "core.hooksPath", str(hooks))
+
+    with pytest.raises(RuntimeError, match="Failed to fast-forward the default branch") as failure:
         GitHelper().fast_forward_default_branch(tmp_path)
+
+    assert "synthetic-hook-output" not in str(failure.value)
+    assert f"(main) in {tmp_path}" in str(failure.value)
+    assert "exit 1" in str(failure.value)
+    assert isinstance(failure.value.__cause__, subprocess.CalledProcessError)
+    assert "synthetic-hook-output" in failure.value.__cause__.stderr
 
 
 @pytest.mark.parametrize(
@@ -283,7 +325,11 @@ def test_local_pull_ignores_another_worktrees_invalid_head(tmp_path, monkeypatch
 
     def invalidate_other_head_after_fetch(command, **kwargs):
         result = run(command, **kwargs)
-        if command == [*_FETCH, "origin"] and kwargs["cwd"] == checkout and result.returncode == 0:
+        if (
+            command == [*_FETCH, "--atomic", "origin"]
+            and kwargs["cwd"] == checkout
+            and result.returncode == 0
+        ):
             other_head.write_bytes(missing_head)
         return result
 
@@ -323,7 +369,8 @@ def test_pull_fast_forwards_dirty_checkout_with_global_rebase_autostash(tmp_path
     assert git(checkout, "status", "--porcelain") == "M notes"
 
 
-def test_pull_fast_forwards_with_a_global_fetch_mapping_into_the_checkout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("diverged", [False, True], ids=["clean", "diverged"])
+def test_pull_with_one_global_fetch_mapping_into_the_checkout(tmp_path, monkeypatch, diverged):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
@@ -335,7 +382,11 @@ def test_pull_fast_forwards_with_a_global_fetch_mapping_into_the_checkout(tmp_pa
     commit_everything(origin)
     git(tmp_path, "clone", str(origin), str(checkout))
     git(checkout, "config", "--global", "remote.origin.fetch", "+refs/heads/main:refs/heads/main")
-    git(checkout, "config", "--global", "branch.main.merge", "refs/heads/main")
+    assert git(checkout, "config", "branch.main.remote") == "origin"
+    assert git(checkout, "config", "branch.main.merge") == "refs/heads/main"
+    if diverged:
+        (checkout / "unpublished").write_text("local work\n")
+        local = commit_everything(checkout, "local work")
     (origin / "published").write_text("remote update\n")
     published = commit_everything(origin, "remote advance")
     refused = subprocess.run(["git", "fetch"], cwd=checkout, capture_output=True, text=True)
@@ -343,10 +394,76 @@ def test_pull_fast_forwards_with_a_global_fetch_mapping_into_the_checkout(tmp_pa
 
     GitHelper().pull_ff_only(checkout)
 
-    assert git(checkout, "rev-parse", "HEAD") == published
     assert git(checkout, "rev-parse", "origin/main") == published
-    assert (checkout / "published").read_text() == "remote update\n"
+    if diverged:
+        assert git(checkout, "rev-parse", "HEAD") == local
+        assert (checkout / "unpublished").read_text() == "local work\n"
+        assert not (checkout / "published").exists()
+    else:
+        assert git(checkout, "rev-parse", "HEAD") == published
+        assert (checkout / "published").read_text() == "remote update\n"
     assert git(checkout, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("prune", [False, True], ids=["no-prune", "prune"])
+def test_pull_preserves_unpublished_work_when_git_refuses_a_local_head_wildcard(
+    tmp_path, monkeypatch, caplog, prune
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    (origin / "notes").write_text("original\n")
+    commit_everything(origin)
+    git(origin, "branch", "deleted")
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(checkout, "switch", "-c", "deleted", "origin/deleted")
+    (checkout / "unpublished").write_text("local work\n")
+    commit_everything(checkout, "unpublished work")
+    git(checkout, "switch", "main")
+    (checkout / "notes").write_text("uncommitted edit\n")
+    git(origin, "branch", "-D", "deleted")
+    (origin / "published").write_text("remote update\n")
+    commit_everything(origin, "remote advance")
+    git(checkout, "config", "fetch.prune", str(prune).lower())
+    git(checkout, "config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+    refs = git(checkout, "show-ref")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "show-ref") == refs
+    assert (checkout / "notes").read_text() == "uncommitted edit\n"
+    assert git(checkout, "status", "--porcelain") == "M notes"
+    assert "Could not fetch updates" in caplog.text
+    assert "Check remote access and fetch configuration" in caplog.text
+
+
+def test_pull_prunes_tracking_refs_without_deleting_local_branches(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    base = commit_everything(origin)
+    git(origin, "branch", "deleted")
+    git(tmp_path, "clone", str(origin), str(checkout))
+    git(checkout, "branch", "deleted", "origin/deleted")
+    git(origin, "branch", "-D", "deleted")
+    published = commit_everything(origin, "remote advance")
+    git(checkout, "config", "fetch.prune", "true")
+
+    GitHelper().pull_ff_only(checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == published
+    assert git(checkout, "rev-parse", "refs/heads/deleted") == base
+    assert not git(checkout, "for-each-ref", "refs/remotes/origin/deleted")
 
 
 @pytest.mark.parametrize("exclude_side", [False, True])
@@ -386,7 +503,9 @@ def test_pull_honors_head_upstream_with_an_unrelated_local_mapping(
     assert (checkout / "published").read_text() == "remote update\n"
 
 
-@pytest.mark.parametrize("local_mapping", ["absent", "included", "excluded"])
+@pytest.mark.parametrize(
+    "local_mapping", ["absent", "included", "excluded", "wildcard-side-excluded"]
+)
 def test_pull_updates_a_custom_upstream_ref(tmp_path, monkeypatch, local_mapping):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -399,11 +518,23 @@ def test_pull_updates_a_custom_upstream_ref(tmp_path, monkeypatch, local_mapping
     base = commit_everything(origin)
     git(tmp_path, "clone", str(origin), str(checkout))
     git(checkout, "config", "remote.origin.fetch", "+refs/heads/main:refs/custom/main")
-    if local_mapping != "absent":
-        git(checkout, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main")
-    if local_mapping == "excluded":
-        git(checkout, "config", "--add", "remote.origin.fetch", "^refs/heads/main")
+    if local_mapping == "wildcard-side-excluded":
+        git(
+            checkout,
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/heads/local-*:refs/heads/local-*",
+        )
+        git(checkout, "config", "--add", "remote.origin.fetch", "^refs/heads/local-side")
+    elif local_mapping != "absent":
+        for branch in ("main", "local-side"):
+            ref = f"refs/heads/{branch}"
+            git(checkout, "config", "--add", "remote.origin.fetch", f"+{ref}:{ref}")
+            if local_mapping == "excluded":
+                git(checkout, "config", "--add", "remote.origin.fetch", f"^{ref}")
     git(checkout, "config", "--add", "remote.origin.fetch", "+refs/heads/side:refs/custom/side")
+    git(checkout, "branch", "local-side", base)
     git(checkout, "update-ref", "refs/custom/main", base)
     if local_mapping != "excluded":
         assert (
@@ -411,6 +542,7 @@ def test_pull_updates_a_custom_upstream_ref(tmp_path, monkeypatch, local_mapping
         )
     published = commit_everything(origin, "remote advance")
     git(origin, "branch", "side", base)
+    git(origin, "branch", "local-side", published)
 
     GitHelper().pull_ff_only(checkout)
 
@@ -418,10 +550,14 @@ def test_pull_updates_a_custom_upstream_ref(tmp_path, monkeypatch, local_mapping
     assert git(checkout, "rev-parse", "HEAD") == expected
     assert git(checkout, "rev-parse", "refs/custom/main") == expected
     assert git(checkout, "rev-parse", "refs/custom/side") == base
+    assert git(checkout, "rev-parse", "refs/heads/local-side") == (
+        published if local_mapping == "included" else base
+    )
 
 
-def test_pull_with_local_fetch_mappings_preserves_divergent_and_linked_checkouts(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("wildcard", [False, True], ids=["exact", "wildcard"])
+def test_pull_rejects_a_fetch_mapping_into_another_checked_out_branch(
+    tmp_path, monkeypatch, caplog, wildcard
 ):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -431,12 +567,11 @@ def test_pull_with_local_fetch_mappings_preserves_divergent_and_linked_checkouts
 
     origin, checkout, linked = (tmp_path / name for name in ("origin", "checkout", "linked"))
     origin.mkdir()
+    (origin / "notes").write_text("original\n")
     base = commit_everything(origin)
     git(tmp_path, "clone", str(origin), str(checkout))
     git(checkout, "worktree", "add", "-b", "issue-42", str(linked))
-    (checkout / "unpublished").write_text("local work\n")
-    local = commit_everything(checkout, "local work")
-    for branch in ("main", "issue-42"):
+    for branch in ("*",) if wildcard else ("main", "issue-42"):
         git(
             checkout,
             "config",
@@ -445,17 +580,18 @@ def test_pull_with_local_fetch_mappings_preserves_divergent_and_linked_checkouts
             "remote.origin.fetch",
             f"+refs/heads/{branch}:refs/heads/{branch}",
         )
-    (origin / "published").write_text("remote update\n")
+    (origin / "notes").write_text("remote update\n")
     published = commit_everything(origin, "remote advance")
     git(origin, "branch", "issue-42", published)
 
     GitHelper().pull_ff_only(checkout)
 
-    assert git(checkout, "rev-parse", "origin/main") == published
-    assert git(checkout, "rev-parse", "origin/issue-42") == published
-    assert (git(checkout, "rev-parse", "HEAD"), git(linked, "rev-parse", "HEAD")) == (local, base)
-    assert (checkout / "unpublished").read_text() == "local work\n"
-    assert git(linked, "status", "--porcelain") == ""
+    assert "Could not fetch updates" in caplog.text
+    assert "Check remote access and fetch configuration" in caplog.text
+    for path in (checkout, linked):
+        assert git(path, "rev-parse", "HEAD") == base
+        assert (path / "notes").read_text() == "original\n"
+        assert git(path, "status", "--porcelain") == ""
 
 
 def test_pull_uses_configured_tracking_remote(tmp_path, monkeypatch):
@@ -592,10 +728,8 @@ def test_pull_honors_recursive_submodule_checkout(tmp_path, monkeypatch, recurse
 
 
 def test_origin_fetch_serializes_shared_writes_from_linked_worktrees(
-    tmp_path, observe_lock_contention
+    tmp_path, observe_lock_contention, pause_git_hook
 ):
-    from time import monotonic, sleep
-
     def git(cwd, *args):
         return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
@@ -607,13 +741,12 @@ def test_origin_fetch_serializes_shared_writes_from_linked_worktrees(
     git(repo, "config", "remote.origin.fetch", "+refs/heads/main:refs/custom/main")
     tip = commit_everything(origin, "advance origin")
 
-    fetching, release = tmp_path / "fetching", tmp_path / "release"
+    gate, wait_for_hook = pause_git_hook
     hook = repo / ".git/hooks/reference-transaction"
     hook.write_text(
         "#!/bin/sh\n"
-        f'if [ "$1" = prepared ] && grep -q "refs/custom/main"; then\n'
-        f'  touch "{fetching}"\n'
-        f'  while [ ! -f "{release}" ]; do sleep 0.02; done\n'
+        'if [ "$1" = prepared ] && grep -q "refs/custom/main"; then\n'
+        f"  exec {gate}\n"
         "fi\n"
     )
     hook.chmod(0o755)
@@ -622,17 +755,12 @@ def test_origin_fetch_serializes_shared_writes_from_linked_worktrees(
     wait_for_write = observe_lock_contention(
         git_module._repository_locks, (repo / ".git").resolve()
     )
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         fetch = pool.submit(GitHelper().fetch_origin, repo)
-        try:
-            deadline = monotonic() + 5
-            while not fetching.exists() and monotonic() < deadline:
-                sleep(0.02)
-            assert fetching.exists(), "origin did not write the custom tracking ref"
+        with wait_for_hook("origin did not write the custom tracking ref"):
+            pool.submit(GitHelper().pull_ff_only, repo, wait_for_fetch=False).result(3)
             create = pool.submit(GitHelper().create_worktree, linked, checkout, "issue", "HEAD")
             assert wait_for_write(), "linked worktree did not contend on the common Git write lock"
-        finally:
-            release.touch()
         fetch.result(5)
         create.result(5)
 

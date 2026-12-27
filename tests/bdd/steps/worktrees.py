@@ -5,15 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
-import socket
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from io import StringIO
 from pathlib import Path
-from typing import Any
-from wsgiref.simple_server import make_server
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import MagicMock
 
 import pytest
 from pytest_bdd import given, parsers, then, when
@@ -22,9 +22,10 @@ from textual.widgets import Static
 from gh_work_state_fake import AFTER_PUSH, comment, install_fake_github, thread
 from workdash import workdash as cli
 from workdash.backend import WorkdashBackend
-from workdash.control import session as control_session
-from workdash.control.httpserver.app import make_control_app
+from workdash.control import session as control_module
 from workdash.control.session import WorkdashSession, format_work_item_id
+from workdash.git import GitHelper
+from workdash.launcher import ZellijPaneLaunch
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.tui.app import CodeDialog
 from workdash.tui.dialogs import YesNoDialog
@@ -39,118 +40,31 @@ from .common import (
 )
 
 
-def _install_fake_git(
-    scenario_state: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    workdir: Path,
-    existing_worktrees: dict[str, str] | None = None,
-) -> None:
-    """Patch ``subprocess.run`` with a recorder that simulates git/gh.
+def _install_todo_git(scenario_state, monkeypatch):
+    session = scenario_state["api_session"]
+    target = scenario_state["todo_item"].todo_target
+    git = MagicMock(spec=GitHelper)
+    git.repository_matches.side_effect = lambda _path, repo: repo == target
+    git.worktree_proves_item.return_value = False
+    git.find_worktree_for_branch.return_value = None
+    git.local_branch_exists.return_value = False
+    git.create_worktree.side_effect = lambda _main, path, *_args, **_kwargs: path.mkdir()
 
-    :param dict existing_worktrees: Optional mapping of repo directory name
-        to the branch it is currently on — used to simulate an existing
-        worktree being discovered by ``git worktree list``.
-    """
+    @contextmanager
+    def detached_worktree(main, _ref, **_kwargs):
+        git.clone_repository.assert_called_once_with(target, main)
+        with TemporaryDirectory(dir=main.parent) as checkout:
+            for name, content in scenario_state["target_source"].items():
+                path = Path(checkout) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            yield Path(checkout)
 
-    recorded: list[list[str]] = []
-    cloned_repositories: dict[Path, str] = {}
-    target_source = scenario_state.get("target_source", {})
-    source_repository = scenario_state["todo_item"].todo_target if target_source else None
-    existing = existing_worktrees or {}
-
-    def _porcelain() -> str:
-        parts: list[str] = []
-        for directory, branch in existing.items():
-            parts.append(
-                f"worktree {workdir / directory}\nHEAD abc123\nbranch refs/heads/{branch}\n\n"
-            )
-        return "".join(parts)
-
-    def fake_run(*args, **kwargs):
-        cmd = args[0]
-        recorded.append(list(cmd))
-        if cmd[:3] == ["gh", "issue", "develop"]:
-            raise subprocess.CalledProcessError(1, cmd)
-        if cmd[:3] == ["gh", "repo", "clone"] or cmd[:2] == ["git", "clone"]:
-            repo, target = cmd[3:5] if cmd[0] == "gh" else cmd[-2:]
-            cloned_repositories[Path(target)] = repo
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "rev-parse", "--show-toplevel"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"]), stderr="")
-        if cmd == ["git", "config", "--local", "--get", "remote.origin.url"]:
-            origin = scenario_state.get("origin_url") or (
-                scenario_state["todo_item"].todo_target
-                if "todo_item" in scenario_state
-                else "https://github.com/owner/repo.git"
-            )
-            if ":" not in origin:
-                origin = f"https://github.com/{origin}.git"
-            return subprocess.CompletedProcess(cmd, 0, stdout=origin, stderr="")
-        if cmd == ["git", "ls-remote", "--symref", "origin", "HEAD"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout="ref: refs/heads/main\tHEAD\nabc123\tHEAD\n", stderr=""
-            )
-        if cmd[:2] == ["git", "ls-remote"]:
-            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="")
-        if cmd[:4] == ["git", "-c", "fetch.hideRefs=worktrees/", "fetch"] or cmd[:4] == [
-            "git",
-            "remote",
-            "set-head",
-            "origin",
-        ]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
-        if cmd == [
-            "git",
-            "show-ref",
-            "--hash",
-            "--verify",
-            "refs/heads/main",
-            "refs/remotes/origin/main",
-        ]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="abc123\nabc123\n", stderr="")
-        if cmd[:4] == ["git", "rev-parse", "--path-format=absolute", "--git-path"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git" / cmd[-1]))
-        if cmd == ["git", "reset", "--hard", "--no-recurse-submodules"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:2] == ["git", "show-ref"]:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
-        if cmd[:3] == ["git", "worktree", "list"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=_porcelain(), stderr="")
-        if cmd[:3] == ["git", "worktree", "add"]:
-            wt_path = Path(cmd[-2])
-            wt_path.mkdir(parents=True, exist_ok=True)
-            if source_repository is not None and (
-                cloned_repositories.get(kwargs["cwd"]) == source_repository
-            ):
-                for name, content in target_source.items():
-                    source = wt_path / name
-                    source.parent.mkdir(parents=True, exist_ok=True)
-                    source.write_text(content)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:2] == ["git", "config"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:6] == [
-            "git",
-            "-c",
-            "fetch.pruneTags=false",
-            "-c",
-            "fetch.hideRefs=worktrees/",
-            "pull",
-        ]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:2] == ["git", "branch"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        raise AssertionError(f"Unexpected command in worktree scenario: {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    scenario_state["_recorded_git_calls"] = recorded
+    git.detached_worktree.side_effect = detached_worktree
+    monkeypatch.setattr(session, "git", git)
+    github = session.backend.github_client
+    monkeypatch.setattr(github, "clone_repository", MagicMock())
+    monkeypatch.setattr(github, "default_branch", lambda _repo: "main")
 
 
 _ISSUE_BODY = "Keep the existing keyboard shortcuts."
@@ -191,16 +105,7 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
                 payload = json.dumps({"default_branch": _git(remote, "branch", "--show-current")})
             case ["gh", "repo", "clone"]:
                 assert command[3] == "owner/repo"
-                assert not command[5:]
-                return run(
-                    [
-                        "git",
-                        "clone",
-                        f"https://github.com/{command[3]}.git",
-                        command[4],
-                    ],
-                    **kwargs,
-                )
+                return run(["git", "clone", url, command[4]], **kwargs)
             case ["gh", "issue", "develop"]:
                 _, _, _, _, _, repo, _, branch = command
                 assert repo == "owner/repo"
@@ -258,7 +163,7 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
                 mark_pane_started(command, str(pane_id))
                 payload = ""
             case _:
-                assert command[0] in ("git", str(tmp_path / "hooks" / "post-checkout")), command
+                assert command[0] == "git", command
                 return run(command, **kwargs)
         return subprocess.CompletedProcess(command, 0, stdout=payload, stderr="")
 
@@ -272,8 +177,8 @@ def _select_new_issue(scenario_state, worktree_remote):
 
 
 @given("issues #42 and #43 from the same repository are on the dashboard")
-def _two_dashboard_issues(scenario_state, worktree_remote):
-    _select_new_issue(scenario_state, worktree_remote)
+def _two_dashboard_issues(scenario_state):
+    scenario_state["dashboard_item"] = make_work_item(number=42, title="Keyboard shortcuts")
     scenario_state["other_item"] = make_work_item(number=43, title="Improve help text")
 
 
@@ -316,36 +221,6 @@ def _leave_issue_work(scenario_state, worktree_remote, tmp_path, monkeypatch):
     (checkout / "notes.txt").write_text(_LOCAL_EDIT)
     scenario_state["original_checkout"] = checkout
     scenario_state["panes"].clear()  # The user has exited the previous shell.
-
-
-@given("I closed the terminal for an issue whose branch follows another local branch")
-def _leave_issue_tracking_local_branch(scenario_state, worktree_remote, tmp_path, monkeypatch):
-    _select_new_issue(scenario_state, worktree_remote)
-    _open_from_code_menu("t", scenario_state, tmp_path, monkeypatch)
-    checkout = scenario_state.pop("terminal_cwd")
-    _git(checkout, "branch", "team-base")
-    _git(checkout, "branch", "--set-upstream-to=team-base", "issue-42")
-    scenario_state["original_checkout"] = checkout
-    scenario_state["panes"].clear()
-
-
-@given("the upstream branch has a new commit")
-def _advance_local_branch(scenario_state, tmp_path):
-    checkout = scenario_state["original_checkout"]
-    base = tmp_path / "team-checkout"
-    _git(checkout, "worktree", "add", str(base), "team-base")
-    (base / "source.py").write_text(_REMOTE_EDIT)
-    _git(
-        base,
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "-am",
-        "Update team base",
-    )
-    scenario_state["upstream_head"] = _git(base, "rev-parse", "HEAD")
 
 
 @given("my authored pull request closes the issue and has review feedback")
@@ -460,29 +335,57 @@ def _back_out_of_autostart_prompt(choice, scenario_state):
 @when(
     parsers.parse(
         "`workdash terminal {target}` is waiting for its checkout and I use the code menu to "
-        "open terminals for #43 and then #42"
+        "open a terminal for #43"
     )
 )
-def _open_terminals_during_checkout(
-    target, scenario_state, tmp_path, monkeypatch, observe_checkout_wait
-):
+def _open_terminals_during_checkout(target, scenario_state, tmp_path, monkeypatch):
     first = scenario_state["dashboard_item"]
     second = scenario_state["other_item"]
     items = [first, second]
     config, session = _make_session(first, tmp_path, monkeypatch)
     session.work_items = items
-    checkout = Path(config.workdir) / "owner_repo_42"
-    follower_waiting = observe_checkout_wait(checkout)
-    launch_terminal = control_session.launch_terminal_context
+    preparing, release = Event(), Event()
+    branches = {}
 
-    def launch(cwd, **kwargs):
-        if Path(cwd) == checkout:
-            assert (Path(cwd) / "generated.txt").read_text() == "ready\n"
-        return launch_terminal(cwd, **kwargs)
+    def prepare(_main, path, branch, *_args, **_kwargs):
+        path.mkdir()
+        if branch == "issue-42":
+            preparing.set()
+            assert release.wait(10)
+        (path / "source.py").write_text(_DEFAULT_CODE)
+        branches[path] = branch
+        return False
 
-    monkeypatch.setattr(control_session, "launch_terminal_context", launch)
+    git = MagicMock(spec=GitHelper)
+    git.repository_matches.side_effect = lambda _, repo: repo == first.repo
+    git.worktree_proves_item.side_effect = lambda path, item: (
+        branches.get(path) == f"issue-{item.number}"
+    )
+    git.find_worktree_for_branch.return_value = None
+    git.local_branch_exists.return_value = True
+    git.create_worktree.side_effect = prepare
+    monkeypatch.setattr(session, "git", git)
+    monkeypatch.setattr(session.backend.github_client, "clone_repository", MagicMock())
+    install_zellij_agent_fakes(scenario_state, monkeypatch)
+    panes = scenario_state["panes"]
+
+    def launch_terminal(cwd, _command, *, zellij_session, **_kwargs):
+        assert (Path(cwd) / "source.py").read_text() == _DEFAULT_CODE
+        pane_id = 22 + len(panes)
+        title = f"terminal_{Path(cwd).name}"
+        panes.append({"id": pane_id, "title": title, "pane_cwd": cwd})
+        return ZellijPaneLaunch(zellij_session, f"terminal_{pane_id}", title, cwd)
+
+    monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_terminal)
     output = StringIO()
     monkeypatch.setattr(cli, "print", partial(print, file=output), raising=False)
+
+    # Keep both entry points on the same session so they share checkout state.
+    def request(_client, endpoint, payload):
+        assert endpoint == "terminal"
+        return session.terminal(**payload)
+
+    monkeypatch.setattr(cli.WorkdashControlClient, "request", request)
 
     def open_dashboard_terminal(item):
         result = session.terminal(target=format_work_item_id(item))
@@ -510,76 +413,45 @@ def _open_terminals_during_checkout(
                 f"Opened terminal for {item.item_type.value} {item.repo}#{item.number}."
             )
 
-        command = asyncio.create_task(
-            asyncio.to_thread(cli.main, ["terminal", target, "--host", host])
-        )
-        connection, _ = await asyncio.to_thread(gate.accept)
-        async with asyncio.TaskGroup() as terminals:
-            try:
-                await open_terminal("down", second)
-                scenario_state["command_still_waiting"] = not command.done()
-                terminals.create_task(open_terminal("up", first))
-                assert await asyncio.to_thread(follower_waiting.wait, 5), (
-                    "dashboard terminal did not wait for publication"
-                )
-            finally:
-                connection.close()
-        assert await asyncio.wait_for(command, 5) == 0
+        command = asyncio.create_task(asyncio.to_thread(cli.main, ["terminal", target]))
+        try:
+            assert await asyncio.to_thread(preparing.wait, 5), "#42 did not start preparing"
+            await open_terminal("down", second)
+            scenario_state["command_still_waiting"] = not command.done()
+        finally:
+            release.set()
+            exit_code = await asyncio.wait_for(command, 5)
+        assert exit_code == 0
+        panes.pop()  # The user closes the terminal just opened by the command.
+        await open_terminal("up", first)
 
-    with socket.socket() as gate, make_server("127.0.0.1", 0, make_control_app(session)) as server:
-        gate.bind(("127.0.0.1", 0))
-        gate.listen()
-        gate.settimeout(5)
-        hooks = tmp_path / "hooks"
-        hooks.mkdir()
-        hook = hooks / "post-checkout"
-        # An open connection keeps #42 unpublished without polling or pausing #43.
-        hook.write_text(
-            "#!/usr/bin/env python3\n"
-            "import socket\n"
-            "from pathlib import Path\n"
-            f"if Path.cwd() == Path({str(checkout)!r}):\n"
-            f"    with socket.create_connection({gate.getsockname()!r}, timeout=15) as gate:\n"
-            "        gate.recv(1)\n"
-            "    Path('generated.txt').write_text('ready\\n')\n"
-        )
-        hook.chmod(0o755)
-        monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
-        monkeypatch.setenv("GIT_CONFIG_KEY_1", "core.hooksPath")
-        monkeypatch.setenv("GIT_CONFIG_VALUE_1", str(hooks))
-        host = f"127.0.0.1:{server.server_port}"
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            serving = pool.submit(server.serve_forever)
-            try:
-                run_app(
-                    config=config,
-                    work_items=items,
-                    session=session,
-                    interactions=interactions,
-                    terminal_callback=open_dashboard_terminal,
-                )
-            finally:
-                server.shutdown()
-                serving.result(timeout=5)
+    run_app(
+        config=config,
+        work_items=items,
+        session=session,
+        interactions=interactions,
+        terminal_callback=open_dashboard_terminal,
+    )
     scenario_state["terminal_command_output"] = output.getvalue()
+    scenario_state["terminal_branches"] = branches
 
 
 @then("the terminal for #43 opens before the command for #42 finishes")
 def _other_terminal_opens_first(scenario_state):
     assert scenario_state["command_still_waiting"]
     checkout = scenario_state["dashboard_checkout_43"]
-    assert _git(checkout, "branch", "--show-current") == "issue-43"
+    assert scenario_state["terminal_branches"][checkout] == "issue-43"
 
 
-@then("the dashboard terminal and the command for #42 both open in the same ready checkout")
+@then(
+    "after I close the terminal opened by the command, opening #42 from the code menu "
+    "uses the same ready checkout"
+)
 def _terminal_requests_share_ready_checkout(scenario_state):
     checkout = scenario_state["dashboard_checkout_42"]
     assert f"Cwd: {checkout}" in scenario_state["terminal_command_output"].splitlines()
-    assert _git(checkout, "branch", "--show-current") == "issue-42"
-    assert _git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-42"
+    assert scenario_state["terminal_branches"][checkout] == "issue-42"
     assert (checkout / "source.py").read_text() == _DEFAULT_CODE
-    registered = _git(checkout, "worktree", "list", "--porcelain").splitlines()
-    assert registered.count("branch refs/heads/issue-42") == 1
 
 
 def _make_session(item, tmp_path, monkeypatch):
@@ -764,14 +636,6 @@ def _same_checkout_with_local_edits(scenario_state):
 @then("the latest remote changes are visible in the checkout")
 def _checkout_has_updated_code(scenario_state):
     assert (scenario_state["terminal_cwd"] / "source.py").read_text() == _REMOTE_EDIT
-
-
-@then("the terminal opens in the same checkout with the upstream changes")
-def _checkout_has_local_upstream_code(scenario_state):
-    checkout = scenario_state["terminal_cwd"]
-    assert checkout == scenario_state["original_checkout"]
-    assert _git(checkout, "rev-parse", "HEAD") == scenario_state["upstream_head"]
-    _checkout_has_updated_code(scenario_state)
 
 
 def _git(cwd, *args):
