@@ -94,6 +94,9 @@ ambiguities, trade-offs, or multiple possible designs, make the decision yoursel
 and choose the simplest, most robust solution that satisfies the requirements.
 Complex code is very bad: complexity always equals fragility. Always find a simpler
 and thus more robust way to achieve the goal of the work.
+When you accept trade-offs or scope reductions for the sake of simplification,
+record them as comments on the pull request so reviewers are aware of them. These
+notes are not an excuse to deliver work that does not satisfy the issue request.
 Solve only the literal, minimal problem requested by the issue. Do not add
 unrequested capabilities or speculative scaffolding. Assume downstream systems,
 libraries, and external platforms function as designed. Handle only inherent
@@ -156,5 +159,5 @@ and publish the pull request.
 
 The existing pull request https://github.com/workdash/workdash/pull/57 has actionable review feedback: changes requested by maintainer (https://github.com/workdash/workdash/pull/57#pullrequestreview-9102). Review the full body of each changes-requested review and every inline thread. Implement the valid changes; for suggestions you reject, reply in the relevant GitHub review thread with a concrete technical explanation. Push any required fixes to THIS pull request's existing branch. After fixing or replying to a thread, fetch the pull request's `reviewThreads` IDs using GitHub GraphQL (paginate if needed). For EVERY thread you addressed, substitute its thread ID for THREAD_ID and mark it resolved with `gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "THREAD_ID"}) { thread { id isResolved } } }'` — a reply alone does not resolve a thread, and an unresolved thread keeps the pull request in address_review indefinitely. Then request re-review from each reviewer whose changes-requested review you addressed. If a re-review request fails with 422 "Review cannot be requested from pull request author", do not retry it in a loop; report it once as the blocker and stop. Then verify the current head's CI and conflict-free mergeability. Do not create another pull request.
 
-This is review round 3 for this work item. Recurring review findings can signal that the current approach is more complicated than the work requires. Consider whether a simpler approach would satisfy the reviewers with less code.
+This is review round 3 for this work item. Recurring findings strongly suggest the design itself is overcomplicated. Strongly evaluate opportunities for a simpler design with acceptable trade-offs before patching further symptoms. This calls for evaluation, not a rewrite: keep what works.
 

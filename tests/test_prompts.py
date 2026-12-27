@@ -413,6 +413,9 @@ PROMPTS = {
     "autostart_address_review_pr_round3": lambda: autostart(
         AUTHORED_PR, ADDRESS_REVIEW_STATE, decompose=True, review_round=3
     ),
+    "autostart_address_review_pr_round4": lambda: autostart(
+        AUTHORED_PR, ADDRESS_REVIEW_STATE, decompose=True, review_round=4
+    ),
     "autostart_address_review_pr_round5": lambda: autostart(
         AUTHORED_PR, ADDRESS_REVIEW_STATE, decompose=True, review_round=5
     ),
@@ -440,6 +443,9 @@ PROMPTS = {
     ),
     "review_pull_request": lambda: build_review_prompt(
         REVIEW_PR, REVIEW_DOCUMENT, context_file=REVIEW_CONTEXT_FILE
+    ),
+    "review_pull_request_round3": lambda: build_review_prompt(
+        REVIEW_PR, REVIEW_DOCUMENT, context_file=REVIEW_CONTEXT_FILE, review_round=3
     ),
     "review_pull_request_retry": lambda: build_review_prompt(
         REVIEW_PR,

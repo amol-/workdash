@@ -878,6 +878,16 @@ class WorkdashSession:
                     )
                     if not state or state.state != "OPEN" or not state.head_sha:
                         raise RuntimeError("Cannot determine the pull request head before review.")
+                    # Same counting keys as the launch path, without its merged-PR
+                    # lookups: a merge-triggered reset applies at the next launch.
+                    round_items = state.linked_issues or (item,)
+                    review_round = max(
+                        (
+                            self._implement_rounds.get(format_work_item_id(i), 0)
+                            for i in round_items
+                        ),
+                        default=0,
+                    )
                     fetch_head()
                     directory = tempfile.mkdtemp(prefix="workdash-review-")
                     review_cwd = str(Path(directory) / "checkout")
@@ -931,6 +941,7 @@ class WorkdashSession:
                         group=selected_group,
                         pane_callback=report_pane,
                         stop_event=stop_event,
+                        review_round=review_round,
                     )
                     result["agent"] = selected
                     result["head_sha"] = state.head_sha
@@ -1215,7 +1226,7 @@ class WorkdashSession:
             )
             # Count the implement actions dispatched for this work under the issues
             # carrying it, so the count survives the work moving between an issue and
-            # the pull requests that carry it; from the third review round the
+            # the pull requests that carry it; from the second review round the
             # briefing suggests a simpler approach. A closing pull request that merged
             # ended the attempt the count belongs to, so a reopened issue starts over.
             review_round = 0

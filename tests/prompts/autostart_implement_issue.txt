@@ -69,6 +69,9 @@ ambiguities, trade-offs, or multiple possible designs, make the decision yoursel
 and choose the simplest, most robust solution that satisfies the requirements.
 Complex code is very bad: complexity always equals fragility. Always find a simpler
 and thus more robust way to achieve the goal of the work.
+When you accept trade-offs or scope reductions for the sake of simplification,
+record them as comments on the pull request so reviewers are aware of them. These
+notes are not an excuse to deliver work that does not satisfy the issue request.
 Solve only the literal, minimal problem requested by the issue. Do not add
 unrequested capabilities or speculative scaffolding. Assume downstream systems,
 libraries, and external platforms function as designed. Handle only inherent

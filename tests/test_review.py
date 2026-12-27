@@ -137,7 +137,7 @@ def test_ordinary_review_uses_the_github_head_and_leaves_local_work_alone(
     subprocess.run(["git", "-C", str(path), "checkout", "-q", "--detach", old_head], check=True)
     (path / "local.txt").write_text("local work")
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=new_head
+        state="OPEN", head_sha=new_head, linked_issues=()
     )
     reviewer = MagicMock(return_value={"status": "reviewed"})
     monkeypatch.setattr(control, "review_pull_request", reviewer)
@@ -241,7 +241,7 @@ def test_review_checks_out_the_github_head_in_a_temporary_worktree(
     if stale:
         subprocess.run(["git", "-C", str(path), "checkout", "-q", "--detach", first], check=True)
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head
+        state="OPEN", head_sha=head, linked_issues=()
     )
     reviewer = MagicMock(return_value={"status": "reviewed"})
     monkeypatch.setattr(control, "review_pull_request", reviewer)
@@ -291,7 +291,7 @@ def test_review_ignores_unpublished_work_in_the_development_worktree(
         (path / ".workdash").mkdir()
         (path / ".workdash" / "artifact.txt").write_text("review artifact")
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head
+        state="OPEN", head_sha=head, linked_issues=()
     )
     reviewer = MagicMock(return_value={"status": "reviewed"})
     monkeypatch.setattr(control, "review_pull_request", reviewer)
@@ -1408,7 +1408,7 @@ def test_review_fetches_fork_head(setup_review, monkeypatch, configured_fork):
     else:
         git("config", f"url.{fork}.insteadOf", "https://github.com/fork/repo.git")
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head
+        state="OPEN", head_sha=head, linked_issues=()
     )
     session.backend.github_client.fetch_worktree_head.return_value = ("feature", "fork/repo")
 

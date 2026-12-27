@@ -867,8 +867,8 @@ def build_launch_agent_prompt(
     :param str item_id: The work item sub-issues are created for; only read when
         ``decompose`` is set.
     :param int review_round: How many implement actions Workdash has dispatched for
-        this work item, counting this one. From the third round the address_review
-        briefing suggests simplifying the approach, increasingly so as it grows.
+        this work item, counting this one. From the second round the address_review
+        briefing suggests simplifying the approach, most strongly every third round.
     """
 
     if not isinstance(repo_path, str) or not repo_path.strip():

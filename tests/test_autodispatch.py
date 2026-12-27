@@ -1995,7 +1995,7 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
         ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
     ).strip()
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head
+        state="OPEN", head_sha=head, linked_issues=()
     )
     session.backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
@@ -2113,6 +2113,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha=head,
+        linked_issues=(),
         reasons=(),
         changes_requested=False,
         review_threads_complete=True,
@@ -3955,6 +3956,7 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
         return SimpleNamespace(
             state="OPEN",
             head_sha=head,
+            linked_issues=(),
             reasons=(),
             changes_requested=False,
             review_threads_complete=True,
