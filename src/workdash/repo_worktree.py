@@ -327,8 +327,7 @@ def prepare_branch_diff(
         # The dashboard follows the checkout's own upstream, even for a linked issue.
         checkout.refresh(reused="upstream")
         path = checkout.path
-        if base is not None:
-            git.refresh_same_repository_diff_base(path, base)
+        git.refresh_same_repository_diff_base(path, base)
     else:
         path = editor_worktree(
             workdir,

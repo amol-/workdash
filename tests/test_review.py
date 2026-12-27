@@ -561,7 +561,9 @@ def test_missing_document_fails_after_retries(setup_review, monkeypatch):
     with pytest.raises(RuntimeError, match="missing or empty"):
         session.review(target="owner/repo#PR-2")
     assert run.call_count == 10
-    assert not (tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md").exists()
+    assert (
+        tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md"
+    ).read_text() == "old review"
     assert (tmp_path / ".workdash/reviews/review-notes.md").read_text() == "user review notes"
     assert (tmp_path / ".workdash/reviews/old.md").read_text() == "user notes"
 
@@ -1123,6 +1125,25 @@ def test_concurrent_reviews_reuse_same_pr_but_allow_other_pr(setup_review, monke
         assert first.result(5)["status"] == "reviewed"
     assert calls == [2, 3]
     assert session.review(target="owner/repo#PR-2")["status"] == "reviewed"
+
+
+def test_review_preserves_another_pr_report_on_the_same_fork(setup_review, monkeypatch):
+    from dataclasses import replace
+
+    session, _ = setup_review  # The checkout fake returns one backing clone for both PRs.
+    session.work_items.append(replace(session.work_items[1], number=3))
+
+    def run(*, item, prompt, command_tokens, cwd):
+        path = Path(re.search(r"completion document at (\S+)", prompt).group(1))
+        path.write_text(f"Review outcome: success\nreview {item.number}")
+        return ""
+
+    install_agent(monkeypatch, run)
+    first = session.review(target="owner/repo#PR-2")
+    second = session.review(target="owner/repo#PR-3")
+
+    assert Path(first["document_path"]).read_text() == "Review outcome: success\nreview 2"
+    assert Path(second["document_path"]).read_text() == "Review outcome: success\nreview 3"
 
 
 def test_new_review_preserves_active_review_document(setup_review, monkeypatch):

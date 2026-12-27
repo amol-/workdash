@@ -733,7 +733,7 @@ class GitHelper:
             ) from exc
         return True
 
-    def refresh_same_repository_diff_base(self, checkout: Path, base: str) -> None:
+    def refresh_same_repository_diff_base(self, checkout: Path, base: str | None) -> None:
         """Best-effort refresh of the comparison base when the pull only fetches locally."""
         try:
             branch = self.get_current_branch(checkout)
@@ -743,12 +743,24 @@ class GitHelper:
                 capture_output=True,
                 text=True,
             ).stdout.strip()
-            if remote == ".":
-                self._fetch_comparison_ref(checkout, "origin", base, f"refs/remotes/origin/{base}")
+            if remote != ".":
+                return
+            if base is None:
+                # Refresh the ref the viewer already uses without changing the default branch.
+                ref = subprocess.run(
+                    ["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+                    cwd=checkout,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                if not ref.startswith("refs/remotes/origin/"):
+                    return
+                base = ref.removeprefix("refs/remotes/origin/")
+            self._fetch_comparison_ref(checkout, "origin", base, f"refs/remotes/origin/{base}")
         except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
             logging.getLogger(__name__).warning(
                 "Could not refresh comparison base origin/%s for %s: %s",
-                base,
+                base or "HEAD",
                 checkout,
                 safe_error(exc),
             )

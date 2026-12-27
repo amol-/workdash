@@ -2,6 +2,7 @@
 Feature: Review a pull request from the dashboard
   If the reviewing account already has a pending review on the pull request,
   continue and submit that review with its existing comments instead of starting another.
+  Reviewing another pull request leaves earlier review reports available.
 
   @id:F-CODING-REVIEW-S008
   Scenario: Start a review from the code menu

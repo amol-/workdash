@@ -4082,8 +4082,9 @@ def test_checkout_progress_during_another_native_worktree_add(
         adding.result(5)
 
 
-def test_dashboard_diff_refreshes_release_base_and_local_upstream(
-    tmp_path, monkeypatch, checkout_clone
+@pytest.mark.parametrize("item_type", ["pr", "issue"])
+def test_dashboard_diff_refreshes_comparison_base_and_local_upstream(
+    tmp_path, monkeypatch, checkout_clone, item_type
 ):
     main, git = checkout_clone
     helper = GitHelper()
@@ -4102,14 +4103,17 @@ def test_dashboard_diff_refreshes_release_base_and_local_upstream(
     git(tmp_path, "clone", "--bare", str(main), str(origin))
     git(main, "config", f"url.{origin.as_uri()}.insteadOf", "https://github.com/owner/repo.git")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    default = "main" if item_type == "pr" else "release/2026"
+    git(origin, "symbolic-ref", "HEAD", f"refs/heads/{default}")
     git(main, "fetch", "origin")
+    git(main, "remote", "set-head", "origin", default)
     github = MagicMock()
     github.fetch_branchdiff_comparison.return_value = ("release/2026", ("issue-42", "owner/repo"))
-    pr = make_linked_pr(99, 42)
+    item = make_linked_pr(99, 42) if item_type == "pr" else make_issue(42)
 
     offline = origin.rename(tmp_path / "offline.git")
     path, base = prepare_branch_diff(
-        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True
+        str(tmp_path), item, git=helper, github_client=github, refresh_existing_upstream=True
     )
     assert path == checkout
     assert helper.get_changed_files(base, path) == ["renderer.txt"]
@@ -4121,7 +4125,7 @@ def test_dashboard_diff_refreshes_release_base_and_local_upstream(
     git(main, "commit", "-m", "Continue local work")
 
     path, base = prepare_branch_diff(
-        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True
+        str(tmp_path), item, git=helper, github_client=github, refresh_existing_upstream=True
     )
     assert path == checkout
     assert git(path, "rev-parse", "HEAD") == git(main, "rev-parse", "team-base")

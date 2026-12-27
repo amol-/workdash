@@ -822,13 +822,15 @@ class WorkdashSession:
         self._review_lock.acquire()
         try:
             if owner:
-                document = Path(cwd) / ".workdash" / "reviews" / f"review-{uuid4().hex}.md"
+                # A fork clone can back reviews of several pull requests.
+                prefix = f"review-{key[0].replace('/', '@')}-PR-{key[1]}-"
+                document = Path(cwd) / ".workdash" / "reviews" / f"{prefix}{uuid4().hex}.md"
                 active_documents = {
                     Path(started["document_path"]) for started, _ in self._active_reviews.values()
                 }
-                for old_document in document.parent.glob("review-*.md"):
+                for old_document in document.parent.glob(f"{prefix}*.md"):
                     if (
-                        re.fullmatch(r"review-[0-9a-f]{32}\.md", old_document.name)
+                        re.fullmatch(rf"{re.escape(prefix)}[0-9a-f]{{32}}\.md", old_document.name)
                         and old_document not in active_documents
                         and old_document.is_file()
                     ):
