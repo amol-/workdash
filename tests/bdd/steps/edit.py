@@ -21,7 +21,6 @@ from workdash.models import WorkItemKind
 from workdash.tui.app import EditDialog
 
 from .branchdiff import (
-    _see_pull_request_diff,
     fork_and_parent_renderer,
     install_pull_request_diff_github,
     render_opened_pull_request_diff,
@@ -220,11 +219,13 @@ def _fork_pull_request(relationship, scenario_state, tmp_path, monkeypatch):
     _fake_pane_editor_launches(scenario_state, monkeypatch, action="diff")
 
 
-@given("the author has published a newer renderer since I opened the diff")
-def _publish_newer_renderer(scenario_state, tmp_path):
+@given("I have uncommitted renderer edits and the author has since published a newer renderer")
+def _edit_renderer_before_newer_version(scenario_state, tmp_path):
     session = scenario_state["api_session"]
     checkout, _ = session.prepare_branch_diff(scenario_state["diff_item"])
     scenario_state["diff_checkout"] = checkout
+    scenario_state["diff_checkout_head"] = subprocess_git(checkout, "rev-parse", "HEAD")
+    (Path(checkout) / "renderer.txt").write_text("locally edited renderer\n")
     renderer = scenario_state["renderer"]
     subprocess_git(renderer.parent, "switch", "feature")
     renderer.write_text("newer renderer\n")
@@ -269,15 +270,20 @@ def _run_edit(target, editor, scenario_state, monkeypatch, capsys):
 
 
 @then(
-    "the diff pane shows the parent release renderer beside the checked-out renderer, not the newer renderer"
+    "the diff pane shows the parent release renderer beside my uncommitted edits, not the newer renderer"
 )
 def _diff_compares_existing_checkout(scenario_state, monkeypatch, request, fake_branch_gh):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
     [(cwd, command, _)] = scenario_state["pane_editor_launches"]
     assert cwd == scenario_state["diff_checkout"]
     render_opened_pull_request_diff(cwd, command, scenario_state, monkeypatch, request)
-    _see_pull_request_diff(scenario_state)
-    assert "newer renderer" not in scenario_state["pr_diff_screen"]
+    screen = scenario_state["pr_diff_screen"]
+    assert any(
+        "release renderer" in row and "locally edited renderer" in row
+        for row in screen.splitlines()
+    ), screen
+    assert "new renderer" not in screen and "newer renderer" not in screen, screen
+    assert subprocess_git(cwd, "rev-parse", "HEAD") == scenario_state["diff_checkout_head"]
 
 
 @then(parsers.parse("the command reports that {editor:w} opened in a pane for `{item_id}`"))

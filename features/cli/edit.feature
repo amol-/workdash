@@ -39,9 +39,9 @@ Feature: Open an editor for a work item from the command line
   Scenario Outline: Reopen a checked-out fork proposal against its parent release branch
     Given a server-backed Workdash session is running
     And a fork pull request <relationship> targets the parent repository's release branch
-    And the author has published a newer renderer since I opened the diff
+    And I have uncommitted renderer edits and the author has since published a newer renderer
     When the user runs `workdash edit owner/repo#<item_type>-9 --editor branchdiff`
-    Then the diff pane shows the parent release renderer beside the checked-out renderer, not the newer renderer
+    Then the diff pane shows the parent release renderer beside my uncommitted edits, not the newer renderer
 
     Examples:
       | relationship          | item_type |
