@@ -54,6 +54,7 @@ class WorkItem:
     has_sub_issues: bool = False
     sub_issue_total: int | None = None
     state: str = "OPEN"
+    is_cross_repository: bool | None = None
 
 
 _TYPE_LABELS = {

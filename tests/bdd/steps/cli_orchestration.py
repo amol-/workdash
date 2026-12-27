@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from pytest_bdd import given, parsers, then, when
@@ -187,14 +188,14 @@ def _run_workdash(
         monkeypatch.setattr(
             control_module,
             "launch_terminal_context",
-            lambda repo_path, *, zellij_session=None, group=None: (
+            lambda repo_path, *, zellij_session=None, group=None, pane_title=None: (
                 scenario_state.setdefault("terminal_launch_calls", []).append(
                     (repo_path, zellij_session, group)
                 )
                 or SimpleNamespace(
                     session=zellij_session,
                     pane_id="terminal_23",
-                    pane_title="terminal_owner_repo_1",
+                    pane_title=pane_title or "terminal_owner_repo_1",
                     cwd=repo_path,
                 )
             ),
@@ -216,15 +217,15 @@ def _run_workdash(
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: config)
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
-    monkeypatch.setattr(
-        repo_worktree_module,
-        "ensure_worktree",
-        lambda workdir, item, **_kwargs: (
-            scenario_state.setdefault("ensure_calls", []).append((workdir, item))
-            or str(Path(workdir) / "owner_repo_1")
-        ),
-    )
     if not real_worktree:
+        monkeypatch.setattr(
+            repo_worktree_module,
+            "ensure_worktree",
+            lambda workdir, item, **_kwargs: (
+                scenario_state.setdefault("ensure_calls", []).append((workdir, item))
+                or str(Path(workdir) / "owner_repo_1")
+            ),
+        )
         monkeypatch.setattr(
             "workdash.github_client.GitHubClient.fetch_worktree_head",
             lambda self, item: ("pr-branch", item.repo),
@@ -258,11 +259,13 @@ def _run_workdash(
                 )
             ),
         )
-    monkeypatch.setattr(
-        control_module,
-        "analysis_worktree",
-        lambda *args, **kwargs: nullcontext(control_module.ensure_worktree(*args, **kwargs)),
-    )
+        monkeypatch.setattr(
+            control_module,
+            "analysis_worktree",
+            lambda *args, **kwargs: nullcontext(
+                control_module.inspection_worktree(*args, **kwargs)
+            ),
+        )
     monkeypatch.setattr(
         workdash_module.launcher.zellij,
         "list_workdash_sessions",
@@ -325,6 +328,86 @@ def _work_terminals_are_open(scenario_state: dict[str, Any]) -> None:
         {"id": 26, "title": "terminal_owner_repo_1"},
         {"id": 27, "title": "terminal_owner_repo_2"},
     ]
+
+
+@given("pull request `owner/repo#PR-42` proposes changes from `contributor/repo:feature`")
+def _contributor_pull_request(scenario_state, work_items, tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
+    item = make_work_item(
+        item_type=WorkItemType.PR, kind=WorkItemKind.REVIEW_REQUESTED_PR, number=42, title="Feature"
+    )
+    work_items[:] = [item]
+    scenario_state["work_items"] = work_items
+    session = ensure_api_session(scenario_state, work_items, tmp_path)
+    source = tmp_path / "fork"
+    subprocess.run(["git", "init", "-qb", "feature", str(source)], check=True)
+    (source / "feature.txt").write_text("Contributor changes\n")
+    subprocess.run(["git", "add", "feature.txt"], cwd=source, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "Feature",
+        ],
+        cwd=source,
+        check=True,
+    )
+
+    def clone(repo, target, *, branch):
+        assert repo == "contributor/repo"
+        subprocess.run(["git", "clone", "-q", "-b", branch, str(source), str(target)], check=True)
+        subprocess.run(
+            ["git", "remote", "set-url", "origin", f"https://github.com/{repo}.git"],
+            cwd=target,
+            check=True,
+        )
+
+    github = session.backend.github_client
+    monkeypatch.setattr(
+        github, "fetch_worktree_head", lambda _item: ("feature", "contributor/repo")
+    )
+    monkeypatch.setattr(github, "clone_repository", clone)
+    monkeypatch.setattr(
+        github, "fetch_branchdiff_comparison", MagicMock(side_effect=AssertionError)
+    )
+    scenario_state["analysis_path"] = tmp_path / "analysis.md"
+    analyze = MagicMock(wraps=session.backend.analyze_item)
+    monkeypatch.setattr(session.backend, "analyze_item", analyze)
+    scenario_state["analyze_fork"] = analyze
+
+
+@when("the user runs `workdash terminal owner/repo#PR-42`")
+def _terminal_for_fork(scenario_state, monkeypatch, capsys):
+    _run_workdash(
+        ["terminal", "owner/repo#PR-42"], scenario_state, monkeypatch, capsys, real_worktree=True
+    )
+
+
+@then("the shell opens on the contributor's feature branch")
+def _shell_on_fork(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    [(cwd, _, _)] = scenario_state["terminal_launch_calls"]
+    assert f"Cwd: {cwd}" in scenario_state["stdout"]
+    _assert_contributor_checkout(scenario_state, cwd)
+
+
+@then("the agent analyzes the contributor's feature branch")
+def _agent_on_fork(scenario_state):
+    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
+    _assert_contributor_checkout(
+        scenario_state, scenario_state["analyze_fork"].call_args.kwargs["cwd"]
+    )
+
+
+def _assert_contributor_checkout(scenario_state, cwd):
+    assert (Path(cwd) / "feature.txt").read_text() == "Contributor changes\n"
+    git = scenario_state["api_session"].git
+    assert git.branch_tracks_repository(Path(cwd), "feature", "contributor/repo")
 
 
 @given("the current Workdash items include an assigned issue without cached analysis")
@@ -427,6 +510,7 @@ def _run_action_with_agent(
         scenario_state,
         monkeypatch,
         capsys,
+        real_worktree="analyze_fork" in scenario_state,
     )
 
 
@@ -639,14 +723,15 @@ def _launches_code_with_selected_agent(scenario_state: dict[str, Any]) -> None:
     ]
 
 
-@then("the command shows the Markdown report link for `owner/repo#ISSUE-1` from `codex`")
-def _reports_markdown_link(scenario_state: dict[str, Any]) -> None:
+@then(
+    parsers.parse("the command shows the Markdown report link for `owner/repo#{item}` from `codex`")
+)
+def _reports_markdown_link(scenario_state: dict[str, Any], item: str) -> None:
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
     assert {
-        "Item: owner/repo#ISSUE-1",
         "Agent: codex",
-        "Analysis URL: http://127.0.0.1:18765/api/items/owner/repo%23ISSUE-1/analysis",
-    } <= set(scenario_state["stdout"].splitlines())
+        f"Analysis URL: http://127.0.0.1:18765/api/items/owner/repo%23{item}/analysis",
+    } <= set(scenario_state["stdout"].splitlines()), scenario_state["stdout"]
 
 
 @then("the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`")

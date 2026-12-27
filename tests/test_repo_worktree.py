@@ -18,13 +18,16 @@ from workdash.github_client import GitHubClient, todo_target_from_body
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, display_repo
 from workdash.repo_worktree import (
     ensure_worktree,
+    existing_terminal_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
+    inspection_worktree,
     main_repo_path,
     prepare_branch_diff,
     prepare_review_checkout,
     prepare_worktree,
     review_worktree,
+    select_pull_request_checkout,
     worktree_path,
 )
 
@@ -1074,7 +1077,11 @@ def test_ensure_worktree_pr_with_existing_local_branch(
             return subprocess.CompletedProcess(
                 cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
             )
-        if cmd == ["git", "merge", "--ff-only", "origin/feature-branch"]:
+        if cmd == ["git", "rev-parse", "--verify", "refs/remotes/origin/feature-branch"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="f" * 40 + "\n", stderr="")
+        if cmd == ["git", "rev-list", "--left-right", "--count", "f" * 40 + "...HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="1\t0\n", stderr="")
+        if cmd == ["git", "merge", "--ff-only", "f" * 40]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
@@ -2016,9 +2023,18 @@ def test_origin_branch_lookup_does_not_treat_remote_failure_as_missing(tmp_path,
         GitHelper().fetch_origin_branch(tmp_path, "issue-42", missing_ok=True)
 
 
-@pytest.mark.parametrize("divergent", [False, True])
+@pytest.mark.parametrize(
+    "state,selected",
+    [
+        ("behind", False),
+        ("divergent", False),
+        ("divergent", True),
+        ("concurrent-fetch", True),
+        ("failed-update", False),
+    ],
+)
 def test_existing_pr_branch_fast_forwards_without_losing_local_work(
-    tmp_path, monkeypatch, divergent
+    tmp_path, monkeypatch, state, selected
 ):
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
@@ -2049,27 +2065,77 @@ def test_existing_pr_branch_fast_forwards_without_losing_local_work(
     git(main, "config", "user.name", "Test")
     git(main, "config", "user.email", "test@example.com")
     git(main, "switch", "-c", "feature")
-    if divergent:
+    if state in {"divergent", "concurrent-fetch"}:
         git(main, "commit", "--allow-empty", "-m", "local work")
     local = git(main, "rev-parse", "HEAD")
     git(main, "switch", "main")
     git(main, "config", "branch.feature.remote", "custom")
     git(main, "config", "branch.feature.merge", "refs/heads/custom")
     git(seed, "commit", "--allow-empty", "-m", "remote work")
-    git(seed, "push", "origin", "feature")
+    if state != "concurrent-fetch":
+        git(seed, "push", "origin", "feature")
     remote = git(seed, "rev-parse", "HEAD")
     github = MagicMock()
     github.fetch_worktree_head.return_value = ("feature", "owner/repo")
 
-    if divergent:
-        for _ in range(2):
-            with pytest.raises(RuntimeError, match=r"feature.*origin/feature"):
-                ensure_worktree(str(workdir), make_pr(), github_client=github)
-            assert git(main, "rev-parse", "feature") == local
-            assert not (workdir / "owner_repo_42").exists()
+    pr = make_pr()
+    helper = GitHelper()
+    expected = workdir / "owner_repo_42"
+
+    def prepare():
+        if selected:
+            checkout = select_pull_request_checkout(
+                str(workdir), make_issue(), pr, ("feature", "owner/repo"), explicit=True, git=helper
+            )
+            return checkout.prepare(github_client=github)
+        return ensure_worktree(str(workdir), pr, git=helper, github_client=github)
+
+    if state == "concurrent-fetch":
+        count_commits = helper.get_ahead_behind
+
+        def advance_after_count(ref, path):
+            counts = count_commits(ref, path)
+            assert counts == (1, 0)
+            git(seed, "push", "origin", "feature")
+            git(main, "fetch", "origin")
+            return counts
+
+        monkeypatch.setattr(helper, "get_ahead_behind", advance_after_count)
+        assert prepare() == str(expected)
+        assert git(expected, "rev-parse", "HEAD") == local
+        assert git(expected, "rev-parse", "@{upstream}") == remote
+        assert count_commits(remote, expected) == (1, 1)
         return
 
-    worktree = Path(ensure_worktree(str(workdir), make_pr(), github_client=github))
+    if state == "divergent":
+        with pytest.raises(RuntimeError, match="reconcile the local branch"):
+            prepare()
+        assert git(expected, "rev-parse", "HEAD") == local
+        assert git(expected, "rev-parse", "@{upstream}") == remote
+        assert prepare() == str(expected)
+        assert git(expected, "rev-parse", "HEAD") == local
+        git(expected, "merge", "--no-edit", "origin/feature")
+        assert prepare() == str(expected)
+        git(expected, "merge-base", "--is-ancestor", local, "HEAD")
+        git(expected, "merge-base", "--is-ancestor", remote, "HEAD")
+        return
+
+    if state == "failed-update":
+        run = subprocess.run
+
+        def fail_merge(command, **kwargs):
+            if command[:3] == ["git", "merge", "--ff-only"]:
+                raise subprocess.CalledProcessError(1, command, stderr="merge setup failed")
+            return run(command, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "run", fail_merge)
+            with pytest.raises(RuntimeError, match="merge setup failed"):
+                prepare()
+        assert not expected.exists()
+        assert git(main, "rev-parse", "feature") == local
+
+    worktree = Path(prepare())
     assert git(worktree, "rev-parse", "HEAD") == remote
     assert git(main, "config", "branch.feature.remote") == "origin"
     assert git(main, "config", "branch.feature.merge") == "refs/heads/feature"
@@ -2235,6 +2301,7 @@ def test_todo_worktrees_never_create_github_issue_branches(tmp_path, target, mon
     git.find_worktree_for_branch.return_value = None
     git.fetch_origin_branch.return_value = False
     git.local_branch_exists.return_value = False
+    git.create_worktree.return_value = False
     github = MagicMock(spec=GitHubClient)
     repo = target or item.repo
     main = main_repo_path(str(tmp_path), repo)
@@ -2472,6 +2539,65 @@ def test_same_branch_waits_for_publication(
                 (expected,) if outcome == "same-path" else (tmp_path / "owner_repo_11", expected)
             )
             assert helper.branch_tracks_repository(expected, *head)
+
+
+def test_divergent_worktree_is_published_to_waiter(tmp_path, monkeypatch, checkout_clone):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+
+    main, git = checkout_clone
+    git(main, "config", "user.name", "Test")
+    git(main, "config", "user.email", "test@example.com")
+    local = git(main, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "local work")
+    remote = git(main, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "remote work")
+    git(main, "update-ref", "refs/heads/issue-42", local)
+    git(main, "update-ref", "refs/remotes/origin/issue-42", remote)
+    workdir = str(tmp_path)
+    expected = tmp_path / "owner_repo_42"
+    issue, pr = make_issue(), make_linked_pr(99, 42)
+    head = ("issue-42", "owner/repo")
+    github, helper = MagicMock(), GitHelper()
+    github.fetch_worktree_head.return_value = head
+    checking, waiting, release = Event(), Event(), Event()
+    ahead_behind = helper.get_ahead_behind
+
+    def pause_divergence_check(ref, path):
+        checking.set()
+        assert release.wait(5)
+        return ahead_behind(ref, path)
+
+    class ObservedReservation(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout)
+
+    def follow():
+        selection = select_pull_request_checkout(
+            workdir, issue, pr, head, explicit=True, git=helper
+        )
+        assert selection is not None
+        return selection.prepare(github_client=github)
+
+    monkeypatch.setattr("workdash.repo_worktree.Future", ObservedReservation)
+    monkeypatch.setattr(helper, "get_ahead_behind", pause_divergence_check)
+    monkeypatch.setattr(helper, "fetch_origin", MagicMock())
+    monkeypatch.setattr(helper, "fast_forward_default_branch", MagicMock())
+    monkeypatch.setattr(helper, "refresh_pr_head", MagicMock())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creator = pool.submit(ensure_worktree, workdir, pr, git=helper, github_client=github)
+        try:
+            assert checking.wait(5)
+            waiter = pool.submit(follow)
+            assert waiting.wait(5)
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="reconcile the local branch"):
+            creator.result(5)
+        assert waiter.result(5) == str(expected)
+
+    helper.refresh_pr_head.assert_not_called()
+    assert git(expected, "rev-parse", "HEAD") == local
+    assert git(expected, "rev-parse", "@{upstream}") == remote
 
 
 def test_analysis_uses_disposable_checkout_while_issue_checkout_is_unpublished(
@@ -4154,6 +4280,142 @@ def fork_comparison(tmp_path, monkeypatch, checkout_clone):
         str(path),
     )
     return main, fork, git, github
+
+
+def test_pr_inspection_resolves_head_once_for_a_new_checkout(tmp_path, fork_comparison):
+    main, _, git, github = fork_comparison
+    github.fetch_worktree_head.return_value = ("issue-42", "owner/repo")
+    pr = make_pr(99)
+    helper = GitHelper()
+
+    checkout = Path(inspection_worktree(str(tmp_path), pr, git=helper, github_client=github))
+
+    github.fetch_worktree_head.assert_called_once_with(pr)
+    assert checkout == tmp_path / "owner_repo_99"
+    assert git(checkout, "rev-parse", "HEAD") == git(main, "rev-parse", "issue-42")
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_pr_inspection_refreshes_the_checkout_upstream(tmp_path, fork_comparison, linked):
+    main, _, git, github = fork_comparison
+    checkout = tmp_path / ("owner_repo_42" if linked else "owner_repo_99")
+    git(main, "worktree", "add", str(checkout), "issue-42")
+    git(checkout, "branch", "--set-upstream-to=main")
+    git(
+        main,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Local update",
+    )
+    github.fetch_worktree_head.return_value = ("issue-43", "owner/repo")
+    if not linked:
+        github.fetch_worktree_head.side_effect = RuntimeError("GitHub unavailable")
+    pr = make_linked_pr(99, 42) if linked else make_pr(99)
+    helper = GitHelper()
+
+    assert (
+        existing_terminal_worktree(str(tmp_path), pr, git=helper, github_client=github) == checkout
+    )
+    assert git(checkout, "rev-parse", "HEAD") != git(main, "rev-parse", "main")
+    assert inspection_worktree(str(tmp_path), pr, git=helper, github_client=github) == str(checkout)
+    assert git(checkout, "rev-parse", "HEAD") == git(main, "rev-parse", "main")
+    assert github.fetch_worktree_head.call_count == (2 if linked else 0)
+
+
+@pytest.mark.parametrize("action", ["inspection", "branch-diff"])
+def test_pr_action_joins_linked_issue_creation(tmp_path, monkeypatch, checkout_clone, action):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+
+    main, git = checkout_clone
+    git(main, "branch", "--set-upstream-to=main", "issue-42")
+    initial = git(main, "rev-parse", "HEAD")
+    helper, github = GitHelper(), MagicMock()
+    github.fetch_worktree_head.return_value = ("issue-43", "owner/repo")
+    github.fetch_branchdiff_comparison.return_value = ("main", ("issue-43", "owner/repo"))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    pulled, waiting, release = Event(), Event(), Event()
+    pull = helper.pull_ff_only
+
+    def pause_after_pull(path, **kwargs):
+        pull(path, **kwargs)
+        pulled.set()
+        assert release.wait(5)
+
+    class ObservedReservation(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout)
+
+    monkeypatch.setattr("workdash.repo_worktree.Future", ObservedReservation)
+    monkeypatch.setattr(helper, "pull_ff_only", pause_after_pull)
+    workdir = str(tmp_path)
+    pr = make_linked_pr(99, 42)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creator = pool.submit(
+            ensure_worktree, workdir, make_issue(), git=helper, github_client=github
+        )
+        try:
+            assert pulled.wait(5)
+            if action == "branch-diff":
+                waiter = pool.submit(
+                    prepare_branch_diff,
+                    workdir,
+                    pr,
+                    git=helper,
+                    github_client=github,
+                    refresh_existing_upstream=True,
+                )
+            else:
+                waiter = pool.submit(
+                    inspection_worktree, workdir, pr, git=helper, github_client=github
+                )
+            assert waiting.wait(5)
+            git(
+                main,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Advance configured upstream",
+            )
+        finally:
+            release.set()
+        checkout = tmp_path / "owner_repo_42"
+        assert creator.result(5) == str(checkout)
+        if action == "branch-diff":
+            with pytest.raises(RuntimeError, match=r"Cannot verify worktree .* branch issue-43"):
+                waiter.result(5)
+        else:
+            assert waiter.result(5) == str(checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == initial
+    assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "main"
+
+
+def test_fork_inspection_does_not_reuse_a_linked_base_checkout(tmp_path, fork_comparison):
+    main, fork, git, github = fork_comparison
+    base = tmp_path / "owner_repo_42"
+    git(main, "worktree", "add", str(base), "issue-42")
+    pr = make_linked_pr(99, 42)
+    helper = GitHelper()
+
+    assert existing_terminal_worktree(str(tmp_path), pr, git=helper, github_client=github) is None
+    checkout = Path(inspection_worktree(str(tmp_path), pr, git=helper, github_client=github))
+    assert checkout != base
+    assert git(checkout, "rev-parse", "HEAD") == git(fork, "rev-parse", "issue-42")
+    assert helper.branch_tracks_repository(checkout, "issue-42", "fork/repo")
+    assert (
+        existing_terminal_worktree(str(tmp_path), pr, git=helper, github_client=github) == checkout
+    )
 
 
 def test_fork_inspection_checkout_rolls_back_invalid_tracking(tmp_path, fork_comparison):

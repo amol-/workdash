@@ -973,7 +973,11 @@ def prepare_launch_agent_prompt(
 
 
 def launch_terminal_context(
-    repo_path: str, *, zellij_session: str | None = None, group: str | None = None
+    repo_path: str,
+    *,
+    zellij_session: str | None = None,
+    group: str | None = None,
+    pane_title: str | None = None,
 ) -> ZellijPaneLaunch:
     """Open a terminal in zellij rooted at the given repository path."""
 
@@ -988,6 +992,7 @@ def launch_terminal_context(
         work_action="terminal",
         zellij_session=zellij_session,
         group=group,
+        pane_title=pane_title,
     )
 
 
@@ -1422,6 +1427,7 @@ class Zellij:
         work_action: str,
         zellij_session: str | None = None,
         group: str | None = None,
+        pane_title: str | None = None,
     ) -> ZellijPaneLaunch:
         target_session = (zellij_session or "").strip()
         if not target_session and not os.getenv("ZELLIJ", "").strip():
@@ -1429,7 +1435,7 @@ class Zellij:
                 f"{context}: terminal-backed work actions require an active Zellij session. "
                 "Start workdash normally, or run it inside Zellij."
             )
-        pane_title = _zellij_pane_name_for_work_action(work_action, repo_path)
+        pane_title = pane_title or _zellij_pane_name_for_work_action(work_action, repo_path)
         pane_id = _launch_zellij_pane(
             command,
             context=context,

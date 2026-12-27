@@ -2310,7 +2310,9 @@ def test_terminal_opens_when_zellij_cannot_list_existing_panes(monkeypatch, tmp_
 
     asyncio.run(exercise())
     list_panes.assert_called_once_with("workdash")
-    launch.assert_called_once_with(str(worktree), zellij_session="workdash", group="repo")
+    launch.assert_called_once_with(
+        str(worktree), zellij_session="workdash", group="repo", pane_title=None
+    )
 
 
 @pytest.mark.parametrize(

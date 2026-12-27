@@ -923,8 +923,8 @@ class GitHelper:
         *,
         pr_head_repo: str | None = None,
         pull_existing: bool = False,
-    ) -> None:
-        """Prepare a worktree at an unused path and roll back creation if setup fails.
+    ) -> bool:
+        """Prepare a worktree, rolling back failures. Return whether the PR branch diverged.
 
         Use an existing branch when start_ref is None, otherwise create it from start_ref.
         For PR heads, require tracking from the specified repository; other callers may
@@ -972,22 +972,42 @@ class GitHelper:
                     f"Failed to create worktree for branch {branch}: {stderr}"
                 ) from exc
             if pr_head_repo is not None:
+                head = (branch, pr_head_repo)
+                diverged = False
                 if start_ref is None:
                     self._set_branch_upstream(main_path, wt_path, branch)
                     try:
-                        subprocess.run(
-                            ["git", "merge", "--ff-only", f"origin/{branch}"],
+                        # Another checkout can fetch into the shared tracking ref.
+                        upstream_sha = subprocess.run(
+                            ["git", "rev-parse", "--verify", f"refs/remotes/origin/{branch}"],
                             cwd=wt_path,
                             check=True,
                             capture_output=True,
                             text=True,
-                        )
+                        ).stdout.strip()
+                        ahead, behind = self.get_ahead_behind(upstream_sha, wt_path)
+                        diverged = bool(ahead and behind)
+                        if not diverged:
+                            subprocess.run(
+                                ["git", "merge", "--ff-only", upstream_sha],
+                                cwd=wt_path,
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            )
                     except (subprocess.CalledProcessError, OSError) as exc:
+                        detail = (
+                            (exc.stderr or "").strip()
+                            if isinstance(exc, subprocess.CalledProcessError)
+                            else str(exc)
+                        )
                         raise RuntimeError(
-                            f"Failed to update {branch} from origin/{branch} in {wt_path}; "
-                            "reconcile the local branch with the pull request head before retrying."
+                            f"Failed to update {branch} from origin/{branch} in {wt_path}: "
+                            f"{detail or exc}"
                         ) from exc
-                verify_pr_checkout(wt_path, (branch, pr_head_repo), git=self)
+                # Keep a verified checkout available for reconciliation on retry.
+                verify_pr_checkout(wt_path, head, git=self)
+                return diverged
             elif start_ref is None and pull_existing:
                 # Publish the usable local branch rather than queue its optional refresh.
                 with suppress(subprocess.CalledProcessError, OSError):
@@ -995,6 +1015,7 @@ class GitHelper:
         except BaseException:
             self._discard_worktree_creation(main_path, wt_path, created_branch)
             raise
+        return False
 
     @contextmanager
     def detached_worktree(

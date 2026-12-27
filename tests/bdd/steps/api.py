@@ -144,14 +144,14 @@ def _client_requests_terminal(
 ) -> None:
     _install_fake_ensure_worktree(scenario_state, monkeypatch)
 
-    def fake_launch_terminal(repo_path, *, zellij_session=None, group=None):
+    def fake_launch_terminal(repo_path, *, zellij_session=None, group=None, pane_title=None):
         scenario_state.setdefault("terminal_launch_calls", []).append(
             (repo_path, zellij_session, group)
         )
         return SimpleNamespace(
             session=zellij_session,
             pane_id="terminal_23",
-            pane_title="terminal_owner_repo_1",
+            pane_title=pane_title or "terminal_owner_repo_1",
             cwd=repo_path,
         )
 

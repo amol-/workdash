@@ -230,7 +230,7 @@ def test_autodispatch_refresh_uses_changed_todo_target(target, monkeypatch) -> N
         primary_address=("127.0.0.1", 18765),
     )
     ensure = MagicMock(return_value=Path("/worktree"))
-    monkeypatch.setattr(control_module, "ensure_worktree", ensure)
+    monkeypatch.setattr(control_module, "inspection_worktree", ensure)
     monkeypatch.setattr(
         control_module,
         "launch_terminal_context",
@@ -809,7 +809,7 @@ def test_capture_and_refresh_use_todo_metadata_over_conflicting_body_details(tmp
             session=None, cwd=checkout, pane_title="Todo", pane_id="terminal_23"
         )
     )
-    monkeypatch.setattr(control_module, "ensure_worktree", prepare)
+    monkeypatch.setattr(control_module, "inspection_worktree", prepare)
     monkeypatch.setattr(control_module, "launch_terminal_context", launch)
     result = session.todo(text=title, target="owner/repo", body=details)
     assert result["item_id"] == "owner/repo#ISSUE-WT110"
@@ -918,7 +918,7 @@ def test_ready_reports_work_outside_the_dashboard_without_side_effects(monkeypat
     prepare = MagicMock()
     monkeypatch.setattr(control_module.agent_execution.executor, "launch", launch)
     monkeypatch.setattr(control_module, "launch_terminal_context", terminal)
-    monkeypatch.setattr(control_module, "ensure_worktree", prepare)
+    monkeypatch.setattr(control_module, "inspection_worktree", prepare)
 
     items = ready_session.ready(scope="owner/repo")["items"]
 
@@ -1524,7 +1524,7 @@ def test_session_analyze_returns_cached_analysis_without_configured_agents(
     )
     monkeypatch.setattr(
         control_module,
-        "ensure_worktree",
+        "inspection_worktree",
         MagicMock(side_effect=AssertionError("prepared worktree")),
     )
     result = session.analyze(target="owner/repo#ISSUE-1")
@@ -3816,7 +3816,9 @@ def test_actions_use_items_outside_the_dashboard_without_including_them(
         assert result["status"] == "launched"
         assert [pane["pane_cwd"] for pane in panes] == [worktree]
     else:
-        terminal.assert_called_once_with(worktree, zellij_session="workdash-main", group="repo")
+        terminal.assert_called_once_with(
+            worktree, zellij_session="workdash-main", group="repo", pane_title=None
+        )
     github.fetch_item.assert_called_once_with(
         repo, number, github_username=config.github_username, todo_repository=config.todo_repository
     )
@@ -3865,7 +3867,7 @@ def test_terminal_resolves_issue_references(monkeypatch, tmp_path, target, hidde
             pane_id="terminal_23",
         )
     )
-    monkeypatch.setattr(control_module, "ensure_worktree", prepare)
+    monkeypatch.setattr(control_module, "inspection_worktree", prepare)
     monkeypatch.setattr(control_module, "launch_terminal_context", launch)
 
     response = _post_item_action(session, "terminal", target)
@@ -3876,7 +3878,9 @@ def test_terminal_resolves_issue_references(monkeypatch, tmp_path, target, hidde
     assert backend.github_client.fetch_item.call_args.args == ("owner/repo", 42)
     assert prepare.call_args.args == (str(tmp_path), item)
     assert prepare.call_count == 1
-    launch.assert_called_once_with(worktree, zellij_session="workdash-main", group="repo")
+    launch.assert_called_once_with(
+        worktree, zellij_session="workdash-main", group="repo", pane_title=None
+    )
 
 
 def _terminal_group_session(monkeypatch, tmp_path):
@@ -3892,7 +3896,7 @@ def _terminal_group_session(monkeypatch, tmp_path):
         primary_address=("127.0.0.1", 18765),
     )
     worktree = str(tmp_path / "owner_repo_1")
-    monkeypatch.setattr(control_module, "ensure_worktree", MagicMock(return_value=worktree))
+    monkeypatch.setattr(control_module, "inspection_worktree", MagicMock(return_value=worktree))
     launch = MagicMock(
         return_value=SimpleNamespace(
             session="workdash-main",
@@ -3910,7 +3914,9 @@ def test_terminal_defaults_group_to_the_project_name(monkeypatch, tmp_path):
 
     session.terminal(target="owner/repo#1")
 
-    launch.assert_called_once_with(worktree, zellij_session="workdash-main", group="repo")
+    launch.assert_called_once_with(
+        worktree, zellij_session="workdash-main", group="repo", pane_title=None
+    )
 
 
 def test_terminal_forwards_an_explicit_group(monkeypatch, tmp_path):
@@ -3918,7 +3924,9 @@ def test_terminal_forwards_an_explicit_group(monkeypatch, tmp_path):
 
     session.terminal(target="owner/repo#1", group="epic")
 
-    launch.assert_called_once_with(worktree, zellij_session="workdash-main", group="epic")
+    launch.assert_called_once_with(
+        worktree, zellij_session="workdash-main", group="epic", pane_title=None
+    )
 
 
 def test_terminal_rejects_a_blank_group_before_looking_up_item(monkeypatch, tmp_path):
@@ -3961,7 +3969,7 @@ def test_terminal_resolves_an_unlisted_targeted_todo_not_the_targets_issue(monke
             session="workdash-main", cwd=worktree, pane_title="Todo", pane_id="terminal_23"
         )
     )
-    monkeypatch.setattr(control_module, "ensure_worktree", prepare)
+    monkeypatch.setattr(control_module, "inspection_worktree", prepare)
     monkeypatch.setattr(control_module, "launch_terminal_context", launch)
 
     response = _post_item_action(session, "terminal", "owner/repo#ISSUE-WT42")
@@ -3978,7 +3986,9 @@ def test_terminal_resolves_an_unlisted_targeted_todo_not_the_targets_issue(monke
     workdir, item = prepare.call_args.args
     assert workdir == str(tmp_path)
     assert (item.repo, item.number, item.todo_target) == ("testuser/todos", 42, "owner/repo")
-    launch.assert_called_once_with(worktree, zellij_session="workdash-main", group="repo")
+    launch.assert_called_once_with(
+        worktree, zellij_session="workdash-main", group="repo", pane_title=None
+    )
     assert session.work_items == []
 
 
@@ -4065,7 +4075,9 @@ def test_terminal_reuses_matching_todo_worktree_when_main_clone_is_unrelated(tmp
 
     assert session.terminal(target="owner/repo#ISSUE-WT110")["cwd"] == str(worktree)
 
-    launch.assert_called_once_with(str(worktree), zellij_session="workdash-main", group="repo")
+    launch.assert_called_once_with(
+        str(worktree), zellij_session="workdash-main", group="repo", pane_title=None
+    )
     assert pulls == [worktree]
     assert (main / "work.txt").read_text() == "other repository work"
     assert (worktree / "work.txt").read_text() == "uncommitted todo work"
@@ -4109,7 +4121,7 @@ def test_terminal_api_rejects_unusable_targets_before_preparing_a_worktree(
         primary_address=("127.0.0.1", 18765),
     )
     prepare = MagicMock()
-    monkeypatch.setattr(control_module, "ensure_worktree", prepare)
+    monkeypatch.setattr(control_module, "inspection_worktree", prepare)
 
     response = _post_item_action(session, "terminal", target)
 
@@ -8264,12 +8276,20 @@ def test_zellij_replacement_tracks_terminal_and_coding_lifecycle(monkeypatch, tm
             self.launches = []
 
         def launch_pane(
-            self, repo_path, command, *, context, work_action, zellij_session, group=None
+            self,
+            repo_path,
+            command,
+            *,
+            context,
+            work_action,
+            zellij_session,
+            group=None,
+            pane_title=None,
         ):
             self.launches.append((repo_path, command, context, work_action, zellij_session, group))
             pane_number = len(self.launches)
             pane_id = f"terminal_{pane_number}"
-            title = f"{work_action}_{Path(repo_path).name}"
+            title = pane_title or f"{work_action}_{Path(repo_path).name}"
             self.panes[pane_id] = {"id": pane_number, "title": title, "pane_cwd": repo_path}
             self.content[pane_id] = ""
             return launcher_module.ZellijPaneLaunch(zellij_session, pane_id, title, repo_path)
@@ -8408,12 +8428,12 @@ def test_terminal_api_opens_issue_worktree(monkeypatch, tmp_path, local_checkout
     local_checkout_git(tmp_path / "owner_repo", "branch", "issue-1")
     worktree = tmp_path / "owner_repo_1"
 
-    def open_terminal(path, *, zellij_session, group=None):
+    def open_terminal(path, *, zellij_session, group=None, pane_title=None):
         assert local_checkout_git(path, "branch", "--show-current") == "issue-1"
         return SimpleNamespace(
             session=zellij_session,
             cwd=path,
-            pane_title="terminal_owner_repo_1",
+            pane_title=pane_title or "terminal_owner_repo_1",
             pane_id="terminal_23",
         )
 
@@ -8432,7 +8452,9 @@ def test_terminal_api_opens_issue_worktree(monkeypatch, tmp_path, local_checkout
             "pane_id": "terminal_23",
         },
     }
-    launch.assert_called_once_with(str(worktree), zellij_session="workdash-main", group="repo")
+    launch.assert_called_once_with(
+        str(worktree), zellij_session="workdash-main", group="repo", pane_title=None
+    )
 
 
 def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, tmp_path):
@@ -8447,7 +8469,7 @@ def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, t
     )
     worktree = str(tmp_path / "owner_repo_1")
     prepare = MagicMock(return_value=worktree)
-    monkeypatch.setattr(control_module, "ensure_worktree", prepare)
+    monkeypatch.setattr(control_module, "inspection_worktree", prepare)
     monkeypatch.setattr(
         launcher_module.shutil,
         "which",
@@ -8661,7 +8683,7 @@ def test_terminal_panes_match_worktree_and_exclude_agents_and_exited_panes(tmp_p
     worktree = tmp_path / "owner_repo_1"
     worktree.mkdir()
     item = _work_item(number=1, title="Work")
-    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *args, **kwargs: worktree)
+    monkeypatch.setattr(repo_worktree, "existing_worktree_path", lambda *args, **kwargs: worktree)
     monkeypatch.setattr(
         control_module.launcher.zellij,
         "load_zellij_panes",
@@ -8779,7 +8801,7 @@ def test_terminal_lookup_finds_worktree_reused_by_branch(tmp_path, monkeypatch, 
     session = _terminal_session(tmp_path, item)
     worktree = tmp_path / "custom-checkout"
     worktree.mkdir()
-    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(repo_worktree, "existing_worktree_path", lambda *args, **kwargs: None)
     session.git = MagicMock()
     session.git.find_worktree_for_branch.return_value = worktree
     session.git.repository_matches.return_value = True
@@ -8795,6 +8817,107 @@ def test_terminal_lookup_finds_worktree_reused_by_branch(tmp_path, monkeypatch, 
     assert session.get_terminal_panes_for_item(item)[0]["pane_id"] == "terminal_5"
     branch = "pr-branch" if item_type == WorkItemType.PR else "issue-7"
     session.git.find_worktree_for_branch.assert_called_once_with(tmp_path / "owner_repo", branch)
+
+
+def test_fork_terminal_lookup_is_read_only_during_checkout_creation(tmp_path, monkeypatch):
+    item = _work_item(number=7, title="Fork PR", item_type=WorkItemType.PR)
+    session = _terminal_session(tmp_path, item)
+    session.git = MagicMock(spec=GitHelper)
+    session.git.find_worktree_for_branch.return_value = None
+    session.git.branch_tracks_repository.return_value = True
+    github = session.backend.github_client
+    github.fetch_worktree_head.return_value = ("feature", "contributor/repo")
+    cloning, release = Event(), Event()
+    panes = []
+
+    def clone(_repo, path, *, branch):
+        panes.append({"id": 5, "pane_cwd": str(path), "pane_command": "/bin/bash -i"})
+        cloning.set()
+        assert release.wait(5)
+
+    github.clone_repository.side_effect = clone
+    monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda _: panes)
+    monkeypatch.setattr(
+        control_module,
+        "launch_terminal_context",
+        lambda cwd, **_: SimpleNamespace(
+            cwd=cwd, session=None, pane_title="terminal", pane_id="terminal_5"
+        ),
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creator = pool.submit(session.terminal, target="owner/repo#PR-7")
+        try:
+            assert cloning.wait(5)
+            with session._lock:
+                lookup = pool.submit(session.get_terminal_panes_for_item, item)
+                assert lookup.result(timeout=2) == []
+        finally:
+            release.set()
+        assert creator.result(timeout=5)["cwd"] == panes[0]["pane_cwd"]
+
+    panes.insert(
+        0,
+        {
+            "id": 4,
+            "title": "terminal_contributor_repo_7",
+            "pane_cwd": str(tmp_path.parent),
+            "pane_command": "/bin/bash -i",
+        },
+    )
+    assert [pane["pane_id"] for pane in session.get_terminal_panes_for_item(item)] == ["terminal_5"]
+    github.clone_repository.assert_called_once()
+    session.git.refresh_pr_head.assert_not_called()
+    session.git.pull_ff_only.assert_not_called()
+
+
+def test_fork_and_issue_terminals_with_the_same_checkout_basename_reuse_their_own_panes(
+    tmp_path, monkeypatch
+):
+    workdir = tmp_path / "workdir"
+    pr = _work_item(number=7, title="Fork PR", item_type=WorkItemType.PR)
+    issue = replace(_work_item(number=7, title="Issue"), repo="contributor/repo")
+    session = _terminal_session(workdir, pr)
+    session.work_items.append(issue)
+    issue_checkout = workdir / "contributor_repo_7"
+    fork_checkout = workdir / ".workdash-fork-inspections/owner/repo/7" / issue_checkout.name
+    issue_checkout.mkdir(parents=True)
+    fork_checkout.mkdir(parents=True)
+    checkouts = {pr.repo: fork_checkout, issue.repo: issue_checkout}
+    monkeypatch.setattr(
+        control_module,
+        "inspection_worktree",
+        lambda _workdir, item, **_: str(checkouts[item.repo]),
+    )
+    session.git = MagicMock(spec=GitHelper)
+    session.git.worktree_proves_item.side_effect = lambda path, item, **_: (
+        path == issue_checkout and item == issue
+    )
+    session.git.find_worktree_for_branch.return_value = None
+    session.git.branch_tracks_repository.return_value = True
+    session.backend.github_client.fetch_worktree_head.return_value = ("feature", issue.repo)
+    panes = []
+
+    def launch(command, *, name, cwd, **_):
+        pane_id = len(panes) + 1
+        panes.append({"id": pane_id, "title": name, "pane_cwd": cwd, "pane_command": command[0]})
+        return f"terminal_{pane_id}"
+
+    monkeypatch.setattr(launcher_module, "_launch_zellij_pane", launch)
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setattr(launcher_module.zellij, "_group_tab_id", lambda *args, **kwargs: "1")
+    monkeypatch.setattr(launcher_module.zellij, "load_zellij_panes", lambda _: panes)
+
+    fork_pane = session.terminal(target="owner/repo#PR-7")
+    issue_pane = session.terminal(target="contributor/repo#ISSUE-7")
+    for pane in panes:
+        pane["pane_cwd"] = str(tmp_path)
+
+    assert issue_pane["pane_title"] == "terminal_contributor_repo_7"
+    assert {
+        item.repo: [pane["pane_id"] for pane in session.get_terminal_panes_for_item(item)]
+        for item in (pr, issue)
+    } == {pr.repo: [fork_pane["pane_id"]], issue.repo: [issue_pane["pane_id"]]}
 
 
 def test_terminal_pane_is_reused_unless_it_moved_into_another_worktree(tmp_path, monkeypatch):
@@ -8814,7 +8937,7 @@ def test_terminal_pane_is_reused_unless_it_moved_into_another_worktree(tmp_path,
             "pane_cwd": str(other_worktree),
         }
     ]
-    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *args, **kwargs: worktree)
+    monkeypatch.setattr(repo_worktree, "existing_worktree_path", lambda *args, **kwargs: worktree)
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda _: list(panes))
     session = _terminal_session(workdir, item)
     assert session.get_terminal_panes_for_item(item) == []
@@ -10824,7 +10947,7 @@ def test_checkout_waiter_leaves_http_listener_available(monkeypatch, tmp_path, l
     monkeypatch.setattr(
         control_module, "existing_worktree_path", repo_worktree.existing_worktree_path
     )
-    monkeypatch.setattr(control_module, "ensure_worktree", repo_worktree.ensure_worktree)
+    monkeypatch.setattr(control_module, "inspection_worktree", repo_worktree.inspection_worktree)
     preparing, release, looked_up = Event(), Event(), Event()
     create_worktree = session.git.create_worktree
     repository_identity = GitHelper.repository_identity
@@ -11393,7 +11516,7 @@ def test_published_checkout_refresh_waits_for_sha_guarded_merge(
     monkeypatch.setattr(dispatch, "_merge_readiness", lambda *a, **k: "ready")
     monkeypatch.setattr(dispatch, "_merge_revealed_dependencies", lambda resumed: False)
     monkeypatch.setattr(session, "_resumed_work_claim", lambda _target: None)
-    monkeypatch.setattr(control_module, "ensure_worktree", repo_worktree.ensure_worktree)
+    monkeypatch.setattr(control_module, "inspection_worktree", repo_worktree.inspection_worktree)
     launch = MagicMock(
         return_value=SimpleNamespace(
             session=None, cwd=str(worktree), pane_title="terminal", pane_id="terminal_31"

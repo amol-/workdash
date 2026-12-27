@@ -987,6 +987,24 @@ def _zellij_binary_version(zellij_path: Path) -> tuple[int, int, int] | None:
     return tuple(map(int, match.groups()))
 
 
+def _require_gh_version(executable: str) -> None:
+    minimum = (2, 88, 0)
+    guidance = "Upgrade GitHub CLI to 2.88.0 or newer."
+    try:
+        result = subprocess.run(
+            [executable, "--version"], check=True, capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            f"Cannot check the GitHub CLI version at {executable}. {guidance}"
+        ) from exc
+    match = re.match(r"gh version ((\d+)\.(\d+)\.(\d+))(?:\s|$)", result.stdout)
+    if match is None:
+        raise RuntimeError(f"Cannot read the GitHub CLI version at {executable}. {guidance}")
+    if tuple(map(int, match.groups()[1:])) < minimum:
+        raise RuntimeError(f"GitHub CLI {match[1]} at {executable} is too old. {guidance}")
+
+
 def _install_dependencies(
     bin_dir: Path,
     *,
@@ -1019,9 +1037,11 @@ def _install_dependencies(
 
     detected_gh = which_fn("gh")
     if detected_gh:
-        print(f"Detected 'gh' on PATH: {detected_gh}")
-    elif keep_local and shutil.which(str(bin_dir / "gh")):
-        print(f"Detected local GitHub CLI: {bin_dir / 'gh'}")
+        gh = detected_gh
+        message = f"Detected 'gh' on PATH: {gh}"
+    elif keep_local and (managed_gh := shutil.which(str(bin_dir / "gh"))):
+        gh = managed_gh
+        message = f"Detected local GitHub CLI: {gh}"
     else:
         print(
             f"GitHub CLI is not on PATH. Installing a local GitHub CLI binary from "
@@ -1030,8 +1050,10 @@ def _install_dependencies(
         print(
             "To use a global GitHub CLI instead, install it separately and make sure it is on PATH."
         )
-        installed_gh = install_gh()
-        print(f"Installed GitHub CLI to: {installed_gh}")
+        gh = install_gh()
+        message = f"Installed GitHub CLI to: {gh}"
+    _require_gh_version(gh)
+    print(message)
 
 
 def _prompt_agents(

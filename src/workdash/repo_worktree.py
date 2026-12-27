@@ -34,6 +34,7 @@ _unpublished: set[_DestinationKey] = set()
 _case_insensitive_workdirs: dict[Path, bool] = {}
 
 _ISSUE_BRANCH_RE = re.compile(r"^issue-(\d+)$")
+_FORK_INSPECTIONS_DIR = ".workdash-fork-inspections"
 
 
 def main_repo_path(workdir: str, repo: str) -> Path:
@@ -198,11 +199,13 @@ class PreparedWorktree:
     _reused: bool = False
     claim_paths: tuple[Path, ...] = ()
 
-    def refresh(self, *, reused: Literal["default", "upstream"] = "default") -> None:
-        """Verify new worktrees; for reused ones, refresh the expected head by default."""
+    def refresh(self, *, mode: Literal["default", "upstream", "inspection"] = "default") -> None:
+        """Verify new worktrees and refresh reused ones according to the action."""
         if not self._reused:
-            verify_pr_checkout(self.path, self._head, git=self._git)
-        elif reused == "upstream" or self._head is None:
+            # Inspection trusts the creator's setup rather than requiring an exact PR head.
+            if mode != "inspection":
+                verify_pr_checkout(self.path, self._head, git=self._git)
+        elif mode in ("upstream", "inspection") or self._head is None:
             _pull_existing(self.path, git=self._git)
         else:
             self._git.refresh_pr_head(self.path, self._head)
@@ -226,6 +229,69 @@ def prepare_worktree(
         todo_repository=todo_repository,
         expected_head=expected_head,
     )
+
+
+def inspection_worktree(
+    workdir: str,
+    item: WorkItem,
+    *,
+    git: GitHelper,
+    github_client: GitHubClient,
+    todo_repository: str = "",
+) -> str:
+    """Prepare the working checkout for a terminal or fresh analysis."""
+    if item.item_type != WorkItemType.PR:
+        return ensure_worktree(
+            workdir, item, git=git, github_client=github_client, todo_repository=todo_repository
+        )
+    existing, head = _resolve_inspection_pr(workdir, item, git=git, github=github_client)
+    if existing is not None:
+        _pull_existing(existing, git=git)
+        return str(existing)
+    assert head is not None
+    if head[1].lower() != item.repo.lower():
+        return str(
+            _prepare_fork_checkout(
+                workdir, item, head, git=git, github=github_client, refresh_existing_upstream=True
+            )
+        )
+    checkout = _prepare_worktree(workdir, item, git=git, github=github_client, expected_head=head)
+    checkout.refresh(mode="inspection")
+    return str(checkout.path)
+
+
+def existing_terminal_worktree(
+    workdir: str, item: WorkItem, *, git: GitHelper, github_client: GitHubClient
+) -> Path | None:
+    """Find the terminal's checkout without creating it or waiting for publication."""
+    if item.item_type == WorkItemType.PR:
+        existing, head = _resolve_inspection_pr(workdir, item, git=git, github=github_client)
+        if existing is not None:
+            return existing
+        assert head is not None
+        branch, repo = head
+        if repo.lower() != item.repo.lower():
+            private, ordinary = _fork_checkout_candidates(workdir, item, head, git=git)
+            if ordinary is not None:
+                return ordinary
+            if (
+                private.exists()
+                and _is_published(private)
+                and git.branch_tracks_repository(private, *head)
+            ):
+                return private
+            return None
+    else:
+        existing = existing_worktree_path(workdir, item, git=git)
+        if existing is not None:
+            return existing
+        repo, branch = worktree_branch(item, github_client=github_client)
+    return existing_worktree_for_branch(workdir, repo, branch, git=git)
+
+
+def is_private_fork_checkout(workdir: str, path: Path) -> bool:
+    """Whether the checkout is separate from the fork's ordinary worktrees."""
+    return path.is_relative_to(Path(workdir).expanduser() / _FORK_INSPECTIONS_DIR)
 
 
 def editor_worktree(
@@ -325,7 +391,7 @@ def prepare_branch_diff(
             expected_head=head,
         )
         # The dashboard follows the checkout's own upstream, even for a linked issue.
-        checkout.refresh(reused="upstream")
+        checkout.refresh(mode="upstream")
         path = checkout.path
         git.refresh_same_repository_diff_base(path, base)
     else:
@@ -505,7 +571,7 @@ def analysis_worktree(
 ):
     """Reuse item work or temporarily check out the target's default branch."""
     if item.item_type == WorkItemType.PR:
-        yield ensure_worktree(
+        yield inspection_worktree(
             workdir, item, git=git, github_client=github_client, todo_repository=todo_repository
         )
         return
@@ -561,6 +627,20 @@ def issue_branch_number(branch: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _resolve_inspection_pr(
+    workdir: str, item: WorkItem, *, git: GitHelper, github: GitHubClient
+) -> tuple[Path | None, tuple[str, str] | None]:
+    existing = existing_worktree_path(workdir, item, git=git)
+    # A linked issue's checkout alone doesn't prove the PR is from the base repo.
+    if existing is not None and (
+        item.is_cross_repository is False
+        or (item.is_cross_repository is None and existing.name.endswith(f"_{item.number}"))
+    ):
+        return existing, None
+    head = github.fetch_worktree_head(item)
+    return (existing if head[1].lower() == item.repo.lower() else None), head
+
+
 def _prepare_fork_checkout(
     workdir: str,
     item: WorkItem,
@@ -570,19 +650,13 @@ def _prepare_fork_checkout(
     github: GitHubClient,
     refresh_existing_upstream: bool,
 ) -> Path:
-    """Prepare the fork's working checkout for Branch Diff."""
+    """Prepare the fork's working checkout without fetching its comparison base."""
     branch, repo = head
-    # A private clone keeps this PR's branch out of ordinary worktrees and survives issue linking.
-    private = Path(workdir).expanduser() / ".workdash-fork-inspections" / item.repo.lower()
-    path = worktree_path(str(private / str(item.number)), repo, item.number)
-    # Keep local edits visible if an ordinary checkout was opened later.
-    if not path.exists():
-        existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
-        if existing is not None and git.branch_tracks_repository(existing, branch, repo):
-            # The CLI keeps the working files as-is; a checkout name cannot identify the PR.
-            if refresh_existing_upstream:
-                git.refresh_pr_head(existing, head)
-            return existing
+    path, existing = _fork_checkout_candidates(workdir, item, head, git=git)
+    if existing is not None:
+        if refresh_existing_upstream:
+            git.refresh_pr_head(existing, head)
+        return existing
 
     with _clone_destination(path, repo, git=git) as create:
         if create:
@@ -593,6 +667,21 @@ def _prepare_fork_checkout(
             return path
     git.refresh_pr_head(path, head)
     return path
+
+
+def _fork_checkout_candidates(
+    workdir: str, item: WorkItem, head: tuple[str, str], *, git: GitHelper
+) -> tuple[Path, Path | None]:
+    """Return the private destination and any eligible ordinary checkout."""
+    branch, repo = head
+    # A private clone keeps this PR's branch out of ordinary worktrees and survives issue linking.
+    private = Path(workdir).expanduser() / _FORK_INSPECTIONS_DIR / item.repo.lower()
+    path = worktree_path(str(private / str(item.number)), repo, item.number)
+    if not path.exists():
+        existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
+        if existing is not None and git.branch_tracks_repository(existing, *head):
+            return path, existing
+    return path, None
 
 
 @dataclass
@@ -670,6 +759,7 @@ def _prepare_worktree(
         return checkout
 
     creation = _CheckoutCreation()
+    diverged = False
     with contextlib.ExitStack() as reservation:
         if selected is None:
             keys = (*_checkout_keys(path, repo), branch_key)
@@ -738,7 +828,7 @@ def _prepare_worktree(
                 start_ref = f"origin/{branch}" if is_pr else "origin/HEAD"
             key = _destination_key(path.resolve())
             with _reserve_creation((key,)), _unpublished_path(path, key):
-                git.create_worktree(
+                diverged = git.create_worktree(
                     main,
                     path,
                     branch,
@@ -747,8 +837,15 @@ def _prepare_worktree(
                     pull_existing=ordinary_issue,
                 )
             creation.published = path.resolve(), item.repo.lower()
-            return PreparedWorktree(path, git, expected_head, claim_paths=claim_paths)
 
+    # Reconciliation stops the initiating action, not publication to waiters.
+    if diverged:
+        raise RuntimeError(
+            f"Failed to update {branch} from origin/{branch} in {path}; "
+            "reconcile the local branch with the pull request head before retrying."
+        )
+    if existing is None:
+        return PreparedWorktree(path, git, expected_head, claim_paths=claim_paths)
     reused = (existing.resolve(), item.repo.lower()) not in creation.joined
     return PreparedWorktree(existing, git, expected_head, reused, claim_paths)
 

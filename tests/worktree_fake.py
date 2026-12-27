@@ -11,5 +11,5 @@ def install_worktree_fake(monkeypatch, ensure):
         path = ensure(*args, git=git, **kwargs)
         return PreparedWorktree(Path(path), git, expected_head)
 
-    monkeypatch.setattr(session, "ensure_worktree", ensure)
+    monkeypatch.setattr(session, "inspection_worktree", ensure)
     monkeypatch.setattr(session, "prepare_worktree", prepare)

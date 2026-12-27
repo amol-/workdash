@@ -213,6 +213,8 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
             case ["gh", "pr", "view"]:
                 assert command[4:6] == ["--repo", scenario_state["dashboard_item"].repo]
                 if "headRepositoryOwner" in command[-1]:
+                    if scenario_state.get("github_unavailable"):
+                        return subprocess.CompletedProcess(command, 1, "", "GitHub unavailable")
                     if fork_branches := scenario_state.get("fork_pr_branches"):
                         branch, owner = fork_branches[int(command[3])], "contributor"
                     else:
@@ -387,7 +389,7 @@ def _add_linked_pr_feedback(scenario_state, monkeypatch):
     )
 
 
-@given("my pull request from that branch now replaces the issue on the dashboard")
+@given("my same-repository pull request from that branch now replaces the issue on the dashboard")
 def _authored_pr_replaces_issue(scenario_state, worktree_remote):
     issue = scenario_state["dashboard_item"]
     branch = _git(scenario_state["original_checkout"], "branch", "--show-current")
@@ -398,7 +400,14 @@ def _authored_pr_replaces_issue(scenario_state, worktree_remote):
     _git(worktree_remote, "switch", "main")
     pr = make_work_item(number=73, item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR)
     pr.closing_issue_numbers = (issue.number,)
+    # The dashboard already loaded the PR metadata before GitHub went offline.
+    pr.is_cross_repository = False
     scenario_state["dashboard_item"] = pr
+
+
+@given("GitHub is temporarily unavailable")
+def _github_unavailable(scenario_state):
+    scenario_state["github_unavailable"] = True
 
 
 @given("a new commit is available on its branch that does not conflict with my edits")

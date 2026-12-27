@@ -27,6 +27,13 @@ Feature: CLI orchestration commands
     When the user runs `workdash analyze owner/repo#ISSUE-1 --agent codex`
     Then the command shows the Markdown report link for `owner/repo#ISSUE-1` from `codex`
 
+  @id:F-CLI-ORCHESTRATION-S052
+  Scenario: Analyze a contributor's fork pull request
+    Given pull request `owner/repo#PR-42` proposes changes from `contributor/repo:feature`
+    When the user runs `workdash analyze owner/repo#PR-42 --agent codex`
+    Then the agent analyzes the contributor's feature branch
+    And the command shows the Markdown report link for `owner/repo#PR-42` from `codex`
+
   @id:F-CLI-ORCHESTRATION-S012
   Scenario: Find an ordinary shell alongside work panes
     Given a server-backed Workdash session is running
@@ -43,6 +50,12 @@ Feature: CLI orchestration commands
     And the current Workdash items include an assigned issue
     When the user runs `workdash terminal owner/repo#ISSUE-1`
     Then the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`
+
+  @id:F-CLI-ORCHESTRATION-S051
+  Scenario: Inspect a contributor's fork pull request in a shell
+    Given pull request `owner/repo#PR-42` proposes changes from `contributor/repo:feature`
+    When the user runs `workdash terminal owner/repo#PR-42`
+    Then the shell opens on the contributor's feature branch
 
   @id:F-CLI-ORCHESTRATION-S019
   Scenario: Check the output of a work terminal
@@ -258,6 +271,15 @@ Feature: CLI orchestration commands
     When pull request `owner/repo#51` develops a failing check `tests`
     And the agent goes idle
     Then the agent receives a message to fix the failing checks
+
+  @id:F-AUTODISPATCH-S074
+  Scenario: Retry autodispatch without losing unpublished commits
+    Given a pull request with failing checks has advanced since unpublished commits were made on its local branch
+    And the local branch is not checked out
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge` to resume the pull request
+    Then the session reports that the local branch needs reconciliation
+    When the checks pass and the user retries the failed session from dashboard progress
+    Then the coding agent opens the retained checkout with the unpublished commits and is asked to reconcile them with the published head
 
   @id:F-CODING-AUTOCLOSE-S023
   Scenario: Resolve a blocked coding checkout from another terminal

@@ -54,10 +54,12 @@ from ..repo_worktree import (
     PullRequestCheckout,
     analysis_worktree,
     editor_worktree,
-    ensure_worktree,
+    existing_terminal_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
     get_merge_base,
+    inspection_worktree,
+    is_private_fork_checkout,
     prepare_branch_diff,
     prepare_review_checkout,
     prepare_worktree,
@@ -1777,18 +1779,20 @@ class WorkdashSession:
         _validate_group(group)
         item = self.require_item(target)
         item_id = format_work_item_id(item)
-        repo_path = ensure_worktree(
+        repo_path = inspection_worktree(
             self.config.workdir,
             item,
             git=self.git,
             github_client=self.backend.github_client,
             todo_repository=self.config.todo_repository,
         )
+        pane_title = self._private_fork_terminal_title(item, Path(repo_path))
         with self._lock:
             launch = launch_terminal_context(
                 repo_path,
                 zellij_session=self.zellij_session,
                 group=group or _default_group(item),
+                pane_title=pane_title,
             )
             return {
                 "item_id": item_id,
@@ -2181,6 +2185,7 @@ class WorkdashSession:
                         item.review_requested = fresh.review_requested
                         item.has_unresolved_comments = fresh.has_unresolved_comments
                     if linked_issues is not None:
+                        item.is_cross_repository = fresh.is_cross_repository
                         item.linked_issues = tuple(linked_issues)
                         item.closing_issue_numbers = tuple(
                             sorted(
@@ -2563,15 +2568,18 @@ class WorkdashSession:
 
         Callers reuse the first listed pane.
         """
-        worktree = existing_worktree_path(self.config.workdir, item, git=self.git)
-        if worktree is None and self.zellij_session:
-            repo, branch = worktree_branch(item, github_client=self.backend.github_client)
-            worktree = existing_worktree_for_branch(self.config.workdir, repo, branch, git=self.git)
-        if worktree is None or not self.zellij_session:
+        if not self.zellij_session:
+            return []
+        worktree = existing_terminal_worktree(
+            self.config.workdir, item, git=self.git, github_client=self.backend.github_client
+        )
+        if worktree is None:
             return []
         item_id = format_work_item_id(item)
         item_by_cwd = {_normalized_path(worktree): item_id}
-        terminal_title = _zellij_pane_name_for_work_action("terminal", str(worktree))
+        terminal_title = self._private_fork_terminal_title(
+            item, worktree
+        ) or _zellij_pane_name_for_work_action("terminal", str(worktree))
         workdir_root = _normalized_path(self.config.workdir) + os.sep
         panes = []
         for pane in self._live_panes():
@@ -2594,6 +2602,12 @@ class WorkdashSession:
             if payload["item"] == item_id or (title == terminal_title and outside_workdir):
                 panes.append(payload)
         return panes
+
+    def _private_fork_terminal_title(self, item: WorkItem, worktree: Path) -> str | None:
+        if is_private_fork_checkout(self.config.workdir, worktree):
+            # Keep the base PR identity separate from ordinary checkout basenames.
+            return f"terminal_{item.repo.lower()}#PR-{item.number}"
+        return None
 
     def focus_pane(self, pane_id: str) -> None:
         """Focus a Zellij pane by its ID.

@@ -148,6 +148,13 @@ def _build_and_install_distribution(tmp_path, install_dir="installed"):
     return installed
 
 
+def _fake_gh(tmp_path):
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh version 2.88.0"\n')
+    gh.chmod(0o755)
+    return str(gh)
+
+
 def test_installed_distribution_configures_skill_link(tmp_path):
     import hashlib
     import os
@@ -162,7 +169,7 @@ from pathlib import Path
 from workdash.config import configure
 answers = iter(["", "", "", "", "octocat", {str(workdir)!r}, ""])
 configure(Path("config.json"), input_fn=lambda prompt: "" if prompt.startswith(("Analysis viewer [", "Conversational agent [")) else next(answers),
-          which_fn=lambda name: "/bin/true" if name in ("zellij", "gh", "pi", "xdg-open") else None,
+          which_fn=lambda name: {_fake_gh(tmp_path)!r} if name == "gh" else "/bin/true" if name in ("zellij", "pi", "xdg-open") else None,
           install_zellij_fn=lambda: "bin/zellij")
 """
     subprocess.run(
@@ -315,10 +322,11 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(tmp_path, monkeyp
         ),
         path,
     )
+    gh = _fake_gh(tmp_path)
     config.configure(
         path,
         input_fn=lambda prompt: "2" if prompt.startswith("Conversational agent") else "",
-        which_fn=lambda name: "/bin/true",
+        which_fn=lambda name: gh if name == "gh" else "/bin/true",
         install_zellij_fn=lambda: str(path.parent / "bin" / "zellij"),
     )
     assert load_config(path).require_valid().conversational_agent == "second"

@@ -189,6 +189,12 @@ Feature: Configure Workdash from the command line
     Then Workdash reports usable local installations of Zellij and GitHub CLI
     And Workdash exits without prompting or saving a configuration
 
+  @id:F-SETUP-CONFIGURE-S043
+  Scenario: Find out that GitHub CLI needs to be upgraded before opening a checkout
+    Given GitHub CLI 2.45.0 is on PATH
+    When the user runs `workdash --dependencies`
+    Then Workdash identifies the outdated executable and tells the user to upgrade to GitHub CLI 2.88.0 or newer
+
   @id:F-SETUP-CONFIGURE-S041
   Scenario: Update an outdated managed Zellij during setup
     Given the user already has a complete configuration with agents

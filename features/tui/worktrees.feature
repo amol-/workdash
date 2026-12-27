@@ -66,7 +66,8 @@ Feature: Start and resume work on the dashboard
   @id:F-WORKTREES-PR-S004
   Scenario: Continue issue work from the pull request that closes it
     Given I started work from an issue and left local changes in its checkout
-    And my pull request from that branch now replaces the issue on the dashboard
+    And my same-repository pull request from that branch now replaces the issue on the dashboard
+    And GitHub is temporarily unavailable
     When I press "c" and choose "t" from the code menu
     Then the terminal opens in the same checkout with my local changes
 

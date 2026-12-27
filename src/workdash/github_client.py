@@ -425,6 +425,11 @@ def _extract_unresolved_comments(entry: dict[str, object]) -> bool:
     return any(not thread["isResolved"] for thread in review_threads["nodes"])
 
 
+def _extract_cross_repository(entry: dict[str, object]) -> bool | None:
+    value = entry.get("isCrossRepository")
+    return value if isinstance(value, bool) else None
+
+
 def _is_unresolvable_item_error(message: str) -> bool:
     """Report whether a GraphQL error says GitHub cannot resolve the queried item.
 
@@ -609,6 +614,7 @@ class AuthoredPullRequest(TypedDict):
     review_decision: str | None
     review_requested: bool
     has_unresolved_comments: bool
+    is_cross_repository: NotRequired[bool]
 
 
 class ReviewRequestedPullRequest(TypedDict):
@@ -685,6 +691,7 @@ def normalize_authored_pull_request(item: AuthoredPullRequest) -> WorkItem:
         review_decision=item["review_decision"],
         review_requested=item["review_requested"],
         has_unresolved_comments=item["has_unresolved_comments"],
+        is_cross_repository=item.get("is_cross_repository"),
     )
 
 
@@ -2024,7 +2031,8 @@ class GitHubClient:
 
         pull_requests = [(item["repo"], item["number"]) for item in parsed_items]
         aliases = _pull_request_aliases(
-            pull_requests, f"{_AUTHORED_CI_SELECTION} {_UNRESOLVED_THREADS_SELECTION}"
+            pull_requests,
+            f"{_AUTHORED_CI_SELECTION} {_UNRESOLVED_THREADS_SELECTION} isCrossRepository",
         )
         ci_command = ["gh", "api", "graphql", "-f", f"query={{ {aliases} }}"]
         failure_message_prefix = f"Failed to inspect authored PR CI for {author_login!r} via gh"
@@ -2084,6 +2092,9 @@ class GitHubClient:
             item["review_decision"] = pull_request.get("reviewDecision")
             item["review_requested"] = _extract_pending_review_request(pull_request)
             item["has_unresolved_comments"] = _extract_unresolved_comments(pull_request)
+            cross_repository = _extract_cross_repository(pull_request)
+            if cross_repository is not None:
+                item["is_cross_repository"] = cross_repository
             authored_pull_requests.append(item)
         return authored_pull_requests
 
@@ -2509,7 +2520,7 @@ class GitHubClient:
             f"query={{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
             f"{{ nameWithOwner issueOrPullRequest(number: {number}) {{ __typename "
             f"... on Issue {{ {_ISSUE_FIELDS} body }} "
-            f"... on PullRequest {{ {fields} state {_AUTHORED_CI_SELECTION} "
+            f"... on PullRequest {{ {fields} state isCrossRepository {_AUTHORED_CI_SELECTION} "
             f"{_UNRESOLVED_THREADS_SELECTION} {_CLOSING_ISSUES_SELECTION} }} }} }} }}",
         ]
         failure_message_prefix = f"Failed to look up {subject} via gh"
@@ -2589,6 +2600,7 @@ class GitHubClient:
             review_decision=node.get("reviewDecision"),
             review_requested=_extract_pending_review_request(node),
             has_unresolved_comments=_extract_unresolved_comments(node),
+            is_cross_repository=_extract_cross_repository(node),
             closing_issue_numbers=tuple(
                 sorted(
                     issue_number
@@ -2720,7 +2732,7 @@ class GitHubClient:
             "--repo",
             parsed_url.repo,
             "--json",
-            "number,title,url,createdAt,updatedAt,state,author",
+            "number,title,url,createdAt,updatedAt,state,author,isCrossRepository",
         ]
         try:
             completed = _run_gh_command_with_retry(
@@ -2791,6 +2803,7 @@ class GitHubClient:
             updated_at=updated_at_parsed,
             url=url,
             included=True,
+            is_cross_repository=_extract_cross_repository(payload),
         )
 
     def add_issue_blocker(self, issue: WorkItem, blocker: WorkItem) -> str:

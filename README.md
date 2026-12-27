@@ -72,8 +72,8 @@ the conversational agent, the working directory for per-item worktrees, the repo
 with `workdash --configure`.
 
 To prepare tools without running the wizard or signing in, run `workdash --dependencies`.
-It installs the pinned Zellij under `~/.config/workdash/bin` when missing or outdated and a missing
-`gh`, never touching a global Zellij; Workdash resolves the managed Zellij before any `PATH` executable.
+It installs or updates the managed Zellij and installs a missing `gh` under `~/.config/workdash/bin`.
+If the `gh` on `PATH` is too old, setup reports its location; upgrade that executable before opening a checkout.
 
 ## Using workdash
 

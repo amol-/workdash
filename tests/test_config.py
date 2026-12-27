@@ -5,6 +5,7 @@ import os
 import platform
 import shlex
 import shutil
+import subprocess
 import tarfile
 import urllib.request
 import zipfile
@@ -31,6 +32,28 @@ from workdash.config import (
     save_pins,
     validate_config,
 )
+
+_GH_SCRIPT = '#!/bin/sh\n[ "$1" = --version ] && echo "gh version 2.88.0"\n'
+
+
+@pytest.fixture(autouse=True)
+def _fake_system_gh(monkeypatch):
+    # Wizard tests inject simulated system paths through which_fn.
+    run = subprocess.run
+
+    def run_with_fake_gh(command, *args, **kwargs):
+        if command in (["/usr/bin/gh", "--version"], ["/opt/homebrew/bin/gh", "--version"]):
+            return subprocess.CompletedProcess(command, 0, stdout="gh version 2.88.0\n")
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_with_fake_gh)
+
+
+def _fake_gh(destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(_GH_SCRIPT)
+    destination.chmod(0o755)
+    return str(destination)
 
 
 @pytest.fixture(autouse=True)
@@ -61,10 +84,7 @@ def _fake_dependency_installers(monkeypatch, request):
         return str(destination)
 
     def fake_gh(destination, *, github_client=None, automatic=False):
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh test"\n')
-        destination.chmod(0o755)
-        return str(destination)
+        return _fake_gh(destination)
 
     monkeypatch.setattr(config_module, "install_zellij_binary", fake_zellij)
     monkeypatch.setattr(config_module, "install_gh_binary", fake_gh)
@@ -1853,7 +1873,7 @@ def test_configure_redownloads_zellij_when_no_global_binary_exists(tmp_path):
         ),
         which_fn=lambda cmd: "/usr/bin/xdg-open" if cmd == "xdg-open" else None,
         install_zellij_fn=fake_install,
-        install_gh_fn=lambda: "/new/local/gh",
+        install_gh_fn=lambda: _fake_gh(tmp_path / "bin" / "gh"),
     )
     assert install_calls == ["install"]
     assert config.repositories == ("specific/repo",)
@@ -1876,7 +1896,7 @@ def test_configure_installs_gh_when_not_on_path(tmp_path, capsys):
 
     def fake_install() -> str:
         install_calls.append("install")
-        return str(tmp_path / "bin" / "gh")
+        return _fake_gh(tmp_path / "bin" / "gh")
 
     configure(
         config_path,
@@ -1925,7 +1945,7 @@ def test_configure_redownloads_gh_when_no_global_binary_exists(tmp_path):
 
     def fake_install() -> str:
         install_calls.append("install")
-        return "/new/local/gh"
+        return _fake_gh(tmp_path / "bin" / "gh")
 
     config = configure(
         config_path,
@@ -2053,7 +2073,7 @@ def test_automatic_setup_replaces_private_dependency_symlink(
     new_file.touch()
     expected_mode = (new_file.stat().st_mode & 0o777) | 0o111
 
-    payload = b"fresh binary"
+    payload = _GH_SCRIPT.encode() if binary == "gh" else b"fresh binary"
     archive_bytes = BytesIO()
     with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
         info = tarfile.TarInfo(binary)
@@ -2113,7 +2133,7 @@ def test_automatic_setup_refuses_symlinked_directory(
 
     archive_bytes = BytesIO()
     with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
-        payload = b"fake binary"
+        payload = _GH_SCRIPT.encode() if binary == "gh" else b"fake binary"
         info = tarfile.TarInfo(binary)
         info.size = len(payload)
         archive.addfile(info, BytesIO(payload))
@@ -2230,8 +2250,11 @@ def test_dependencies_keep_existing_executables(tmp_path, monkeypatch, capsys, o
     for binary in ("zellij", "gh"):
         for directory in (system_bin, private_bin) if on_path else (private_bin,):
             executable = directory / binary
-            version = ZELLIJ_VERSION if binary == "zellij" else "test"
-            executable.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{binary} {version}"\n')
+            executable.write_text(
+                f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n'
+                if binary == "zellij"
+                else _GH_SCRIPT
+            )
             executable.chmod(0o755)
     monkeypatch.setattr(workdash, "CONFIG_PATH", config_path)
     monkeypatch.setenv("PATH", str(system_bin))
@@ -2277,8 +2300,7 @@ def test_dependencies_updates_outdated_managed_zellij(tmp_path, monkeypatch, cap
     system_bin = tmp_path / "system-bin"
     system_bin.mkdir()
     gh = system_bin / "gh"
-    gh.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh test"\n')
-    gh.chmod(0o755)
+    _fake_gh(gh)
     # Managed zellij reports an older version than the pin.
     managed = private_bin / "zellij"
     managed.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "zellij 0.45.1"\n')
@@ -2323,8 +2345,7 @@ def test_dependencies_keeps_newer_managed_zellij(tmp_path, monkeypatch, capsys):
     system_bin = tmp_path / "system-bin"
     system_bin.mkdir()
     gh = system_bin / "gh"
-    gh.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "gh test"\n')
-    gh.chmod(0o755)
+    _fake_gh(gh)
     # Derived from the pin so a pin bump cannot turn this into an outdated case.
     pin = tuple(map(int, ZELLIJ_VERSION.split(".")))
     newer = f"{pin[0]}.{pin[1]}.{pin[2] + 1}"
@@ -2352,8 +2373,11 @@ def test_dependencies_installs_managed_zellij_even_when_path_has_one(tmp_path, m
     system_bin.mkdir()
     for binary in ("zellij", "gh"):
         executable = system_bin / binary
-        version = ZELLIJ_VERSION if binary == "zellij" else "test"
-        executable.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{binary} {version}"\n')
+        executable.write_text(
+            f'#!/bin/sh\n[ "$1" = --version ] && echo "zellij {ZELLIJ_VERSION}"\n'
+            if binary == "zellij"
+            else _GH_SCRIPT
+        )
         executable.chmod(0o755)
     monkeypatch.setattr(workdash, "CONFIG_PATH", config_path)
     monkeypatch.setenv("PATH", str(system_bin))
