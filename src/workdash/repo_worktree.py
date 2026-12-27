@@ -198,12 +198,10 @@ class PreparedWorktree:
     _reused: bool = False
     claim_paths: tuple[Path, ...] = ()
 
-    def refresh(self, *, reused: Literal["default", "upstream", "skip"] = "default") -> None:
+    def refresh(self, *, reused: Literal["default", "upstream"] = "default") -> None:
         """Verify new worktrees; for reused ones, refresh the expected head by default."""
         if not self._reused:
             verify_pr_checkout(self.path, self._head, git=self._git)
-        elif reused == "skip":
-            return
         elif reused == "upstream" or self._head is None:
             _pull_existing(self.path, git=self._git)
         else:
@@ -306,18 +304,16 @@ def prepare_branch_diff(
         else (None, None)
     )
     if head is not None and head[1].lower() != item.repo.lower():
-        checkout, found_by_branch = _prepare_fork_checkout(
-            workdir, item, head, git=git, github=github_client
-        )
-        # The CLI preserves the PR's own checkout and authored work found by branch.
-        checkout.refresh(
-            reused="default"
-            if refresh_existing_upstream
-            or (found_by_branch and item.kind != WorkItemKind.AUTHORED_PR)
-            else "skip"
+        path = _prepare_fork_checkout(
+            workdir,
+            item,
+            head,
+            git=git,
+            github=github_client,
+            refresh_existing_upstream=refresh_existing_upstream,
         )
         assert base is not None
-        return checkout.path, git.fetch_pull_request_base(checkout.path, item.repo, base)
+        return path, git.fetch_pull_request_base(path, item.repo, base)
 
     if refresh_existing_upstream:
         checkout = prepare_worktree(
@@ -572,8 +568,9 @@ def _prepare_fork_checkout(
     *,
     git: GitHelper,
     github: GitHubClient,
-) -> tuple[PreparedWorktree, bool]:
-    """Prepare the fork checkout and report whether it was found by branch."""
+    refresh_existing_upstream: bool,
+) -> Path:
+    """Prepare the fork's working checkout for Branch Diff."""
     branch, repo = head
     # A private clone keeps this PR's branch out of ordinary worktrees and survives issue linking.
     private = Path(workdir).expanduser() / ".workdash-fork-inspections" / item.repo.lower()
@@ -582,14 +579,20 @@ def _prepare_fork_checkout(
     if not path.exists():
         existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
         if existing is not None and git.branch_tracks_repository(existing, branch, repo):
-            return PreparedWorktree(existing, git, head, _reused=True), True
+            # The CLI leaves authored work at its current revision.
+            if refresh_existing_upstream or item.kind != WorkItemKind.AUTHORED_PR:
+                git.refresh_pr_head(existing, head)
+            return existing
 
     with _clone_destination(path, repo, git=git) as create:
         if create:
             github.clone_repository(repo, path, branch=branch)
-        # Reject invalid tracking before publishing a clone, including for callers that skip refresh.
-        verify_pr_checkout(path, head, git=git)
-    return PreparedWorktree(path, git, head, _reused=not create), False
+        if create or not refresh_existing_upstream:
+            # Verify before publication so a failed clone can be rolled back.
+            verify_pr_checkout(path, head, git=git)
+            return path
+    git.refresh_pr_head(path, head)
+    return path
 
 
 @dataclass
