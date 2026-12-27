@@ -3013,9 +3013,16 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
 
     if base_repo != "fork/repo":
         original_comparison = comparison_ref
+        base_refs = "refs/workdash/pr-base/"
+        (base_ref,) = local_checkout_git(
+            worktree, "for-each-ref", "--format=%(refname)", base_refs
+        ).splitlines()
         base_branch = "main"
         assert session.edit(target=f"{base_repo}#{label}-7", editor=editor)["cwd"] == str(worktree)
         assert comparison_ref != original_comparison
+        assert local_checkout_git(
+            worktree, "for-each-ref", "--format=%(refname) %(objectname)", base_refs
+        ).splitlines() == [f"{base_ref} {comparison_ref}"]
         assert local_checkout_git(worktree, "show", f"{original_comparison}:renderer.txt") == (
             "parent release renderer"
         )
