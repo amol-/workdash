@@ -17,6 +17,7 @@ import workdash.control.session as control_module
 from workdash.backend import WorkdashBackend
 from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.editors import EditorConfig
+from workdash.models import WorkItemKind
 from workdash.tui.app import EditDialog
 
 from .branchdiff import (
@@ -199,10 +200,18 @@ def _session_vscode_editor(scenario_state, monkeypatch):
     )
 
 
-@given("my fork pull request targets the parent repository's release branch")
-def _authored_fork_pull_request(scenario_state, tmp_path, monkeypatch):
+@given(
+    parsers.parse(
+        "a fork pull request {relationship} targets the parent repository's release branch"
+    )
+)
+def _fork_pull_request(relationship, scenario_state, tmp_path, monkeypatch):
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
     fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
+    if relationship == "I was asked to review":
+        scenario_state["diff_item"] = replace(
+            scenario_state["diff_item"], kind=WorkItemKind.REVIEW_REQUESTED_PR
+        )
     install_pull_request_diff_github(scenario_state, monkeypatch)
     scenario_state["github_lookup_installed"] = True
     session = scenario_state["api_session"]
@@ -211,7 +220,7 @@ def _authored_fork_pull_request(scenario_state, tmp_path, monkeypatch):
     _fake_pane_editor_launches(scenario_state, monkeypatch, action="diff")
 
 
-@given("I have published a newer renderer than the one in my checkout")
+@given("the author has published a newer renderer since I opened the diff")
 def _publish_newer_renderer(scenario_state, tmp_path):
     session = scenario_state["api_session"]
     checkout, _ = session.prepare_branch_diff(scenario_state["diff_item"])
@@ -260,7 +269,7 @@ def _run_edit(target, editor, scenario_state, monkeypatch, capsys):
 
 
 @then(
-    "the diff pane shows the parent release renderer beside my checked-out renderer, not the newer renderer"
+    "the diff pane shows the parent release renderer beside the checked-out renderer, not the newer renderer"
 )
 def _diff_compares_existing_checkout(scenario_state, monkeypatch, request, fake_branch_gh):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]

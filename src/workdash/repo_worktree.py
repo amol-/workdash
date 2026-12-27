@@ -275,7 +275,7 @@ def prepare_review_checkout(
     head = github_client.fetch_worktree_head(item)
     branch, repo = head
     if repo.lower() != item.repo.lower():
-        checkout = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
+        checkout, _ = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
     else:
         checkout = prepare_worktree(
             workdir,
@@ -301,11 +301,14 @@ def prepare_branch_diff(
     head = github_client.fetch_worktree_head(item) if item.item_type == WorkItemType.PR else None
     base = github_client.fetch_branchdiff_base(item) if head is not None else None
     if head is not None and head[1].lower() != item.repo.lower():
-        checkout = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
-        # Only authored PRs take the CLI shortcut to show the checkout as-is.
+        checkout, found_by_branch = _prepare_fork_checkout(
+            workdir, item, head, git=git, github=github_client
+        )
+        # The CLI preserves the PR's own checkout and authored work found by branch.
         checkout.refresh(
             reused="default"
-            if refresh_existing_upstream or item.kind != WorkItemKind.AUTHORED_PR
+            if refresh_existing_upstream
+            or (found_by_branch and item.kind != WorkItemKind.AUTHORED_PR)
             else "skip"
         )
         assert base is not None
@@ -566,8 +569,8 @@ def _prepare_fork_checkout(
     *,
     git: GitHelper,
     github: GitHubClient,
-) -> PreparedWorktree:
-    """Reuse a published checkout that tracks the PR head, or prepare a private clone."""
+) -> tuple[PreparedWorktree, bool]:
+    """Prepare the fork checkout and report whether it was found by branch."""
     branch, repo = head
     # A private clone keeps this PR's branch out of ordinary worktrees and survives issue linking.
     private = Path(workdir).expanduser() / ".workdash-fork-inspections" / item.repo.lower()
@@ -576,14 +579,14 @@ def _prepare_fork_checkout(
     if not path.exists():
         existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
         if existing is not None and git.branch_tracks_repository(existing, branch, repo):
-            return PreparedWorktree(existing, git, head, _reused=True)
+            return PreparedWorktree(existing, git, head, _reused=True), True
 
     with _clone_destination(path, repo, git=git) as create:
         if create:
             github.clone_repository(repo, path, branch=branch)
         # Reject invalid tracking before publishing a clone, including for callers that skip refresh.
         verify_pr_checkout(path, head, git=git)
-    return PreparedWorktree(path, git, head, _reused=not create)
+    return PreparedWorktree(path, git, head, _reused=not create), False
 
 
 @dataclass
