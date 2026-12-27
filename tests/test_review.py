@@ -83,6 +83,7 @@ def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)
     backend = MagicMock()
     backend.github_client.work_pull_request.return_value.state = "OPEN"
     backend.github_client.work_pull_request.return_value.head_sha = head
+    backend.github_client.work_pull_request.return_value.linked_issues = ()
     backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
     backend.resolve_analyze_command_tokens.return_value = ["agent", "-p"]
     session = control.WorkdashSession(

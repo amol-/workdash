@@ -821,7 +821,7 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
                 fetch_launch_context=lambda _item: {"state": "OPEN"},
                 fetch_worktree_head=lambda _item: ("main", "owner/repo"),
                 work_pull_request=lambda *args, **kwargs: SimpleNamespace(
-                    state="OPEN", head_sha=head
+                    state="OPEN", head_sha=head, linked_issues=()
                 ),
             )
 
