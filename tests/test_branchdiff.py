@@ -1317,27 +1317,31 @@ def test_insert_does_not_indent_empty_lines(tmp_path: Path) -> None:
 def test_edit_in_later_separated_hunk_keeps_viewport(
     tmp_path: Path, edit: str, monkeypatch
 ) -> None:
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
     path = tmp_path / "example.txt"
     lines = [f"line {i}\n" for i in range(80)]
-    path.write_text("".join(lines))
-    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
-    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    original = "".join(lines)
     lines[2] = "first change\n"
     lines[60] = "later change\n"
     lines[61] = "successor " + "." * 15 + "KEEP HERE" + "." * 50 + "\n"
     path.write_text("".join(lines))
 
     async def run() -> None:
-        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        app = _diff_against(path, original)
         async with app.run_test(size=(100, 25)) as pilot:
             view = app.screen.query_one("#diff-view", DiffView)
             assert len(view.grouped_opcodes) == 2
-            await pilot.press(*(["down"] * 30), "up", "up", "up", *(["right"] * 15))
+            await pilot.pause()
+            app.screen._selected_line = 60
+            view.mark_line(60, screen_row=8)
+            view.scroll_code_to(14, immediate=True)
+            await pilot.pause()
+            assert view.scroll_y > 0 and view.code_scroll_x == 14
+            assert any("▶60" in strip.text for strip in app.screen._compositor.render_strips())
+            await pilot.press("down", "right")
+            assert app.screen._selected_line == 61 and view.code_scroll_x == 15
             before = [strip.text for strip in app.screen._compositor.render_strips()]
             row = next(i for i, text in enumerate(before) if "▶61" in text)
+            assert "KEEP HERE" in before[row + 1], "\n".join(before)
             column = before[row + 1].index("KEEP HERE")
             expected = "".join(
                 [*lines[:60], "x\n", *lines[60:]]
@@ -1373,38 +1377,48 @@ def test_edit_in_later_separated_hunk_keeps_viewport(
 
 
 def test_line_selection_scrolls_only_when_leaving_viewport(tmp_path: Path) -> None:
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
     path = tmp_path / "example.txt"
     lines = [f"line {i}\n" for i in range(80)]
-    path.write_text("".join(lines))
-    subprocess.run(["git", "add", path.name], cwd=tmp_path, check=True)
-    subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp_path, check=True)
+    original = "".join(lines)
     lines[60] = "later change\n"
     path.write_text("".join(lines))
 
     async def run() -> None:
-        app = branchdiff.BranchDiffApp([path.name], tmp_path, "main")
+        app = _diff_against(path, original)
         async with app.run_test(size=(100, 25)) as pilot:
             view = app.screen.query_one("#diff-view", DiffView)
             selectable = view.working_tree_lines
             await pilot.press("down")
             assert app.screen._selected_line == selectable[1]
             assert view.scroll_y == 0
-            await pilot.press(*(["down"] * 40))
+            await pilot.press(*(["down"] * (len(selectable) - 2)))
             assert app.screen._selected_line == selectable[-1]
             bottom_scroll = view.scroll_y
             assert bottom_scroll > 0
             screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
             assert f"▶{app.screen._selected_line}" in screen, screen
-            await pilot.press(*(["up"] * 45))
+            await pilot.press("up")
+            assert app.screen._selected_line == selectable[-2]
+            assert view.scroll_y == bottom_scroll
+            await pilot.press(*(["up"] * (len(selectable) - 2)))
             assert app.screen._selected_line == selectable[0]
             assert 0 < view.scroll_y < bottom_scroll
             screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
             assert f"▶{app.screen._selected_line}" in screen, screen
 
     asyncio.run(run())
+
+
+def _diff_against(path: Path, original: str) -> branchdiff.BranchDiffApp:
+    git = MagicMock(spec=branchdiff.GitHelper)
+    git.get_current_branch.return_value = "main"
+    git.get_upstream.return_value = None
+    git.get_head_sha.return_value = "0123456789ab"
+    git.get_ahead_behind.return_value = (0, 0)
+    git.remote_url.return_value = None
+    git.get_changed_files.return_value = [path.name]
+    git.get_file_diff.side_effect = lambda *_: (original, path.read_text())
+    return branchdiff.BranchDiffApp([path.name], path.parent, "main", git=git)
 
 
 def test_delete_line_removes_selected_line(tmp_path: Path) -> None:

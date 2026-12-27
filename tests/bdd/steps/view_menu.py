@@ -1,5 +1,6 @@
-"""Drive the dashboard view menu in a real, isolated terminal session."""
+"""Drive the dashboard view menu, using live panes for terminal viewers."""
 
+import asyncio
 import json
 import os
 import shlex
@@ -7,10 +8,13 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from pytest_bdd import given, parsers, then, when
+from textual.widgets import DataTable, Static
 
 from test_zellij_integration import (
     ZELLIJ_TEST_CONFIG,
@@ -19,6 +23,11 @@ from test_zellij_integration import (
     live_zellij_session,
 )
 from view_fake import ISSUE_URL, issue_routes
+from workdash import launcher
+from workdash.config import WorkdashConfig
+from workdash.tui.app import WorkdashApp
+
+from .common import NOW_UTC, make_work_item, wait_for_ui
 
 
 @given(parsers.parse('the dashboard has selected the issue "{title}"'))
@@ -43,6 +52,11 @@ def _terminal_browser(scenario_state):
 
 @when(parsers.parse("I press v then {key} on the dashboard"))
 def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
+    if key == "Escape" or (key == "o" and not scenario_state.get("browser_needs_pane")):
+        _start_in_process_dashboard(scenario_state, request, monkeypatch)
+        _choose_view_menu(scenario_state, "escape" if key == "Escape" else key)
+        return
+
     home = tmp_path / "home"
     config_dir = home / ".config" / "workdash"
     config_dir.mkdir(parents=True)
@@ -236,7 +250,52 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
         wait_for_terminals=wait_for_terminals,
         browser_log=browser_log,
     )
-    _choose_view_menu(scenario_state, "Esc" if key == "Escape" else key)
+    _choose_view_menu(scenario_state, key)
+
+
+def _start_in_process_dashboard(scenario_state, request, monkeypatch):
+    browser = Mock(return_value=subprocess.CompletedProcess([], 0))
+    viewer = Mock(return_value="terminal_1")
+    monkeypatch.setattr(
+        launcher, "subprocess", SimpleNamespace(**(vars(subprocess) | {"run": browser}))
+    )
+    monkeypatch.setattr(launcher.zellij, "open_viewer", viewer)
+    config = WorkdashConfig(open_command="test-browser", open_needs_pane=False)
+    items = [make_work_item(number=12, title=scenario_state["title"], url=ISSUE_URL)]
+    if scenario_state.get("select_second"):
+        items.insert(0, make_work_item(number=11, title="Update the docs", updated_at=NOW_UTC))
+    session_name = "workdash-test"
+    app = WorkdashApp(
+        work_items=items,
+        open_callback=lambda item: launcher.open_in_browser(
+            item.url,
+            config.open_command,
+            needs_pane=config.open_needs_pane,
+            zellij_session=session_name,
+        ),
+        view_callback=lambda item: launcher.open_item_document(
+            item.url, zellij_session=session_name
+        ),
+    )
+    runner = asyncio.Runner()
+    dashboard = AsyncExitStack()
+    request.addfinalizer(runner.close)
+    request.addfinalizer(lambda: runner.run(dashboard.aclose()))
+
+    async def start():
+        pilot = await dashboard.enter_async_context(app.run_test(size=(120, 40)))
+        if scenario_state.get("select_second"):
+            assert app._selected_item().number == 11
+            await pilot.press("down")
+        assert app._selected_item().title == scenario_state["title"]
+        return pilot
+
+    scenario_state.update(
+        runner=runner,
+        pilot=runner.run(start()),
+        browser=browser,
+        viewer=viewer,
+    )
 
 
 @when("I open the selected item in my browser from the view menu")
@@ -245,6 +304,20 @@ def _open_selected_item(scenario_state):
 
 
 def _choose_view_menu(scenario_state, choice):
+    if pilot := scenario_state.get("pilot"):
+
+        async def choose():
+            await pilot.press("v")
+            screen = "\n".join(strip.text for strip in pilot.app.screen._compositor.render_strips())
+            assert "(o) open" in screen and "(v) view" in screen
+            await pilot.press(choice)
+            if choice == "o":
+                footer = pilot.app.query_one("#status-footer", Static)
+                await wait_for_ui(lambda: footer.render().plain.startswith("Opened issue "))
+
+        scenario_state["runner"].run(choose())
+        return
+
     action = scenario_state["action"]
     pane = ("--pane-id", scenario_state["dashboard_id"])
     action("send-keys", *pane, "v")
@@ -276,6 +349,11 @@ def _quit_viewer(scenario_state):
 
 @then("I return to the dashboard")
 def _return_to_dashboard(scenario_state):
+    if pilot := scenario_state.get("pilot"):
+        screen = "\n".join(strip.text for strip in pilot.app.screen._compositor.render_strips())
+        assert "(v)iew" in screen and "View menu:" not in screen
+        assert pilot.app.query_one("#work-items", DataTable).has_focus
+        return
     if scenario_state.get("viewer_opened"):
         dashboard_id = scenario_state["dashboard"]["id"]
         scenario_state["wait_for_terminals"](
@@ -288,13 +366,17 @@ def _return_to_dashboard(scenario_state):
 
 @then("neither viewer opens")
 def _nothing_opens(scenario_state):
-    panes = scenario_state["wait_for_terminals"]("a terminal listing", bool)
-    assert [p["id"] for p in panes] == [scenario_state["dashboard"]["id"]]
-    assert not scenario_state["browser_log"].exists()
+    scenario_state["browser"].assert_not_called()
+    scenario_state["viewer"].assert_not_called()
 
 
 @then(parsers.parse('my browser opens "{url}"'))
 def _browser_opens(scenario_state, url):
+    if "pilot" in scenario_state:
+        (request,) = scenario_state["browser"].call_args_list
+        assert request.args == (["test-browser", url],)
+        _return_to_dashboard(scenario_state)
+        return
     log = scenario_state["browser_log"]
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -312,8 +394,6 @@ def _browser_opens(scenario_state, url):
 
 @then("the dashboard confirms that the item was opened")
 def _opened_confirmation(scenario_state):
-    scenario_state["screen_containing"](
-        "Opened issue owner/repo#12", "--pane-id", scenario_state["dashboard_id"]
-    )
-    panes = scenario_state["wait_for_terminals"]("a terminal listing", bool)
-    assert [p["id"] for p in panes] == [scenario_state["dashboard"]["id"]]
+    footer = scenario_state["pilot"].app.query_one("#status-footer", Static)
+    assert footer.render().plain == "Opened issue owner/repo#12."
+    scenario_state["viewer"].assert_not_called()

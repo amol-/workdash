@@ -5,9 +5,8 @@ import io
 import json
 import shlex
 import subprocess
-import sys
 import urllib.request
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from threading import Event
@@ -19,9 +18,8 @@ from pytest_bdd import given, parsers, then, when
 from textual.app import App
 from textual.widgets import DataTable, Markdown, OptionList, Static
 
-from pane_launch_fake import install_pane_launch
 from view_fake import fake_gh_view_run
-from workdash import launcher, view, workdash
+from workdash import agent_execution, launcher, view, workdash
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig, load_config, save_config
 from workdash.control.httpserver import app as control_app
@@ -54,7 +52,7 @@ def analysis_dashboard(tmp_path, monkeypatch):
     github.list_open_assigned_issues.side_effect = lambda *a, **kw: [issue.copy()]
     github.fetch_analysis_context.side_effect = lambda item: {"body": item.title}
 
-    # The agent is a local script, and the clone comes from a local Git remote.
+    # The clone comes from a local Git remote.
     source = tmp_path / "source"
     subprocess.run(["git", "init", "-b", "main", str(source)], check=True, capture_output=True)
     subprocess.run(
@@ -76,53 +74,53 @@ def analysis_dashboard(tmp_path, monkeypatch):
     github.clone_repository.side_effect = lambda repo, path: subprocess.run(
         ["git", "clone", str(source), str(path)], check=True, capture_output=True
     )
-    agent = tmp_path / "agent.py"
-    agent.write_text(
-        "import sys\n"
-        "title = 'Updated' if 'Cards now support sorting' in sys.argv[-1] else 'Fresh'\n"
-        "print(f'# {title} analysis\\n\\nReview the cards.')\n"
-    )
-    viewer = tmp_path / "viewer.py"
     displayed = tmp_path / "displayed"
-    viewer.write_text(
-        "import pathlib, sys, urllib.request\n"
-        "output = pathlib.Path(sys.argv[1])\n"
-        "assert sys.argv[2].startswith('file://')\n"
-        "with urllib.request.urlopen(sys.argv[2]) as document:\n"
-        "    pending = output.with_suffix('.pending')\n"
-        "    pending.write_bytes(document.read())\n"
-        "    pending.replace(output)\n"
-    )
-    install_pane_launch(monkeypatch)
-    run_agent = launcher.zellij.launch_pane_and_wait
     agent_started = Event()
     release = Event()
 
-    def hold_agent(*args, **kwargs):
+    def analyze(*, prompt, command_tokens, **kwargs):
+        assert command_tokens == ["test-agent"]
         agent_started.set()
         assert release.wait(10), "test did not release analysis pane"
-        run_agent(*args, **kwargs)
+        title = "Updated" if "Cards now support sorting" in prompt else "Fresh"
+        return f"# {title} analysis\n\nReview the cards."
+
+    def read_document(argv):
+        command, url = argv
+        assert command == "test-viewer" and url.startswith("file://")
+        with urllib.request.urlopen(url) as document:
+            pending = displayed.with_suffix(".pending")
+            pending.write_bytes(document.read())
+            pending.replace(displayed)
 
     def open_viewer(session, argv, *, executable):
-        subprocess.run(argv, check=True, capture_output=True)
+        read_document(argv)
         return "terminal_17"
 
+    popen = subprocess.Popen
+
+    def open_directly(args, *popen_args, **kwargs):
+        if args[0] != "test-viewer":
+            return popen(args, *popen_args, **kwargs)
+        read_document(args)
+        return MagicMock(wait=lambda **_: 0)
+
     focus = MagicMock()
-    monkeypatch.setattr(launcher.zellij, "launch_pane_and_wait", hold_agent)
+    monkeypatch.setattr(agent_execution.executor, "run_in_pane", analyze)
     monkeypatch.setattr(launcher.zellij, "open_viewer", open_viewer)
     monkeypatch.setattr(launcher.zellij, "focus_zellij_pane", focus)
-    monkeypatch.setenv("SHELL", "/bin/sh")
+    monkeypatch.setattr(subprocess, "Popen", open_directly)
     config = WorkdashConfig(
         github_username="testuser",
         workdir=str(tmp_path / "work"),
         repositories=("owner/repo",),
         todo_repository="testuser/todos",
         analysis_viewer={
-            "command": shlex.join([sys.executable, str(viewer), str(displayed)]),
+            "command": "test-viewer",
             "format": "markdown",
             "needs_pane": True,
         },
-        agents={"pi": AgentConfig(analyze=shlex.join([sys.executable, str(agent)]))},
+        agents={"pi": AgentConfig(analyze="test-agent")},
     )
     backend = WorkdashBackend(
         config=config,
@@ -212,6 +210,7 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
         ),
     )
     monkeypatch.setattr(launcher.zellij, "open_viewer", open_viewer)
+    monkeypatch.setattr(launcher.zellij, "prepare_dashboard_session", lambda _: nullcontext())
     monkeypatch.setattr(control_app, "WorkdashControlServer", MagicMock())
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     monkeypatch.setenv("ZELLIJ", "1")

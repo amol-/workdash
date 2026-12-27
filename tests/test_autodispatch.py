@@ -21,7 +21,7 @@ from webob import Request
 from bdd.steps.autodispatch import autodispatch_state as autodispatch_state
 from bdd.steps.autodispatch import blocked_session, wait_for
 from bdd.steps.common import wait_for_ui
-from conftest import stub_session_dispatch
+from conftest import stub_review_git, stub_session_dispatch
 from gh_work_state_fake import HEAD_SHA, check_run, comment, install_fake_github, thread, todo_body
 from workdash.autodispatch import AutodispatchCompletion
 from workdash.config import AgentConfig, WorkdashConfig
@@ -1188,9 +1188,20 @@ def test_tui_reports_overlapping_dispatch_outcomes(monkeypatch):
     monkeypatch.setattr(app.autodispatch_panel, "_poll_autodispatch_progress", lambda: None)
     status = MagicMock(wraps=app.update_status)
     monkeypatch.setattr(app, "update_status", status)
+    notices = []
+    set_timer = app.set_timer
+
+    def schedule_notice(delay, callback):
+        if callback == app.autodispatch_panel._show_next_dispatch_notice:
+            assert delay == 1
+            notices.append(callback)
+            return None
+        return set_timer(delay, callback)
+
+    monkeypatch.setattr(app, "set_timer", schedule_notice)
 
     async def exercise():
-        async with app.run_test():
+        async with app.run_test() as pilot:
             status.reset_mock()
             footer = app.query_one("#status-footer", Static)
             session.start_autodispatch_for_item(first)
@@ -1209,7 +1220,8 @@ def test_tui_reports_overlapping_dispatch_outcomes(monkeypatch):
             failure = "Dispatch failed: GitHub unavailable (owner/repo#41)"
             empty = "Dispatch: no work available to dispatch. (owner/repo#42)"
             await wait_for_ui(lambda: footer.render().plain == failure)
-            await wait_for_ui(lambda: footer.render().plain == empty)
+            notices.pop(0)()
+            assert footer.render().plain == empty
             await poll_progress()
             progress = app.query_one("#autodispatch-progress", Static).render().plain
             assert "No work available to dispatch: owner/repo#42" in progress
@@ -1218,7 +1230,10 @@ def test_tui_reports_overlapping_dispatch_outcomes(monkeypatch):
                 AutodispatchCompletion("next", "owner/repo#43", 1)
             )
             next_notice = "Dispatch: no work available to dispatch. (owner/repo#43)"
-            await wait_for_ui(lambda: footer.render().plain == next_notice)
+            await pilot.pause()
+            assert footer.render().plain == empty
+            notices.pop(0)()
+            assert footer.render().plain == next_notice
             assert status.call_args_list == [call(failure), call(empty), call(next_notice)]
 
     try:
@@ -1974,31 +1989,11 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
             {"status": "no_ready_task"},
         ]
     )
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(tmp_path),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "initial",
-        ],
-        check=True,
-    )
-    head = subprocess.check_output(
-        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
-    ).strip()
+    stub_review_git(monkeypatch, session, tmp_path)
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head, linked_issues=()
+        state="OPEN", head_sha=HEAD_SHA, linked_issues=()
     )
     session.backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
-    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
     entered, release = threading.Event(), threading.Event()
     reviewed = []
 
@@ -2090,29 +2085,10 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     monkeypatch.setattr(
         "workdash.control.session.ensure_worktree", lambda *args, **kwargs: str(tmp_path)
     )
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(tmp_path),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "head",
-        ],
-        check=True,
-    )
-    head = subprocess.check_output(
-        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
-    ).strip()
+    stub_review_git(monkeypatch, session, tmp_path)
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
-        head_sha=head,
+        head_sha=HEAD_SHA,
         linked_issues=(),
         reasons=(),
         changes_requested=False,
@@ -2121,7 +2097,6 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
         ci_status="passing",
     )
     session.backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
-    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
 
     def run_review(**kwargs):
         if outcome == "failed":
@@ -2176,7 +2151,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     merge = session.backend.github_client.merge_pull_request
     if outcome in {"success", "toggle_on"}:
         assert entry.status == "finished"
-        merge.assert_called_once_with("owner/repo", 51, head)
+        merge.assert_called_once_with("owner/repo", 51, HEAD_SHA)
     else:
         merge.assert_not_called()
         if outcome == "no_pr":
@@ -3147,7 +3122,15 @@ def test_tui_selected_item_remains_visible_after_resize(with_progress):
 
     async def exercise():
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press(*(["down"] * 39))
+            table = app.query_one("#work-items", DataTable)
+            table.move_cursor(row=38)
+            await pilot.pause()
+            assert table.cursor_row == 38
+            row_y = table.region.y + table._get_row_region(38).y - int(table.scroll_y)
+            assert table.region.y + table.header_height <= row_y < table.region.bottom
+            assert "IS 39 " in app.screen._compositor.render_strips()[row_y].text
+            await pilot.press("down")
+            assert app._selected_item().number == 40
             await pilot.resize_terminal(80, 10)
             await pilot.pause()
             rows = [strip.text for strip in app.screen._compositor.render_strips()]
@@ -6102,6 +6085,8 @@ def test_queued_session_waits_for_descendant_session(monkeypatch):
     stub_session_dispatch(monkeypatch, session)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
 
+    # The simulated launch has a pane; no real Zellij session owns it.
+    monkeypatch.setattr("workdash.launcher.zellij.list_workdash_panes", lambda _: [{"id": 1}])
     # Another session is actively working on the child.
     blocker = _AutodispatchSession(session, "owner/repo#ISSUE-2", None, "pi")
     blocker.status = blocker.Status.RUNNING
@@ -6140,6 +6125,7 @@ def test_queued_session_waits_for_descendant_session(monkeypatch):
         session.stop_autodispatch(started["id"])
         session.stop_autodispatch(blocker.id)
         entry.thread.join(3)
+        assert not entry.thread.is_alive()
 
 
 def test_blocked_by_open_issue_without_active_work_finishes(monkeypatch):

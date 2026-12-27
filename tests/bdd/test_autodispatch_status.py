@@ -148,15 +148,27 @@ def test_finished_before_start_returns_is_reported(scenario_state, monkeypatch, 
 
 
 @pytest.mark.usefixtures("dashboard_dispatch")
-def test_completed_work_is_not_reported_as_an_empty_start(scenario_state, monkeypatch):
+def test_completed_work_is_not_reported_as_an_empty_start(
+    scenario_state, monkeypatch, manual_autodispatch_poll
+):
     session = scenario_state["dashboard_session"]
     session.work_items = [make_work_item(repo="other/repo", number=3)]
     scenario_state["github"].pull_requests.clear()
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
     app = WorkdashApp(session=session)
+    poll = manual_autodispatch_poll(app)
 
     async def exercise():
         async with app.run_test() as pilot:
+            completed = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            report = session.autodispatch_completed_callback
+
+            def report_completion(completion):
+                report(completion)
+                loop.call_soon_threadsafe(completed.set)
+
+            monkeypatch.setattr(session, "autodispatch_completed_callback", report_completion)
             await pilot.press("d", "1", "n")
             for _ in range(100):
                 await pilot.pause(0.02)
@@ -165,13 +177,11 @@ def test_completed_work_is_not_reported_as_an_empty_start(scenario_state, monkey
             assert scenario_state.get("agent_launches")
             scenario_state["github"].issues["other/repo#3"]["state"] = "CLOSED"
             scenario_state["panes"].clear()
-            for _ in range(100):
-                await pilot.pause(0.02)
-                entries = session.autodispatch_sessions()
-                if entries and entries[0]["status"] != "running":
-                    break
+            await asyncio.wait_for(completed.wait(), 3)
+            entries = session.autodispatch_sessions()
             assert entries[0]["status"] == "finished", entries
-            await pilot.pause(1.1)
+            await poll()
+            await pilot.pause()
             assert (
                 "no work available to dispatch"
                 not in app.query_one("#status-footer", Static).render().plain
