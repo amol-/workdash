@@ -629,12 +629,12 @@ class _AutodispatchSession:
             if self.stop_event.is_set():
                 return False
             self._diagnostic_stage = "review"
-            if (
-                not approved
-                and resumed
-                and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target))
-            ):
-                return True
+            if not approved and resumed:
+                claim = self.owner._resumed_work_claim(resumed.target)
+                if self.stop_event.is_set():
+                    return False
+                if self._wait_for_claim(claim):
+                    return True
             with self.lock:
                 require_fresh = self.automerge
 
@@ -661,6 +661,8 @@ class _AutodispatchSession:
                     require_fresh=require_fresh,
                     **review_options,
                 )
+                if resumed and review["status"] == "already_running":
+                    return not self.stop_event.is_set() and self._wait_for_claim(review)
                 if (
                     resumed is None
                     and "pr_id" in result

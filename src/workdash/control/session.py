@@ -752,20 +752,21 @@ class WorkdashSession:
                 return {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
             item = self.require_item(f"{linked[0]}#PR-{linked[1]}")
         key = (item.repo.lower(), item.number)
-        with self._review_lock:
-            active = self._active_reviews.get(key)
-            starting = self._starting_reviews.get(key)
-            if active is None and starting is None:
-                starting = Future()
-                self._starting_reviews[key] = starting
-                owner = True
-            else:
-                owner = False
-
-        if not owner and active is None:
+        while True:
+            with self._review_lock:
+                active = self._active_reviews.get(key)
+                starting = self._starting_reviews.get(key)
+                owner = active is None and starting is None
+                if owner:
+                    starting = Future()
+                    self._starting_reviews[key] = starting
+            if owner or active is not None:
+                break
             active = starting.result()
             if isinstance(active, dict):
                 return active.copy()
+            if active is not None:
+                break
 
         try:
             if active is not None and require_fresh:
@@ -808,6 +809,25 @@ class WorkdashSession:
                     explicit_resume=resume.explicit if resume else False,
                 )
                 tokens = self.backend.resolve_analyze_command_tokens(selected)
+                if resume is not None:
+                    paths = checkout.claim_paths
+                    linked_path = self._linked_claim_path(item)
+                    if linked_path is not None and linked_path not in paths:
+                        paths += (linked_path,)
+                    # Publication can change the selected checkout after the early claim probe.
+                    with self._protect_coding_paths(paths):
+                        if stop_event is not None and stop_event.is_set():
+                            claim = {"status": "stopped", "item_id": format_work_item_id(item)}
+                        else:
+                            claim, _ = self._close_orphaned_claims(
+                                format_work_item_id(resume.issue), paths, autoclose=True
+                            )
+                    if claim is not None:
+                        with self._review_lock:
+                            del self._starting_reviews[key]
+                            # This resume did not start a review for other callers to join.
+                            starting.set_result(None)
+                        return claim
         except BaseException as error:
             if owner:
                 with self._review_lock:

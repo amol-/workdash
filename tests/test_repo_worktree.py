@@ -2346,6 +2346,78 @@ def test_issue_request_joins_creator_that_registers_after_its_initial_lookup(
     assert git(main, "worktree", "list", "--porcelain").splitlines().count(f"worktree {path}") == 1
 
 
+def test_resume_waits_when_checkout_appears_after_publication_probe(
+    tmp_path, monkeypatch, checkout_clone, observe_checkout_wait, pause_git_hook
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import current_thread
+
+    main, _ = checkout_clone
+    path = tmp_path / "owner_repo_42"
+    gate, wait_for_hook = pause_git_hook
+    hook = main / ".git/hooks/post-checkout"
+    hook.write_text(f"#!/bin/sh\n{gate}\nexit 1\n")
+    hook.chmod(0o755)
+    observed, resume = Event(), Event()
+    lock = worktree_module._creation_lock
+    follower_thread = None
+    pause_on_release = False
+    git = GitHelper()
+    find = git.find_worktree_for_branch
+
+    def find_fallback(main, branch):
+        nonlocal pause_on_release
+        worktree = find(main, branch)
+        if current_thread() is follower_thread and worktree is None:
+            pause_on_release = True
+        return worktree
+
+    class PauseAfterObservation:
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+            # Let the creator register only after resume's post-fallback observation.
+            if current_thread() is follower_thread and pause_on_release and not observed.is_set():
+                observed.set()
+                assert resume.wait(10)
+
+    monkeypatch.setattr(worktree_module, "_creation_lock", PauseAfterObservation())
+    monkeypatch.setattr(git, "find_worktree_for_branch", find_fallback)
+    issue, pr = make_issue(), make_pr(99)
+    github = MagicMock()
+
+    def follow():
+        nonlocal follower_thread
+        follower_thread = current_thread()
+        selection = select_pull_request_checkout(
+            str(tmp_path), issue, pr, ("issue-42", issue.repo), explicit=False, git=git
+        )
+        assert not selection.exists(), "resume exposed the checkout while its hook was running"
+        return selection.resolve(github_client=github)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        follower = pool.submit(follow)
+        try:
+            assert observed.wait(5)
+            assert not path.exists()
+            creator = pool.submit(
+                ensure_worktree, str(tmp_path), issue, git=git, github_client=github
+            )
+            with wait_for_hook("creator did not register the worktree", worker=creator):
+                assert path.is_dir()
+                resume.set()
+                assert observe_checkout_wait.wait(3), "resume did not join the creator"
+                assert not follower.done()
+        finally:
+            resume.set()
+        for worker in (creator, follower):
+            with pytest.raises(RuntimeError, match="Failed to create worktree"):
+                worker.result(5)
+    assert not path.exists()
+
+
 @pytest.mark.parametrize(
     "outcome",
     ["same-path", "different-path", "fresh-selection", "failure", "case-alias", "fresh-case-alias"],
@@ -4972,6 +5044,61 @@ def test_fork_branch_diff_does_not_reuse_a_linked_base_checkout(
         assert (checkout / "fork-update.txt").read_text() == "updated fork proposal\n"
     else:
         assert not (checkout / "fork-update.txt").exists()
+
+
+@pytest.mark.parametrize("dashboard", [False, True], ids=["cli", "dashboard"])
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+def test_fork_branch_diff_reopens_local_draft(tmp_path, fork_comparison, dashboard, tracked):
+    main, fork, git, github = fork_comparison
+    pr = make_pr(99)
+    helper = GitHelper()
+
+    def open_diff():
+        return prepare_branch_diff(
+            str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=dashboard
+        )
+
+    checkout, comparison = open_diff()
+    git(checkout, "switch", "-c", "local-draft")
+    (checkout / "proposal.txt").write_text("local draft edit\n")
+    if tracked:
+        git(checkout, "push", "-u", "origin", "local-draft")
+        assert git(fork, "rev-parse", "local-draft") == git(checkout, "rev-parse", "HEAD")
+    git(main, "commit", "--allow-empty", "-m", "Advance parent after switching branches")
+
+    assert open_diff() == (checkout, "upstream/main")
+    expected_base = "main" if dashboard else "main^"
+    assert git(checkout, "rev-parse", comparison) == git(main, "rev-parse", expected_base)
+    assert "+local draft edit" in git(checkout, "diff", comparison, "--", "proposal.txt")
+    assert git(checkout, "branch", "--show-current") == "local-draft"
+    assert helper.get_tracking_branch(checkout) == (("origin", "local-draft") if tracked else None)
+
+
+def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_comparison):
+    main, fork, git, github = fork_comparison
+    git(fork, "branch", "feature", "issue-42")
+    github.fetch_branchdiff_comparison.return_value = ("main", ("feature", "fork/repo"))
+    pr = make_linked_pr(99, 43)
+    helper = GitHelper()
+    checkout, comparison = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+    )
+    assert checkout == tmp_path / "fork_repo_43"
+
+    git(main, "worktree", "add", str(tmp_path / "owner_repo_42"), "issue-42")
+    fork_issue = ensure_worktree(
+        str(tmp_path), make_issue(42, "fork/repo"), git=helper, github_client=github
+    )
+    git(checkout, "switch", "-c", "local-draft")
+    git(fork_issue, "switch", "feature")
+    pr.closing_issue_numbers = (42, 43)
+    (checkout / "proposal.txt").write_text("selected PR edit\n")
+
+    path, base = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+    )
+    assert (path, base) == (checkout, comparison)
+    assert "+selected PR edit" in git(path, "diff", base, "--", "proposal.txt")
 
 
 def test_warm_fork_cli_diff_uses_cached_comparison_when_parent_is_offline(
