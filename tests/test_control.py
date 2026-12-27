@@ -2916,12 +2916,15 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     )
     local_checkout_git(fork, "remote", "set-url", "origin", "https://github.com/fork/repo.git")
     local_checkout_git(origin, "switch", "-c", "pr-branch")
+    (origin / "renderer.txt").write_text("checked-out proposal\n")
+    local_checkout_git(origin, "add", "renderer.txt")
+    local_checkout_git(origin, "commit", "-qm", "Initial proposal")
     local_checkout_git(fork, "fetch", "origin")
     local_checkout_git(
         fork, "worktree", "add", "-b", "pr-branch", str(worktree), "origin/pr-branch"
     )
     initial = local_checkout_git(worktree, "rev-parse", "HEAD")
-    (origin / "renderer.txt").write_text("proposed renderer\n")
+    (origin / "renderer.txt").write_text("newer proposal\n")
     local_checkout_git(origin, "add", "renderer.txt")
     local_checkout_git(origin, "commit", "-qm", "update PR")
     base_remote, base_branch = origin, "main"
@@ -2970,9 +2973,10 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
             base_remote, "rev-parse", base_branch
         )
         if base_repo != "fork/repo":
-            patch = local_checkout_git(path, "diff", base_ref, "HEAD", "--", "renderer.txt")
+            patch = local_checkout_git(path, "diff", base_ref, "--", "renderer.txt")
             assert "-parent release renderer" in patch
-            assert "+proposed renderer" in patch
+            assert "+checked-out proposal" in patch
+            assert "+newer proposal" not in patch
         return SimpleNamespace(session=None, pane_id="terminal_40", pane_title="diff", cwd=path)
 
     monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_diff)
@@ -2986,7 +2990,7 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     assert local_checkout_git(worktree, "config", "remote.origin.url") == (
         "https://github.com/fork/repo.git"
     )
-    if authored:
+    if authored or base_repo != "fork/repo":
         assert local_checkout_git(worktree, "rev-parse", "HEAD") == initial
     else:
         assert local_checkout_git(worktree, "rev-parse", "HEAD") == local_checkout_git(

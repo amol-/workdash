@@ -301,7 +301,7 @@ def prepare_branch_diff(
     base = github_client.fetch_branchdiff_base(item) if head is not None else None
     if head is not None and head[1].lower() != item.repo.lower():
         path, reused = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
-        if reused:
+        if reused and refresh_existing_upstream:
             git.refresh_pr_head(path, head)
         assert base is not None
         return path, git.fetch_pull_request_base(path, item.repo, item.number, base)
@@ -567,9 +567,9 @@ def _prepare_fork_checkout(
     if existing is not None and git.branch_tracks_repository(existing, branch, repo):
         return existing, True
 
-    # A private clone keeps this PR's branch out of the fork's ordinary worktrees.
+    # A private clone keeps this PR's branch out of ordinary worktrees and survives issue linking.
     private = Path(workdir).expanduser() / ".workdash-fork-inspections" / item.repo.lower()
-    path = worktree_path(str(private / str(item.number)), repo, worktree_item_number(item))
+    path = worktree_path(str(private / str(item.number)), repo, item.number)
     with _clone_destination(path, repo, git=git) as create:
         if create:
             github.clone_repository(repo, path, branch=branch)

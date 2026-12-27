@@ -4146,16 +4146,14 @@ def test_fork_inspection_checkout_and_unrelated_issue_coexist(
 
     if issue_first:
         issue_checkout = open_issue_with_local_upstream()
-    pr = make_linked_pr(99, 42)
+    pr = make_pr(99)
     git_helper = GitHelper()
-    checkout, branch = prepare_review_checkout(
-        str(tmp_path), pr, git=git_helper, github_client=github
+    checkout, _ = prepare_branch_diff(
+        str(tmp_path), pr, git=git_helper, github_client=github, refresh_existing_upstream=False
     )
-    assert checkout == tmp_path / ".workdash-fork-inspections/owner/repo/99/fork_repo_42"
     assert git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir") == str(
         checkout / ".git"
     )
-    assert branch == "issue-42"
     if not issue_first:
         issue_checkout = open_issue_with_local_upstream()
 
@@ -4184,9 +4182,18 @@ def test_fork_inspection_checkout_and_unrelated_issue_coexist(
         f"{initial}^{{tree}}",
     )
     git(fork, "update-ref", "refs/heads/issue-42", updated)
+    (checkout / "renderer.txt").write_text("local renderer edit\n")
+    git(checkout, "add", "renderer.txt")
+    pr.closing_issue_numbers = (42,)
+    diff_checkout, base = prepare_branch_diff(
+        str(tmp_path), pr, git=git_helper, github_client=github, refresh_existing_upstream=False
+    )
+    assert diff_checkout == checkout
+    assert "+local renderer edit" in git(diff_checkout, "diff", base, "--", "renderer.txt")
+    assert git(diff_checkout, "rev-parse", "HEAD") == initial
     assert prepare_review_checkout(str(tmp_path), pr, git=git_helper, github_client=github) == (
         checkout,
-        branch,
+        "issue-42",
     )
     assert git(checkout, "rev-parse", "HEAD") == initial
     diff_checkout, base = prepare_branch_diff(
