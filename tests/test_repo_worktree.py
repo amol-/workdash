@@ -2347,12 +2347,12 @@ def test_issue_request_joins_creator_that_registers_after_its_initial_lookup(
 
 
 def test_resume_waits_when_checkout_appears_after_publication_probe(
-    tmp_path, monkeypatch, checkout_clone, observe_checkout_wait, pause_git_hook
+    tmp_path, monkeypatch, local_origin, observe_checkout_wait, pause_git_hook
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import current_thread
 
-    main, _ = checkout_clone
+    main, _, github = local_origin
     path = tmp_path / "owner_repo_42"
     gate, wait_for_hook = pause_git_hook
     hook = main / ".git/hooks/post-checkout"
@@ -2386,14 +2386,16 @@ def test_resume_waits_when_checkout_appears_after_publication_probe(
     monkeypatch.setattr(worktree_module, "_creation_lock", PauseAfterObservation())
     monkeypatch.setattr(git, "find_worktree_for_branch", find_fallback)
     issue, pr = make_issue(), make_pr(99)
-    github = MagicMock()
+
+    def select():
+        return select_pull_request_checkout(
+            str(tmp_path), issue, pr, ("issue-42", issue.repo), explicit=False, git=git
+        )
 
     def follow():
         nonlocal follower_thread
         follower_thread = current_thread()
-        selection = select_pull_request_checkout(
-            str(tmp_path), issue, pr, ("issue-42", issue.repo), explicit=False, git=git
-        )
+        selection = select()
         assert not selection.exists(), "resume exposed the checkout while its hook was running"
         return selection.resolve(github_client=github)
 
@@ -2416,6 +2418,10 @@ def test_resume_waits_when_checkout_appears_after_publication_probe(
             with pytest.raises(RuntimeError, match="Failed to create worktree"):
                 worker.result(5)
     assert not path.exists()
+
+    hook.unlink()
+    assert select().resolve(github_client=github).path == path
+    assert select().exists()
 
 
 @pytest.mark.parametrize(

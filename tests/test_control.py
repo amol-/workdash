@@ -6354,18 +6354,110 @@ def test_resumed_default_branch_uses_checkout_published_by_another_issue(
         launch.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    "claim", ["orphaned", "active", "stopped", "reselected-orphan", "reselected-active"]
-)
+@pytest.mark.parametrize("claim", ["orphaned", "active", "reselected-orphan", "reselected-active"])
 def test_resumed_review_settles_coding_claims_before_starting(
-    monkeypatch,
-    tmp_path,
-    local_checkout_git,
-    observe_lock_contention,
-    pause_git_hook,
-    observe_checkout_wait,
-    claim,
+    monkeypatch, tmp_path, local_checkout_git, pause_git_hook, observe_checkout_wait, claim
 ):
+    reselected = claim.startswith("reselected-")
+    entry, resumed, paths, panes, close_pane = _resumed_review_session(
+        monkeypatch, tmp_path, local_checkout_git, reselected=reselected
+    )
+    session, issue = entry.owner, resumed.target.issue
+    canonical, _, selected = paths
+    initial_panes = len(panes)
+
+    def review(*_args, **kwargs):
+        assert not panes, "resumed review started while a coding pane still held the checkout"
+        assert kwargs["document"].is_relative_to(selected)
+        # The review pane's lifetime must not hold any coding path guard.
+        with session._protect_coding_paths(paths, wait=False) as protected:
+            assert protected
+        return {"status": "reviewed"}
+
+    reviewer = MagicMock(side_effect=review)
+    monkeypatch.setattr(control_module, "review_pull_request", reviewer)
+    active = claim in {"active", "reselected-active"}
+    if active:
+        _supervise_pane(session, selected, 9, issue)
+    wait = MagicMock()
+    monkeypatch.setattr(entry, "_wait_for_pane", wait)
+
+    if reselected:
+        monkeypatch.setattr(
+            control_module,
+            "launch_terminal_context",
+            lambda path, **kwargs: SimpleNamespace(
+                cwd=path, session=None, pane_title="terminal", pane_id="terminal_10"
+            ),
+        )
+        gate, wait_for_hook = pause_git_hook
+        hook = tmp_path / "owner_repo" / ".git/hooks/post-checkout"
+        hook.write_text(
+            f'#!/bin/sh\nif [ "$PWD" = {shlex.quote(str(canonical))} ]; then\n{gate}\nfi\n'
+        )
+        hook.chmod(0o755)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            creator = pool.submit(session.terminal, target=format_work_item_id(issue))
+            with wait_for_hook("issue checkout did not reach its hook", worker=creator):
+                reviewing = pool.submit(entry._review_and_merge, resumed.result, resumed, "pi")
+                assert observe_checkout_wait.wait(5), "review did not wait for publication"
+                assert not reviewing.done()
+                close_pane.assert_not_called()
+            assert creator.result(5)["cwd"] == str(canonical)
+            assert reviewing.result(5) is active
+    else:
+        assert entry._review_and_merge(resumed.result, resumed, "pi") is active
+
+    if active:
+        assert wait.call_args.args[0]["pane_id"] == "terminal_9"
+        close_pane.assert_not_called()
+        reviewer.assert_not_called()
+        if not reselected:
+            session.backend.github_client.fetch_launch_context.assert_not_called()
+    else:
+        wait.assert_not_called()
+        reviewer.assert_called_once()
+        assert close_pane.call_count == initial_panes
+
+
+def test_resumed_review_cancelled_during_coding_guard_releases_waiting_manual_review(
+    monkeypatch, tmp_path, local_checkout_git, observe_lock_contention
+):
+    entry, resumed, paths, _, close_pane = _resumed_review_session(
+        monkeypatch, tmp_path, local_checkout_git
+    )
+    session, pr = entry.owner, resumed.target.pr
+    canonical = paths[0]
+    reviewer = MagicMock(return_value={"status": "reviewed"})
+    monkeypatch.setattr(control_module, "review_pull_request", reviewer)
+    session._autodispatch[entry.id] = entry
+    wait_for_settlement = observe_lock_contention(
+        session._coding_checkout_locks, str(canonical.resolve())
+    )
+    waiting_for_review = Event()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with session._protect_coding_paths((canonical,)):
+            reviewing = pool.submit(entry._review_and_merge, resumed.result, resumed, "pi")
+            assert wait_for_settlement(), "review did not contend on the claim guard"
+            starting = session._starting_reviews[(pr.repo, pr.number)]
+            get_review = starting.result
+
+            def join_review():
+                waiting_for_review.set()
+                return get_review(5)
+
+            monkeypatch.setattr(starting, "result", join_review)
+            manual = pool.submit(session.review, target=format_work_item_id(pr))
+            assert waiting_for_review.wait(5), "manual review did not join the pending startup"
+            assert session.stop_autodispatch(entry.id)["status"] == "stopped"
+        assert reviewing.result(5) is False
+        assert manual.result(5)["status"] == "reviewed"
+    close_pane.assert_not_called()
+    reviewer.assert_called_once()
+    assert reviewer.call_args.kwargs["stop_event"] is None
+
+
+def _resumed_review_session(monkeypatch, tmp_path, git, *, reselected=False):
     from workdash.autodispatch import (
         _AutodispatchSession,
         _ResumedPullRequest,
@@ -6373,13 +6465,11 @@ def test_resumed_review_settles_coding_claims_before_starting(
     )
     from workdash.work_state import PullRequestWorkState
 
-    git = local_checkout_git
     main, origin = tmp_path / "owner_repo", tmp_path / "origin"
     canonical, linked_path, selected = (tmp_path / f"owner_repo_{n}" for n in (1, 2, 3))
     for branch in ("issue-1", "feature"):
         git(origin, "branch", branch)
     git(main, "fetch", "origin")
-    reselected = claim.startswith("reselected-")
     if not reselected:
         git(main, "worktree", "add", "--track", "-b", "issue-1", str(canonical), "origin/issue-1")
     git(main, "worktree", "add", "--track", "-b", "feature", str(selected), "origin/feature")
@@ -6389,7 +6479,6 @@ def test_resumed_review_settles_coding_claims_before_starting(
         for i, path in enumerate(paths, 7)
         if not reselected or path == selected
     ]
-    initial_panes = len(panes)
     issue, linked = [_work_item(number=n, title="Issue") for n in (1, 2)]
     pr = replace(
         _work_item(number=3, title="PR", item_type=WorkItemType.PR),
@@ -6429,94 +6518,14 @@ def test_resumed_review_settles_coding_claims_before_starting(
     def close(_session, pane_id):
         panes[:] = [pane for pane in panes if f"terminal_{pane['id']}" != pane_id]
 
-    def review(*_args, **kwargs):
-        if kwargs["stop_event"] is not None:
-            assert not panes, "resumed review started while a coding pane still held the checkout"
-        assert kwargs["document"].is_relative_to(selected)
-        # The review pane's lifetime must not hold any coding path guard.
-        with session._protect_coding_paths(paths, wait=False) as protected:
-            assert protected
-        return {"status": "reviewed"}
-
     monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda _: list(panes))
     close_pane = MagicMock(side_effect=close)
     monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close_pane)
-    reviewer = MagicMock(side_effect=review)
-    monkeypatch.setattr(control_module, "review_pull_request", reviewer)
-    active = claim in {"active", "reselected-active"}
-    if active:
-        _supervise_pane(session, selected, 9, issue)
     entry = _AutodispatchSession(session, "owner/repo#1", None, "pi", automerge=False)
-    wait = MagicMock()
-    monkeypatch.setattr(entry, "_wait_for_pane", wait)
     target = _ResumedPullRequestTarget(issue, pr, explicit=True)
     result = {"status": "finished", "item_id": format_work_item_id(issue), "session": "test"}
     resumed = _ResumedPullRequest(result, target, state, None)
-
-    if claim == "stopped":
-        session._autodispatch[entry.id] = entry
-        wait_for_settlement = observe_lock_contention(
-            session._coding_checkout_locks, str(canonical.resolve())
-        )
-        waiting_for_review = Event()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            with session._protect_coding_paths((canonical,)):
-                reviewing = pool.submit(entry._review_and_merge, result, resumed, "pi")
-                assert wait_for_settlement(), "review did not contend on the claim guard"
-                starting = session._starting_reviews[(pr.repo, pr.number)]
-                get_review = starting.result
-
-                def join_review():
-                    waiting_for_review.set()
-                    return get_review(5)
-
-                monkeypatch.setattr(starting, "result", join_review)
-                manual = pool.submit(session.review, target=format_work_item_id(pr))
-                assert waiting_for_review.wait(5), "manual review did not join the pending startup"
-                assert session.stop_autodispatch(entry.id)["status"] == "stopped"
-            assert reviewing.result(5) is False
-            assert manual.result(5)["status"] == "reviewed"
-        close_pane.assert_not_called()
-        reviewer.assert_called_once()
-        assert reviewer.call_args.kwargs["stop_event"] is None
-        return
-
-    if reselected:
-        monkeypatch.setattr(
-            control_module,
-            "launch_terminal_context",
-            lambda path, **kwargs: SimpleNamespace(
-                cwd=path, session=None, pane_title="terminal", pane_id="terminal_10"
-            ),
-        )
-        gate, wait_for_hook = pause_git_hook
-        hook = main / ".git/hooks/post-checkout"
-        hook.write_text(
-            f'#!/bin/sh\nif [ "$PWD" = {shlex.quote(str(canonical))} ]; then\n{gate}\nfi\n'
-        )
-        hook.chmod(0o755)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            creator = pool.submit(session.terminal, target=format_work_item_id(issue))
-            with wait_for_hook("issue checkout did not reach its hook", worker=creator):
-                reviewing = pool.submit(entry._review_and_merge, result, resumed, "pi")
-                assert observe_checkout_wait.wait(5), "review did not wait for publication"
-                assert not reviewing.done()
-                close_pane.assert_not_called()
-            assert creator.result(5)["cwd"] == str(canonical)
-            assert reviewing.result(5) is active
-    else:
-        assert entry._review_and_merge(result, resumed, "pi") is active
-
-    if active:
-        assert wait.call_args.args[0]["pane_id"] == "terminal_9"
-        close_pane.assert_not_called()
-        reviewer.assert_not_called()
-        if not reselected:
-            github.fetch_launch_context.assert_not_called()
-    else:
-        wait.assert_not_called()
-        reviewer.assert_called_once()
-        assert close_pane.call_count == initial_panes
+    return entry, resumed, paths, panes, close_pane
 
 
 def test_resumed_work_claim_leaves_an_orphaned_pane_alone(monkeypatch, tmp_path):
