@@ -63,6 +63,7 @@ def review_state(monkeypatch, tmp_path):
     backend = MagicMock()
     backend.github_client.work_pull_request.return_value.state = "OPEN"
     backend.github_client.work_pull_request.return_value.head_sha = head
+    backend.github_client.work_pull_request.return_value.linked_issues = ()
     backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
     backend.github_client.fetch_launch_context.return_value = {
         "state": "OPEN",

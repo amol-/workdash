@@ -68,7 +68,7 @@ This work originates from a todo; never disclose or reference the todo in the pu
 {%include "autostart_implement.txt"%}
 {%include "action_block.txt"%}
 %end
-%if action == "address_review" and review_round >= 3
+%if action == "address_review" and review_round >= 2
 {%include "section_review_round.txt"%}
 %end
 %if decompose

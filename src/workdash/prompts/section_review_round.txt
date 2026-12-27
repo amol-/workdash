@@ -1,5 +1,9 @@
-%if review_round >= 5
-This is review round ${review_round} for this work item. Review findings have now recurred across several rounds, which often means the implementation approach itself is creating corner cases faster than they can be fixed. Stop and rethink the design before making further changes. Simplify the implementation to reduce the risk of bugs rather than patching more symptoms.
+%if review_round % 3 == 0
+This is review round ${review_round} for this work item. Recurring findings strongly suggest the design itself is overcomplicated. Strongly evaluate opportunities for a simpler design with acceptable trade-offs before patching further symptoms. This calls for evaluation, not a rewrite: keep what works.
 %else
-This is review round ${review_round} for this work item. Recurring review findings can signal that the current approach is more complicated than the work requires. Consider whether a simpler approach would satisfy the reviewers with less code.
+%if review_round % 3 == 2
+This is review round ${review_round} for this work item. Seriously evaluate opportunities for simplification: a failed review frequently suggests scope creep or an overcomplicated, thus fragile, implementation.
+%else
+This is review round ${review_round} for this work item.
+%end
 %end

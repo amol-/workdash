@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -251,6 +252,18 @@ def _no_answering_dashboard(monkeypatch):
 
 
 @pytest.fixture
+def manual_autodispatch_poll(monkeypatch):
+    """Drive real panel refreshes without racing the periodic refresh."""
+
+    def disable_periodic_poll(app):
+        panel = app.autodispatch_panel
+        monkeypatch.setattr(panel, "set_interval", Mock())
+        return panel._poll_autodispatch_progress
+
+    return disable_periodic_poll
+
+
+@pytest.fixture
 def fake_branch_gh(monkeypatch):
     """Let branch lookups share a command stub with the synchronous gh calls in these tests."""
 
@@ -421,6 +434,23 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
             return fullscreen, panes() == tiled
 
     return quit_while_loading
+
+
+def stub_review_git(monkeypatch, session, worktree):
+    """Use a distinct checkout directory when the test is not about Git worktrees."""
+
+    @contextmanager
+    def detached_worktree(repo, ref, *, prefix, name, warn_on_cleanup_failure=False):
+        assert repo == worktree
+        with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+            checkout = Path(directory) / name
+            checkout.mkdir()
+            yield checkout
+
+    (worktree / "info").mkdir()
+    monkeypatch.setattr(session.git, "get_git_path", lambda path, repo: repo / path)
+    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *_: None)
+    monkeypatch.setattr(session.git, "detached_worktree", detached_worktree)
 
 
 def stub_session_dispatch(monkeypatch, session):

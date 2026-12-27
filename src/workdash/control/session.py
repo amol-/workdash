@@ -874,6 +874,16 @@ class WorkdashSession:
                 )
                 if not state or state.state != "OPEN" or not state.head_sha:
                     raise RuntimeError("Cannot determine the pull request head before review.")
+                # A merge-triggered reset applies at the next launch, not during review.
+                round_items = state.linked_issues or (item,)
+                with self._lock:
+                    review_round = max(
+                        (
+                            self._implement_rounds.get(format_work_item_id(i), 0)
+                            for i in round_items
+                        ),
+                        default=0,
+                    )
                 with checkout.detached(state.head_sha) as review_cwd:
                     result = review_pull_request(
                         item,
@@ -886,6 +896,7 @@ class WorkdashSession:
                         group=selected_group,
                         pane_callback=report_pane,
                         stop_event=stop_event,
+                        review_round=review_round,
                     )
                     result["agent"] = selected
                     result["head_sha"] = state.head_sha

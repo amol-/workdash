@@ -203,7 +203,7 @@ def test_dashboard_todo_type_and_search() -> None:
     ],
 )
 def test_dashboard_reports_dispatch_outcomes_at_startup(
-    status, iteration, error, outcome, expected
+    status, iteration, error, outcome, expected, manual_autodispatch_poll
 ) -> None:
     session = MagicMock()
     session.config = _DEFAULT_TUI_CONFIG
@@ -223,11 +223,14 @@ def test_dashboard_reports_dispatch_outcomes_at_startup(
     ]
     app = WorkdashApp(session=session)
 
+    poll = manual_autodispatch_poll(app)
+
     async def exercise() -> None:
         async with app.run_test() as pilot:
             footer = app.query_one("#status-footer", Static)
             assert expected in footer.render().plain
-            await pilot.pause(1.2)
+            await poll()
+            await pilot.pause()
             assert expected in footer.render().plain
 
     asyncio.run(exercise())
@@ -3724,7 +3727,7 @@ def test_autodispatch_refresh_retries_after_failure_without_blocking() -> None:
     asyncio.run(run())
 
 
-def test_autodispatch_updates_known_linked_pull_request_status() -> None:
+def test_autodispatch_updates_known_linked_pull_request_status(manual_autodispatch_poll) -> None:
     from dataclasses import replace
 
     now = datetime(2026, 2, 26, tzinfo=UTC)
@@ -3752,11 +3755,14 @@ def test_autodispatch_updates_known_linked_pull_request_status() -> None:
     )
     app = WorkdashApp(session=session, now_utc=now)
 
+    poll = manual_autodispatch_poll(app)
+
     async def run():
         async with app.run_test():
             table = app.query_one("#work-items", DataTable)
             assert str(table.get_row("pr:owner/repo#9")[0]).startswith("✓")
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
+            await poll()
             await wait_for_ui(lambda: str(table.get_row("pr:owner/repo#9")[0]).startswith("✗"))
             backend.load_items.assert_not_called()
             assert backend.github_client.fetch_item.call_args.args[:2] == ("owner/repo", 9)
@@ -3890,7 +3896,14 @@ def test_autodispatch_progress_preserves_scroll_away_from_selection() -> None:
             await pilot.resize_terminal(80, 10)
             await pilot.pause()
             assert table.scroll_y == 0
-            await pilot.press(*(["down"] * 49))
+            table.move_cursor(row=48)
+            await pilot.pause()
+            assert table.cursor_row == 48
+            row_y = table.region.y + table._get_row_region(48).y - int(table.scroll_y)
+            rows = app.screen._compositor.render_strips()
+            assert table.region.y + table.header_height <= row_y < table.region.bottom
+            assert "Issue 49 " in rows[row_y].text
+            await pilot.press("down")
             assert table.cursor_row == 49 and table.scroll_y > 0
 
     asyncio.run(run())
@@ -4292,7 +4305,9 @@ def test_autodispatch_lifecycle_refreshes_completed_issue_and_highlights_next(mo
             entry.thread.join(timeout=2)
 
 
-def test_autodispatch_highlights_linked_prs_when_issue_row_is_absent() -> None:
+def test_autodispatch_highlights_linked_prs_when_issue_row_is_absent(
+    manual_autodispatch_poll,
+) -> None:
     from dataclasses import replace
 
     now = datetime(2026, 2, 26, tzinfo=UTC)
@@ -4348,6 +4363,8 @@ def test_autodispatch_highlights_linked_prs_when_issue_row_is_absent() -> None:
     session.autodispatch_sessions = MagicMock(return_value=[entry])
     app = WorkdashApp(session=session, now_utc=now)
 
+    poll = manual_autodispatch_poll(app)
+
     async def run():
         async with app.run_test() as pilot:
             table = app.query_one("#work-items", DataTable)
@@ -4362,15 +4379,21 @@ def test_autodispatch_highlights_linked_prs_when_issue_row_is_absent() -> None:
             await _submit_search(app, pilot, "Same repo")
             assert table.get_row("pr:owner/repo#9")[2].style == "bold magenta"
             entry["status"] = "stopped"
-            await wait_for_ui(lambda: table.get_row("pr:owner/repo#9")[2].style == "bold")
+            await poll()
+            await pilot.pause()
+            assert table.get_row("pr:owner/repo#9")[2].style == "bold"
             entry["status"] = "running"
-            await wait_for_ui(lambda: table.get_row("pr:owner/repo#9")[2].style == "bold magenta")
+            await poll()
+            await pilot.pause()
+            assert table.get_row("pr:owner/repo#9")[2].style == "bold magenta"
             await pilot.press("/")
             assert table.get_row("pr:owner/repo#9")[2].style == "bold"
             session.work_items.remove(issue)
             app.refresh_from_session()
             entry["status"] = "stopped"
-            await wait_for_ui(lambda: table.get_row("pr:owner/repo#9")[2].style == "bold")
+            await poll()
+            await pilot.pause()
+            assert table.get_row("pr:owner/repo#9")[2].style == "bold"
             assert table.get_row("pr:other/repo#10")[2].style == "bold"
 
     asyncio.run(run())
@@ -4443,7 +4466,9 @@ def test_autodispatch_retries_all_pr_rows_after_fetch_failure() -> None:
     asyncio.run(run())
 
 
-def test_autodispatch_refresh_removes_selected_nonmatching_search_result() -> None:
+def test_autodispatch_refresh_removes_selected_nonmatching_search_result(
+    manual_autodispatch_poll,
+) -> None:
     from dataclasses import replace
 
     now = datetime(2026, 2, 26, tzinfo=UTC)
@@ -4469,12 +4494,15 @@ def test_autodispatch_refresh_removes_selected_nonmatching_search_result() -> No
     )
     app = WorkdashApp(session=session, now_utc=now)
 
+    poll = manual_autodispatch_poll(app)
+
     async def run():
         async with app.run_test() as pilot:
             await pilot.press("/", "m", "a", "t", "c", "h", "enter")
             assert app._selected_item().number == 1
             session.completed_autodispatch_item("owner/repo#ISSUE-1")
             table = app.query_one("#work-items", DataTable)
+            await poll()
             await wait_for_ui(lambda: table.row_count == 1)
             assert app._selected_item().number == 2
             assert str(table.get_row_at(0)[2]) == "Match second"
@@ -6056,7 +6084,7 @@ def test_standalone_unpublished_blocker_in_progress():
     asyncio.run(run())
 
 
-def test_existing_dashboard_clears_standalone_blocker_after_cleanup():
+def test_existing_dashboard_clears_standalone_blocker_after_cleanup(manual_autodispatch_poll):
     session = WorkdashSession(
         config=_DEFAULT_TUI_CONFIG,
         backend=MagicMock(),
@@ -6072,13 +6100,19 @@ def test_existing_dashboard_clears_standalone_blocker_after_cleanup():
     )
     app = WorkdashApp(session=session)
 
+    poll = manual_autodispatch_poll(app)
+
     async def run():
-        async with app.run_test():
+        async with app.run_test() as pilot:
             progress = app.query_one("#autodispatch-progress", Static)
-            await wait_for_ui(lambda: "terminal_21" in progress.render().plain)
+            await poll()
+            await pilot.pause()
+            assert "terminal_21" in progress.render().plain
             session.autoclose.blocked_panes.return_value = []
             scroll = app.query_one("#autodispatch-scroll")
-            await wait_for_ui(lambda: not scroll.display)
+            await poll()
+            await pilot.pause()
+            assert not scroll.display
             assert "terminal_21" not in progress.render().plain
 
     asyncio.run(run())

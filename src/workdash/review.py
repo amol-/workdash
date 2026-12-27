@@ -28,6 +28,7 @@ def review_pull_request(
     group: str | None,
     pane_callback=None,
     stop_event: threading.Event | None = None,
+    review_round: int = 0,
 ) -> dict:
     """Run a review and return the fresh completion document."""
     # The document lives in the item's own worktree, so that repository — not
@@ -60,6 +61,7 @@ def review_pull_request(
                 document,
                 context_file=context_file,
                 previous_output=output_file if attempt else None,
+                review_round=review_round,
             )
             try:
                 output = analyzer._run_analysis_command(
@@ -117,6 +119,7 @@ def build_review_prompt(
     *,
     context_file: Path,
     previous_output: Path | None = None,
+    review_round: int = 0,
 ) -> str:
     """Return the prompt one review attempt runs with.
 
@@ -127,9 +130,14 @@ def build_review_prompt(
     :param Path document: Completion document the review must write.
     :param Path context_file: File holding the GitHub context the review reads.
     :param Path | None previous_output: Output of a failed attempt, when retrying.
+    :param int review_round: How many implement actions Workdash has dispatched for
+        this work. From the third review loop the prompt tells the reviewer to focus
+        on important issues only.
     """
 
-    prompt = render_prompt("review_pull_request.txt", url=item.url, document=document)
+    prompt = render_prompt(
+        "review_pull_request.txt", url=item.url, document=document, review_round=review_round
+    )
     prompt += render_prompt("section_review_context.txt", context_file=context_file).rstrip("\n")
     if previous_output is None:
         return prompt

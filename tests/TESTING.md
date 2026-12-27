@@ -56,6 +56,79 @@ that helper in the scenario.
   Don't create or update a scenario solely to document an internal change,
   a corner case, or a formatting regression.
 
+## Keep integration tests fast
+
+- **Run Workdash components together in one process.** Fake the external
+  boundary, not the Workdash logic under test. For a dashboard menu choice,
+  record the viewer launch and assert the resulting selection, status, or focus.
+  A fake executable still starts a process; prefer an in-process substitute.
+- **Match the fake to the test.** For routing and orchestration, return known
+  facts from the fake Git or GitHub client. For command construction and
+  parsing, keep the real adapter and supply stdout, stderr, and exit status at
+  the command runner. Replace only the call you need, not the whole subprocess
+  module: the real exception classes must still work.
+- **Keep real processes where the process is part of the regression.** Use real
+  Git repositories for checkout, upstream, or dirty-worktree behavior; real
+  Zellij for shipped-plugin permissions, pane focus, shell exit, or session
+  recovery; and real children for signals, inherited environment, or cleanup.
+  Before converting a test, name the regression it catches and identify the
+  live check that still covers the boundary. Add a focused live check first if
+  none exists. Record the mapping in the PR, not in source comments.
+- **Separate fast setup from live setup.** Don't start external tools in a
+  shared fixture for tests that don't need them. Keep live fixtures isolated
+  from the developer's Workdash session and verify their processes exit.
+- **Wait for the result, not a delay.** When a fake can signal readiness, signal
+  after publishing state and wait on an event or queue with a timeout. Release
+  blocked work in `finally`, then join and assert the worker stopped. Keep
+  bounded polling for external state with no notification, and real time when
+  timing is the assertion. A timeout is a deadline, not time necessarily spent.
+
+When optimizing an existing test, compare the same test IDs in three serial
+runs before and after (`-n 0 --durations=0 --durations-min=0`). Compare median
+elapsed time and count actual process launches, not calls written in source.
+Keep assertions on observable results, including errors, ordering, and cleanup.
+
+## Focused dashboard and viewer checks
+
+Use the in-process checks when changing refreshes, the diff viewport, or view-menu
+choices. The selected tests do not launch external tools themselves; pytest still
+starts the test cleanup watcher.
+
+```bash
+PYTHONPATH=src pytest -n 0 \
+  tests/test_tui.py::test_dashboard_reports_dispatch_outcomes_at_startup \
+  tests/test_tui.py::test_autodispatch_highlights_linked_prs_when_issue_row_is_absent \
+  tests/test_branchdiff.py::test_edit_in_later_separated_hunk_keeps_viewport \
+  tests/bdd/test_features.py::test_open_the_selected_item_in_my_browser \
+  tests/bdd/test_features.py::test_back_out_of_the_view_menu
+```
+
+Use the live checks when changing pane launch, focus, exit, or subprocess cleanup.
+Put the pinned Zellij from `workdash.config.ZELLIJ_VERSION` on `PATH` and make
+sure the test environment has `pip` for building and installing the wheel.
+
+```bash
+PYTHONPATH=src pytest -n 0 \
+  tests/bdd/test_features.py::test_read_the_selected_item_without_leaving_the_dashboard_session \
+  tests/bdd/test_features.py::test_read_the_github_page_with_a_terminal_browser \
+  tests/test_conversational_agent.py::test_installed_distribution_plugin_moves_live_pane_in_real_zellij \
+  tests/test_zellij_integration.py::test_launch_pane_and_wait_blocks_until_the_pane_command_exits_in_its_group_tab \
+  tests/test_github_client.py::test_branch_lookup_reaps_gh_when_cancelled_before_receiving_its_handle
+```
+
+These are focused selections, not a partition of the suite. Run the default
+suite for broader coverage; tests outside either selection may launch real tools.
+
 ## Textual UI tests
 
-Don't add `await pilot.pause()` immediately after `await pilot.press(...)` just to let the UI settle. Textual already waits for idle while processing each key. If the test depends on a separate asynchronous operation, wait for the specific condition the test needs instead.
+- Don't add `await pilot.pause()` immediately after `await pilot.press(...)`
+  just to let the UI settle. Textual already waits for idle while processing
+  each key. For separate asynchronous work, wait for the specific condition.
+- When testing what a dashboard refresh displays, change the fake session
+  state, drive the real panel refresh, and let the next frame render. Disable
+  only the competing periodic refresh in that test. Keep focused checks that
+  automatic refresh and timed notices still work on their own.
+- Use widget cursor and scroll operations for navigation that only sets up the
+  test. Assert the starting selection and visible rows. Keep real keypresses
+  across the edge being tested, actual resize or edit actions, and assertions
+  on rendered frames or file contents.
