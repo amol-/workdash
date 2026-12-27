@@ -2985,7 +2985,7 @@ def test_edit_reuses_a_fork_checkout_found_by_branch(
     assert local_checkout_git(worktree, "config", "remote.origin.url") == (
         "https://github.com/fork/repo.git"
     )
-    if authored or base_repo != "fork/repo":
+    if authored:
         assert local_checkout_git(worktree, "rev-parse", "HEAD") == initial
     else:
         assert local_checkout_git(worktree, "rev-parse", "HEAD") == local_checkout_git(

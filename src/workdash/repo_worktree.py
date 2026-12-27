@@ -302,7 +302,12 @@ def prepare_branch_diff(
     base = github_client.fetch_branchdiff_base(item) if head is not None else None
     if head is not None and head[1].lower() != item.repo.lower():
         checkout = _prepare_fork_checkout(workdir, item, head, git=git, github=github_client)
-        checkout.refresh(reused="default" if refresh_existing_upstream else "skip")
+        # Only authored PRs take the CLI shortcut to show the checkout as-is.
+        checkout.refresh(
+            reused="default"
+            if refresh_existing_upstream or item.kind != WorkItemKind.AUTHORED_PR
+            else "skip"
+        )
         assert base is not None
         return checkout.path, git.fetch_pull_request_base(
             checkout.path, item.repo, item.number, base

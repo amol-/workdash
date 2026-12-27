@@ -199,8 +199,8 @@ def _session_vscode_editor(scenario_state, monkeypatch):
     )
 
 
-@given("a contributor's pull request targets the parent repository's release branch")
-def _contributor_pull_request(scenario_state, tmp_path, monkeypatch):
+@given("my fork pull request targets the parent repository's release branch")
+def _authored_fork_pull_request(scenario_state, tmp_path, monkeypatch):
     fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
     install_pull_request_diff_github(scenario_state, monkeypatch)
     scenario_state["github_lookup_installed"] = True
@@ -210,7 +210,7 @@ def _contributor_pull_request(scenario_state, tmp_path, monkeypatch):
     _fake_pane_editor_launches(scenario_state, monkeypatch, action="diff")
 
 
-@given("the contributor has published a newer renderer than the one in my checkout")
+@given("I have published a newer renderer than the one in my checkout")
 def _publish_newer_renderer(scenario_state, tmp_path):
     session = scenario_state["api_session"]
     checkout, _ = session.prepare_branch_diff(scenario_state["diff_item"])
