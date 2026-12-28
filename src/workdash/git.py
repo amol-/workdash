@@ -27,6 +27,7 @@ _repository_locks: WeakValueDictionary[Path | tuple[Path, str], Lock] = WeakValu
 
 # Linked worktree HEADs are private; fetch never updates them.
 _FETCH_CONFIG = ("-c", "fetch.hideRefs=worktrees/")
+_UPSTREAM_REFS = "refs/remotes/upstream/"
 
 
 class BinaryFileError(ValueError):
@@ -690,9 +691,8 @@ class GitHelper:
         """Set the fork's parent when preparing a checkout, then fetch its base refs."""
         with self._repository_write_lock(checkout):
             try:
-                _, parent = self._upstream_source(checkout)
                 if repo is not None and (
-                    parent != repo.lower()
+                    self._upstream_source(checkout)[1] != repo.lower()
                     or (self.remote_repo(checkout, "upstream") or "").lower() != repo.lower()
                 ):
                     existing = subprocess.run(
@@ -709,15 +709,29 @@ class GitHelper:
                         capture_output=True,
                         text=True,
                     )
-                    _, parent = self._upstream_source(checkout)
             except (subprocess.CalledProcessError, OSError) as exc:
                 raise RuntimeError(
                     f"Cannot inspect or configure upstream in {checkout}: {safe_error(exc)}"
                 ) from exc
-            if parent:
-                self._refresh_upstream_comparison(checkout, parent)
-            else:
-                self._fetch_remote(checkout, "upstream")
+            source = self._full_upstream_fetch_source(checkout)
+            self._fetch_remote(checkout, "upstream")
+            if source is None or self._full_upstream_fetch_source(checkout) != source:
+                return
+
+            parent, _, _ = source
+            namespace = f"{self._fork_diff_namespace(parent)}/"
+            try:
+                refs = self._comparison_ref_snapshot(checkout, _UPSTREAM_REFS, namespace)
+            except (subprocess.CalledProcessError, OSError, UnicodeError):
+                return  # Branch Diff can refresh its cache separately.
+            # A full native fetch with pruning verifies unchanged tips and missing branches too.
+            updates = {}
+            for ref, sha in refs.items():
+                if ref.startswith(namespace):
+                    tip = refs.get(f"{_UPSTREAM_REFS}{ref.removeprefix(namespace)}")
+                    if tip != sha:
+                        updates[ref] = tip
+            self._write_comparison_refs(checkout, updates)
 
     def cache_cloned_upstream(self, checkout: Path) -> None:
         """Record gh's parent refs before the fresh clone can change upstream."""
@@ -883,7 +897,10 @@ class GitHelper:
             try:
                 upstream_url, parent = self._upstream_source(checkout)
                 if parent == repo.lower():
-                    self._refresh_upstream_comparison(checkout, parent)
+                    if refresh:
+                        self._refresh_upstream_comparison(checkout, parent)
+                    else:
+                        self._fetch_comparison_refs(checkout, "upstream", parent)
                 else:
                     # A published diff must not repoint the remote used by other worktrees.
                     self._fetch_comparison_refs(
@@ -1048,13 +1065,16 @@ class GitHelper:
                             "finish or abort the in-progress revert before retrying."
                         )
                 else:
-                    subprocess.run(
-                        ["git", "switch", default_branch],
-                        cwd=main_path,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
+                    # Git checks occupancy before it moves HEAD; exclude registration of
+                    # just this branch without blocking other checkouts on the switch hook.
+                    with self._branch_checkout_lock(main_path, default_branch):
+                        subprocess.run(
+                            ["git", "switch", default_branch],
+                            cwd=main_path,
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
                 subprocess.run(
                     ["git", "merge", "--ff-only", upstream],
                     cwd=main_path,
@@ -1107,6 +1127,7 @@ class GitHelper:
                                     check=True,
                                     capture_output=True,
                                     text=True,
+                                    errors="replace",
                                 )
                             except subprocess.CalledProcessError:
                                 # Git can write the ref before it fails to configure tracking.
@@ -1125,12 +1146,13 @@ class GitHelper:
                     )
             except FileNotFoundError as exc:
                 raise RuntimeError(
-                    f"Failed to create worktree for branch {branch}: "
+                    f"Failed to create worktree for branch {branch}: {str(wt_path)!r}: "
                     "git is not installed or not on PATH."
                 ) from exc
             except (subprocess.CalledProcessError, OSError) as exc:
                 raise RuntimeError(
-                    f"Failed to create worktree for branch {branch}: {safe_error(exc)}"
+                    f"Failed to create worktree for branch {branch}: {str(wt_path)!r}: "
+                    f"{_checkout_error(exc)}"
                 ) from exc
             if pr_head_repo is not None:
                 # Verify before moving an existing branch; a verified divergent checkout is kept.
@@ -1335,15 +1357,18 @@ class GitHelper:
 
     def _conflicting_github_rewrite(self, checkout: Path, remote: str, repo: str) -> str | None:
         """Keep the configured identity for transport rewrites that do not name a GitHub repo."""
-        result = subprocess.run(
+        effective = self._github_upstream_repo(self._fetch_url(checkout, remote).strip())
+        return effective.lower() if effective and effective.lower() != repo else None
+
+    @staticmethod
+    def _fetch_url(checkout: Path, remote: str) -> str:
+        return subprocess.run(
             ["git", "ls-remote", "--get-url", "--", remote],
             cwd=checkout,
             capture_output=True,
             text=True,
             check=True,
-        )
-        effective = self._github_upstream_repo(result.stdout.strip())
-        return effective.lower() if effective and effective.lower() != repo else None
+        ).stdout.removesuffix("\n")
 
     @staticmethod
     def _fetch_destination(destination: str) -> str:
@@ -1384,13 +1409,33 @@ class GitHelper:
                 return oid
         return None
 
-    def _comparison_ref_snapshot(self, checkout: Path, prefix: str) -> dict[str, str]:
+    def _full_upstream_fetch_source(self, checkout: Path) -> tuple[str, str, str] | None:
+        """Verify the source and exact mapping needed to mirror the parent locally."""
+        with suppress(subprocess.CalledProcessError, OSError, UnicodeError):
+            url, parent = self._upstream_source(checkout)
+            if parent is None:
+                return None
+            specs = subprocess.run(
+                ["git", "config", "--null", "--get-all", "remote.upstream.fetch"],
+                cwd=checkout,
+                capture_output=True,
+                text=True,
+            )
+            # Leave any other mapping to explicit Branch Diff instead of interpreting refspecs.
+            if specs.returncode == 0 and specs.stdout == f"+refs/heads/*:{_UPSTREAM_REFS}*\0":
+                effective_url = self._fetch_url(checkout, "upstream")
+                effective_parent = self._github_upstream_repo(effective_url)
+                if effective_parent is None or effective_parent.lower() == parent:
+                    return parent, url, effective_url
+        return None
+
+    def _comparison_ref_snapshot(self, checkout: Path, *prefixes: str) -> dict[str, str]:
         result = subprocess.run(
             [
                 "git",
                 "for-each-ref",
                 "--format=%(if)%(symref)%(then)%(else)%(refname) %(objectname)%(end)",
-                prefix,
+                *prefixes,
             ],
             cwd=checkout,
             check=True,
@@ -1500,11 +1545,14 @@ class GitHelper:
                 f"Failed to fetch {remote} in {checkout}: {safe_error(exc)}"
             ) from exc
 
-    def _write_comparison_refs(self, checkout: Path, confirmed: dict[str, str]) -> None:
-        """Cache previously verified refs without requiring the write to succeed."""
+    def _write_comparison_refs(self, checkout: Path, confirmed: dict[str, str | None]) -> None:
+        """Cache verified tips or deletions without requiring the transaction to succeed."""
         if not confirmed:
             return
-        payload = "".join(f"update {ref} {sha}\n" for ref, sha in confirmed.items())
+        payload = "".join(
+            f"update {ref} {sha}\n" if sha is not None else f"delete {ref}\n"
+            for ref, sha in confirmed.items()
+        )
         try:
             subprocess.run(
                 ["git", "update-ref", "--no-deref", "--stdin"],
@@ -1610,6 +1658,7 @@ class GitHelper:
 
     def _add_worktree(self, repo_path: Path, path: Path, ref: str, *, detach: bool = False) -> None:
         args = [*(["--detach"] if detach else []), str(path), ref]
+        branch_guard = nullcontext() if detach else self._branch_checkout_lock(repo_path, ref)
 
         def add_with_native_hooks() -> None:
             self._remove_worktree(repo_path, path)
@@ -1619,15 +1668,17 @@ class GitHelper:
                 check=True,
                 capture_output=True,
                 text=True,
+                errors="replace",
             )
 
-        with self._registration_lock(repo_path):
+        with branch_guard, self._registration_lock(repo_path):
             subprocess.run(
                 ["git", "worktree", "add", "--no-checkout", *args],
                 cwd=repo_path,
                 check=True,
                 capture_output=True,
                 text=True,
+                errors="replace",
             )
             configured = self._post_checkout_config(repo_path)
             if configured != self._post_checkout_config(path):
@@ -1639,6 +1690,7 @@ class GitHelper:
             check=True,
             capture_output=True,
             text=True,
+            errors="replace",
         )
         env = None
         if configured:
@@ -1646,7 +1698,7 @@ class GitHelper:
             if configured != self._post_checkout_config(path) or (
                 self._post_checkout_file(repo_path) != self._post_checkout_file(path)
             ):
-                with self._registration_lock(repo_path):
+                with branch_guard, self._registration_lock(repo_path):
                     add_with_native_hooks()
                 return
             command = ["git", "hook", "run"]
@@ -1680,6 +1732,7 @@ class GitHelper:
                 check=True,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 stdin=subprocess.DEVNULL,
                 env=env,
             )
@@ -1693,6 +1746,7 @@ class GitHelper:
                 check=True,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 stdin=subprocess.DEVNULL,
                 env=env,
             )
@@ -1733,6 +1787,11 @@ class GitHelper:
             check=True,
             capture_output=True,
             text=True,
+        )
+
+    def _branch_checkout_lock(self, repo_path: Path, branch: str) -> Lock:
+        return _git_write_lock(
+            (self.get_git_path("config", repo_path).parent.resolve(), f"refs/heads/{branch}")
         )
 
     def _registration_lock(self, repo_path: Path) -> Lock:
@@ -1924,6 +1983,36 @@ def verify_pr_checkout(path: str | Path, head: tuple[str, str] | None, *, git: G
             f"Cannot verify worktree {path} is on {repo}'s branch {branch}. "
             "Verify the checkout and configure its upstream to the PR head branch."
         )
+
+
+def _checkout_error(error: subprocess.CalledProcessError | OSError) -> str:
+    """Keep a short recovery hint for the caller; logs still use safe_error."""
+    if not isinstance(error, subprocess.CalledProcessError):
+        return safe_error(error)
+    stderr = error.stderr or ""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode(errors="replace")
+    stderr = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", stderr)
+    stderr = "".join(char for char in stderr if char.isprintable() or char in "\n\t")
+    # Git can echo a multi-line filter command verbatim, including private arguments.
+    stderr = re.sub(
+        r"(?ms)^error: (?:(?:read from )?external filter '.*?' "
+        r"(?:failed(?: \d+)?|(?:is not available|signaled that)[^\n]*)"
+        r"|cannot (?:fork to run|feed the input to) external filter '.*?')$",
+        "",
+        stderr,
+    )
+    sensitive = re.compile(
+        r"^(?:error|fatal): cannot (?:run|exec|fork\(\) for)\b"
+        r"|\b(?:authorization\s*:|(?:password|passwd|token|credential|api[-_ ]key)\s*[:=])",
+        re.IGNORECASE,
+    )
+    stderr = "\n".join(line for line in stderr.split("\n") if not sensitive.search(line))
+    stderr = re.sub(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "[redacted URL]", stderr)
+    diagnostic = " ".join(stderr.split())
+    if len(diagnostic) > 500:
+        diagnostic = f"{diagnostic[:500]}…"
+    return f"Git failed (exit {error.returncode})" + (f": {diagnostic}" if diagnostic else "")
 
 
 def _git_write_lock(key: Path | tuple[Path, str]) -> Lock:

@@ -258,7 +258,7 @@ def prepare_review_checkout(
             workdir, resume_issue, item, (branch, repo), explicit=explicit_resume, git=git
         )
         checkout = selection.resolve(github_client=github_client)
-        checkout.refresh()
+        # Resolution verifies tracking; the detached review only needs the observed head.
         remote, branch = git.get_tracking_branch(checkout.path) or ("origin", branch)
     else:
         checkout = _prepare_item_worktree(
@@ -500,16 +500,13 @@ def analysis_worktree(
     main = main_repo_path(workdir, repo)
     wt = worktree_path(workdir, repo, worktree_item_number(item), todo=item.todo_target is not None)
 
-    def find_existing() -> Path | None:
-        return existing_worktree_path(workdir, item, git=git) or existing_worktree_for_branch(
+    _probe_workdir_case(main.parent.resolve())
+    # Choose only after a same-issue creator publishes, but refresh outside the reservation.
+    with _reserve_creation((*_checkout_keys(wt, repo), *_branch_keys(main, repo, branch))):
+        existing = existing_worktree_path(workdir, item, git=git) or existing_worktree_for_branch(
             workdir, repo, branch, git=git
         )
-
-    existing = find_existing()
-    if existing is None and wt.exists() and _is_published(wt):
-        # The creator may have published after discovery skipped the private path.
-        existing = find_existing()
-        if existing is None and wt.exists() and _is_published(wt) and wt.exists():
+        if existing is None and _checkout_presence(wt) != "absent":
             _require_repository_paths(repo, wt, git=git)
             raise RuntimeError(f"Worktree path {wt} is already occupied.")
     if existing is not None:

@@ -6,6 +6,7 @@ import pytest
 
 from workdash import git as git_module
 from workdash.git import BinaryFileError, GitHelper
+from workdash.log_diagnostics import safe_error
 
 _FETCH = ["git", "-c", "fetch.hideRefs=worktrees/", "fetch"]
 
@@ -182,6 +183,104 @@ def test_fast_forward_default_branch_reports_failure_without_hook_stderr(tmp_pat
     assert "exit 1" in str(failure.value)
     assert isinstance(failure.value.__cause__, subprocess.CalledProcessError)
     assert "synthetic-hook-output" in failure.value.__cause__.stderr
+
+
+def test_root_switch_excludes_registration_only_for_its_destination(
+    tmp_path, observe_lock_contention, pause_git_hook
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    commit_everything(repo)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    git("branch", "unrelated")
+    git("switch", "-c", "feature")
+    (repo / ".gitattributes").write_text("published.txt filter=pause-switch\n")
+    (repo / "published.txt").write_text("upstream change\n")
+    git("add", ".")
+    git("commit", "-m", "Add published file")
+    git("update-ref", "refs/remotes/origin/feature", "HEAD")
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feature")
+    git("switch", "main")
+    gate, wait_for_hook = pause_git_hook
+    # The smudge filter runs after Git checks occupancy but before it switches HEAD.
+    git("config", "filter.pause-switch.smudge", f'[ "${{PWD##*/}}" != repo ] || {gate}; cat')
+    git("config", "filter.pause-switch.required", "true")
+    feature_path, unrelated_path = tmp_path / "feature", tmp_path / "unrelated"
+    wait_for_branch = observe_lock_contention(
+        git_module._repository_locks, ((repo / ".git").resolve(), "refs/heads/feature")
+    )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        switching = pool.submit(GitHelper().fast_forward_default_branch, repo)
+        with wait_for_hook("Git switch did not reach the checkout filter", worker=switching):
+            adding = pool.submit(GitHelper().create_worktree, repo, feature_path, "feature", None)
+            assert wait_for_branch(), "registration did not wait for the in-flight destination"
+            pool.submit(
+                GitHelper().create_worktree, repo, unrelated_path, "unrelated", None
+            ).result(3)
+        switching.result(5)
+        with pytest.raises(RuntimeError, match="Failed to create worktree for branch feature"):
+            adding.result(5)
+
+    assert git("branch", "--show-current") == "feature"
+    assert (repo / "published.txt").read_text() == "upstream change\n"
+    assert not feature_path.exists()
+    assert GitHelper().get_current_branch(unrelated_path) == "unrelated"
+
+
+def test_create_worktree_surfaces_bounded_hook_diagnostic_without_logging_it(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    commit_everything(repo)
+    hook = repo / ".git/hooks/post-checkout"
+    hook.write_text(
+        "#!/bin/sh\n"
+        "printf '\\033[31mInstall the project toolchain\\033[0m\\n' >&2\n"
+        "echo 'https://user:secret@example.com/repo?token=private' >&2\n"
+        "echo 'Authorization: Bearer synthetic-header-token' >&2\n"
+        f"printf '{'x' * 1000}\\377\\n' >&2\n"
+        "exit 1\n"
+    )
+    hook.chmod(0o755)
+    subprocess.run(["git", "config", "core.hooksPath", str(hook.parent)], cwd=repo, check=True)
+    checkout = tmp_path / "checkout"
+
+    with pytest.raises(RuntimeError, match="Install the project toolchain") as failure:
+        GitHelper().create_worktree(repo, checkout, "issue-42", "HEAD")
+
+    message = str(failure.value)
+    assert str(checkout) in message
+    assert len(message) < 800 and message.isprintable()
+    assert "secret" not in message and "private" not in message
+    assert "synthetic-header-token" not in message
+    cause = failure.value.__cause__
+    assert isinstance(cause, subprocess.CalledProcessError)
+    assert "user:secret" in cause.stderr
+    assert "Install the project toolchain" not in safe_error(failure.value)
+    assert not checkout.exists()
+    assert not GitHelper().local_branch_exists(repo, "issue-42")
+
+
+def test_create_worktree_omits_git_echoed_smudge_command(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".gitattributes").write_text("project.txt filter=toolchain\n")
+    (repo / "project.txt").write_text("project\n")
+    commit_everything(repo)
+    command = "echo 'Install the project toolchain' >&2\nexit 1 # synthetic-filter-argument"
+    subprocess.run(["git", "config", "filter.toolchain.smudge", command], cwd=repo, check=True)
+    subprocess.run(["git", "config", "filter.toolchain.required", "true"], cwd=repo, check=True)
+    checkout = tmp_path / "checkout"
+
+    with pytest.raises(RuntimeError, match="Install the project toolchain") as failure:
+        GitHelper().create_worktree(repo, checkout, "issue-42", "HEAD")
+
+    assert str(checkout) in str(failure.value)
+    assert "synthetic-filter-argument" not in str(failure.value)
+    assert "synthetic-filter-argument" in failure.value.__cause__.stderr
 
 
 @pytest.mark.parametrize(

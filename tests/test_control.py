@@ -6701,6 +6701,65 @@ def test_resumed_review_settles_coding_claims_before_starting(
         assert close_pane.call_count == initial_panes
 
 
+@pytest.mark.parametrize("coding_started", [False, True])
+def test_resumed_review_leaves_working_branch_unchanged(
+    monkeypatch, tmp_path, local_checkout_git, coding_started
+):
+    git = local_checkout_git
+    entry, resumed, paths, panes, close_pane = _resumed_review_session(monkeypatch, tmp_path, git)
+    session, selected = entry.owner, paths[-1]
+    origin = tmp_path / "origin"
+    initial_head = git(selected, "rev-parse", "HEAD")
+    panes.clear()
+    checking, resume = Event(), Event()
+
+    def launch_context(_item):
+        checking.set()
+        assert resume.wait(5)
+        return {"state": "OPEN"}
+
+    def review(*_args, cwd, document, **_kwargs):
+        assert document.is_relative_to(selected)
+        assert git(cwd, "branch", "--show-current") == ""
+        assert git(cwd, "rev-parse", "HEAD") == new_head
+        assert (Path(cwd) / "published").read_text() == "PR work\n"
+        return {"status": "reviewed"}
+
+    github = session.backend.github_client
+    github.fetch_launch_context.side_effect = launch_context
+    reviewer = MagicMock(side_effect=review)
+    monkeypatch.setattr(control_module, "review_pull_request", reviewer)
+    wait = MagicMock()
+    monkeypatch.setattr(entry, "_wait_for_pane", wait)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reviewing = pool.submit(entry._review_and_merge, resumed.result, resumed, "pi")
+        try:
+            assert checking.wait(5), "resume did not pass the early claim check"
+            if coding_started:
+                _supervise_pane(session, selected, 9, resumed.target.issue)
+                panes.append({"id": 9, "title": "code_owner_repo_3", "pane_cwd": str(selected)})
+            git(origin, "switch", "feature")
+            (origin / "published").write_text("PR work\n")
+            git(origin, "add", "published")
+            git(origin, "commit", "-m", "Published change")
+            new_head = git(origin, "rev-parse", "HEAD")
+            github.work_pull_request.return_value = replace(resumed.pr, head_sha=new_head)
+        finally:
+            resume.set()
+        reviewing.result(5)
+
+    assert git(selected, "rev-parse", "HEAD") == initial_head
+    assert not (selected / "published").exists()
+    close_pane.assert_not_called()
+    if coding_started:
+        assert wait.call_args.args[0]["pane_id"] == "terminal_9"
+        reviewer.assert_not_called()
+    else:
+        wait.assert_not_called()
+        reviewer.assert_called_once()
+
+
 def test_resumed_review_cancelled_during_coding_guard_releases_waiting_manual_review(
     monkeypatch, tmp_path, local_checkout_git, observe_lock_contention
 ):
