@@ -26,7 +26,9 @@ _GitLock = LockType | RLock
 _repository_locks_guard = Lock()
 _repository_locks: WeakValueDictionary[Path | tuple[Path, str], _GitLock] = WeakValueDictionary()
 # Protected by each repository's writer.
-_root_checkout_changes: dict[Path, tuple[Path, Callable[[], bool], set[Path] | None]] = {}
+_root_checkout_changes: dict[
+    Path, tuple[Path, Callable[[], bool], set[Path] | None, str | None]
+] = {}
 
 
 # Linked worktree HEADs are private; fetch never updates them.
@@ -2092,8 +2094,9 @@ class GitHelper:
                 locks.callback(writer.release)
                 change = _root_checkout_changes.get(common_dir)
                 refresh_pending = False
+                switch_ref = None
                 if change is not None:
-                    root, is_pending, changed_paths = change
+                    root, is_pending, changed_paths, switch_ref = change
                     if (changed_paths is None or changed_paths) and is_pending():
                         affected = self._affected_fetch_remotes(checkout, root, changed_paths)
                         refresh_pending = (
@@ -2115,7 +2118,9 @@ class GitHelper:
                         # Discovery must use the same transport as the guarded fetch.
                         remote = None
                     specs = self._fetch_refspecs(checkout, remote) if remote is not None else []
-                    for ref in sorted(self._fetch_branch_refs(checkout, specs, source_ref)):
+                    for ref in sorted(
+                        self._fetch_branch_refs(checkout, specs, source_ref, switch_ref)
+                    ):
                         busy = self._branch_ref_lock(common_dir, ref)
                         if not busy.acquire(blocking=False):
                             break
@@ -2181,7 +2186,7 @@ class GitHelper:
                     paths_command, cwd=root, capture_output=True, check=True
                 ).stdout
                 changed_paths = {Path(os.fsdecode(path)) for path in paths.split(b"\0")[:-1]}
-            _root_checkout_changes[common_dir] = (root, is_pending, changed_paths)
+            _root_checkout_changes[common_dir] = (root, is_pending, changed_paths, branch_ref)
         try:
             yield target
         finally:
@@ -2287,7 +2292,7 @@ class GitHelper:
         return result.stdout.removesuffix("\0").split("\0") if result.stdout else []
 
     def _fetch_branch_refs(
-        self, checkout: Path, refspecs: list[str], source_ref: str | None
+        self, checkout: Path, refspecs: list[str], source_ref: str | None, switch_ref: str | None
     ) -> set[str]:
         """Find local destinations that may be written or pruned by native fetch."""
 
@@ -2335,7 +2340,6 @@ class GitHelper:
                 # Git versions can still prune an excluded literal remap; keep its guard.
                 refs.add(destination)
         if patterns:
-            # Only existing branches can be in setup. Reverse wildcard mappings to find exclusions.
             branches = subprocess.run(
                 ["git", "for-each-ref", "--format=%(refname)", heads],
                 cwd=checkout,
@@ -2344,6 +2348,9 @@ class GitHelper:
                 text=True,
                 errors="surrogateescape",
             ).stdout.split("\n")
+            # Git switch can still be creating its destination, so it may not be listed yet.
+            if switch_ref is not None:
+                branches.append(switch_ref)
             for source, destination in patterns:
                 for ref in branches:
                     captured = capture(destination, ref) if ref else None

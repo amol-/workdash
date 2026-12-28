@@ -238,8 +238,9 @@ def test_root_switch_excludes_registration_only_for_its_destination(
     assert GitHelper().get_current_branch(unrelated_path) == "unrelated"
 
 
+@pytest.mark.parametrize("wildcard", [False, True], ids=["literal", "wildcard-new-branch"])
 def test_root_switch_stays_clean_during_a_fetch_mapped_to_its_destination(
-    tmp_path, monkeypatch, pause_git_hook
+    tmp_path, monkeypatch, pause_git_hook, wildcard
 ):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -255,9 +256,17 @@ def test_root_switch_stays_clean_during_a_fetch_mapped_to_its_destination(
     (origin / "published.txt").write_text("published\n")
     old_tip = commit_everything(origin, "Publish the next branch")
     git(tmp_path, "clone", "--branch", "main", str(origin), str(repo))
-    git(repo, "branch", "next", "origin/next")
+    if not wildcard:
+        git(repo, "branch", "next", "origin/next")
     git(repo, "remote", "set-head", "origin", "next")
-    git(repo, "config", "--add", "remote.origin.fetch", "+refs/heads/next:refs/heads/next")
+    pattern = "ne*" if wildcard else "next"
+    git(
+        repo,
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        f"+refs/heads/{pattern}:refs/heads/{pattern}",
+    )
     git(repo, "worktree", "add", "-b", "topic", str(linked))
     (origin / "advanced.txt").write_text("upstream advance\n")
     commit_everything(origin, "Advance next")
