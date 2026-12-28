@@ -35,6 +35,7 @@ _LOGGED_LOGGERS = (
     "workdash.github_client",
     "workdash.launcher",
     "workdash.review",
+    "workdash.tmpdir",
 )
 
 
