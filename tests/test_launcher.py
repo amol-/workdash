@@ -2536,6 +2536,10 @@ def test_launch_pane_sets_tmpdir_when_prefix_given(
     """The pane wrapper sets TMPDIR to <prefix>/<pane_id> when a prefix is given."""
     output_file = tmp_path / "tmpdir.txt"
     prefix = str(tmp_path / "workdash-8765")
+    # Simulate a stale TMPDIR from a previous session with the same pane ID.
+    stale_dir = Path(prefix) / "5"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "leftover.txt").write_text("stale")
     real_run = subprocess.run
 
     def start(argv, *, timeout, **kwargs):
@@ -2565,6 +2569,8 @@ def test_launch_pane_sets_tmpdir_when_prefix_given(
     assert output_file.read_text().strip() == f"{prefix}/5"
     # The wrapper must have created the TMPDIR directory
     assert (Path(prefix) / "5").is_dir()
+    # Stale content from a previous session must be cleared
+    assert not (Path(prefix) / "5" / "leftover.txt").exists()
 
 
 def test_launch_pane_does_not_set_tmpdir_without_prefix(

@@ -666,6 +666,7 @@ def _launch_zellij_pane(
             tmpdir_setup = (
                 f"TMPDIR_PREFIX={shlex.quote(tmpdir_prefix)}; "
                 'TMPDIR="$TMPDIR_PREFIX/$ZELLIJ_PANE_ID"; '
+                'rm -rf "$TMPDIR"; '
                 'mkdir -p "$TMPDIR"; '
                 "export TMPDIR; "
             )
