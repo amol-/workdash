@@ -4900,6 +4900,84 @@ def test_fork_diff_comparison_survives_another_parents_checkout(
     assert git(second, "rev-parse", second_base) == git(sibling, "rev-parse", "main")
 
 
+def test_fork_upstream_refresh_fetches_initialized_submodules(tmp_path, fork_comparison):
+    main, fork, git, _ = fork_comparison
+    help_output = subprocess.run(["git", "fetch", "-h"], cwd=main, capture_output=True).stdout
+    if b"porcelain" not in help_output:
+        pytest.skip("requires Git fetch porcelain support")
+
+    library = tmp_path / "library"
+    git(tmp_path, "init", "-b", "main", str(library))
+    git(library, "config", "user.name", "Test")
+    git(library, "config", "user.email", "test@example.com")
+    git(library, "commit", "--allow-empty", "-m", "Initial library")
+    git(main, "submodule", "add", str(library), "lib")
+    git(main, "commit", "-m", "Add submodule")
+    git(fork, "fetch", str(main), "+refs/heads/main:refs/heads/main")
+    checkout = tmp_path / "fork_repo"
+    git(
+        tmp_path, "clone", "--recurse-submodules", "https://github.com/fork/repo.git", str(checkout)
+    )
+    git(checkout, "remote", "add", "upstream", "https://github.com/owner/repo.git")
+    git(checkout, "config", "fetch.recurseSubmodules", "true")
+
+    git(library, "commit", "--allow-empty", "-m", "Advance library")
+    new_submodule = git(library, "rev-parse", "HEAD")
+    git(main, "update-index", "--cacheinfo", f"160000,{new_submodule},lib")
+    git(main, "commit", "-m", "Advance parent gitlink")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(checkout / "lib", "cat-file", "-e", f"{new_submodule}^{{commit}}")
+
+    GitHelper().fetch_upstream(checkout)
+
+    assert git(checkout, "rev-parse", "upstream/main") == git(main, "rev-parse", "main")
+    assert git(checkout / "lib", "cat-file", "-t", new_submodule) == "commit"
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-clone", "upstream-fetch"])
+def test_fork_checkout_succeeds_when_private_comparison_refs_are_rejected(
+    tmp_path, monkeypatch, fork_comparison, fresh
+):
+    main, fork, git, github = fork_comparison
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    rejected = tmp_path / "rejected"
+    hook = hooks / "reference-transaction"
+    hook.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = prepared ] && grep -q " refs/workdash/"; then\n'
+        f'  echo rejected >> "{rejected}"\n'
+        "  exit 1\n"
+        "fi\n"
+    )
+    hook.chmod(0o755)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    git(main, "config", "--global", "core.hooksPath", str(hooks))
+    pr = make_pr()
+    if fresh:
+        clone = github.clone_repository.side_effect
+
+        def gh_clone(repo, path):
+            clone(repo, path)
+            git(path, "remote", "add", "-f", "upstream", "https://github.com/owner/repo.git")
+
+        github.clone_repository.side_effect = gh_clone
+        item = make_issue(repo="fork/repo")
+    else:
+        github.clone_repository("fork/repo", tmp_path / "fork_repo")
+        item = pr
+
+    helper = GitHelper()
+    checkout = Path(ensure_worktree(str(tmp_path), item, git=helper, github_client=github))
+    assert git(checkout, "rev-parse", "HEAD") == git(fork, "rev-parse", "issue-42")
+    assert git(checkout, "rev-parse", "upstream/main") == git(main, "rev-parse", "main")
+    assert rejected.read_text() == "rejected\n"
+    with pytest.raises(RuntimeError, match=r"Branch Diff base owner/repo:main.*not available"):
+        prepare_branch_diff(
+            str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+        )
+
+
 def test_failed_fork_base_setup_does_not_publish_checkout(tmp_path, monkeypatch, fork_comparison):
     _, _, git, github = fork_comparison
     clone = tmp_path / "fork_repo"
@@ -5363,7 +5441,14 @@ def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_
 
 @pytest.mark.parametrize(
     "policy",
-    ["refreshed-by-code", "excluded-base", "narrow-base", "shorthand-base", "shorthand-pattern"],
+    [
+        "refreshed-by-code",
+        "no-fetch-report",
+        "excluded-base",
+        "narrow-base",
+        "shorthand-base",
+        "shorthand-pattern",
+    ],
 )
 def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comparison, policy):
     main, _, git, github = fork_comparison
@@ -5422,6 +5507,15 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
         git(main, "config", "--global", "remote.upstream.fetch", "^refs/heads/main")
     else:
+        if policy == "no-fetch-report":
+            run = subprocess.run
+
+            def without_fetch_report(command, **kwargs):
+                if command == ["git", "fetch", "-h"]:
+                    return subprocess.CompletedProcess(command, 129, stdout=b"usage: git fetch")
+                return run(command, **kwargs)
+
+            monkeypatch.setattr(subprocess, "run", without_fetch_report)
         ensure_worktree(str(tmp_path), pr, git=helper, github_client=github)
         main.rename(tmp_path / "offline-parent")
 

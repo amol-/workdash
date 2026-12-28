@@ -702,11 +702,18 @@ class GitHelper:
                 raise RuntimeError(
                     f"Cannot inspect or configure upstream in {checkout}: {safe_error(exc)}"
                 ) from exc
-            self._fetch_remote(
-                checkout,
-                "upstream",
-                comparison_namespace=self._fork_diff_namespace(parent) if parent else None,
-            )
+            namespace = self._fork_diff_namespace(parent) if parent else None
+            if namespace and self._can_report_upstream_fetch(checkout):
+                self._fetch_remote(checkout, "upstream", comparison_namespace=namespace)
+            else:
+                self._fetch_remote(checkout, "upstream")
+                if namespace:
+                    try:
+                        self._fetch_comparison_refs(checkout, "upstream", namespace)
+                    except (subprocess.CalledProcessError, OSError) as exc:
+                        logging.getLogger(__name__).warning(
+                            "Could not cache Branch Diff refs in %s: %s", checkout, safe_error(exc)
+                        )
 
     def cache_cloned_upstream(self, checkout: Path) -> None:
         """Record gh's parent refs before the fresh clone can change upstream."""
@@ -755,15 +762,7 @@ class GitHelper:
             text=True,
             check=True,
         ).stdout.splitlines()
-        if updates := "\n".join(filter(None, refs)):
-            subprocess.run(
-                ["git", "update-ref", "--stdin"],
-                cwd=checkout,
-                input=f"{updates}\n",
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+        self._write_comparison_refs(checkout, refs)
 
     def fetch_origin_branch(
         self, main_path: Path, branch: str, *, missing_ok: bool = False
@@ -864,35 +863,17 @@ class GitHelper:
         try:
             with self._repository_write_lock(checkout):
                 upstream_url, parent = self._upstream_source(checkout)
-                if parent == repo.lower():
+                matching_upstream = parent == repo.lower()
+                if matching_upstream and self._can_report_upstream_fetch(checkout):
                     self._fetch_remote(checkout, "upstream", comparison_namespace=namespace)
                 else:
                     # A published diff must not repoint the remote used by other worktrees.
-                    specs = self._upstream_comparison_specs(
-                        checkout, namespace, default=not upstream_url
+                    self._fetch_comparison_refs(
+                        checkout,
+                        "upstream" if matching_upstream else f"https://github.com/{repo}.git",
+                        namespace,
+                        default=not upstream_url,
                     )
-                    if any(not spec.startswith("^") for spec in specs):
-                        subprocess.run(
-                            [
-                                "git",
-                                *_FETCH_CONFIG,
-                                "fetch",
-                                "--atomic",
-                                "--prune",
-                                "--no-write-fetch-head",
-                                "--no-tags",
-                                "--no-prune-tags",
-                                "--no-recurse-submodules",
-                                "--refmap=",
-                                "--",
-                                f"https://github.com/{repo}.git",
-                                *specs,
-                            ],
-                            cwd=checkout,
-                            check=True,
-                            capture_output=True,
-                            text=True,
-                        )
         except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
             if not cached():
                 raise RuntimeError(
@@ -1316,9 +1297,9 @@ class GitHelper:
             return f"refs/{destination}"
         return f"refs/heads/{destination}"
 
-    def _upstream_comparison_specs(
-        self, checkout: Path, namespace: str, *, default: bool = False
-    ) -> list[str]:
+    def _fetch_comparison_refs(
+        self, checkout: Path, remote: str, namespace: str, *, default: bool = False
+    ) -> None:
         result = subprocess.run(
             ["git", "config", "--get-all", "remote.upstream.fetch"],
             cwd=checkout,
@@ -1339,29 +1320,67 @@ class GitHelper:
                 scoped.append(spec)
             elif destination.startswith(prefix):
                 scoped.append(f"{source}:{namespace}/{destination.removeprefix(prefix)}")
-        return scoped
+        if any(not spec.startswith("^") for spec in scoped):
+            subprocess.run(
+                [
+                    "git",
+                    *_FETCH_CONFIG,
+                    "fetch",
+                    "--atomic",
+                    "--prune",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "--no-prune-tags",
+                    "--no-recurse-submodules",
+                    "--refmap=",
+                    "--",
+                    remote,
+                    *scoped,
+                ],
+                cwd=checkout,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
     @staticmethod
     def _fork_diff_namespace(repo: str) -> str:
         # GitHub names such as .github are not valid components in Git ref paths.
         return f"refs/workdash/branchdiff/{sha256(repo.lower().encode()).hexdigest()}"
 
+    def _can_report_upstream_fetch(self, checkout: Path) -> bool:
+        # Porcelain turns off submodule fetches. Keep the ordinary fetch unchanged in those clones.
+        with suppress(subprocess.CalledProcessError, OSError):
+            if (checkout / ".gitmodules").exists() or self.get_git_path(
+                "modules", checkout
+            ).exists():
+                return False
+            if subprocess.run(
+                ["git", "ls-files", "--", ".gitmodules"],
+                cwd=checkout,
+                check=True,
+                capture_output=True,
+            ).stdout:
+                return False
+            return (
+                b"porcelain"
+                in subprocess.run(["git", "fetch", "-h"], cwd=checkout, capture_output=True).stdout
+            )
+        return False
+
     def _fetch_remote(
         self, checkout: Path, remote: str, *, comparison_namespace: str | None = None
     ) -> None:
-        command = ["git", *_FETCH_CONFIG]
         try:
-            if comparison_namespace is not None:
-                for spec in self._upstream_comparison_specs(checkout, comparison_namespace):
-                    if not spec.startswith("^"):
-                        command.extend(("-c", f"remote.{remote}.fetch={spec}"))
-            subprocess.run(
+            result = subprocess.run(
                 [
-                    *command,
+                    "git",
+                    *_FETCH_CONFIG,
                     "fetch",
                     "--atomic",
                     "--prune",
                     "--no-write-fetch-head",
+                    *(["--porcelain", "--verbose"] if comparison_namespace else []),
                     remote,
                 ],
                 cwd=checkout,
@@ -1373,6 +1392,37 @@ class GitHelper:
             raise RuntimeError(
                 f"Failed to fetch {remote} in {checkout}: {safe_error(exc)}"
             ) from exc
+        if comparison_namespace:
+            # Mirror only refs Git confirmed in this fetch, in a separate optional transaction.
+            updates = []
+            prefix = "refs/remotes/upstream/"
+            for line in result.stdout.splitlines():
+                fields = line[2:].split()
+                if len(fields) != 3 or not fields[2].startswith(prefix):
+                    continue
+                _, sha, ref = fields
+                scoped = f"{comparison_namespace}/{ref.removeprefix(prefix)}"
+                if line[:2] == "- ":
+                    updates.append(f"delete {scoped}")
+                elif line[:2] in {"  ", "+ ", "t ", "* ", "= "}:
+                    updates.append(f"update {scoped} {sha}")
+            self._write_comparison_refs(checkout, updates)
+
+    def _write_comparison_refs(self, checkout: Path, updates: list[str]) -> None:
+        if payload := "\n".join(filter(None, updates)):
+            try:
+                subprocess.run(
+                    ["git", "update-ref", "--no-deref", "--stdin"],
+                    cwd=checkout,
+                    input=f"{payload}\n",
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except (subprocess.CalledProcessError, OSError) as exc:
+                logging.getLogger(__name__).warning(
+                    "Could not cache Branch Diff refs in %s: %s", checkout, safe_error(exc)
+                )
 
     def _set_branch_upstream(self, main_path: Path, wt_path: Path, branch: str) -> None:
         """Configure the local branch to track origin/<branch> for push/pull."""
