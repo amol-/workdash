@@ -105,6 +105,12 @@ def _git_show_toplevel(cmd: list[str], cwd: Path | str) -> subprocess.CompletedP
 def _simulate_checkout_git(cmd, cwd, origin="https://github.com/owner/repo.git"):
     if cmd[:4] == ["git", "rev-parse", "--path-format=absolute", "--git-path"]:
         return subprocess.CompletedProcess(cmd, 0, stdout=str(cwd / ".git" / cmd[-1]))
+    if cmd == ["git", "rev-parse", "--verify", "HEAD"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"a" * 40 + b"\n", stderr=b"")
+    if cmd == ["git", "rev-parse", "--verify", "origin/main^{commit}"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="a" * 40 + "\n", stderr="")
+    if cmd[:5] == ["git", "diff", "--name-only", "--no-renames", "-z"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
     if cmd == ["git", "reset", "--hard", "--no-recurse-submodules"]:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
     if cmd[:4] == ["git", "config", "--null", "--get-regexp"] or cmd[:7] == [
@@ -3489,22 +3495,37 @@ def test_review_and_issue_checkouts_can_finish_during_root_checkout_hook(
 
 
 @pytest.mark.parametrize(
-    "key, value",
+    "key, value, merging",
     [
-        ("user.email", "root@example.com"),
-        ("remote.upstream.tagOpt", "--no-tags"),
-        ("remote.origin.tagOpt", "--no-tags"),
+        ("user.email", "root@example.com", False),
+        ("remote.upstream.tagOpt", "--no-tags", False),
+        ("remote.origin.tagOpt", "--no-tags", False),
+        ("user.email", "root@example.com", True),
     ],
-    ids=["identity-only", "upstream-only", "origin-only"],
+    ids=["identity-only", "upstream-only", "origin-only", "unchanged-tracked-include"],
 )
 def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
-    tmp_path, checkout_clone, monkeypatch, pause_git_hook, key, value
+    tmp_path, checkout_clone, monkeypatch, pause_git_hook, key, value, merging
 ):
     from concurrent.futures import ThreadPoolExecutor
 
     from workdash.repo_worktree import analysis_worktree
 
     main, git = checkout_clone
+    conditional = main / ("shared.gitconfig" if merging else ".git/on-main.gitconfig")
+    git(main, "config", "--file", str(conditional), key, value)
+    if merging:
+        git(main, "add", conditional.name)
+        git(
+            main,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "Add include",
+        )
     git(main, "branch", "previous-default")
     (main / ".gitattributes").write_text("published.txt filter=pause-switch\n")
     (main / "published.txt").write_text("upstream change\n")
@@ -3526,10 +3547,13 @@ def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     git(main, "fetch", "origin")
     git(main, "remote", "set-head", "origin", "main")
-    git(main, "switch", "previous-default")
-    conditional = main / ".git/on-main.gitconfig"
-    git(main, "config", "--file", str(conditional), key, value)
-    git(main, "config", "includeIf.onbranch:main.path", conditional.name)
+    if merging:
+        git(main, "reset", "--hard", "previous-default")
+        git(main, "config", "include.path", str(conditional))
+    else:
+        git(main, "switch", "previous-default")
+        git(main, "config", "includeIf.onbranch:main.path", conditional.name)
+    before = git(main, "rev-parse", "HEAD")
     gate, wait_for_hook = pause_git_hook
     git(
         main,
@@ -3564,7 +3588,7 @@ def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
         switching = pool.submit(helper.fast_forward_default_branch, main)
         with wait_for_hook("Git switch did not reach the checkout filter", worker=switching):
             pool.submit(fetch_unrelated).result(3)
-            assert git(main, "branch", "--show-current") == "previous-default"
+            assert git(main, "rev-parse", "HEAD") == before
         switching.result(5)
 
     assert git(main, "branch", "--show-current") == "main"
@@ -3584,6 +3608,9 @@ def test_current_default_does_not_block_independent_issue_checkouts(
     if behind:
         (main / "published").write_text("remote update\n")
         git(main, "add", "published")
+        if blocked == "root-merge":
+            (main / "shared.gitconfig").write_text("[user]\n\temail = merged@example.com\n")
+            git(main, "add", "shared.gitconfig")
         git(
             main,
             "-c",
@@ -3602,6 +3629,7 @@ def test_current_default_does_not_block_independent_issue_checkouts(
     for number in (42, 43):
         git(main, "branch", "-D", f"issue-{number}")
     if blocked == "root-merge":
+        git(main, "config", "include.path", str(main / "shared.gitconfig"))
         git(main, "fetch", "origin")
         assert git(main, "rev-parse", "origin/issue-43") == git(origin, "rev-parse", "issue-43")
     hook = main / ".git/hooks" / ("post-merge" if blocked == "root-merge" else "post-checkout")
@@ -5001,9 +5029,12 @@ def test_upstream_fetch_reselects_requested_parent_after_waiting(
     assert git(main, "rev-parse", "upstream/main") == expected
 
 
-@pytest.mark.parametrize("first", ["fetch", "switch"])
-@pytest.mark.parametrize("include_location", ["external", "tracked", "tracked-shared"])
-def test_fetch_uses_one_included_config_during_root_switch(
+@pytest.mark.parametrize("first", ["fetch", "refresh"])
+@pytest.mark.parametrize(
+    "include_location",
+    ["external", "tracked", "tracked-shared", "tracked-fast-forward", "worktree-fast-forward"],
+)
+def test_fetch_uses_one_included_config_during_root_refresh(
     tmp_path, checkout_clone, monkeypatch, observe_lock_contention, first, include_location
 ):
     from concurrent.futures import ThreadPoolExecutor
@@ -5029,15 +5060,24 @@ def test_fetch_uses_one_included_config_during_root_switch(
     git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
     git(main, "fetch", "origin")
     git(main, "remote", "set-head", "origin", "main")
-    git(main, "switch", "-c", "previous-default")
-    if tracked:
-        conditional.write_text("[user]\n\temail = previous@example.com\n")
-        git(main, "commit", "-am", "Keep only identity on previous default")
+    merging = include_location.endswith("-fast-forward")
+    if merging:
+        git(main, "reset", "--hard", "HEAD^")
+    else:
+        git(main, "switch", "-c", "previous-default")
+        if tracked:
+            conditional.write_text("[user]\n\temail = previous@example.com\n")
+            git(main, "commit", "-am", "Keep only identity on previous default")
+    before = git(main, "rev-parse", "HEAD")
     fetch_path = main
-    if include_location == "tracked-shared":
+    if include_location == "tracked-shared" or merging:
         fetch_path = tmp_path / "owner_repo_42"
         git(main, "worktree", "add", str(fetch_path), "issue-42")
-        git(main, "config", "include.path", str(conditional))
+        if include_location == "worktree-fast-forward":
+            git(main, "config", "extensions.worktreeConfig", "true")
+            git(fetch_path, "config", "--worktree", "include.path", str(conditional))
+        else:
+            git(main, "config", "include.path", str(conditional))
     else:
         git(main, "config", "includeIf.onbranch:main.path", str(conditional))
     paused, resume = Event(), Event()
@@ -5047,20 +5087,20 @@ def test_fetch_uses_one_included_config_during_root_switch(
     def fetch():
         helper.fetch_origin(fetch_path)
 
-    def switch():
+    def refresh():
         helper.fast_forward_default_branch(main)
 
     if first == "fetch":
-        first_op, second_op = fetch, switch
+        first_op, second_op = fetch, refresh
         paused_command = [*_FETCH, "--atomic", "--prune", "--no-write-fetch-head", "origin"]
         wait_key = main.resolve() / ".git"
     else:
-        first_op, second_op = switch, fetch
-        paused_command = ["git", "switch", "main"]
+        first_op, second_op = refresh, fetch
+        paused_command = ["git", "merge", "--ff-only"] if merging else ["git", "switch", "main"]
         wait_key = (main.resolve(), "FETCH_HEAD")
 
     def pause_git(command, **kwargs):
-        if command == paused_command:
+        if command[: len(paused_command)] == paused_command:
             paused.set()
             assert resume.wait(15)
         return run(command, **kwargs)
@@ -5073,7 +5113,10 @@ def test_fetch_uses_one_included_config_during_root_switch(
             assert paused.wait(5)
             second_task = pool.submit(second_op)
             assert wait_for_second(), f"the second operation did not wait for the {first}"
-            assert git(main, "branch", "--show-current") == "previous-default"
+            assert git(main, "rev-parse", "HEAD") == before
+            assert git(main, "branch", "--show-current") == (
+                "main" if merging else "previous-default"
+            )
         finally:
             resume.set()
         first_task.result(5)

@@ -25,7 +25,8 @@ from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 _GitLock = LockType | RLock
 _repository_locks_guard = Lock()
 _repository_locks: WeakValueDictionary[Path | tuple[Path, str], _GitLock] = WeakValueDictionary()
-_root_switches: dict[Path, tuple[Path, str, set[str] | None]] = {}  # Protected by the writer.
+# Protected by each repository's writer.
+_root_checkout_changes: dict[Path, tuple[Path, Callable[[], bool], set[Path] | None]] = {}
 
 
 # Linked worktree HEADs are private; fetch never updates them.
@@ -1075,7 +1076,7 @@ class GitHelper:
                     # just this branch without blocking other checkouts on the switch hook.
                     with (
                         self.branch_checkout_lock(main_path, default_branch),
-                        self._root_switch_config(main_path, f"refs/heads/{default_branch}"),
+                        self._root_checkout_config(main_path, f"refs/heads/{default_branch}"),
                     ):
                         subprocess.run(
                             ["git", "switch", default_branch],
@@ -1084,13 +1085,14 @@ class GitHelper:
                             capture_output=True,
                             text=True,
                         )
-                subprocess.run(
-                    ["git", "merge", "--ff-only", upstream],
-                    cwd=main_path,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
+                with self._root_checkout_config(main_path, upstream=upstream) as target:
+                    subprocess.run(
+                        ["git", "merge", "--ff-only", target],
+                        cwd=main_path,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
         except FileNotFoundError as exc:
             raise RuntimeError(
                 f"Failed to fast-forward {branch_description} in {main_path}: "
@@ -2080,34 +2082,27 @@ class GitHelper:
         """
         common_dir = self.get_git_path("config", checkout).parent.resolve()
         writer = _git_write_lock(common_dir)
-        resolved = checkout.resolve()
         while True:
             with ExitStack() as locks:
                 if not writer.acquire(blocking=wait):
                     break
                 locks.callback(writer.release)
-                root, destination, affected_remotes = _root_switches.get(
-                    common_dir
-                ) or _root_switches.get(resolved, (resolved, None, None))
-                switch_pending = (
-                    destination is not None
-                    and (
-                        affected_remotes is None
-                        or known_remote is None
-                        or known_remote in affected_remotes
-                    )
-                    and subprocess.run(
-                        ["git", "symbolic-ref", "--quiet", "HEAD"],
-                        cwd=root,
-                        capture_output=True,
-                    ).stdout
-                    != os.fsencode(f"{destination}\n")
-                )
-                if switch_pending:
+                change = _root_checkout_changes.get(common_dir)
+                refresh_pending = False
+                if change is not None:
+                    root, is_pending, changed_paths = change
+                    if (changed_paths is None or changed_paths) and is_pending():
+                        affected = self._affected_fetch_remotes(checkout, root, changed_paths)
+                        refresh_pending = (
+                            affected is None
+                            or bool(affected)
+                            and (known_remote is None or known_remote in affected)
+                        )
+                if refresh_pending:
                     busy = self.checkout_refresh_lock(root)
                 else:
                     # Once HEAD has moved, the hook can finish on its own; the writer
-                    # prevents a new switch from changing which config the fetch reads.
+                    # keeps another refresh from changing which config the fetch reads.
                     remote = select_remote() if select_remote is not None else known_remote
                     if (
                         expected_url is not None
@@ -2128,7 +2123,7 @@ class GitHelper:
             if not wait:
                 break
             # Other checkouts need the writer. Redo selection and mappings after waiting.
-            if switch_pending:
+            if refresh_pending:
                 # Git doesn't signal when HEAD moves, and the refresh lock outlives that move.
                 if busy.acquire(timeout=0.1):
                     busy.release()
@@ -2138,26 +2133,62 @@ class GitHelper:
         yield None, []
 
     @contextmanager
-    def _root_switch_config(self, checkout: Path, destination: str) -> Iterator[None]:
-        """Coordinate branch-dependent fetch config without locking through native hooks."""
-        shared, affected_remotes = self._switch_fetch_config(checkout)
-        if not shared and affected_remotes is not None and not affected_remotes:
-            yield
-            return
-        root = checkout.resolve()
+    def _root_checkout_config(
+        self, checkout: Path, branch_ref: str | None = None, *, upstream: str | None = None
+    ) -> Iterator[str]:
+        """Publish the root update until native Git finishes changing checkout files."""
+        root = checkout.absolute()
         common_dir = self.get_git_path("config", checkout).parent.resolve()
         writer = _git_write_lock(common_dir)
-        key = common_dir if shared else root
+        head_command = (
+            ["git", "symbolic-ref", "--quiet", "HEAD"]
+            if branch_ref is not None
+            else ["git", "rev-parse", "--verify", "HEAD"]
+        )
+
+        def read_head() -> bytes:
+            return subprocess.run(head_command, cwd=root, capture_output=True).stdout
+
+        def is_pending() -> bool:
+            # Git writes the files before updating HEAD and running the hook.
+            head = read_head()
+            if branch_ref is not None:
+                return head != checkpoint
+            return not head or head == checkpoint
+
+        target = branch_ref or ""
+        changed_paths = None
         with writer:
-            _root_switches[key] = (root, destination, affected_remotes)
+            checkpoint = read_head() if branch_ref is None else os.fsencode(f"{branch_ref}\n")
+            if upstream is not None:
+                # Pin the merge target so a concurrent fetch cannot invalidate the path diff.
+                target = subprocess.run(
+                    ["git", "rev-parse", "--verify", f"{upstream}^{{commit}}"],
+                    cwd=root,
+                    capture_output=True,
+                    check=True,
+                    text=True,
+                ).stdout.strip()
+                paths_command = (
+                    ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD", target, "--"]
+                    if checkpoint
+                    else ["git", "ls-tree", "-r", "--name-only", "-z", target]
+                )
+                paths = subprocess.run(
+                    paths_command, cwd=root, capture_output=True, check=True
+                ).stdout
+                changed_paths = {Path(os.fsdecode(path)) for path in paths.split(b"\0")[:-1]}
+            _root_checkout_changes[common_dir] = (root, is_pending, changed_paths)
         try:
-            yield
+            yield target
         finally:
             with writer:
-                del _root_switches[key]
+                del _root_checkout_changes[common_dir]
 
-    def _switch_fetch_config(self, checkout: Path) -> tuple[bool, set[str] | None]:
-        """Report whether includes affect linked worktrees and which remotes may change."""
+    def _affected_fetch_remotes(
+        self, checkout: Path, root: Path, changed_paths: set[Path] | None
+    ) -> set[str] | None:
+        """Report remotes whose config the pending root update could change."""
         includes = subprocess.run(
             [
                 "git",
@@ -2173,28 +2204,40 @@ class GitHelper:
             capture_output=True,
         )
         if includes.returncode:
-            return (
-                (False, set()) if includes.returncode == 1 and not includes.stderr else (True, None)
-            )
+            return set() if includes.returncode == 1 and not includes.stderr else None
         affected_remotes: set[str] | None = set()
-        roots = (Path(os.path.abspath(checkout)), checkout.resolve())
+        resolved_root = root.resolve()
+        roots = (Path(os.path.abspath(root)), resolved_root)
+        branch_switch = changed_paths is None and checkout.resolve() == resolved_root
+        changed_files = {tree / path for tree in roots for path in changed_paths or ()}
+
+        def root_changes(path: Path) -> bool:
+            # The root can replace an included file or a symlink along its path.
+            candidates = (Path(os.path.abspath(path)), Path(os.path.realpath(path)))
+            if changed_paths is None:
+                return any(
+                    candidate.is_relative_to(tree) and not candidate.is_relative_to(tree / ".git")
+                    for candidate in candidates
+                    for tree in roots
+                )
+            return any(
+                candidate in changed_files or not changed_files.isdisjoint(candidate.parents)
+                for candidate in candidates
+            )
+
         records = includes.stdout.removesuffix(b"\0").split(b"\0")
         for origin, entry in zip(records[::2], records[1::2], strict=True):
             include_key, _, value = entry.partition(b"\n")
             if not origin.startswith(b"file:") or not value:
-                return True, None
-            source = Path(os.fsdecode(origin.removeprefix(b"file:")))
-            path = checkout / source.parent / os.fsdecode(value)
-            # A switch can replace either an included file or a tracked symlink to it,
-            # changing what linked worktrees read through the shared Git config.
-            if any(
-                candidate.is_relative_to(root) and not candidate.is_relative_to(root / ".git")
-                for candidate in (Path(os.path.abspath(path)), Path(os.path.realpath(path)))
-                for root in roots
-            ):
-                return True, None
-            if affected_remotes is None or not include_key.startswith(
-                (b"includeif.onbranch:", b"includeif.hasconfig:")
+                return None
+            source = checkout / os.fsdecode(origin.removeprefix(b"file:"))
+            path = source.parent / os.fsdecode(value)
+            if root_changes(source) or root_changes(path):
+                return None
+            if (
+                not branch_switch
+                or affected_remotes is None
+                or not include_key.startswith((b"includeif.onbranch:", b"includeif.hasconfig:"))
             ):
                 continue
             # Leave nested or unreadable conditional includes to Git.
@@ -2226,7 +2269,7 @@ class GitHelper:
                     affected_remotes = None
                     break
                 affected_remotes.add(os.fsdecode(name))
-        return False, affected_remotes
+        return affected_remotes
 
     def _fetch_refspecs(self, checkout: Path, remote: str) -> list[str]:
         result = subprocess.run(
