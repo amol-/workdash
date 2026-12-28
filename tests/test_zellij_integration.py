@@ -2858,6 +2858,56 @@ def test_reattach_restores_dashboard_above_existing_assistant(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_reattach_converges_old_session_to_50_50_split(tmp_path):
+    with _private_socket_dir() as sockets:
+        for lifecycle in dashboard_restart(tmp_path, sockets):
+            script = tmp_path / "workdash"
+            script.write_text(
+                script.read_text().replace(
+                    repr(str(tmp_path / "agent")), repr(f"{sys.executable} {tmp_path / 'agent'}")
+                )
+            )
+            # Simulate an old session: remove the swap layout so reattach
+            # cannot rely on apply-tiled-swap-layout and must resize directly.
+            script.write_text(
+                script.read_text().replace(
+                    "raise SystemExit(cli.main())",
+                    "import workdash.launcher as launcher\n"
+                    "startup_layout = launcher._zellij_startup_layout\n"
+                    "def layout(*args, **kwargs):\n"
+                    "    value = startup_layout(*args, **kwargs)\n"
+                    "    return value[:value.index('    swap_tiled_layout')] + '}\\n'\n"
+                    "launcher._zellij_startup_layout = layout\n"
+                    "raise SystemExit(cli.main())",
+                )
+            )
+            dashboard, assistant = lifecycle["launch_dashboard"]()
+            lifecycle["verify_agent_layout"]((dashboard, assistant))
+            # Prove the patch applied: the session must lack the swap layout,
+            # otherwise reattach could silently succeed via the swap layout.
+            assert "swap_tiled_layout" not in lifecycle["action"]("dump-layout")
+
+            def geometry():
+                panes = json.loads(lifecycle["action"]("list-panes", "--json", "--all"))
+                return {f"terminal_{p['id']}": p for p in panes if not p["is_plugin"]}
+
+            before = geometry()
+            assert before[dashboard]["pane_x"] == before[assistant]["pane_x"]
+            assert abs(before[dashboard]["pane_rows"] - before[assistant]["pane_rows"]) > 1
+            lifecycle["close_first_terminal"]((dashboard, assistant))
+            lifecycle["reattach"]((dashboard, assistant), clients_expected=1)
+            after = lifecycle["wait_for"](
+                geometry,
+                lambda g: (
+                    set(g) == {dashboard, assistant}
+                    and abs(g[dashboard]["pane_rows"] - g[assistant]["pane_rows"]) <= 1
+                ),
+                "dashboard and assistant did not converge to a 50/50 split",
+            )
+            assert after[dashboard]["pane_y"] < after[assistant]["pane_y"]
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
 def test_reattach_repairs_side_by_side_dashboard(tmp_path):
     with _private_socket_dir() as sockets:
         for lifecycle in dashboard_restart(tmp_path, sockets):
@@ -2960,6 +3010,76 @@ def test_reattach_to_new_session_preserves_agent_without_relaunching(tmp_path):
             lifecycle["reattach"](panes)
             launches = (tmp_path / "agent-launches").read_text().splitlines()
             assert launches.count(str(tmp_path)) == 1
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_reattach_reuses_reserved_title_pane_regardless_of_its_command(tmp_path):
+    with _private_socket_dir() as sockets:
+        for lifecycle in dashboard_restart(tmp_path, sockets):
+            dashboard, assistant = lifecycle["launch_dashboard"]()
+            lifecycle["verify_agent_layout"]((dashboard, assistant))
+            lifecycle["approve_plugin"]()
+            action = lifecycle["action"]
+            panes = json.loads(action("list-panes", "--json", "--all"))
+            dashboard_id = next(
+                p["id"] for p in panes if f"terminal_{p['id']}" == dashboard and not p["is_plugin"]
+            )
+            tab = next(p["tab_id"] for p in panes if p["id"] == dashboard_id)
+            # Replace the configured assistant with a pane carrying the reserved
+            # title but running an unrelated command.
+            action("close-pane", "-p", assistant)
+            action(
+                "new-pane",
+                "--tab-id",
+                str(tab),
+                "--name",
+                "workdash assistant",
+                "--",
+                "/bin/sh",
+                "-ic",
+                "sleep 120",
+            )
+            lifecycle["wait_for"](
+                lambda: json.loads(action("list-panes", "--json", "--all")),
+                lambda panes: any(
+                    not p["is_plugin"]
+                    and p.get("title") == "workdash assistant"
+                    and p.get("tab_name") == "dashboard"
+                    and not p.get("exited")
+                    and f"terminal_{p['id']}" != assistant
+                    for p in panes
+                ),
+                "replacement assistant pane did not start",
+            )
+            replacement = next(
+                f"terminal_{p['id']}"
+                for p in json.loads(action("list-panes", "--json", "--all"))
+                if not p["is_plugin"]
+                and p.get("title") == "workdash assistant"
+                and f"terminal_{p['id']}" != assistant
+            )
+            lifecycle["close_first_terminal"]((dashboard, assistant))
+            lifecycle["reattach"]((dashboard, assistant), clients_expected=1)
+
+            # The running reserved-title pane is reused as-is; no second
+            # assistant is launched even though its command differs.
+            panes = json.loads(action("list-panes", "--json", "--all"))
+            assistants = [
+                p
+                for p in panes
+                if not p["is_plugin"]
+                and p.get("title") == "workdash assistant"
+                and p.get("tab_name") == "dashboard"
+                and not p.get("exited")
+            ]
+            assert len(assistants) == 1, panes
+            assert f"terminal_{assistants[0]['id']}" == replacement
+            launches = (tmp_path / "agent-launches").read_text().splitlines()
+            assert launches.count(str(tmp_path)) == 1
+            tab_panes = {
+                p["id"] for p in panes if not p["is_plugin"] and p.get("tab_name") == "dashboard"
+            }
+            assert tab_panes == {dashboard_id, assistants[0]["id"]}
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
@@ -3907,11 +4027,10 @@ def test_move_live_plugin_pane_preserves_identity(tmp_path, monkeypatch):
 
 
 @pytest.mark.private_zellij_server
-def test_assistant_pane_command_observation(monkeypatch):
+def test_assistant_pane_retained_without_command_observation(monkeypatch):
     from workdash import launcher
 
     with private_live_zellij_session(monkeypatch) as session:
-        command = [sys.executable, "-u", "-c", "import time; time.sleep(60)", "two words"]
         subprocess.run(
             [
                 "zellij",
@@ -3924,31 +4043,28 @@ def test_assistant_pane_command_observation(monkeypatch):
                 "--",
                 "/bin/sh",
                 "-ic",
-                shlex.join(command),
+                "sleep 60",
             ],
             check=True,
             capture_output=True,
             timeout=5,
         )
         deadline = time.monotonic() + 10
+        pane = None
         while time.monotonic() < deadline:
             panes = launcher._read_zellij_panes(session)
             pane = next((p for p in panes if p.get("title") == "workdash assistant"), None)
-            if pane and pane.get("pane_command") == " ".join(command):
+            if pane and not pane.get("exited"):
                 break
             time.sleep(0.1)
         assert pane, panes
-        assert pane["pane_command"] == " ".join(command)
-        moving, wrong, retained, uncertain = launcher.Zellij._classify_and_close_stale_panes(
-            session, [pane], None, None, {"conversational_agent_command": command}
+        # A live pane titled exactly "workdash assistant" is retained without
+        # inspecting the command it runs.
+        moving, retained = launcher.Zellij._classify_and_close_stale_panes(
+            session, [pane], None, None
         )
-        assert moving == wrong == []
-        assert retained == pane and uncertain is None
-        moving, wrong, retained, uncertain = launcher.Zellij._classify_and_close_stale_panes(
-            session, [pane], None, None, {"conversational_agent_command": [sys.executable, "-B"]}
-        )
-        assert moving == wrong == [f"terminal_{pane['id']}"]
-        assert retained is None and uncertain is None
+        assert moving == []
+        assert retained is pane
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")

@@ -867,7 +867,7 @@ def test_resurrected_dashboard_keeps_its_pending_permission_prompt(tmp_path, ins
 
 
 @pytest.fixture
-def exited_dashboard(tmp_path, request):
+def exited_dashboard(tmp_path):
     from workdash.control.client import WorkdashControlClient
     from workdash.control.session import WorkdashControlError
 
@@ -995,21 +995,6 @@ def exited_dashboard(tmp_path, request):
                 )
                 assert closed.returncode == 0, closed.stderr
                 assert "workdash.wasm" not in run("--session", name, "action", "dump-layout").stdout
-                if getattr(request, "param", None) == "legacy-assistant":
-                    panes = json.loads(
-                        run("--session", name, "action", "list-panes", "--json", "--all").stdout
-                    )
-                    assistant = next(p for p in panes if p["title"] == "workdash assistant")
-                    renamed = run(
-                        "--session",
-                        name,
-                        "action",
-                        "rename-pane",
-                        "-p",
-                        f"terminal_{assistant['id']}",
-                        "workdash agent",
-                    )
-                    assert renamed.returncode == 0, renamed.stderr
                 stop_for_resurrection(pane_pid=saved_pid)
                 assert saved_pid in live_processes(), (
                     "the saved pane did not survive the session stop"
@@ -1602,16 +1587,3 @@ def _hold_probe(request, paths):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline and _running_pids(parents) == parents:
         time.sleep(0.1)
-
-
-@pytest.mark.parametrize("exited_dashboard", ["legacy-assistant"], indirect=True)
-def test_resurrected_legacy_assistant_is_replaced(exited_dashboard):
-    session = exited_dashboard
-    session.reopen()
-    panes = json.loads(
-        session.run("--session", session.name, "action", "list-panes", "--json", "--all").stdout
-    )
-    assert not any(p["title"] == "workdash agent" for p in panes), panes
-    assistants = [p for p in panes if p["title"] == "workdash assistant"]
-    assert len(assistants) == 1, panes
-    assert not assistants[0]["is_held"], panes
