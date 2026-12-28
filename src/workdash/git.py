@@ -447,9 +447,11 @@ class GitHelper:
             return False
 
     def remote_repo(self, candidate: Path, remote_name: str) -> str | None:
-        return self._github_remote_repo(
-            self.remote_url(candidate, remote_name) or "", upstream=remote_name == "upstream"
-        )
+        remote_url = self.remote_url(candidate, remote_name)
+        identity = self.repository_identity(remote_url or "")
+        if identity is None or identity[0] != "github.com":
+            return None
+        return identity[1]
 
     def remote_for_repository(self, checkout: Path, repo: str) -> str | None:
         """Find a configured remote for a GitHub repository without contacting it."""
@@ -676,7 +678,7 @@ class GitHelper:
         """Set the fork's parent when preparing a checkout, then fetch its base refs."""
         with self._repository_write_lock(checkout):
             try:
-                url, parent = self._upstream_source(checkout)
+                _, parent = self._upstream_source(checkout)
                 if repo is not None and (
                     parent != repo.lower()
                     or (self.remote_repo(checkout, "upstream") or "").lower() != repo.lower()
@@ -689,13 +691,7 @@ class GitHelper:
                     )
                     action = "set-url" if existing.returncode == 0 else "add"
                     subprocess.run(
-                        [
-                            "git",
-                            "remote",
-                            action,
-                            "upstream",
-                            url if parent == repo.lower() else f"https://github.com/{repo}.git",
-                        ],
+                        ["git", "remote", action, "upstream", f"https://github.com/{repo}.git"],
                         cwd=checkout,
                         check=True,
                         capture_output=True,
@@ -715,7 +711,8 @@ class GitHelper:
     def cache_cloned_upstream(self, checkout: Path) -> None:
         """Record gh's parent refs before the fresh clone can change upstream."""
         _, parent = self._upstream_source(checkout)
-        if parent is None or (self.remote_repo(checkout, "upstream") or "").lower() != parent:
+        local_parent = self._github_upstream_repo(self.remote_url(checkout, "upstream") or "")
+        if parent is None or (local_parent or "").lower() != parent:
             return
         specs = subprocess.run(
             ["git", "config", "--get-regexp", r"^remote\.(origin|upstream)\.fetch$"],
@@ -1277,19 +1274,15 @@ class GitHelper:
             return ""
         return f"{parts[-2]}/{parts[-1]}"
 
-    def _github_remote_repo(self, url: str, *, upstream: bool) -> str | None:
-        if (
-            upstream
-            and "://" not in url
-            and (
-                match := re.fullmatch(
-                    r"((?:[^/@:\s]+@)?(?:ssh\.)?github\.com\.?):(\S+)", url, re.IGNORECASE
-                )
+    def _github_upstream_repo(self, url: str) -> str | None:
+        if "://" not in url and (
+            match := re.fullmatch(
+                r"((?:[^/@:\s]+@)?(?:ssh\.)?github\.com\.?):(\S+)", url, re.IGNORECASE
             )
         ):
             authority, path = match.groups()
             url = f"ssh://{authority}/{path}"
-        if upstream and "://" in url and not any(char.isspace() for char in url):
+        if "://" in url and not any(char.isspace() for char in url):
             try:
                 parsed = urlsplit(url)
             except ValueError:
@@ -1311,7 +1304,7 @@ class GitHelper:
         if urls.returncode != 1:
             urls.check_returncode()
         url = urls.stdout.partition("\0")[0]
-        parent = self._github_remote_repo(url, upstream=True) if ":" in url else None
+        parent = self._github_upstream_repo(url) if ":" in url else None
         return url, parent.lower() if parent else None
 
     @staticmethod

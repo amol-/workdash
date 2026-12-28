@@ -4810,6 +4810,32 @@ def test_new_fork_pr_uses_the_clones_shared_upstream(tmp_path, monkeypatch, fork
     assert (first / "proposal.txt").read_text() == "uncommitted proposal\n"
 
 
+def test_alternate_upstream_url_does_not_match_an_unrelated_forks_checkout(
+    tmp_path, monkeypatch, fork_comparison
+):
+    _, fork, git, github = fork_comparison
+    other_fork = tmp_path / "other-fork.git"
+    git(tmp_path, "clone", "--bare", str(fork), str(other_fork))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
+    monkeypatch.setenv("GIT_CONFIG_KEY_2", f"url.{other_fork}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_2", "https://github.com/fork-b/repo.git")
+    helper = GitHelper()
+    unrelated = ensure_worktree(
+        str(tmp_path), make_issue(42, "fork/repo"), git=helper, github_client=github
+    )
+    git(unrelated, "remote", "add", "upstream", "ssh://git@ssh.github.com:443/owner/repo.git")
+    actual = Path(
+        ensure_worktree(
+            str(tmp_path), make_issue(43, "fork-b/repo"), git=helper, github_client=github
+        )
+    )
+    github.fetch_worktree_head.return_value = ("issue-43", "fork-b/repo")
+    pr = make_pr(42)
+
+    assert existing_terminal_worktree(str(tmp_path), pr, git=helper, github_client=github) == actual
+    assert prepare_worktree(str(tmp_path), pr, git=helper, github_client=github).path == actual
+
+
 def test_fork_diff_comparison_survives_another_parents_checkout(
     tmp_path, monkeypatch, fork_comparison, pause_git_hook
 ):
@@ -5304,7 +5330,8 @@ def test_sibling_fork_diff_reopens_a_reused_checkout_after_switching_to_a_draft(
     assert open_diff() == (checkout, comparison)
     assert "+local draft edit" in git(checkout, "diff", comparison, "--", "proposal.txt")
     assert git(checkout, "branch", "--show-current") == "local-draft"
-    assert helper.remote_url(checkout, "upstream") == sibling_url
+    assert helper.remote_url(checkout, "upstream") == "https://github.com/sibling/repo.git"
+    assert git(checkout, "remote", "get-url", "upstream") == str(sibling)
 
 
 def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_comparison):
