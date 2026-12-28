@@ -282,8 +282,14 @@ def prepare_branch_diff(
         )
         if not same_repo:
             if refresh_existing_upstream:
-                checkout.refresh()
-            return checkout.path, f"upstream/{base}"
+                checkout._refresh_branch()
+            # A new checkout already fetched the selected parent's refs.
+            return checkout.path, git.fork_diff_base(
+                checkout.path,
+                item.repo,
+                base,
+                refresh=refresh_existing_upstream and checkout._refresh_upstream,
+            )
         if refresh_existing_upstream and not checkout._refresh_branch():
             git.refresh_same_repository_diff_base(checkout.path)
         return checkout.path, f"origin/{base}"
@@ -567,6 +573,7 @@ def _prepare_item_worktree(
         git=git,
         github=github,
         todo_repository=todo_repository,
+        configure_reused_upstream=working_repo is None,
         linked_issues=tuple(
             number
             for number in accepted_worktree_numbers(item)
@@ -588,6 +595,7 @@ def _prepare_worktree(
     github: GitHubClient,
     todo_repository: str = "",
     linked_issues: tuple[int, ...] = (),
+    configure_reused_upstream: bool = True,
 ) -> PreparedWorktree:
     """Reserve the preferred path and branch, then recheck for a published checkout."""
     branch, repo = branch_repo
@@ -634,7 +642,8 @@ def _prepare_worktree(
             existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
             if existing is not None:
                 if (
-                    parent is not None
+                    configure_reused_upstream
+                    and parent is not None
                     and (git.remote_repo(main, "upstream") or "").lower() != parent.lower()
                 ):
                     git.fetch_upstream(main, parent)
@@ -642,19 +651,19 @@ def _prepare_worktree(
             if path.exists():
                 raise RuntimeError(f"Worktree path {path} is already occupied.")
             ordinary_issue = not is_pr and item.todo_target is None
-            local = git.local_branch_exists(main, branch)
-            if not ordinary_issue or not local:
+            local_issue = ordinary_issue and git.local_branch_exists(main, branch)
+            if not local_issue:
                 _refresh_checkout_base(main, repo, is_pr=is_pr, git=git)
                 if git.find_worktree_for_branch(main, branch) == main:
                     continue
             if parent is not None:
                 git.fetch_upstream(main, parent)
-            if local:
+            if ordinary_issue:
                 start_ref = None
-            elif ordinary_issue:
-                start_ref = _issue_start_point(
-                    main, item, branch, todo_repository, git=git, github=github
-                )
+                if not local_issue and not git.local_branch_exists(main, branch):
+                    start_ref = _issue_start_point(
+                        main, item, branch, todo_repository, git=git, github=github
+                    )
             else:
                 start_ref = f"origin/{branch}" if is_pr else "origin/HEAD"
             with _unpublished_path(path, _destination_key(path.resolve())):
@@ -858,6 +867,7 @@ def _ensure_clone(
                     git.clone_repository(repo, main)
                 else:
                     github.clone_repository(repo, main)
+                    git.cache_cloned_upstream(main)
                 if not git.repository_matches(main, repo):
                     raise RuntimeError(f"Clone at {main} does not match {repo}.")
             except BaseException:

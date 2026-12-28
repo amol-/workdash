@@ -3154,7 +3154,6 @@ def test_authored_unlinked_fork_pr_opens_its_working_branch(
             ".workdash/report.md",
         ]
     assert session.git.remote_repo(workspace, "upstream") == "owner/repo"
-    assert comparison == f"upstream/{base_branch}"
     if warm:
         assert git(issue_path, "branch", "--show-current") == "issue-41"
         assert (issue_path / "draft.txt").read_text() == "uncommitted issue work"

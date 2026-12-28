@@ -908,6 +908,30 @@ def test_ensure_worktree_pull_failure_is_silent(
     assert local_file.read_text() == "local changes"
 
 
+@pytest.mark.parametrize("hook_fails", [False, True], ids=["checkout", "rollback"])
+def test_pr_reuses_local_branch_created_by_fetch(tmp_path, local_origin, hook_fails):
+    origin, git, github = local_origin
+    main = tmp_path / "work/owner_repo"
+    github.clone_repository("owner/repo", main)
+    branch = "feature-branch"
+    git(main, "config", "--add", "remote.origin.fetch", f"+refs/heads/{branch}:refs/heads/{branch}")
+    helper = GitHelper()
+    assert not helper.local_branch_exists(main, branch)
+    if hook_fails:
+        hook = main / ".git/hooks/post-checkout"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        with pytest.raises(RuntimeError, match=r"Failed to create worktree.*exit 1\)"):
+            ensure_worktree(str(main.parent), make_pr(), github_client=github)
+        assert not (main.parent / "owner_repo_42").exists()
+    else:
+        checkout = Path(ensure_worktree(str(main.parent), make_pr(), github_client=github))
+        assert helper.branch_tracks_repository(checkout, branch, "owner/repo")
+        assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", branch)
+    assert git(main, "rev-parse", f"refs/heads/{branch}") == git(origin, "rev-parse", branch)
+
+
 @pytest.mark.usefixtures("stub_pr_tracking")
 def test_ensure_worktree_pr_with_existing_local_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1533,6 +1557,9 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
         def fetch_origin(self, main):
             self.fetches.append(main)
 
+        def cache_cloned_upstream(self, main):
+            pass
+
         def fast_forward_default_branch(self, main):
             pass
 
@@ -1639,12 +1666,14 @@ def test_existing_local_branch_and_upstream_are_preserved(
     original = git("rev-parse", "issue-42")
 
     checkout = tmp_path / "checkout"
-    if start_ref is None:
-        hook = tmp_path / ".git/hooks/post-checkout"
-        hook.write_text("#!/bin/sh\necho 'checkout setup failed' >&2\nexit 1\n")
-        hook.chmod(0o755)
-        git("config", "--local", "core.hooksPath", str(hook.parent))
-    with pytest.raises(RuntimeError, match="Failed to create worktree for branch issue-42"):
+    hook = tmp_path / ".git/hooks/post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    git("config", "--local", "core.hooksPath", str(hook.parent))
+    with pytest.raises(
+        RuntimeError, match=r"Failed to create worktree for branch issue-42.*exit 1\)"
+    ):
         GitHelper().create_worktree(tmp_path, checkout, "issue-42", start_ref)
 
     assert not checkout.exists()
@@ -3085,39 +3114,71 @@ def test_failed_shared_configured_checkout_hook_rolls_back(tmp_path, monkeypatch
     assert not list(tmp_path.glob("split-*"))
 
 
-@pytest.mark.parametrize("source_only", ["configured", "file"])
-def test_incompatible_checkout_hook_is_rejected_and_rolled_back(
+@pytest.mark.parametrize(
+    "source_only", ["configured", "file", "relative-path", "reset", "versioned-file"]
+)
+def test_source_only_checkout_hook_matches_native(
     tmp_path, monkeypatch, checkout_clone, source_only
 ):
     main, git = checkout_clone
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    version = git(main, "version").split()[2]
+    if tuple(map(int, version.split(".")[:2])) < (2, 54):
+        pytest.skip("requires Git 2.54 configured hooks")
     source_config = tmp_path / "source.gitconfig"
-    git(main, "config", "--global", f"includeIf.gitdir:{main}/.git.path", str(source_config))
-    command = "true\necho ran > ran"
-    if source_only == "configured":
+    command = "echo configured-hook-ran >> configured-runs\n:"
+    if source_only not in {"relative-path", "versioned-file"}:
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+        if source_only == "reset":
+            git(main, "config", "--global", "hook.setup.event", "post-checkout")
+            git(main, "config", "--global", "hook.setup.command", command)
+        git(main, "config", "--global", f"includeIf.gitdir:{main}/.git.path", str(source_config))
+    if source_only == "reset":
+        git(main, "config", "--file", str(source_config), "hook.setup.event", "")
+    elif source_only == "configured":
         git(main, "config", "--file", str(source_config), "hook.setup.event", "post-checkout")
         git(main, "config", "--file", str(source_config), "hook.setup.command", command)
     else:
         git(main, "config", "hook.setup.event", "post-checkout")
         git(main, "config", "hook.setup.command", command)
-        hooks = tmp_path / "hooks"
+        hooks = main / "hooks"
         hooks.mkdir()
         hook = hooks / "post-checkout"
-        hook.write_text("#!/bin/sh\necho file-hook-ran > ran\n")
+        hook.write_text("#!/bin/sh\necho file-hook-ran >> file-runs\n")
         hook.chmod(0o755)
-        git(main, "config", "--file", str(source_config), "core.hooksPath", str(hooks))
+        if source_only in {"relative-path", "versioned-file"}:
+            git(main, "config", "core.hooksPath", "hooks")
+            if source_only == "versioned-file":
+                git(main, "add", "hooks/post-checkout")
+                git(
+                    main,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "Add versioned hook",
+                )
+                hook.unlink()
+        else:
+            git(main, "config", "--file", str(source_config), "core.hooksPath", str(hooks))
     git(main, "config", "hook.unrelated.event", "pre-commit")
     git(main, "config", "hook.unrelated.command", "exit 1")
-    before = git(main, "worktree", "list", "--porcelain")
+    native = tmp_path / "native"
+    git(main, "worktree", "add", "--detach", str(native), "HEAD")
     checkout = tmp_path / "owner_repo_42"
-    helper = GitHelper()
+    GitHelper().create_worktree(main, checkout, "new-branch", "HEAD")
 
-    with pytest.raises(RuntimeError, match=r"post-checkout.*visible to all linked worktrees"):
-        helper.create_worktree(main, checkout, "new-branch", "HEAD")
-
-    assert not checkout.exists()
-    assert git(main, "worktree", "list", "--porcelain") == before
-    assert not helper.local_branch_exists(main, "new-branch")
+    for path in (native, checkout):
+        if source_only == "reset":
+            assert not (path / "configured-runs").exists()
+        else:
+            assert (path / "configured-runs").read_text() == "configured-hook-ran\n"
+        if source_only in {"file", "relative-path"}:
+            assert (path / "file-runs").read_text() == "file-hook-ran\n"
+        else:
+            assert not (path / "file-runs").exists()
+    assert git(checkout, "branch", "--show-current") == "new-branch"
 
 
 @pytest.mark.parametrize("warn_only", [False, True], ids=["analysis", "review"])
@@ -4470,7 +4531,9 @@ def test_registration_hook_only_delays_worktrees_in_its_clone(
     assert git(main, "worktree", "list", "--porcelain").count("worktree ") == 2
 
 
-@pytest.mark.parametrize("checkout_kind", ["named", "detached", "configured"])
+@pytest.mark.parametrize(
+    "checkout_kind", ["named", "detached", "configured", "unrelated-include", "missing-file"]
+)
 def test_checkout_progress_during_another_native_worktree_add(
     tmp_path, monkeypatch, checkout_clone, checkout_kind, pause_git_hook
 ):
@@ -4479,7 +4542,7 @@ def test_checkout_progress_during_another_native_worktree_add(
     from workdash.repo_worktree import analysis_worktree
 
     main, git = checkout_clone
-    if checkout_kind == "configured":
+    if checkout_kind in {"configured", "missing-file"}:
         version = git(main, "version").split()[2]
         if tuple(map(int, version.split(".")[:2])) < (2, 54):
             pytest.skip("requires Git 2.54 configured hooks")
@@ -4488,9 +4551,16 @@ def test_checkout_progress_during_another_native_worktree_add(
     git(tmp_path, "clone", "--bare", str(main), str(origin))
     git(main, "config", f"url.{origin.as_uri()}.insteadOf", "https://github.com/owner/repo.git")
     sha = git(main, "rev-parse", "HEAD")
+    if checkout_kind == "unrelated-include":
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+        include = tmp_path / "identity.gitconfig"
+        git(main, "config", "--file", str(include), "user.name", "Checkout Author")
+        git(main, "config", "--global", f"includeIf.gitdir:{main}/.git.path", str(include))
     gate, wait_for_hook = pause_git_hook
     command = f'[ "${{PWD##*/}}" != owner_repo_42 ] || exec {gate}'
-    if checkout_kind == "configured":
+    if checkout_kind in {"configured", "missing-file"}:
+        if checkout_kind == "missing-file":
+            git(main, "config", "core.hooksPath", "hooks")
         git(main, "config", "hook.setup.event", "post-checkout")
         git(main, "config", "hook.setup.command", f"{command}\n:")
         git(main, "config", "hook.unrelated.event", "pre-commit")
@@ -4695,6 +4765,70 @@ def test_new_fork_pr_uses_the_clones_shared_upstream(tmp_path, monkeypatch, fork
     assert (first / "proposal.txt").read_text() == "uncommitted proposal\n"
 
 
+def test_fork_diff_comparison_survives_another_parents_checkout(
+    tmp_path, monkeypatch, fork_comparison, pause_git_hook
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, fork, git, github = fork_comparison
+    sibling = tmp_path / "sibling.git"
+    git(tmp_path, "clone", "--bare", str(fork), str(sibling))
+    # The other parent has already merged the proposal; only the first diff should show it.
+    git(sibling, "update-ref", "refs/heads/main", "refs/heads/issue-42")
+    git(fork, "update-ref", "refs/heads/issue-43", "refs/heads/issue-42")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "4")
+    monkeypatch.setenv("GIT_CONFIG_KEY_2", f"url.{sibling}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_2", "https://github.com/sibling/repo.git")
+    monkeypatch.setenv("GIT_CONFIG_KEY_3", f"url.{main}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_3", "https://github.com/owner/.github.git")
+    github.fetch_branchdiff_comparison.side_effect = lambda item: (
+        "main",
+        (f"issue-{item.number}", "fork/repo"),
+    )
+    clone = tmp_path / "fork_repo"
+    github.clone_repository("fork/repo", clone)
+    gate, wait_for_hook = pause_git_hook
+    hook = clone / ".git/hooks/post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f'#!/bin/sh\n[ "${{PWD##*/}}" != fork_repo_42 ] || exec {gate}\n')
+    hook.chmod(0o755)
+    helper = GitHelper()
+    first_pr = make_pr(42, "owner/.github")
+    second_pr = make_pr(43, "sibling/repo")
+
+    def open_diff(item, dashboard=False):
+        return prepare_branch_diff(
+            str(tmp_path),
+            item,
+            git=helper,
+            github_client=github,
+            refresh_existing_upstream=dashboard,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        preparing = pool.submit(open_diff, first_pr)
+        with wait_for_hook("first fork checkout did not reach its hook", worker=preparing):
+            second, second_base = pool.submit(open_diff, second_pr, True).result(3)
+            assert not preparing.done()
+        first, first_base = preparing.result(5)
+
+    assert git(first, "rev-parse", first_base) == git(main, "rev-parse", "main")
+    assert helper.get_changed_files(first_base, first) == ["proposal.txt"]
+    assert git(second, "rev-parse", second_base) == git(sibling, "rev-parse", "main")
+    assert helper.get_changed_files(second_base, second) == []
+    assert git(first, "rev-parse", "upstream/main") == git(sibling, "rev-parse", "main")
+    git(main, "merge", "--no-edit", "issue-42")
+    assert open_diff(first_pr, True) == (first, first_base)
+    assert helper.get_changed_files(first_base, first) == []
+    assert helper.remote_repo(second, "upstream") == "sibling/repo"
+    assert git(first, "rev-parse", "upstream/main") == git(sibling, "rev-parse", "main")
+    with monkeypatch.context() as offline:
+        offline.setenv("GIT_ALLOW_PROTOCOL", "")
+        assert open_diff(second_pr) == (second, second_base)
+    assert git(first, "rev-parse", first_base) == git(main, "rev-parse", "main")
+    assert git(second, "rev-parse", second_base) == git(sibling, "rev-parse", "main")
+
+
 def test_failed_fork_base_setup_does_not_publish_checkout(tmp_path, monkeypatch, fork_comparison):
     _, _, git, github = fork_comparison
     clone = tmp_path / "fork_repo"
@@ -4703,7 +4837,7 @@ def test_failed_fork_base_setup_does_not_publish_checkout(tmp_path, monkeypatch,
     run = subprocess.run
 
     def fail_upstream_fetch(command, **kwargs):
-        if command[: len(_FETCH)] == _FETCH and command[-1] == "upstream":
+        if command[:3] == _FETCH[:3] and "fetch" in command and command[-1] == "upstream":
             raise subprocess.CalledProcessError(128, command, stderr="fatal: access denied")
         return run(command, **kwargs)
 
@@ -5002,7 +5136,6 @@ def test_fork_branch_diff_does_not_reuse_a_linked_base_checkout(
     checkout, comparison = prepare_branch_diff(
         str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=dashboard
     )
-    assert comparison == "upstream/main"
     assert checkout != base
     initial_head = git(fork, "rev-parse", "issue-42")
     assert git(checkout, "rev-parse", "HEAD") == initial_head
@@ -5037,10 +5170,7 @@ def test_fork_branch_diff_does_not_reuse_a_linked_base_checkout(
         github_client=github,
         refresh_existing_upstream=dashboard,
     ) == (checkout, comparison)
-    if dashboard:
-        helper.fetch_upstream.assert_called_once()
-    else:
-        helper.fetch_upstream.assert_not_called()
+    helper.fetch_upstream.assert_not_called()
     expected_base = git(main, "rev-parse", "main") if dashboard else initial_base
     assert git(checkout, "rev-parse", comparison) == expected_base
     expected_head = git(fork, "rev-parse", "issue-42") if dashboard else initial_head
@@ -5072,7 +5202,7 @@ def test_fork_branch_diff_reopens_local_draft(tmp_path, fork_comparison, dashboa
         assert git(fork, "rev-parse", "local-draft") == git(checkout, "rev-parse", "HEAD")
     git(main, "commit", "--allow-empty", "-m", "Advance parent after switching branches")
 
-    assert open_diff() == (checkout, "upstream/main")
+    assert open_diff() == (checkout, comparison)
     expected_base = "main" if dashboard else "main^"
     assert git(checkout, "rev-parse", comparison) == git(main, "rev-parse", expected_base)
     assert "+local draft edit" in git(checkout, "diff", comparison, "--", "proposal.txt")
@@ -5105,6 +5235,79 @@ def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_
     )
     assert (path, base) == (checkout, comparison)
     assert "+selected PR edit" in git(path, "diff", base, "--", "proposal.txt")
+
+
+@pytest.mark.parametrize("policy", ["refreshed-by-code", "excluded-base", "narrow-base"])
+def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comparison, policy):
+    main, _, git, github = fork_comparison
+    helper = GitHelper()
+    pr = make_pr()
+    if policy == "narrow-base":
+        clone = tmp_path / "fork_repo"
+        github.clone_repository("fork/repo", clone)
+        git(clone, "remote", "add", "-t", "main", "upstream", "https://github.com/owner/repo.git")
+        ensure_worktree(str(tmp_path), pr, git=helper, github_client=github)
+        github.fetch_branchdiff_comparison.return_value = ("issue-43", ("issue-42", "fork/repo"))
+        with pytest.raises(
+            RuntimeError, match=r"Branch Diff base owner/repo:issue-43.*not available"
+        ):
+            prepare_branch_diff(
+                str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True
+            )
+        return
+
+    excluded = policy == "excluded-base"
+    checkout = Path(ensure_worktree(str(tmp_path), pr, git=helper, github_client=github))
+    initial_base = git(main, "rev-parse", "main")
+    assert helper.get_changed_files("upstream/main", checkout) == ["proposal.txt"]
+    git(main, "merge", "--no-edit", "issue-42")
+    if excluded:
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+        git(main, "config", "--global", "remote.upstream.fetch", "^refs/heads/main")
+    else:
+        ensure_worktree(str(tmp_path), pr, git=helper, github_client=github)
+        main.rename(tmp_path / "offline-parent")
+
+    path, base = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=excluded
+    )
+    assert path == checkout
+    assert git(checkout, "rev-parse", base) == (
+        initial_base if excluded else git(tmp_path / "offline-parent", "rev-parse", "main")
+    )
+    assert helper.get_changed_files(base, checkout) == (["proposal.txt"] if excluded else [])
+
+
+@pytest.mark.parametrize("extra_origin_mapping", [False, True], ids=["default", "extra-origin"])
+def test_first_fork_cli_diff_uses_the_fresh_clones_parent_cache_offline(
+    tmp_path, monkeypatch, fork_comparison, extra_origin_mapping
+):
+    main, _, git, github = fork_comparison
+    if extra_origin_mapping:
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+        git(main, "config", "--global", "remote.origin.fetch", "+refs/heads/main:refs/custom/main")
+    clone = github.clone_repository.side_effect
+
+    def gh_clone(repo, path):
+        clone(repo, path)
+        git(path, "remote", "add", "-f", "upstream", "https://github.com/owner/repo.git")
+
+    github.clone_repository.side_effect = gh_clone
+    helper = GitHelper()
+    checkout = Path(
+        ensure_worktree(
+            str(tmp_path), make_issue(repo="fork/repo"), git=helper, github_client=github
+        )
+    )
+    expected_base = git(main, "rev-parse", "main")
+    main.rename(tmp_path / "offline-parent")
+
+    path, base = prepare_branch_diff(
+        str(tmp_path), make_pr(), git=helper, github_client=github, refresh_existing_upstream=False
+    )
+    assert path == checkout
+    assert git(path, "rev-parse", base) == expected_base
+    assert helper.get_changed_files(base, path) == ["proposal.txt"]
 
 
 def test_warm_fork_cli_diff_uses_cached_comparison_when_parent_is_offline(
@@ -5152,8 +5355,7 @@ def test_fork_diff_uses_the_same_comparison_policy_after_joining_creation(
     github.clone_repository("fork/repo", clone)
     git(clone, "remote", "add", "upstream", "https://github.com/owner/repo.git")
     stale = git(fork, "rev-parse", "main")
-    comparison_ref = "refs/remotes/upstream/main"
-    git(clone, "update-ref", comparison_ref, stale)
+    git(clone, "update-ref", "refs/remotes/upstream/main", stale)
     head = git(fork, "rev-parse", "issue-42")
     initial_parent = git(main, "rev-parse", "main")
     assert len({stale, initial_parent, head}) == 3
@@ -5192,16 +5394,16 @@ def test_fork_diff_uses_the_same_comparison_policy_after_joining_creation(
         checkout, comparison = diff.result(5)
         assert checkout == Path(creator.result(5))
 
-    cached_base = initial_parent if creator_is_pr else stale
-    expected_base = base_commit if dashboard else cached_base
-    assert comparison == "upstream/main"
-    assert git(checkout, "rev-parse", comparison) == expected_base
+    cached_base = initial_parent if creator_is_pr and not dashboard else base_commit
+    assert git(checkout, "rev-parse", comparison) == cached_base
     assert git(checkout, "rev-parse", "HEAD") == head
     assert (checkout / "proposal.txt").read_text() == "fork proposal\n"
 
-    git(checkout, "update-ref", comparison_ref, cached_base)
+    git(main, "commit", "--allow-empty", "-m", "Advance parent after the first comparison")
     assert open_diff() == (checkout, comparison)
-    assert git(checkout, "rev-parse", comparison) == expected_base
+    assert git(checkout, "rev-parse", comparison) == (
+        git(main, "rev-parse", "main") if dashboard else cached_base
+    )
     assert git(checkout, "rev-parse", "HEAD") == head
     assert (checkout / "proposal.txt").read_text() == "fork proposal\n"
 

@@ -103,10 +103,9 @@ as part of registration can delay other registration commands in that clone,
 but not in another clone. Checkout and merge hooks that run after registration
 or shared ref updates do not hold the registration guard.
 
-When the source uses configured `post-checkout` hooks, the linked worktree must
-select the same configured hooks and the same executable `post-checkout` file
-hook, if any. If they differ, Workdash rolls back creation; make the hook
-settings and executable hook visible to all linked worktrees and retry.
+When the source and linked worktree resolve different checkout hooks, Workdash
+lets native `git worktree add` select and run them during registration. Shared
+checkout hooks run outside the registration guard.
 
 When a pre-existing PR branch has diverged from its head, Workdash keeps the
 verified checkout and reports that reconciliation is needed before retrying.
