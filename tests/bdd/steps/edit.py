@@ -226,12 +226,9 @@ def _edit_renderer_before_newer_version(scenario_state, tmp_path):
 
 @given("the parent release branch has adopted the author's newer renderer")
 def _advance_parent_renderer(scenario_state, tmp_path):
-    subprocess_git(
-        scenario_state["renderer"].parent,
-        "push",
-        str(tmp_path / "base.git"),
-        "feature:release/2026",
-    )
+    parent = tmp_path / "base.git"
+    subprocess_git(scenario_state["renderer"].parent, "push", str(parent), "feature:release/2026")
+    scenario_state["base_oid"] = subprocess_git(parent, "rev-parse", "refs/heads/release/2026")
 
 
 def _fake_pane_editor_launches(scenario_state, monkeypatch, *, action="edit"):

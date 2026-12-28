@@ -927,7 +927,11 @@ def install_pull_request_diff_github(scenario_state, monkeypatch):
     real_run = subprocess.run
 
     def run(command, *args, **kwargs):
-        if command[:3] == ["gh", "pr", "view"]:
+        comparison = command[:3] == ["gh", "api", "graphql"] and command[-2:] == [
+            "--jq",
+            ".data.repository.pullRequest",
+        ]
+        if command[:3] == ["gh", "pr", "view"] or comparison:
             if command[-1] == "number,title,url,state,isDraft":
                 repo = command[command.index("--repo") + 1]
                 lookup = command[3]
@@ -952,6 +956,9 @@ def install_pull_request_diff_github(scenario_state, monkeypatch):
                 )
             metadata = {
                 "baseRefName": scenario_state.get("base_branch", "release/2026"),
+                "baseRef": {"target": {"oid": base_oid}}
+                if (base_oid := scenario_state.get("base_oid"))
+                else None,
                 "headRefName": "feature",
                 "headRepository": {"name": name},
                 "headRepositoryOwner": {"login": scenario_state.get("head_owner", owner)},
@@ -959,7 +966,11 @@ def install_pull_request_diff_github(scenario_state, monkeypatch):
             return subprocess.CompletedProcess(
                 command,
                 0,
-                stdout=json.dumps({field: metadata[field] for field in command[-1].split(",")}),
+                stdout=json.dumps(
+                    metadata
+                    if comparison
+                    else {field: metadata[field] for field in command[-1].split(",")}
+                ),
             )
         if command[:3] == ["gh", "api", "graphql"]:
             query = command[-1]

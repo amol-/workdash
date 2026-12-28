@@ -2131,20 +2131,21 @@ def test_edit_branchdiff_reuses_the_original_pr_worktree_without_refreshing(
     real_run = subprocess.run
 
     def run(command, *args, **kwargs):
-        if command[:3] != ["gh", "pr", "view"]:
+        if command[0] != "gh":
             return real_run(command, *args, **kwargs)
-        assert command[3:-1] == ["7", "--repo", pr.repo, "--json"]
-        fields = command[-1].split(",")
-        metadata_requests.append(set(fields))
+        assert command[:4] == ["gh", "api", "graphql", "-f"]
+        assert command[5:] == ["--jq", ".data.repository.pullRequest"]
+        query = command[4]
+        metadata_requests.append(query)
         data = {
             "baseRefName": "release/2026",
+            "baseRefOid": initial,
+            "baseRef": {"target": {"oid": initial}},
             "headRefName": "feature",
             "headRepository": {"name": "repo"},
             "headRepositoryOwner": {"login": "owner"},
         }
-        return subprocess.CompletedProcess(
-            command, 0, stdout=json.dumps({field: data[field] for field in fields})
-        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(data))
 
     monkeypatch.setattr(subprocess, "run", run)
     launches = []
@@ -2173,7 +2174,9 @@ def test_edit_branchdiff_reuses_the_original_pr_worktree_without_refreshing(
     assert result["cwd"] == str(pr_worktree)
     assert git(pr_worktree, "rev-parse", "HEAD") == initial
     assert metadata_requests == [
-        {"baseRefName", "headRefName", "headRepository", "headRepositoryOwner"}
+        'query=query { repository(owner: "owner", name: "repo") '
+        "{ pullRequest(number: 7) { baseRefName baseRefOid baseRef { target { oid } } "
+        "headRefName headRepository { name } headRepositoryOwner { login } } } }"
     ]
     assert work_action == "diff"
     assert shlex.split(command[-1]) == [
@@ -3095,7 +3098,7 @@ def test_authored_unlinked_fork_pr_opens_its_working_branch(
     monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
     github = session.backend.github_client = MagicMock(spec=GitHubClient)
     github.fetch_worktree_head.return_value = ("feature", "me/repo")
-    github.fetch_branchdiff_comparison.return_value = (base_branch, ("feature", "me/repo"))
+    github.fetch_branchdiff_comparison.return_value = (base_branch, ("feature", "me/repo"), None)
     github.fetch_linked_issues_for_pull_request.return_value = ()
 
     def gh_clone(repo, path):
@@ -3167,6 +3170,51 @@ def test_authored_unlinked_fork_pr_opens_its_working_branch(
         launch_agent.assert_called_once()
 
 
+def test_editor_reuses_fork_checkout_without_fetching_or_repointing_upstream(
+    monkeypatch, tmp_path, local_checkout_git
+):
+    git = local_checkout_git
+    main, origin = tmp_path / "owner_repo", tmp_path / "origin"
+    checkout = tmp_path / "owner_repo_42"
+    for repo in ("parent/repo", "sibling/repo"):
+        git(main, "config", "--add", f"url.{origin}.insteadOf", f"https://github.com/{repo}.git")
+    upstream = "https://github.com/parent/repo.git"
+    git(main, "remote", "add", "-f", "upstream", upstream)
+    git(origin, "branch", "feature")
+    git(main, "fetch", "origin")
+    git(main, "worktree", "add", "-b", "feature", str(checkout), "origin/feature")
+    original = replace(
+        _work_item(number=7, title="Original proposal", item_type=WorkItemType.PR),
+        number=42,
+        repo="parent/repo",
+        kind=WorkItemKind.AUTHORED_PR,
+    )
+    sibling = replace(original, repo="sibling/repo", number=43)
+    github = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("feature", "owner/repo")
+    github.fetch_linked_issues_for_pull_request.return_value = ()
+    session = WorkdashSession(
+        config=WorkdashConfig(
+            workdir=str(tmp_path), editors={"vscode": EditorConfig(command="code .")}
+        ),
+        backend=MagicMock(github_client=github),
+        work_items=[original, sibling],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", MagicMock())
+    with monkeypatch.context() as edit:
+        run = MagicMock(wraps=subprocess.run)
+        edit.setattr(subprocess, "run", run)
+        result = session.edit(target="sibling/repo#PR-43", editor="vscode")
+        assert not any("fetch" in call.args[0][:4] for call in run.call_args_list)
+
+    assert result["cwd"] == str(checkout)
+    assert git(checkout, "config", "--local", "--get-all", "remote.upstream.url") == upstream
+    assert repo_worktree.existing_worktree_path(str(tmp_path), original) == checkout
+
+
 def test_fork_branchdiff_reuses_a_clean_checkout_without_refreshing_it_from_cli(
     monkeypatch, tmp_path, local_checkout_git
 ):
@@ -3193,20 +3241,21 @@ def test_fork_branchdiff_reuses_a_clean_checkout_without_refreshing_it_from_cli(
     real_run = subprocess.run
 
     def run(command, *args, **kwargs):
-        if command[:3] != ["gh", "pr", "view"]:
+        if command[0] != "gh":
             return real_run(command, *args, **kwargs)
-        assert command[3:-1] == ["7", "--repo", pr.repo, "--json"]
-        fields = command[-1].split(",")
-        metadata_requests.append(fields)
+        assert command[:4] == ["gh", "api", "graphql", "-f"]
+        assert command[5:] == ["--jq", ".data.repository.pullRequest"]
+        query = command[4]
+        assert 'repository(owner: "owner", name: ".github") { pullRequest(number: 7)' in query
+        metadata_requests.append(query)
         metadata = {
             "baseRefName": "main",
+            "baseRef": {"target": {"oid": initial}},
             "headRefName": "proposal",
             "headRepository": {"name": "repo"},
             "headRepositoryOwner": {"login": "owner"},
         }
-        return subprocess.CompletedProcess(
-            command, 0, stdout=json.dumps({field: metadata[field] for field in fields})
-        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(metadata))
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(
@@ -3263,7 +3312,11 @@ def test_fork_branchdiff_shares_a_base_ref_between_pull_requests_in_the_same_clo
     monkeypatch.setattr(
         session.backend.github_client,
         "fetch_branchdiff_comparison",
-        lambda item: ("main", ({7: "proposal", 8: "other-proposal"}[item.number], "owner/repo")),
+        lambda item: (
+            "main",
+            ({7: "proposal", 8: "other-proposal"}[item.number], "owner/repo"),
+            None,
+        ),
     )
 
     path, base_ref = session.prepare_branch_diff(first)

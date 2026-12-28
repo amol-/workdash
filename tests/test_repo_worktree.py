@@ -974,6 +974,8 @@ def test_ensure_worktree_pr_with_existing_local_branch(
             return subprocess.CompletedProcess(cmd, 0, stdout="f" * 40 + "\n", stderr="")
         if cmd == ["git", "rev-list", "--left-right", "--count", "f" * 40 + "...HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="1\t0\n", stderr="")
+        if cmd == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="e" * 40 + "\n", stderr="")
         if cmd == ["git", "merge", "--ff-only", "f" * 40]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
@@ -985,6 +987,8 @@ def test_ensure_worktree_pr_with_existing_local_branch(
         if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "add":
             (tmp_path / "owner_repo_42").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:5] == ["git", "config", "--local", "--null", "--get"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
         if cmd[0] == "git" and cmd[1] == "config":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "list":
@@ -1993,11 +1997,116 @@ def test_existing_pr_branch_fast_forwards_without_losing_local_work(
         assert isinstance(failure.value.__cause__, subprocess.CalledProcessError)
         assert not expected.exists()
         assert git(main, "rev-parse", "feature") == local
+        assert git(main, "config", "--local", "branch.feature.remote") == "custom"
+        assert git(main, "config", "--local", "branch.feature.merge") == "refs/heads/custom"
 
     worktree = Path(prepare())
     assert git(worktree, "rev-parse", "HEAD") == remote
     assert git(main, "config", "branch.feature.remote") == "origin"
     assert git(main, "config", "branch.feature.merge") == "refs/heads/feature"
+
+
+@pytest.fixture
+def pr_ready_to_fast_forward(tmp_path, local_origin):
+    origin, git, github = local_origin
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    main = workdir / "owner_repo"
+    github.clone_repository("owner/repo", main)
+    git(main, "branch", "--track", "feature-branch", "origin/feature-branch")
+    git(main, "config", "user.name", "Test")
+    git(main, "config", "user.email", "test@example.com")
+    git(origin, "switch", "feature-branch")
+    git(origin, "commit", "--allow-empty", "-m", "Advance PR head")
+    git(origin, "switch", "main")
+    return main, git, github, git(origin, "rev-parse", "feature-branch")
+
+
+def test_pr_fast_forward_accepts_non_utf8_post_merge_output(pr_ready_to_fast_forward):
+    main, git, github, remote_tip = pr_ready_to_fast_forward
+    hook = main / ".git/hooks/post-merge"
+    hook.write_text("#!/bin/sh\nprintf '\\377'\n")
+    hook.chmod(0o755)
+
+    checkout = Path(ensure_worktree(str(main.parent), make_pr(), github_client=github))
+
+    assert git(checkout, "rev-parse", "HEAD") == remote_tip
+    assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/feature-branch"
+
+
+def test_pr_fast_forward_rolls_back_when_post_merge_hook_changes_tracking(pr_ready_to_fast_forward):
+    main, git, github, _ = pr_ready_to_fast_forward
+    old_tip = git(main, "rev-parse", "feature-branch")
+    hook = main / ".git/hooks/post-merge"
+    hook.write_text("#!/bin/sh\ngit branch -u origin/main feature-branch\n")
+    hook.chmod(0o755)
+
+    with pytest.raises(RuntimeError, match="Cannot verify worktree"):
+        ensure_worktree(str(main.parent), make_pr(), github_client=github)
+
+    assert not (main.parent / "owner_repo_42").exists()
+    assert git(main, "rev-parse", "feature-branch") == old_tip
+    assert git(main, "config", "--local", "branch.feature-branch.remote") == "origin"
+    assert (
+        git(main, "config", "--local", "branch.feature-branch.merge") == "refs/heads/feature-branch"
+    )
+
+
+def test_pr_fast_forward_rollback_keeps_commit_made_by_post_merge_hook(pr_ready_to_fast_forward):
+    main, git, github, remote_tip = pr_ready_to_fast_forward
+    git(main, "config", "branch.feature-branch.remote", "custom")
+    git(main, "config", "branch.feature-branch.merge", "refs/heads/custom")
+    hook = main / ".git/hooks/post-merge"
+    hook.write_text(
+        "#!/bin/sh\nset -e\ngit commit --allow-empty -m 'hook commit'\n"
+        "git branch -u origin/main feature-branch\n"
+    )
+    hook.chmod(0o755)
+
+    with pytest.raises(RuntimeError, match="Cannot verify worktree"):
+        ensure_worktree(str(main.parent), make_pr(), github_client=github)
+
+    assert not (main.parent / "owner_repo_42").exists()
+    assert git(main, "rev-parse", "feature-branch^") == remote_tip
+    assert git(main, "log", "-1", "--format=%s", "feature-branch") == "hook commit"
+    assert git(main, "config", "--local", "branch.feature-branch.remote") == "custom"
+    assert git(main, "config", "--local", "branch.feature-branch.merge") == "refs/heads/custom"
+
+
+def test_pr_fast_forward_rollback_does_not_override_included_remote(
+    pr_ready_to_fast_forward, caplog
+):
+    main, git, github, _ = pr_ready_to_fast_forward
+    old_tip = git(main, "rev-parse", "feature-branch")
+    git(main, "remote", "add", "backup", str(main.parent / "backup.git"))
+    git(main, "config", "branch.feature-branch.remote", "backup")
+    include = main.parent / "tracking.config"
+    include.write_text('[branch "feature-branch"]\n\tremote = origin\n')
+    git(main, "config", "--local", "--add", "include.path", str(include))
+    assert git(main, "config", "--get", "branch.feature-branch.remote") == "origin"
+    hook = main / ".git/hooks/post-merge"
+    hook.write_text(
+        "#!/bin/sh\nset -e\ngit config --local --unset-all branch.feature-branch.remote\n"
+        "git config --local branch.feature-branch.merge refs/heads/main\n"
+    )
+    hook.chmod(0o755)
+
+    with pytest.raises(RuntimeError, match="Cannot verify worktree"):
+        ensure_worktree(str(main.parent), make_pr(), github_client=github)
+
+    assert not (main.parent / "owner_repo_42").exists()
+    assert git(main, "rev-parse", "feature-branch") == old_tip
+    assert git(main, "config", "--get", "branch.feature-branch.remote") == "origin"
+    result = subprocess.run(
+        ["git", "config", "--local", "--get", "branch.feature-branch.remote"],
+        cwd=main,
+        capture_output=True,
+    )
+    assert result.returncode == 1
+    assert (
+        git(main, "config", "--local", "branch.feature-branch.merge") == "refs/heads/feature-branch"
+    )
+    assert "branch.feature-branch.remote was removed during checkout setup" in caplog.text
 
 
 def test_analysis_existing_clone_without_origin_head(tmp_path, monkeypatch):
@@ -2848,6 +2957,66 @@ def test_failed_worktree_creation_discards_new_branch(
         checkout = ensure_worktree(str(tmp_path), make_pr(), git=helper, github_client=github)
         assert checkout == str(expected)
         assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/feature"
+
+
+@pytest.mark.parametrize("tracking", ["backup", "absent", "included", "multiple-merge"])
+def test_failed_pr_tracking_verification_preserves_existing_branch(
+    tmp_path, monkeypatch, local_origin, tracking
+):
+    origin, git, github = local_origin
+    # Use a separate clone so normal PR creation fetches the new origin tip.
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    clone = workdir / "owner_repo"
+    github.clone_repository("owner/repo", clone)
+    branch = "feature-branch"
+    git(clone, "branch", "--no-track", branch, "HEAD")
+    original_tip = git(clone, "rev-parse", branch)
+    git(clone, "remote", "add", "backup", str(origin))
+    git(clone, "update-ref", "refs/remotes/backup/other", original_tip)
+    if tracking in {"backup", "multiple-merge"}:
+        git(clone, "branch", "--set-upstream-to=backup/other", branch)
+        if tracking == "multiple-merge":
+            git(clone, "config", "--local", "--add", f"branch.{branch}.merge", "refs/heads/main")
+    elif tracking == "included":
+        git(clone, "remote", "add", "mirror", str(origin))
+        git(clone, "update-ref", "refs/remotes/mirror/other", original_tip)
+        (tmp_path / "mirror.config").write_text(f'[branch "{branch}"]\n\tremote = mirror\n')
+        # The included remote wins over the earlier local key, not the later branch section.
+        with (clone / ".git/config").open("a") as config:
+            config.write(
+                f'[branch "{branch}"]\n\tremote = backup\n'
+                f'[include]\n\tpath = "{tmp_path / "mirror.config"}"\n'
+                f'[branch "{branch}"]\n\tmerge = refs/heads/other\n'
+            )
+        assert git(clone, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}") == "mirror/other"
+    git(origin, "switch", branch)
+    git(origin, "commit", "--allow-empty", "-m", "Advance PR head")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    git(clone, "config", "--global", f"branch.{branch}.merge", "refs/heads/other")
+
+    error = (
+        "Failed to configure tracking" if tracking == "multiple-merge" else "Cannot verify worktree"
+    )
+    with pytest.raises(RuntimeError, match=error):
+        prepare_worktree(str(workdir), make_pr(), github_client=github)
+
+    assert git(clone, "rev-parse", f"origin/{branch}") == git(origin, "rev-parse", branch)
+    assert git(clone, "rev-parse", branch) == original_tip
+    assert not (workdir / "owner_repo_42").exists()
+    expected_merge = "refs/heads/other"
+    if tracking == "multiple-merge":
+        expected_merge += "\nrefs/heads/main"
+    for key, expected in (("remote", "backup"), ("merge", expected_merge)):
+        setting = f"branch.{branch}.{key}"
+        if tracking != "absent":
+            assert git(clone, "config", "--local", "--get-all", setting) == expected
+        else:
+            result = subprocess.run(["git", "config", "--local", "--get-all", setting], cwd=clone)
+            assert result.returncode == 1
+    assert git(clone, "config", "--global", f"branch.{branch}.merge") == "refs/heads/other"
+    if tracking == "included":
+        assert git(clone, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}") == "mirror/other"
 
 
 def test_worktree_does_not_wait_for_unrelated_alias(tmp_path, monkeypatch, checkout_clone):
@@ -4701,7 +4870,11 @@ def test_dashboard_diff_refreshes_comparison_base_and_working_upstream(
     git(main, "fetch", "origin")
     git(main, "remote", "set-head", "origin", default)
     github = MagicMock()
-    github.fetch_branchdiff_comparison.return_value = ("release/2026", ("issue-43", "owner/repo"))
+    github.fetch_branchdiff_comparison.return_value = (
+        "release/2026",
+        ("issue-43", "owner/repo"),
+        None,
+    )
     item = make_linked_pr(99, 42) if item_type == "pr" else make_issue(42)
 
     offline = origin.rename(tmp_path / "offline.git")
@@ -4772,7 +4945,7 @@ def fork_comparison(tmp_path, monkeypatch, checkout_clone):
     monkeypatch.setenv("GIT_CONFIG_VALUE_1", "https://github.com/owner/repo.git")
     github = MagicMock()
     github.fetch_worktree_head.return_value = ("issue-42", "fork/repo")
-    github.fetch_branchdiff_comparison.return_value = ("main", ("issue-42", "fork/repo"))
+    github.fetch_branchdiff_comparison.return_value = ("main", ("issue-42", "fork/repo"), None)
     github.clone_repository.side_effect = lambda repo, path, branch=None: git(
         tmp_path,
         "clone",
@@ -4781,6 +4954,116 @@ def fork_comparison(tmp_path, monkeypatch, checkout_clone):
         str(path),
     )
     return main, fork, git, github
+
+
+@pytest.mark.parametrize(
+    "parent_state",
+    [
+        "offline",
+        "historical-match",
+        "repointed",
+        "wrong-tip",
+        "no-live-base",
+        "deleted",
+        "cache-write-rejected",
+    ],
+)
+def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
+    tmp_path, monkeypatch, fork_comparison, parent_state
+):
+    parent, _, git, github = fork_comparison
+    git(parent, "branch", "release", "main")
+    base_sha = git(parent, "rev-parse", "release")
+    historical_sha = git(parent, "rev-parse", "release^")
+    # Recreate the checkout left by a version that only saved upstream tracking refs.
+    clone = tmp_path / "fork_repo"
+    github.clone_repository("fork/repo", clone)
+    git(clone, "remote", "add", "-f", "upstream", "https://github.com/owner/repo.git")
+    checkout = tmp_path / "fork_repo_42"
+    git(clone, "worktree", "add", "--track", "-b", "issue-42", str(checkout), "origin/issue-42")
+    assert git(checkout, "rev-parse", "upstream/release") == base_sha
+    assert not git(checkout, "for-each-ref", "refs/workdash/branchdiff/")
+    (checkout / "proposal.txt").write_text("local proposal edit\n")
+    if parent_state in {"historical-match", "cache-write-rejected"}:
+        historical_sha = base_sha
+        git(parent, "switch", "release")
+        git(parent, "commit", "--allow-empty", "-m", "Advance parent after the last fetch")
+    live_sha = git(parent, "rev-parse", "release")
+    if parent_state == "wrong-tip":
+        # The URL may point at the right parent while the ref still reflects an earlier remote.
+        git(clone, "update-ref", "refs/remotes/upstream/release", "origin/issue-42")
+    if parent_state == "repointed":
+        git(clone, "remote", "set-url", "upstream", "https://github.com/sibling/repo.git")
+    if parent_state == "deleted":
+        git(parent, "branch", "-D", "release")
+    else:
+        monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{tmp_path / 'unavailable.git'}.insteadOf")
+    if parent_state == "cache-write-rejected":
+        hook = clone / ".git/hooks/reference-transaction"
+        hook.write_text(
+            '#!/bin/sh\nif [ "$1" = prepared ] && grep -q " refs/workdash/"; then exit 1; fi\n'
+        )
+        hook.chmod(0o755)
+    run = subprocess.run
+
+    def gh_metadata(command, **kwargs):
+        if command[0] != "gh":
+            return run(command, **kwargs)
+        assert command[:4] == ["gh", "api", "graphql", "-f"]
+        assert command[-2:] == ["--jq", ".data.repository.pullRequest"]
+        payload = {
+            "baseRefName": "release",
+            "baseRefOid": base_sha if parent_state == "no-live-base" else historical_sha,
+            "baseRef": None if parent_state == "no-live-base" else {"target": {"oid": live_sha}},
+            "headRefName": "issue-42",
+            "headRepository": {"name": "repo"},
+            "headRepositoryOwner": {"login": "fork"},
+        }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload))
+
+    monkeypatch.setattr(subprocess, "run", gh_metadata)
+
+    def open_diff(*, dashboard=False):
+        return prepare_branch_diff(
+            str(tmp_path),
+            make_pr(),
+            git=GitHelper(),
+            github_client=GitHubClient(),
+            refresh_existing_upstream=dashboard,
+        )
+
+    if parent_state in {"offline", "historical-match", "repointed", "cache-write-rejected"}:
+        if parent_state == "offline":
+            with pytest.raises(
+                RuntimeError, match="Cannot fetch Branch Diff base owner/repo:release"
+            ):
+                open_diff(dashboard=True)
+        path, comparison = open_diff()
+        assert path == checkout
+        assert git(checkout, "rev-parse", comparison) == base_sha
+        assert "+local proposal edit" in git(checkout, "diff", comparison, "--", "proposal.txt")
+        assert git(checkout, "rev-parse", "upstream/release") == base_sha
+        if parent_state == "cache-write-rejected":
+            assert comparison == base_sha
+            assert not git(checkout, "for-each-ref", "refs/workdash/branchdiff/")
+        if parent_state == "offline":
+            monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{parent}.insteadOf")
+            git(parent, "switch", "release")
+            git(parent, "merge", "--no-edit", "issue-42")
+            assert open_diff(dashboard=True) == (checkout, comparison)
+            assert git(checkout, "rev-parse", comparison) == git(parent, "rev-parse", "release")
+        if parent_state == "repointed":
+            assert git(checkout, "config", "remote.upstream.url") == (
+                "https://github.com/sibling/repo.git"
+            )
+            with pytest.raises(RuntimeError, match="Failed to fetch upstream"):
+                open_diff(dashboard=True)
+            assert git(checkout, "config", "remote.upstream.url") == (
+                "https://github.com/owner/repo.git"
+            )
+    else:
+        with pytest.raises(RuntimeError, match="Branch Diff base owner/repo:release"):
+            open_diff()
 
 
 def test_new_fork_pr_uses_the_clones_shared_upstream(tmp_path, monkeypatch, fork_comparison):
@@ -4855,6 +5138,7 @@ def test_fork_diff_comparison_survives_another_parents_checkout(
     github.fetch_branchdiff_comparison.side_effect = lambda item: (
         "main",
         (f"issue-{item.number}", "fork/repo"),
+        None,
     )
     clone = tmp_path / "fork_repo"
     github.clone_repository("fork/repo", clone)
@@ -5164,7 +5448,11 @@ def test_alternate_parent_diff_uses_fetched_commit_when_cache_write_is_rejected(
     assert open_diff(True) == (checkout, cached_ref)
     assert git(checkout, "rev-parse", cached_ref) == git(main, "rev-parse", "main")
     assert helper.get_changed_files(cached_ref, checkout) == []
-    github.fetch_branchdiff_comparison.return_value = ("excluded-base", ("issue-42", "fork/repo"))
+    github.fetch_branchdiff_comparison.return_value = (
+        "excluded-base",
+        ("issue-42", "fork/repo"),
+        None,
+    )
     with pytest.raises(
         RuntimeError, match=r"Branch Diff base owner/repo:excluded-base.*not available"
     ):
@@ -5177,12 +5465,24 @@ def test_alternate_parent_diff_uses_fetched_commit_when_cache_write_is_rejected(
     assert git(checkout, "rev-parse", "upstream/main") == sibling_tip
 
     disabled_hook.rename(hook)
-    github.fetch_branchdiff_comparison.return_value = ("main", ("issue-42", "fork/repo"))
+    deleted_base = git(checkout, "rev-parse", cached_ref)
+    github.fetch_branchdiff_comparison.return_value = (
+        "main",
+        ("issue-42", "fork/repo"),
+        (deleted_base,),
+    )
     git(checkout, "config", "--global", "remote.upstream.url", "https://github.com/owner/repo.git")
     git(main, "update-ref", "-d", "refs/heads/main")
     for refresh in (True, False, True):
         with pytest.raises(RuntimeError, match="Branch Diff base owner/repo:main.*not available"):
             open_diff(refresh)
+
+    assert git(checkout, "rev-parse", cached_ref) == deleted_base
+    # The shared tracking ref can reappear without superseding the parent's deletion proof.
+    git(checkout, "update-ref", "refs/remotes/upstream/main", deleted_base)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "")
+    with pytest.raises(RuntimeError, match="Cannot fetch Branch Diff base owner/repo:main"):
+        open_diff(False)
 
 
 @pytest.mark.parametrize("reported", [True, False], ids=["porcelain", "no-fetch-report"])
@@ -5195,7 +5495,7 @@ def test_fork_comparison_accepts_unicode_whitespace_in_refs(
         monkeypatch.setattr(helper, "_can_report_upstream_fetch", lambda _: False)
     branch = "release\u2028v1\u00a0notes"
     git(main, "branch", branch)
-    github.fetch_branchdiff_comparison.return_value = (branch, ("issue-42", "fork/repo"))
+    github.fetch_branchdiff_comparison.return_value = (branch, ("issue-42", "fork/repo"), None)
 
     checkout, comparison = prepare_branch_diff(
         str(tmp_path), make_pr(), git=helper, github_client=github, refresh_existing_upstream=False
@@ -5317,7 +5617,11 @@ def test_pr_reuses_second_linked_issue_during_publication(
     git(main, "add", "working.txt")
     git(main, "commit", "-m", "Add working file")
     git(main, "branch", "-f", "issue-43", "main")
-    github.fetch_branchdiff_comparison.return_value = ("main", ("feature-branch", "owner/repo"))
+    github.fetch_branchdiff_comparison.return_value = (
+        "main",
+        ("feature-branch", "owner/repo"),
+        None,
+    )
     pr = make_linked_pr(99, 42)
     pr.closing_issue_numbers = (42, 43)
     gate, wait_for_hook = pause_git_hook
@@ -5398,7 +5702,11 @@ def test_pr_action_joins_linked_issue_creation(
     git(main, "update-ref", f"refs/remotes/{comparison}", stale)
     helper = GitHelper()
     github.fetch_worktree_head.return_value = ("issue-43", "owner/repo")
-    github.fetch_branchdiff_comparison.return_value = ("release/2026", ("issue-43", "owner/repo"))
+    github.fetch_branchdiff_comparison.return_value = (
+        "release/2026",
+        ("issue-43", "owner/repo"),
+        None,
+    )
     paused, release = Event(), Event()
     pull = helper.pull_ff_only
     branch_exists = helper.local_branch_exists
@@ -5638,7 +5946,7 @@ def test_sibling_fork_diff_reopens_a_reused_checkout_after_switching_to_a_draft(
 def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_comparison):
     main, fork, git, github = fork_comparison
     git(fork, "branch", "feature", "issue-42")
-    github.fetch_branchdiff_comparison.return_value = ("main", ("feature", "fork/repo"))
+    github.fetch_branchdiff_comparison.return_value = ("main", ("feature", "fork/repo"), None)
     pr = make_linked_pr(99, 43)
     helper = GitHelper()
     checkout, comparison = prepare_branch_diff(
@@ -5712,7 +6020,11 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
             str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
         )
         assert git(checkout, "rev-parse", base) == git(main, "rev-parse", "main")
-        github.fetch_branchdiff_comparison.return_value = ("issue-43", ("issue-42", "fork/repo"))
+        github.fetch_branchdiff_comparison.return_value = (
+            "issue-43",
+            ("issue-42", "fork/repo"),
+            None,
+        )
         with pytest.raises(
             RuntimeError, match=r"Branch Diff base owner/repo:issue-43.*not available"
         ):
@@ -5977,8 +6289,8 @@ def test_fork_inspection_checkout_rolls_back_invalid_tracking(tmp_path, fork_com
     _, _, git, github = fork_comparison
     configure = GitHelper._set_branch_upstream
 
-    def wrong_upstream(self, main, path, branch):
-        configure(self, main, path, branch)
+    def wrong_upstream(self, main, path, branch, undo):
+        configure(self, main, path, branch, undo)
         git(path, "branch", "--set-upstream-to=origin/main", branch)
 
     helper = GitHelper()

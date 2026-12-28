@@ -174,8 +174,9 @@ def prepare_worktree(
     github_client: GitHubClient | None = None,
     todo_repository: str = "",
     expected_head: tuple[str, str] | None = None,
+    for_editor: bool = False,
 ) -> PreparedWorktree:
-    """Resolve or create a worktree without refreshing an existing checkout."""
+    """Resolve or create a worktree. Editors leave published checkouts unchanged."""
     checkout = _prepare_item_worktree(
         workdir,
         item,
@@ -183,6 +184,7 @@ def prepare_worktree(
         github=github_client if github_client is not None else GitHubClient(),
         todo_repository=todo_repository,
         head=expected_head,
+        for_editor=for_editor,
     )
     return replace(checkout, _head=expected_head) if expected_head is not None else checkout
 
@@ -268,9 +270,10 @@ def prepare_branch_diff(
 ) -> tuple[Path, str | None]:
     """Prepare the checkout and comparison revision before opening Branch Diff."""
     if item.item_type == WorkItemType.PR:
-        base, head = github_client.fetch_branchdiff_comparison(item)
+        base, head, base_oids = github_client.fetch_branchdiff_comparison(item)
         _, repo = head
         same_repo = repo.lower() == item.repo.lower()
+        legacy_base_oids = base_oids if not same_repo and not refresh_existing_upstream else None
         checkout = _prepare_item_worktree(
             workdir,
             item,
@@ -279,6 +282,7 @@ def prepare_branch_diff(
             todo_repository=todo_repository,
             head=head,
             working_repo=None if same_repo else repo,
+            legacy_diff_base=(base, legacy_base_oids) if legacy_base_oids else None,
         )
         if not same_repo:
             if refresh_existing_upstream:
@@ -289,6 +293,7 @@ def prepare_branch_diff(
                 item.repo,
                 base,
                 refresh=refresh_existing_upstream and checkout._refresh_upstream,
+                base_oids=legacy_base_oids,
             )
         if refresh_existing_upstream and not checkout._refresh_branch():
             git.refresh_same_repository_diff_base(checkout.path)
@@ -537,6 +542,8 @@ def _prepare_item_worktree(
     todo_repository: str,
     head: tuple[str, str] | None = None,
     working_repo: str | None = None,
+    for_editor: bool = False,
+    legacy_diff_base: tuple[str, tuple[str, ...]] | None = None,
 ) -> PreparedWorktree:
     def find_existing() -> Path | None:
         path = existing_worktree_path(workdir, item, git=git)
@@ -573,6 +580,8 @@ def _prepare_item_worktree(
         git=git,
         github=github,
         todo_repository=todo_repository,
+        for_editor=for_editor,
+        legacy_diff_base=legacy_diff_base,
         linked_issues=tuple(
             number
             for number in accepted_worktree_numbers(item)
@@ -594,6 +603,8 @@ def _prepare_worktree(
     github: GitHubClient,
     todo_repository: str = "",
     linked_issues: tuple[int, ...] = (),
+    for_editor: bool = False,
+    legacy_diff_base: tuple[str, tuple[str, ...]] | None = None,
 ) -> PreparedWorktree:
     """Reserve the preferred path and branch, then recheck for a published checkout."""
     branch, repo = branch_repo
@@ -640,8 +651,14 @@ def _prepare_worktree(
             existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
             if existing is not None:
                 if (
-                    parent is not None
+                    not for_editor
+                    and parent is not None
                     and (git.remote_repo(main, "upstream") or "").lower() != parent.lower()
+                    # A verified CLI comparison can resolve its base without repointing upstream.
+                    and not (
+                        legacy_diff_base
+                        and git.verified_legacy_diff_base(existing, *legacy_diff_base)
+                    )
                 ):
                     git.fetch_upstream(main, parent)
                 break

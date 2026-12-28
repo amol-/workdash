@@ -141,7 +141,6 @@ _ANALYSIS_PR_CONTEXT_JSON_FIELDS = (
     "comments,reviews"
 )
 _HEAD_METADATA_JSON_FIELDS = "headRefName,headRepository,headRepositoryOwner"
-_COMPARISON_METADATA_JSON_FIELDS = f"baseRefName,{_HEAD_METADATA_JSON_FIELDS}"
 
 
 TODO_LABEL = "workdash-todo"
@@ -1928,19 +1927,26 @@ class GitHubClient:
         )
         return self._head_from_payload(payload, item)
 
-    def fetch_branchdiff_comparison(self, item: WorkItem) -> tuple[str, tuple[str, str]]:
-        """Return the base branch and head checkout facts for the selected PR."""
+    def fetch_branchdiff_comparison(
+        self, item: WorkItem
+    ) -> tuple[str, tuple[str, str], tuple[str, ...] | None]:
+        """Return the base branch, head checkout, and known base commits if the branch exists."""
+        owner, _, name = item.repo.partition("/")
+        query = (
+            f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
+            f"{{ pullRequest(number: {item.number}) {{ baseRefName baseRefOid baseRef {{ target {{ oid }} }} "
+            "headRefName headRepository { name } headRepositoryOwner { login } } } }"
+        )
         payload = self._run_json_command(
             item=item,
             command=[
                 "gh",
-                "pr",
-                "view",
-                str(item.number),
-                "--repo",
-                item.repo,
-                "--json",
-                _COMPARISON_METADATA_JSON_FIELDS,
+                "api",
+                "graphql",
+                "-f",
+                f"query={query}",
+                "--jq",
+                ".data.repository.pullRequest",
             ],
             context_label="branchdiff base branch",
         )
@@ -1950,7 +1956,17 @@ class GitHubClient:
                 f"Invalid branchdiff base branch payload for {item.item_type.value} "
                 f"{item.repo}#{item.number}: expected a non-empty baseRefName."
             )
-        return base_ref_name.strip(), self._head_from_payload(payload, item)
+        base_ref = payload.get("baseRef")
+        target = base_ref.get("target") if isinstance(base_ref, dict) else None
+        live_oid = target.get("oid") if isinstance(target, dict) else None
+        base_oids = None
+        # A historical snapshot is proof only while the selected base branch still exists.
+        if isinstance(live_oid, str) and live_oid:
+            historical_oid = payload.get("baseRefOid")
+            base_oids = (
+                (live_oid, historical_oid) if isinstance(historical_oid, str) else (live_oid,)
+            )
+        return base_ref_name.strip(), self._head_from_payload(payload, item), base_oids
 
     def create_issue_branch(self, repo: str, number: int, branch: str) -> None:
         """Create a GitHub branch linked to an issue."""

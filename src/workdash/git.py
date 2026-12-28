@@ -830,7 +830,15 @@ class GitHelper:
                 f"Failed to fetch the published commit in {worktree}: {safe_error(exc)}"
             ) from exc
 
-    def fork_diff_base(self, checkout: Path, repo: str, branch: str, *, refresh: bool) -> str:
+    def fork_diff_base(
+        self,
+        checkout: Path,
+        repo: str,
+        branch: str,
+        *,
+        refresh: bool,
+        base_oids: tuple[str, ...] | None = None,
+    ) -> str:
         """Use a comparison cache that is independent of the clone's upstream alias."""
         namespace = self._fork_diff_namespace(repo)
         ref = f"{namespace}/{branch}"
@@ -871,6 +879,14 @@ class GitHelper:
             except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
                 if base := cached_base():
                     return base
+                proof = self._comparison_fallbacks.get(key)
+                if (
+                    base_oids
+                    and not (proof and proof[1] is None)
+                    and (legacy_oid := self.verified_legacy_diff_base(checkout, branch, base_oids))
+                ):
+                    self._write_comparison_refs(checkout, {ref: legacy_oid})
+                    return cached_base(legacy_oid) or legacy_oid
                 raise RuntimeError(
                     f"Cannot fetch Branch Diff base {repo}:{branch} in {checkout}: {safe_error(exc)}"
                 ) from exc
@@ -879,6 +895,21 @@ class GitHelper:
             ):
                 return base
             raise RuntimeError(f"Branch Diff base {repo}:{branch} is not available in {checkout}.")
+
+    def verified_legacy_diff_base(
+        self, checkout: Path, branch: str, base_oids: tuple[str, ...]
+    ) -> str | None:
+        """Verify a legacy tracking ref by commit, independently of the upstream URL."""
+        with suppress(OSError):
+            result = subprocess.run(
+                ["git", "rev-parse", "--verify", f"refs/remotes/upstream/{branch}^{{commit}}"],
+                cwd=checkout,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0 and (oid := result.stdout.strip()) in base_oids:
+                return oid
+        return None
 
     def refresh_same_repository_diff_base(self, checkout: Path) -> None:
         """Refresh comparison refs using origin's configured fetch policy."""
@@ -1060,6 +1091,8 @@ class GitHelper:
         if wt_path.exists():
             raise RuntimeError(f"Worktree path {wt_path} is already occupied.")
         created_branch = None
+        tracking_undo: dict[str, bytes | None] = {}
+        moved_tip = None
         adding = False
         try:
             try:
@@ -1084,18 +1117,25 @@ class GitHelper:
                 adding = True
                 self._add_worktree(main_path, wt_path, branch)
                 if created_branch is not None or pr_head_repo is not None:
-                    self._set_branch_upstream(main_path, wt_path, branch)
+                    self._set_branch_upstream(
+                        main_path,
+                        wt_path,
+                        branch,
+                        tracking_undo if created_branch is None else None,
+                    )
             except FileNotFoundError as exc:
                 raise RuntimeError(
                     f"Failed to create worktree for branch {branch}: "
                     "git is not installed or not on PATH."
                 ) from exc
-            except subprocess.CalledProcessError as exc:
+            except (subprocess.CalledProcessError, OSError) as exc:
                 raise RuntimeError(
                     f"Failed to create worktree for branch {branch}: {safe_error(exc)}"
                 ) from exc
             if pr_head_repo is not None:
+                # Verify before moving an existing branch; a verified divergent checkout is kept.
                 head = (branch, pr_head_repo)
+                verify_pr_checkout(wt_path, head, git=self)
                 diverged = False
                 if created_branch is None:
                     try:
@@ -1110,27 +1150,36 @@ class GitHelper:
                         ahead, behind = self.get_ahead_behind(upstream_sha, wt_path)
                         diverged = bool(ahead and behind)
                         if not diverged:
+                            old_tip = self.get_head_sha(wt_path) if behind else None
                             subprocess.run(
                                 ["git", "merge", "--ff-only", upstream_sha],
                                 cwd=wt_path,
                                 check=True,
                                 capture_output=True,
                                 text=True,
+                                errors="replace",  # Merge hooks may emit non-text bytes.
                             )
+                            if old_tip is not None:
+                                moved_tip = old_tip, upstream_sha
+                                verify_pr_checkout(wt_path, head, git=self)
                     except (subprocess.CalledProcessError, OSError) as exc:
                         raise RuntimeError(
                             f"Failed to update {branch} from origin/{branch} in {wt_path}: "
                             f"{safe_error(exc)}"
                         ) from exc
-                # Keep a verified checkout available for reconciliation on retry.
-                verify_pr_checkout(wt_path, head, git=self)
                 return diverged
             elif created_branch is None and pull_existing:
                 # Publish the usable local branch rather than queue its optional refresh.
                 with suppress(subprocess.CalledProcessError, OSError):
                     self.pull_ff_only(wt_path, wait_for_fetch=False)
         except BaseException:
-            self._discard_worktree_creation(main_path, wt_path, created_branch, adding=adding)
+            try:
+                if moved_tip is not None:
+                    self._undo_pr_fast_forward(main_path, branch, *moved_tip)
+                if tracking_undo:
+                    self._restore_local_tracking(main_path, branch, tracking_undo)
+            finally:
+                self._discard_worktree_creation(main_path, wt_path, created_branch, adding=adding)
             raise
         return False
 
@@ -1551,21 +1600,93 @@ class GitHelper:
                 else:
                     self._comparison_fallbacks[key] = (refs.get(ref), sha)
 
-    def _set_branch_upstream(self, main_path: Path, wt_path: Path, branch: str) -> None:
-        """Configure the local branch to track origin/<branch> for push/pull."""
+    def _set_branch_upstream(
+        self, main_path: Path, wt_path: Path, branch: str, undo: dict[str, bytes | None] | None
+    ) -> None:
+        """Configure local tracking, recording successful writes to an existing branch."""
         try:
             with self._repository_write_lock(main_path):
-                for key, value in (("remote", "origin"), ("merge", f"refs/heads/{branch}")):
+                for setting, value in (("remote", "origin"), ("merge", f"refs/heads/{branch}")):
+                    key = f"branch.{branch}.{setting}"
+                    previous = None
+                    if undo is not None:
+                        result = subprocess.run(
+                            ["git", "config", "--local", "--null", "--get", key],
+                            cwd=main_path,
+                            capture_output=True,
+                        )
+                        if result.returncode != 1:
+                            result.check_returncode()
+                            previous = result.stdout.removesuffix(b"\0")
                     subprocess.run(
-                        ["git", "config", f"branch.{branch}.{key}", value],
+                        ["git", "config", key, value],
                         cwd=main_path,
                         check=True,
                         capture_output=True,
                         text=True,
                     )
+                    if undo is not None:
+                        # A merge hook can change tracking even if this write kept the same value.
+                        undo[key] = previous
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(
                 f"Failed to configure tracking for {branch} in {wt_path}: {safe_error(exc)}"
+            ) from exc
+
+    def _undo_pr_fast_forward(
+        self, main_path: Path, branch: str, old_tip: str, fast_forward_tip: str
+    ) -> None:
+        # A merge hook may have moved the branch again; never undo that work.
+        try:
+            with self._repository_write_lock(main_path):
+                subprocess.run(
+                    ["git", "update-ref", f"refs/heads/{branch}", old_tip, fast_forward_tip],
+                    cwd=main_path,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+        except (subprocess.CalledProcessError, OSError) as exc:
+            logging.getLogger(__name__).warning(
+                "Could not restore the tip of %s in %s: %s", branch, main_path, safe_error(exc)
+            )
+
+    def _restore_local_tracking(
+        self, main_path: Path, branch: str, previous: dict[str, bytes | None]
+    ) -> None:
+        try:
+            with self._repository_write_lock(main_path):
+                for key, value in previous.items():
+                    if value is not None:
+                        present = subprocess.run(
+                            ["git", "config", "--local", "--get", key],
+                            cwd=main_path,
+                            capture_output=True,
+                        )
+                        if present.returncode == 1:
+                            # Re-inserting a removed key can move it across an include.
+                            logging.getLogger(__name__).warning(
+                                "%s was removed during checkout setup in %s; leaving it absent.",
+                                key,
+                                main_path,
+                            )
+                            continue
+                        present.check_returncode()
+                    assignment = (
+                        ["--replace-all", key, value] if value is not None else ["--unset-all", key]
+                    )
+                    result = subprocess.run(
+                        ["git", "config", "--local", *assignment],
+                        cwd=main_path,
+                        capture_output=True,
+                    )
+                    if (
+                        value is not None or result.returncode != 5
+                    ):  # Git reports missing keys as 5.
+                        result.check_returncode()
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise RuntimeError(
+                f"Failed to restore tracking for {branch} in {main_path}: {safe_error(exc)}"
             ) from exc
 
     def _add_worktree(self, repo_path: Path, path: Path, ref: str, *, detach: bool = False) -> None:

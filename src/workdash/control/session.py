@@ -1360,6 +1360,7 @@ class WorkdashSession:
                     git=self.git,
                     github_client=self.backend.github_client,
                     todo_repository=self.config.todo_repository,
+                    for_editor=True,
                 ).path
             )
             command_tokens = self.config.editor_command_tokens(selected_editor, repo_path)
