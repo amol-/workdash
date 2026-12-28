@@ -5027,21 +5027,36 @@ def test_dashboard_fork_diff_does_not_use_stale_base_when_cache_write_is_rejecte
     hook.chmod(0o755)
     git(checkout, "config", "core.hooksPath", str(hooks))
 
-    def refresh_diff():
+    def open_diff(git_helper, *, refresh=True):
         return prepare_branch_diff(
-            str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True
+            str(tmp_path),
+            pr,
+            git=git_helper,
+            github_client=github,
+            refresh_existing_upstream=refresh,
         )
 
     if not reported:
         git(main, "branch", "another-parent-branch")
-        assert refresh_diff() == (checkout, cached_ref)
+        assert open_diff(helper) == (checkout, cached_ref)
 
     git(main, "merge", "--no-edit", "issue-42")
     new_base = git(main, "rev-parse", "main")
-    assert refresh_diff() == (checkout, new_base)
+    assert open_diff(helper) == (checkout, new_base)
     assert helper.get_changed_files(new_base, checkout) == []
     assert git(checkout, "rev-parse", "upstream/main") == new_base
     assert git(checkout, "rev-parse", cached_ref) == old_base
+
+    assert open_diff(helper) == (checkout, new_base)
+    with monkeypatch.context() as offline:
+        offline.setenv("GIT_ALLOW_PROTOCOL", "")
+        assert open_diff(helper, refresh=False) == (checkout, new_base)
+
+    hook.unlink()
+    git(main, "commit", "--allow-empty", "-m", "Advance parent after restoring cache writes")
+    helper.fetch_upstream(checkout)
+    assert open_diff(helper, refresh=False) == (checkout, cached_ref)
+    assert git(checkout, "rev-parse", cached_ref) == git(main, "rev-parse", "main")
 
 
 def test_failed_fork_base_setup_does_not_publish_checkout(tmp_path, monkeypatch, fork_comparison):

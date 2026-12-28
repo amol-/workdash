@@ -43,6 +43,9 @@ class CheckoutRollbackError(RuntimeError):
 class GitHelper:
     """Git operations for Workdash. All Git interactions must go through this object."""
 
+    def __init__(self) -> None:
+        self._comparison_fallbacks: dict[tuple[Path, str], tuple[str | None, str]] = {}
+
     def get_repo_root(self, repo_path: Path | None = None) -> Path:
         """Get the repository root for any path inside a git worktree."""
         if repo_path is None:
@@ -847,6 +850,8 @@ class GitHelper:
         """Use a comparison cache that is independent of the clone's upstream alias."""
         namespace = self._fork_diff_namespace(repo)
         ref = f"{namespace}/{branch}"
+        common_dir = self.get_git_path("config", checkout).parent.resolve()
+        key = (common_dir, ref)
 
         def ref_sha(name: str) -> str | None:
             result = subprocess.run(
@@ -857,12 +862,36 @@ class GitHelper:
             )
             return result.stdout.strip() if result.returncode == 0 else None
 
-        if not refresh and ref_sha(ref):
-            return ref
+        def cached_base(cached_sha: str | None) -> str | None:
+            if (fallback := self._comparison_fallbacks.get(key)) and fallback[0] == cached_sha:
+                # The commit can disappear if Git prunes it without a persistent ref.
+                result = subprocess.run(
+                    ["git", "cat-file", "-t", fallback[1]],
+                    cwd=checkout,
+                    capture_output=True,
+                    text=True,
+                )
+                return (
+                    fallback[1]
+                    if result.returncode == 0 and result.stdout.strip() == "commit"
+                    else None
+                )
+            return ref if cached_sha else None
+
+        def confirmed_base(sha: str, cached_sha: str | None) -> str:
+            if sha == cached_sha:
+                self._comparison_fallbacks.pop(key, None)
+                return ref
+            # Retain this proof in the live session even if Git rejects persisting the ref.
+            self._comparison_fallbacks[key] = (cached_sha, sha)
+            return sha
+
+        if not refresh and (base := cached_base(ref_sha(ref))):
+            return base
         confirmed: dict[str, str | None] = {}
         fetched_sha = None
-        try:
-            with self._repository_write_lock(checkout):
+        with _git_write_lock(common_dir):
+            try:
                 upstream_url, parent = self._upstream_source(checkout)
                 matching_upstream = parent == repo.lower()
                 if matching_upstream and self._can_report_upstream_fetch(checkout):
@@ -885,22 +914,25 @@ class GitHelper:
                         namespace,
                         default=not upstream_url,
                     )
+            except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
                 cached_sha = ref_sha(ref)
-        except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
-            if fetched_sha:
-                return fetched_sha
-            if not ref_sha(ref):
+                if fetched_sha:
+                    return confirmed_base(fetched_sha, cached_sha)
+                if base := cached_base(cached_sha):
+                    return base
                 raise RuntimeError(
                     f"Cannot fetch Branch Diff base {repo}:{branch} in {checkout}: {safe_error(exc)}"
                 ) from exc
-            return ref
-        if ref in confirmed:
-            if sha := confirmed[ref]:
-                # Rejecting the private update does not invalidate the commit Git fetched.
-                return ref if cached_sha == sha else sha
-        elif cached_sha:
-            return ref
-        raise RuntimeError(f"Branch Diff base {repo}:{branch} is not available in {checkout}.")
+            cached_sha = ref_sha(ref)
+            if ref in confirmed:
+                if sha := confirmed[ref]:
+                    return confirmed_base(sha, cached_sha)
+                self._comparison_fallbacks.pop(key, None)
+            elif fetched_sha and fetched_sha == cached_sha:
+                return confirmed_base(fetched_sha, cached_sha)
+            elif base := cached_base(cached_sha):
+                return base
+            raise RuntimeError(f"Branch Diff base {repo}:{branch} is not available in {checkout}.")
 
     def refresh_same_repository_diff_base(self, checkout: Path) -> None:
         """Refresh comparison refs using origin's configured fetch policy."""
@@ -1360,6 +1392,29 @@ class GitHelper:
                 capture_output=True,
                 text=True,
             )
+            if self._comparison_fallbacks:
+                with suppress(subprocess.CalledProcessError, OSError):
+                    common_dir = self.get_git_path("config", checkout).parent.resolve()
+                    current = subprocess.run(
+                        [
+                            "git",
+                            "for-each-ref",
+                            "--format=%(refname) %(objectname)",
+                            f"{namespace}/",
+                        ],
+                        cwd=checkout,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout.splitlines()
+                    refs = dict(line.split() for line in current)
+                    for key, (previous, _) in self._comparison_fallbacks.copy().items():
+                        if (
+                            key[0] == common_dir
+                            and key[1].startswith(f"{namespace}/")
+                            and refs.get(key[1]) != previous
+                        ):
+                            self._comparison_fallbacks.pop(key, None)
 
     @staticmethod
     def _fork_diff_namespace(repo: str) -> str:
@@ -1448,6 +1503,12 @@ class GitHelper:
                 logging.getLogger(__name__).warning(
                     "Could not cache Branch Diff refs in %s: %s", checkout, safe_error(exc)
                 )
+            else:
+                if self._comparison_fallbacks:
+                    with suppress(subprocess.CalledProcessError, OSError):
+                        common_dir = self.get_git_path("config", checkout).parent.resolve()
+                        for update in payload.splitlines():
+                            self._comparison_fallbacks.pop((common_dir, update.split()[1]), None)
 
     def _set_branch_upstream(self, main_path: Path, wt_path: Path, branch: str) -> None:
         """Configure the local branch to track origin/<branch> for push/pull."""
