@@ -733,9 +733,7 @@ class GitHelper:
             source, _, target = spec.partition(":")
             if not target or source.startswith("^"):
                 continue
-            target = self._upstream_fetch_destination(target)
-            if not target.startswith("refs/"):
-                return
+            target = self._fetch_destination(target)
             prefix, wildcard, _ = target.lower().partition("*")
             if prefix.startswith(upstream) or (wildcard and upstream.startswith(prefix)):
                 if (
@@ -1303,8 +1301,13 @@ class GitHelper:
         return url, parent.lower() if parent else None
 
     @staticmethod
-    def _upstream_fetch_destination(destination: str) -> str:
-        return f"refs/{destination}" if destination.startswith("remotes/upstream/") else destination
+    def _fetch_destination(destination: str) -> str:
+        """Match Git's literal ref expansion; wildcard destinations expand as written."""
+        if not destination or destination.startswith("refs/") or "*" in destination:
+            return destination
+        if destination.startswith(("heads/", "tags/", "remotes/")):
+            return f"refs/{destination}"
+        return f"refs/heads/{destination}"
 
     def _upstream_comparison_specs(
         self, checkout: Path, namespace: str, *, default: bool = False
@@ -1324,7 +1327,7 @@ class GitHelper:
         scoped = []
         for spec in specs:
             source, _, destination = spec.partition(":")
-            destination = self._upstream_fetch_destination(destination)
+            destination = self._fetch_destination(destination)
             if spec.startswith("^"):
                 scoped.append(spec)
             elif destination.startswith(prefix):
@@ -1415,8 +1418,10 @@ class GitHelper:
         )
         env = None
         if configured:
-            # A relative hook can be part of the checkout itself. Check what reset materialized.
-            if self._post_checkout_file(repo_path) != self._post_checkout_file(path):
+            # Reset can materialize a tracked hook or config include.
+            if configured != self._post_checkout_config(path) or (
+                self._post_checkout_file(repo_path) != self._post_checkout_file(path)
+            ):
                 with self._registration_lock(repo_path):
                     add_with_native_hooks()
                 return

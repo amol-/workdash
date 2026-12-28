@@ -3181,6 +3181,51 @@ def test_source_only_checkout_hook_matches_native(
     assert git(checkout, "branch", "--show-current") == "new-branch"
 
 
+def test_tracked_hook_config_include_matches_native_checkout(tmp_path, monkeypatch, checkout_clone):
+    main, git = checkout_clone
+    version = git(main, "version").split()[2]
+    if tuple(map(int, version.split(".")[:2])) < (2, 54):
+        pytest.skip("requires Git 2.54 configured hooks")
+    path = tmp_path / "checkout"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    git(main, "config", "--global", "hook.setup.event", "post-checkout")
+    git(main, "config", "--global", "hook.setup.command", "echo source >> hook-runs\n:")
+    git(
+        main,
+        "config",
+        "--global",
+        f"includeIf.gitdir:{main}/.git/worktrees/{path.name}.path",
+        str(path / "hook.gitconfig"),
+    )
+    git(
+        main,
+        "config",
+        "--file",
+        str(main / "hook.gitconfig"),
+        "hook.setup.command",
+        "echo linked >> hook-runs\n:",
+    )
+    git(main, "add", "hook.gitconfig")
+    git(
+        main,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Add linked hook config",
+    )
+
+    git(main, "worktree", "add", "--detach", str(path), "HEAD")
+    assert (path / "hook-runs").read_text() == "source\n"
+    git(main, "worktree", "remove", "--force", str(path))
+
+    GitHelper().create_worktree(main, path, "new-branch", "HEAD")
+    assert "echo linked" in git(path, "config", "--get", "hook.setup.command")
+    assert (path / "hook-runs").read_text() == "source\n"
+
+
 @pytest.mark.parametrize("warn_only", [False, True], ids=["analysis", "review"])
 def test_failed_detached_checkout_removes_git_registration_and_parent(
     tmp_path, monkeypatch, checkout_clone, warn_only
@@ -5290,13 +5335,14 @@ def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_
 
 
 @pytest.mark.parametrize(
-    "policy", ["refreshed-by-code", "excluded-base", "narrow-base", "shorthand-base"]
+    "policy",
+    ["refreshed-by-code", "excluded-base", "narrow-base", "shorthand-base", "shorthand-pattern"],
 )
 def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comparison, policy):
     main, _, git, github = fork_comparison
     helper = GitHelper()
     pr = make_pr()
-    if policy in {"narrow-base", "shorthand-base"}:
+    if policy in {"narrow-base", "shorthand-base", "shorthand-pattern"}:
         clone = tmp_path / "fork_repo"
         github.clone_repository("fork/repo", clone)
         if policy == "shorthand-base":
@@ -5318,6 +5364,14 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
                 "main",
                 "upstream",
                 "https://github.com/owner/repo.git",
+            )
+        if policy == "shorthand-pattern":
+            git(
+                clone,
+                "config",
+                "--add",
+                "remote.upstream.fetch",
+                "+refs/heads/issue-*:remotes/upstream/issue-*",
             )
         checkout, base = prepare_branch_diff(
             str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
@@ -5388,6 +5442,8 @@ def test_dashboard_fork_diff_refreshes_through_github_ssh_over_443(
         "extra-upstream",
         "redundant-upstream",
         "shorthand-upstream",
+        "shorthand-origin",
+        "unqualified-origin",
         "competing-origin",
     ],
 )
@@ -5402,6 +5458,8 @@ def test_first_fork_cli_diff_uses_the_fresh_clones_parent_cache_offline(
         dest = {
             "redundant-upstream": "refs/remotes/upstream/main",
             "shorthand-upstream": "remotes/upstream/main",
+            "shorthand-origin": "heads/mirror-main",
+            "unqualified-origin": "mirror-main",
             "competing-origin": "refs/remotes/upstream/main",
         }.get(extra_mapping, "refs/custom/main")
         git(main, "config", "--global", f"remote.{remote}.fetch", f"+refs/heads/main:{dest}")
@@ -5424,6 +5482,10 @@ def test_first_fork_cli_diff_uses_the_fresh_clones_parent_cache_offline(
             str(tmp_path), make_issue(repo="fork/repo"), git=helper, github_client=github
         )
     )
+    if extra_mapping in {"shorthand-origin", "unqualified-origin"}:
+        assert git(checkout, "rev-parse", "refs/heads/mirror-main") == git(
+            fork, "rev-parse", "main"
+        )
     expected_base = git(main, "rev-parse", "main")
     main.rename(tmp_path / "offline-parent")
 
