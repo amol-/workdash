@@ -4900,8 +4900,9 @@ def test_fork_diff_comparison_survives_another_parents_checkout(
     assert git(second, "rev-parse", second_base) == git(sibling, "rev-parse", "main")
 
 
-def test_fork_upstream_refresh_fetches_initialized_submodules(tmp_path, fork_comparison):
-    main, fork, git, _ = fork_comparison
+@pytest.mark.parametrize("dashboard", [False, True], ids=["checkout", "dashboard"])
+def test_fork_upstream_refresh_fetches_initialized_submodules(tmp_path, fork_comparison, dashboard):
+    main, fork, git, github = fork_comparison
     help_output = subprocess.run(["git", "fetch", "-h"], cwd=main, capture_output=True).stdout
     if b"porcelain" not in help_output:
         pytest.skip("requires Git fetch porcelain support")
@@ -4914,12 +4915,24 @@ def test_fork_upstream_refresh_fetches_initialized_submodules(tmp_path, fork_com
     git(main, "submodule", "add", str(library), "lib")
     git(main, "commit", "-m", "Add submodule")
     git(fork, "fetch", str(main), "+refs/heads/main:refs/heads/main")
+    if dashboard:
+        git(fork, "update-ref", "refs/heads/issue-42", "main")
     checkout = tmp_path / "fork_repo"
     git(
         tmp_path, "clone", "--recurse-submodules", "https://github.com/fork/repo.git", str(checkout)
     )
     git(checkout, "remote", "add", "upstream", "https://github.com/owner/repo.git")
-    git(checkout, "config", "fetch.recurseSubmodules", "true")
+    git(checkout, "config", "fetch.recurseSubmodules", "on-demand")
+    helper = GitHelper()
+    if dashboard:
+        checkout, _ = prepare_branch_diff(
+            str(tmp_path),
+            make_pr(),
+            git=helper,
+            github_client=github,
+            refresh_existing_upstream=False,
+        )
+        git(checkout, "submodule", "update", "--init")
 
     git(library, "commit", "--allow-empty", "-m", "Advance library")
     new_submodule = git(library, "rev-parse", "HEAD")
@@ -4928,7 +4941,18 @@ def test_fork_upstream_refresh_fetches_initialized_submodules(tmp_path, fork_com
     with pytest.raises(subprocess.CalledProcessError):
         git(checkout / "lib", "cat-file", "-e", f"{new_submodule}^{{commit}}")
 
-    GitHelper().fetch_upstream(checkout)
+    if dashboard:
+        path, comparison = prepare_branch_diff(
+            str(tmp_path),
+            make_pr(),
+            git=helper,
+            github_client=github,
+            refresh_existing_upstream=True,
+        )
+        assert path == checkout
+        assert git(checkout, "rev-parse", comparison) == git(main, "rev-parse", "main")
+    else:
+        helper.fetch_upstream(checkout)
 
     assert git(checkout, "rev-parse", "upstream/main") == git(main, "rev-parse", "main")
     assert git(checkout / "lib", "cat-file", "-t", new_submodule) == "commit"
@@ -4972,10 +4996,52 @@ def test_fork_checkout_succeeds_when_private_comparison_refs_are_rejected(
     assert git(checkout, "rev-parse", "HEAD") == git(fork, "rev-parse", "issue-42")
     assert git(checkout, "rev-parse", "upstream/main") == git(main, "rev-parse", "main")
     assert rejected.read_text() == "rejected\n"
-    with pytest.raises(RuntimeError, match=r"Branch Diff base owner/repo:main.*not available"):
+    main.rename(tmp_path / "offline-parent")
+    with pytest.raises(RuntimeError, match="Cannot fetch Branch Diff base owner/repo:main"):
         prepare_branch_diff(
             str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
         )
+
+
+@pytest.mark.parametrize("reported", [True, False], ids=["porcelain", "no-fetch-report"])
+def test_dashboard_fork_diff_does_not_use_stale_base_when_cache_write_is_rejected(
+    tmp_path, monkeypatch, fork_comparison, reported
+):
+    main, _, git, github = fork_comparison
+    helper = GitHelper()
+    if reported and not helper._can_report_upstream_fetch(main):
+        pytest.skip("requires Git fetch porcelain support")
+    if not reported:
+        monkeypatch.setattr(helper, "_can_report_upstream_fetch", lambda _: False)
+    pr = make_pr()
+    checkout, cached_ref = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+    )
+    old_base = git(checkout, "rev-parse", cached_ref)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "reference-transaction"
+    hook.write_text(
+        '#!/bin/sh\nif [ "$1" = prepared ] && grep -q " refs/workdash/"; then exit 1; fi\n'
+    )
+    hook.chmod(0o755)
+    git(checkout, "config", "core.hooksPath", str(hooks))
+
+    def refresh_diff():
+        return prepare_branch_diff(
+            str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True
+        )
+
+    if not reported:
+        git(main, "branch", "another-parent-branch")
+        assert refresh_diff() == (checkout, cached_ref)
+
+    git(main, "merge", "--no-edit", "issue-42")
+    new_base = git(main, "rev-parse", "main")
+    assert refresh_diff() == (checkout, new_base)
+    assert helper.get_changed_files(new_base, checkout) == []
+    assert git(checkout, "rev-parse", "upstream/main") == new_base
+    assert git(checkout, "rev-parse", cached_ref) == old_base
 
 
 def test_failed_fork_base_setup_does_not_publish_checkout(tmp_path, monkeypatch, fork_comparison):

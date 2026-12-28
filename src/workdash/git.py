@@ -848,25 +848,36 @@ class GitHelper:
         namespace = self._fork_diff_namespace(repo)
         ref = f"{namespace}/{branch}"
 
-        def cached() -> bool:
-            return (
-                subprocess.run(
-                    ["git", "show-ref", "--verify", "--quiet", ref],
-                    cwd=checkout,
-                    capture_output=True,
-                ).returncode
-                == 0
+        def ref_sha(name: str) -> str | None:
+            result = subprocess.run(
+                ["git", "show-ref", "--hash", "--verify", name],
+                cwd=checkout,
+                capture_output=True,
+                text=True,
             )
+            return result.stdout.strip() if result.returncode == 0 else None
 
-        if not refresh and cached():
+        if not refresh and ref_sha(ref):
             return ref
+        confirmed: dict[str, str | None] = {}
+        fetched_sha = None
         try:
             with self._repository_write_lock(checkout):
                 upstream_url, parent = self._upstream_source(checkout)
                 matching_upstream = parent == repo.lower()
                 if matching_upstream and self._can_report_upstream_fetch(checkout):
-                    self._fetch_remote(checkout, "upstream", comparison_namespace=namespace)
+                    confirmed = self._fetch_remote(
+                        checkout, "upstream", comparison_namespace=namespace
+                    )
                 else:
+                    if matching_upstream:
+                        tracking_ref = f"refs/remotes/upstream/{branch}"
+                        previous_sha = ref_sha(tracking_ref)
+                        self._fetch_remote(checkout, "upstream")
+                        current_sha = ref_sha(tracking_ref)
+                        # An unchanged shared ref may predate this parent's fetch.
+                        if current_sha != previous_sha:
+                            fetched_sha = current_sha
                     # A published diff must not repoint the remote used by other worktrees.
                     self._fetch_comparison_refs(
                         checkout,
@@ -874,15 +885,22 @@ class GitHelper:
                         namespace,
                         default=not upstream_url,
                     )
+                cached_sha = ref_sha(ref)
         except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
-            if not cached():
+            if fetched_sha:
+                return fetched_sha
+            if not ref_sha(ref):
                 raise RuntimeError(
                     f"Cannot fetch Branch Diff base {repo}:{branch} in {checkout}: {safe_error(exc)}"
                 ) from exc
             return ref
-        if not cached():
-            raise RuntimeError(f"Branch Diff base {repo}:{branch} is not available in {checkout}.")
-        return ref
+        if ref in confirmed:
+            if sha := confirmed[ref]:
+                # Rejecting the private update does not invalidate the commit Git fetched.
+                return ref if cached_sha == sha else sha
+        elif cached_sha:
+            return ref
+        raise RuntimeError(f"Branch Diff base {repo}:{branch} is not available in {checkout}.")
 
     def refresh_same_repository_diff_base(self, checkout: Path) -> None:
         """Refresh comparison refs using origin's configured fetch policy."""
@@ -1370,7 +1388,7 @@ class GitHelper:
 
     def _fetch_remote(
         self, checkout: Path, remote: str, *, comparison_namespace: str | None = None
-    ) -> None:
+    ) -> dict[str, str | None]:
         try:
             result = subprocess.run(
                 [
@@ -1392,9 +1410,9 @@ class GitHelper:
             raise RuntimeError(
                 f"Failed to fetch {remote} in {checkout}: {safe_error(exc)}"
             ) from exc
+        confirmed: dict[str, str | None] = {}
         if comparison_namespace:
             # Mirror only refs Git confirmed in this fetch, in a separate optional transaction.
-            updates = []
             prefix = "refs/remotes/upstream/"
             for line in result.stdout.splitlines():
                 fields = line[2:].split()
@@ -1403,10 +1421,17 @@ class GitHelper:
                 _, sha, ref = fields
                 scoped = f"{comparison_namespace}/{ref.removeprefix(prefix)}"
                 if line[:2] == "- ":
-                    updates.append(f"delete {scoped}")
+                    confirmed[scoped] = None
                 elif line[:2] in {"  ", "+ ", "t ", "* ", "= "}:
-                    updates.append(f"update {scoped} {sha}")
-            self._write_comparison_refs(checkout, updates)
+                    confirmed[scoped] = sha
+            self._write_comparison_refs(
+                checkout,
+                [
+                    f"update {ref} {sha}" if sha is not None else f"delete {ref}"
+                    for ref, sha in confirmed.items()
+                ],
+            )
+        return confirmed
 
     def _write_comparison_refs(self, checkout: Path, updates: list[str]) -> None:
         if payload := "\n".join(filter(None, updates)):
