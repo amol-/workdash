@@ -2181,8 +2181,14 @@ class GitHelper:
                     if captured is None:
                         continue
                     destination = destination.replace("*", captured, 1)
-                elif source.startswith("refs/") and source != source_ref:
-                    continue
+                elif (source or "HEAD") not in (
+                    source_ref,
+                    source_ref.removeprefix("refs/"),
+                    source_ref.removeprefix(heads),
+                ):
+                    # Git can apply exact object-ID mappings independently of the explicit ref.
+                    if len(source) not in (40, 64) or not re.fullmatch(r"[0-9a-fA-F]+", source):
+                        continue
             prefix, wildcard, _ = destination.partition("*")
             if wildcard and (prefix.startswith(heads) or heads.startswith(prefix)):
                 patterns.append((source, destination))

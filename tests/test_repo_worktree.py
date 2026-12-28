@@ -4465,12 +4465,15 @@ def test_pr_creation_coordinates_pull_from_origin(
 @pytest.mark.parametrize(
     ("fetch", "source", "name", "wildcard"),
     [
-        pytest.param("pull", "incoming-", b"43", False, id="pull-exact"),
-        pytest.param("pull", "incoming-", b"43", True, id="pull-wildcard"),
-        pytest.param("review", "in\u2028coming-", b"43", True, id="review-unicode"),
-        pytest.param("default", "incoming-", b"43", True, id="default"),
-        pytest.param("origin", "incoming-", b"\xff", False, id="origin-non-utf8-exact"),
-        pytest.param("origin", "incoming-", b"\xff", True, id="origin-non-utf8-wildcard"),
+        pytest.param("pull", "refs/heads/incoming-", b"43", False, id="pull-exact"),
+        pytest.param("pull", "refs/heads/incoming-", b"43", True, id="pull-wildcard"),
+        pytest.param("review", "refs/heads/in\u2028coming-", b"43", True, id="review-unicode"),
+        pytest.param("review", "refs/incoming-", b"43", False, id="review-shorthand"),
+        pytest.param("default", "refs/heads/incoming-", b"43", True, id="default"),
+        pytest.param("origin", "refs/heads/incoming-", b"\xff", False, id="origin-non-utf8-exact"),
+        pytest.param(
+            "origin", "refs/heads/incoming-", b"\xff", True, id="origin-non-utf8-wildcard"
+        ),
     ],
 )
 def test_checkout_waits_for_fetch_writing_its_local_branch(
@@ -4501,7 +4504,7 @@ def test_checkout_waits_for_fetch_writing_its_local_branch(
     )
     suffix = os.fsdecode(name)
     branch = f"issue-{suffix}"
-    remote_branch = f"{source}{suffix}"
+    remote_branch = f"{source}{suffix}".removeprefix("refs/heads/")
     ref = f"refs/heads/{branch}"
     remote_ref = f"refs/heads/{remote_branch}"
     pattern = "*" if wildcard else suffix
@@ -4514,7 +4517,7 @@ def test_checkout_waits_for_fetch_writing_its_local_branch(
         "config",
         "--add",
         "remote.origin.fetch",
-        f"+refs/heads/{source}{pattern}:refs/heads/issue-{pattern}",
+        f"+{source}{pattern}:refs/heads/issue-{pattern}",
     )
     if fetch in {"review", "default"}:
         git(main, "config", "--add", "remote.origin.fetch", f"^{remote_ref}")
@@ -4963,9 +4966,16 @@ def test_excluded_fetch_mapping_does_not_delay_unrelated_checkout(
     assert git(checkout, "rev-parse", "HEAD") == git(remote, "rev-parse", "issue-43")
 
 
-@pytest.mark.parametrize("default_branch", [False, True], ids=["review", "default"])
+@pytest.mark.parametrize(
+    ("default_branch", "extra_mapping"),
+    [
+        pytest.param(False, None, id="review"),
+        pytest.param(True, None, id="default"),
+        pytest.param(False, "+issue-43:refs/heads/issue-43", id="review-shorthand"),
+    ],
+)
 def test_explicit_fetch_does_not_wait_for_an_unrelated_local_branch(
-    tmp_path, checkout_clone, monkeypatch, default_branch
+    tmp_path, checkout_clone, monkeypatch, default_branch, extra_mapping
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -4977,6 +4987,8 @@ def test_explicit_fetch_does_not_wait_for_an_unrelated_local_branch(
     git(remote, "symbolic-ref", "HEAD", "refs/heads/review-head")
     git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
     git(main, "config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+    if extra_mapping:
+        git(main, "config", "--add", "remote.origin.fetch", extra_mapping)
     checkout = tmp_path / "issue-43"
     resetting, resume = Event(), Event()
     run = subprocess.run
