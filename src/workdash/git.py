@@ -713,22 +713,25 @@ class GitHelper:
                 raise RuntimeError(
                     f"Cannot inspect or configure upstream in {checkout}: {safe_error(exc)}"
                 ) from exc
-            source = self._full_upstream_fetch_source(checkout)
+            source = self._native_upstream_fetch_source(checkout)
             self._fetch_remote(checkout, "upstream")
-            if source is None or self._full_upstream_fetch_source(checkout) != source:
+            if source is None or self._native_upstream_fetch_source(checkout) != source:
                 return
 
-            parent, _, _ = source
+            parent, _, _, tracked_branch = source
             namespace = f"{self._fork_diff_namespace(parent)}/"
             try:
                 refs = self._comparison_ref_snapshot(checkout, _UPSTREAM_REFS, namespace)
             except (subprocess.CalledProcessError, OSError, UnicodeError):
                 return  # Branch Diff can refresh its cache separately.
-            # A full native fetch with pruning verifies unchanged tips and missing branches too.
+            # Native pruning only verifies missing branches within the configured mapping.
             updates = {}
             for ref, sha in refs.items():
-                if ref.startswith(namespace):
-                    tip = refs.get(f"{_UPSTREAM_REFS}{ref.removeprefix(namespace)}")
+                if not ref.startswith(namespace):
+                    continue
+                branch = ref.removeprefix(namespace)
+                if tracked_branch == "*" or branch == tracked_branch:
+                    tip = refs.get(f"{_UPSTREAM_REFS}{branch}")
                     if tip != sha:
                         updates[ref] = tip
             self._write_comparison_refs(checkout, updates)
@@ -884,7 +887,6 @@ class GitHelper:
         branch: str,
         *,
         refresh: bool,
-        live_base_oid: str | None = None,
         base_oids: tuple[str, ...] | None = None,
     ) -> str:
         """Use a comparison cache that is independent of the clone's upstream alias."""
@@ -893,13 +895,6 @@ class GitHelper:
         common_dir = self.get_git_path("config", checkout).parent.resolve()
 
         if not refresh and self._comparison_ref_matches(checkout, ref):
-            # Use live proof for this launch without interpreting refspecs or rewriting the cache.
-            if (
-                live_base_oid
-                and not self._comparison_ref_matches(checkout, ref, live_base_oid)
-                and self._verified_legacy_diff_base(checkout, branch, (live_base_oid,))
-            ):
-                return live_base_oid
             return ref
         with _git_write_lock(common_dir):
             try:
@@ -1417,8 +1412,8 @@ class GitHelper:
                 return oid
         return None
 
-    def _full_upstream_fetch_source(self, checkout: Path) -> tuple[str, str, str] | None:
-        """Verify the source and exact mapping needed to mirror the parent locally."""
+    def _native_upstream_fetch_source(self, checkout: Path) -> tuple[str, str, str, str] | None:
+        """Verify which parent branches a native fetch can mirror into the comparison cache."""
         with suppress(subprocess.CalledProcessError, OSError, UnicodeError):
             url, parent = self._upstream_source(checkout)
             if parent is None:
@@ -1429,12 +1424,21 @@ class GitHelper:
                 capture_output=True,
                 text=True,
             )
-            # Leave any other mapping to explicit Branch Diff instead of interpreting refspecs.
-            if specs.returncode == 0 and specs.stdout == f"+refs/heads/*:{_UPSTREAM_REFS}*\0":
-                effective_url = self._fetch_url(checkout, "upstream")
-                effective_parent = self._github_upstream_repo(effective_url)
-                if effective_parent is None or effective_parent.lower() == parent:
-                    return parent, url, effective_url
+            if specs.returncode != 0:
+                return None
+            # Trust only the standard mirror or a single branch from `git remote add -t`.
+            if specs.stdout == f"+refs/heads/*:{_UPSTREAM_REFS}*\0":
+                tracked_branch = "*"
+            elif match := re.fullmatch(
+                rf"\+refs/heads/([^:*\0]+):{_UPSTREAM_REFS}\1\0", specs.stdout
+            ):
+                tracked_branch = match[1]
+            else:
+                return None
+            effective_url = self._fetch_url(checkout, "upstream")
+            effective_parent = self._github_upstream_repo(effective_url)
+            if effective_parent is None or effective_parent.lower() == parent:
+                return parent, url, effective_url, tracked_branch
         return None
 
     def _comparison_ref_snapshot(self, checkout: Path, *prefixes: str) -> dict[str, str]:
@@ -2002,6 +2006,10 @@ def _checkout_error(error: subprocess.CalledProcessError | OSError) -> str:
         stderr = stderr.decode(errors="replace")
     stderr = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", stderr)
     stderr = "".join(char for char in stderr if char.isprintable() or char in "\n\t")
+    failure = f"Git failed (exit {error.returncode})"
+    # Xtrace can expose multiline arguments whose continuations have no trace prefix.
+    if re.search(r"(?m)^[ \t]*\++[ \t]", stderr):
+        return failure
     # Git can echo a multi-line filter command verbatim, including private arguments.
     stderr = re.sub(
         r"(?ms)^error: (?:(?:read from )?external filter '.*?' "
@@ -2011,9 +2019,7 @@ def _checkout_error(error: subprocess.CalledProcessError | OSError) -> str:
         stderr,
     )
     sensitive = re.compile(
-        # Shell xtrace can expose expanded arguments without a credential label.
-        r"^[ \t]*\++[ \t]"
-        r"|^(?:error|fatal): cannot (?:run|exec|fork\(\) for)\b"
+        r"^(?:error|fatal): cannot (?:run|exec|fork\(\) for)\b"
         r"|\b(?:authorization\s*:|(?:password|passwd|token|credential|api[-_ ]key)\s*[:=])",
         re.IGNORECASE,
     )
@@ -2022,7 +2028,7 @@ def _checkout_error(error: subprocess.CalledProcessError | OSError) -> str:
     diagnostic = " ".join(stderr.split())
     if len(diagnostic) > 500:
         diagnostic = f"{diagnostic[:500]}…"
-    return f"Git failed (exit {error.returncode})" + (f": {diagnostic}" if diagnostic else "")
+    return f"{failure}: {diagnostic}" if diagnostic else failure
 
 
 def _git_write_lock(key: Path | tuple[Path, str]) -> Lock:

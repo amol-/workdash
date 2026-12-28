@@ -9394,21 +9394,17 @@ def test_terminal_api_opens_issue_worktree(monkeypatch, tmp_path, issue_checkout
     launch.assert_called_once_with(str(worktree), zellij_session="workdash-main", group="repo")
 
 
-def test_terminal_api_reports_checkout_hint_without_hook_xtrace(
-    monkeypatch, tmp_path, local_checkout_git, caplog
+@pytest.mark.parametrize("traced", [False, True], ids=["plain", "multiline-xtrace"])
+def test_terminal_api_reports_checkout_failure_without_leaking_hook_xtrace(
+    monkeypatch, tmp_path, local_checkout_git, caplog, traced
 ):
     main = tmp_path / "owner_repo"
     local_checkout_git(main, "branch", "issue-1")
-    trace_value = "synthetic-expanded-value"
+    trace_value = "synthetic-expanded-value\nsynthetic-private-continuation"
     monkeypatch.setenv("WORKDASH_TEST_HOOK_VALUE", trace_value)
     hook = main / ".git/hooks/post-checkout"
-    hook.write_text(
-        "#!/bin/sh\n"
-        "set -x\n"
-        '[ -n "$WORKDASH_TEST_HOOK_VALUE" ] || exit 0\n'
-        "echo 'Install the project toolchain' >&2\n"
-        "exit 1\n"
-    )
+    trace = 'set -x\n: "$WORKDASH_TEST_HOOK_VALUE"\nset +x\n' if traced else ""
+    hook.write_text(f"#!/bin/bash\n{trace}echo 'Install the project toolchain' >&2\nexit 1\n")
     hook.chmod(0o755)
     local_checkout_git(main, "config", "--local", "core.hooksPath", str(hook.parent))
     session = WorkdashSession(
@@ -9427,10 +9423,14 @@ def test_terminal_api_reports_checkout_hint_without_hook_xtrace(
     assert response.status_int == 500, response.text
     message = response.json["error"]["message"]
     assert str(tmp_path / "owner_repo_1") in message
-    assert "Install the project toolchain" in message
-    assert trace_value not in response.text
+    assert "Git failed (exit 1)" in message
     assert "Control request failed:" in caplog.text
-    assert trace_value not in caplog.text
+    for line in trace_value.splitlines():
+        assert line not in response.text
+        assert line not in caplog.text
+    assert ("Install the project toolchain" in message) is not traced
+    if traced:
+        assert message.endswith("Git failed (exit 1)")
     launch.assert_not_called()
 
 
