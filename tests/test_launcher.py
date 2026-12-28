@@ -2531,61 +2531,72 @@ def test_launch_pane_and_wait_blocks_on_the_pane_command(
 def test_launch_pane_sets_tmpdir_when_prefix_given(
     monkeypatch: pytest.MonkeyPatch,
     fake_blocking_zellij,
+    tmp_path,
 ) -> None:
-    """The pane wrapper script sets TMPDIR to <prefix>/<pane_id> when a prefix is given."""
-    launches: list[list[str]] = []
+    """The pane wrapper sets TMPDIR to <prefix>/<pane_id> when a prefix is given."""
+    output_file = tmp_path / "tmpdir.txt"
+    prefix = str(tmp_path / "workdash-8765")
+    real_run = subprocess.run
 
-    def fake_run(command, **kwargs):
-        launches.append(command)
-        mark_pane_started(command, "5")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+    def start(argv, *, timeout, **kwargs):
+        # Execute the actual wrapper command the pane would run, as Zellij would.
+        wrapper_argv = argv[argv.index("--") + 1 :]
+        result = real_run(
+            wrapper_argv,
+            env={**os.environ, "ZELLIJ_PANE_ID": "5"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", start)
 
     launcher_module.Zellij().launch_pane_and_wait(
         "/tmp/owner_repo_52",
-        ["/bin/bash", "-ic", "agent"],
+        ["/bin/sh", "-c", f'echo "$TMPDIR" > {output_file}'],
         context="Failed to generate analysis",
         work_action="analyse",
         zellij_session="workdash-8765",
         group=None,
-        tmpdir_prefix="/tmp/workdash-8765",
+        tmpdir_prefix=prefix,
     )
 
-    assert len(launches) == 1
-    wrapper_script = launches[0][launches[0].index("--") + 3]
-    assert "TMPDIR_PREFIX=/tmp/workdash-8765" in wrapper_script
-    assert 'TMPDIR="$TMPDIR_PREFIX/$ZELLIJ_PANE_ID"' in wrapper_script
-    assert 'mkdir -p "$TMPDIR"' in wrapper_script
-    assert "export TMPDIR" in wrapper_script
+    assert output_file.read_text().strip() == f"{prefix}/5"
 
 
 def test_launch_pane_does_not_set_tmpdir_without_prefix(
     monkeypatch: pytest.MonkeyPatch,
     fake_blocking_zellij,
+    tmp_path,
 ) -> None:
-    """The pane wrapper script does not set TMPDIR when no prefix is given."""
-    launches: list[list[str]] = []
+    """The pane wrapper does not touch TMPDIR when no prefix is given."""
+    output_file = tmp_path / "tmpdir.txt"
+    real_run = subprocess.run
 
-    def fake_run(command, **kwargs):
-        launches.append(command)
-        mark_pane_started(command, "5")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+    def start(argv, *, timeout, **kwargs):
+        wrapper_argv = argv[argv.index("--") + 1 :]
+        result = real_run(
+            wrapper_argv,
+            env={**os.environ, "ZELLIJ_PANE_ID": "5", "TMPDIR": "/custom/tmp"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", start)
 
     launcher_module.Zellij().launch_pane_and_wait(
         "/tmp/owner_repo_52",
-        ["/bin/bash", "-ic", "agent"],
+        ["/bin/sh", "-c", f'echo "$TMPDIR" > {output_file}'],
         context="Failed to generate analysis",
         work_action="analyse",
         zellij_session="workdash-8765",
         group=None,
     )
 
-    assert len(launches) == 1
-    wrapper_script = launches[0][launches[0].index("--") + 3]
-    assert "TMPDIR" not in wrapper_script
+    assert output_file.read_text().strip() == "/custom/tmp"
 
 
 def test_launch_pane_and_wait_returns_the_pane_id_when_the_client_exits_early(

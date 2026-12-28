@@ -32,6 +32,11 @@ def tmpdir_root(session_name: str) -> Path:
     return Path("/tmp") / session_name
 
 
+def tmpdir_prefix(session_name: str) -> str:
+    """TMPDIR prefix string for agent pane wrappers (e.g. /tmp/workdash-8765)."""
+    return str(tmpdir_root(session_name))
+
+
 def cleanup_orphaned_tmpdirs(session_name: str) -> None:
     """Remove TMPDIR directories whose pane no longer exists in the session."""
     root = tmpdir_root(session_name)

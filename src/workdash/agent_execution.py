@@ -10,7 +10,7 @@ from pathlib import Path
 
 import psutil
 
-from . import launcher
+from . import launcher, tmpdir
 from .models import WorkItem
 
 
@@ -89,7 +89,7 @@ class AgentExecution:
             "-ic",
             launcher.build_agent_command_line(agent_command_tokens, prompt),
         ]
-        tmpdir_prefix = f"/tmp/{zellij_session}" if zellij_session else None
+        tmpdir_prefix = tmpdir.tmpdir_prefix(zellij_session) if zellij_session else None
         return launcher.zellij.launch_pane(
             repo_path,
             agent_command,
@@ -180,7 +180,7 @@ class AgentExecution:
                 work_action=work_action,
                 zellij_session=zellij_session,
                 group=group,
-                tmpdir_prefix=f"/tmp/{zellij_session}",
+                tmpdir_prefix=tmpdir.tmpdir_prefix(zellij_session),
                 **({"pane_callback": pane_callback} if pane_callback else {}),
             )
             # Zellij can exit zero without running the pane at all, so the files the

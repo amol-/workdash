@@ -8,9 +8,10 @@ import time
 from workdash import tmpdir
 
 
-def test_tmpdir_root_uses_session_name(tmp_path, monkeypatch):
-    monkeypatch.setattr(tmpdir, "Path", lambda p: tmp_path / p.lstrip("/"))
-    assert tmpdir.tmpdir_root("workdash-8765") == tmp_path / "tmp/workdash-8765"
+def test_tmpdir_root_uses_session_name():
+    from pathlib import Path
+
+    assert tmpdir.tmpdir_root("workdash-8765") == Path("/tmp/workdash-8765")
 
 
 def test_cleanup_removes_orphaned_directories(tmp_path, monkeypatch):
