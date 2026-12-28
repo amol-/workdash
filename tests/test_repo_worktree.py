@@ -5408,8 +5408,18 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
     assert helper.get_changed_files(base, checkout) == (["proposal.txt"] if excluded else [])
 
 
-def test_dashboard_fork_diff_refreshes_through_github_ssh_over_443(
-    tmp_path, monkeypatch, fork_comparison
+@pytest.mark.parametrize(
+    "upstream_url",
+    [
+        "ssh://git@ssh.github.com:443/owner/repo.git",
+        "ssh://git@ssh.github.com/owner/repo.git",
+        "ssh://git@github.com:22/owner/repo.git",
+        "https://github.com:443/owner/repo.git",
+    ],
+    ids=["alternate-port", "ssh-config-port", "explicit-ssh-port", "explicit-https-port"],
+)
+def test_dashboard_fork_diff_refreshes_through_configured_github_url(
+    tmp_path, monkeypatch, fork_comparison, upstream_url
 ):
     main, _, git, github = fork_comparison
     helper = GitHelper()
@@ -5419,13 +5429,12 @@ def test_dashboard_fork_diff_refreshes_through_github_ssh_over_443(
     )
     assert helper.get_changed_files(base, checkout) == ["proposal.txt"]
     git(main, "merge", "--no-edit", "issue-42")
-    ssh_url = "ssh://git@ssh.github.com:443/owner/repo.git"
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
-    git(checkout, "config", "--global", "remote.upstream.url", ssh_url)
+    git(checkout, "config", "--global", "remote.upstream.url", upstream_url)
     monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
     monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{tmp_path / 'offline-https'}.insteadOf")
     monkeypatch.setenv("GIT_CONFIG_KEY_2", f"url.{main}.insteadOf")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_2", ssh_url)
+    monkeypatch.setenv("GIT_CONFIG_VALUE_2", upstream_url)
 
     assert prepare_branch_diff(
         str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True

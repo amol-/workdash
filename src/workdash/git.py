@@ -1279,12 +1279,18 @@ class GitHelper:
 
     def _github_remote_repo(self, url: str, *, upstream: bool) -> str | None:
         identity = self.repository_identity(url)
-        if identity and (
-            identity[0] == "github.com"
-            or (upstream and identity[0] == "ssh.github.com:443" and url.startswith("ssh://"))
-        ):
-            return identity[1]
-        return None
+        if identity is None:
+            return None
+        host, repo = identity
+        if upstream:
+            # Identify the parent by hostname without changing Git's configured transport.
+            scheme = "ssh"
+            if "://" in url:
+                parsed = urlsplit(url)
+                scheme, host = parsed.scheme, parsed.hostname or ""
+            if scheme == "ssh" and host == "ssh.github.com":
+                host = "github.com"
+        return repo if host == "github.com" else None
 
     def _upstream_source(self, checkout: Path) -> tuple[str, str | None]:
         # Fetch uses the first raw URL. Git's URL rewriting may change its transport.
