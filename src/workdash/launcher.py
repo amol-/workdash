@@ -606,10 +606,10 @@ def _zellij_startup_layout(
         f"            pane {{ plugin location={plugin}; }}\n"
         "        }\n"
         '        pane split_direction="horizontal" {\n'
-        f'            pane name="workdash tui" command={command} size="50%" close_on_exit=true {{\n'
+        f'            pane name="workdash tui" command={command} size="75%" close_on_exit=true {{\n'
         f"                args {args}\n"
         "            }\n"
-        f'            pane name="workdash assistant" size="50%" cwd={_quote_kdl_string(str(Path(workdir).expanduser()))} command={_quote_kdl_string(os.environ.get("SHELL", "/bin/sh"))} {{\n'
+        f'            pane name="workdash assistant" size="25%" cwd={_quote_kdl_string(str(Path(workdir).expanduser()))} command={_quote_kdl_string(os.environ.get("SHELL", "/bin/sh"))} {{\n'
         f'                args "-ic" {_quote_kdl_string(agent)}\n'
         "            }\n"
         "        }\n"
