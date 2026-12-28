@@ -1289,19 +1289,16 @@ class GitHelper:
         ):
             authority, path = match.groups()
             url = f"ssh://{authority}/{path}"
-        identity = self.repository_identity(url)
-        if identity is None:
-            return None
-        host, repo = identity
-        if upstream:
-            # Identify the parent by hostname without changing Git's configured transport.
-            scheme = "ssh"
-            if "://" in url:
+        if upstream and "://" in url and not any(char.isspace() for char in url):
+            try:
                 parsed = urlsplit(url)
-                scheme, host = parsed.scheme, (parsed.hostname or "").removesuffix(".")
-            if scheme == "ssh" and host == "ssh.github.com":
-                host = "github.com"
-        return repo if host == "github.com" else None
+            except ValueError:
+                return None
+            if (parsed.hostname or "").removesuffix(".") in {"github.com", "ssh.github.com"}:
+                # Normalize only the parent identity; Git still uses the configured transport.
+                url = parsed._replace(scheme="https", netloc="github.com").geturl()
+        identity = self.repository_identity(url)
+        return identity[1] if identity and identity[0] == "github.com" else None
 
     def _upstream_source(self, checkout: Path) -> tuple[str, str | None]:
         # Fetch uses the first raw URL. Git's URL rewriting may change its transport.
