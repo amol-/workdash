@@ -1278,6 +1278,17 @@ class GitHelper:
         return f"{parts[-2]}/{parts[-1]}"
 
     def _github_remote_repo(self, url: str, *, upstream: bool) -> str | None:
+        if (
+            upstream
+            and "://" not in url
+            and (
+                match := re.fullmatch(
+                    r"((?:[^/@:\s]+@)?(?:ssh\.)?github\.com\.?):(\S+)", url, re.IGNORECASE
+                )
+            )
+        ):
+            authority, path = match.groups()
+            url = f"ssh://{authority}/{path}"
         identity = self.repository_identity(url)
         if identity is None:
             return None
@@ -1287,7 +1298,7 @@ class GitHelper:
             scheme = "ssh"
             if "://" in url:
                 parsed = urlsplit(url)
-                scheme, host = parsed.scheme, parsed.hostname or ""
+                scheme, host = parsed.scheme, (parsed.hostname or "").removesuffix(".")
             if scheme == "ssh" and host == "ssh.github.com":
                 host = "github.com"
         return repo if host == "github.com" else None

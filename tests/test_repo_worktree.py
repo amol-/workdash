@@ -5415,8 +5415,19 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
         "ssh://git@ssh.github.com/owner/repo.git",
         "ssh://git@github.com:22/owner/repo.git",
         "https://github.com:443/owner/repo.git",
+        "github.com:owner/repo.git",
+        "SSH.GitHub.COM.:owner/repo.git",
+        "ssh://git@GitHub.COM./owner/repo.git",
     ],
-    ids=["alternate-port", "ssh-config-port", "explicit-ssh-port", "explicit-https-port"],
+    ids=[
+        "alternate-port",
+        "ssh-config-port",
+        "explicit-ssh-port",
+        "explicit-https-port",
+        "scp-no-user",
+        "scp-alternate-dns",
+        "ssh-dns",
+    ],
 )
 def test_dashboard_fork_diff_refreshes_through_configured_github_url(
     tmp_path, monkeypatch, fork_comparison, upstream_url
