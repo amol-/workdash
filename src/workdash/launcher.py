@@ -618,7 +618,7 @@ def _zellij_startup_layout(
         "        }\n"
         "    }\n"
         '    swap_tiled_layout name="workdash-dashboard" {\n'
-        '        tab max_panes=4 { pane split_direction="horizontal" { pane size="50%"; pane size="50%"; }; }\n'
+        '        tab max_panes=4 { pane split_direction="horizontal" { pane size="75%"; pane size="25%"; }; }\n'
         "    }\n"
         "}\n"
     )
