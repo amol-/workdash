@@ -4958,9 +4958,9 @@ def test_fork_upstream_refresh_fetches_initialized_submodules(tmp_path, fork_com
     assert git(checkout / "lib", "cat-file", "-t", new_submodule) == "commit"
 
 
-@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-clone", "upstream-fetch"])
+@pytest.mark.parametrize("preparation", ["fresh-clone", "upstream-fetch", "upstream-no-report"])
 def test_fork_checkout_succeeds_when_private_comparison_refs_are_rejected(
-    tmp_path, monkeypatch, fork_comparison, fresh
+    tmp_path, monkeypatch, fork_comparison, preparation
 ):
     main, fork, git, github = fork_comparison
     hooks = tmp_path / "hooks"
@@ -4978,7 +4978,7 @@ def test_fork_checkout_succeeds_when_private_comparison_refs_are_rejected(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     git(main, "config", "--global", "core.hooksPath", str(hooks))
     pr = make_pr()
-    if fresh:
+    if preparation == "fresh-clone":
         clone = github.clone_repository.side_effect
 
         def gh_clone(repo, path):
@@ -4992,15 +4992,17 @@ def test_fork_checkout_succeeds_when_private_comparison_refs_are_rejected(
         item = pr
 
     helper = GitHelper()
+    if preparation == "upstream-no-report":
+        monkeypatch.setattr(helper, "_can_report_upstream_fetch", lambda _: False)
     checkout = Path(ensure_worktree(str(tmp_path), item, git=helper, github_client=github))
     assert git(checkout, "rev-parse", "HEAD") == git(fork, "rev-parse", "issue-42")
     assert git(checkout, "rev-parse", "upstream/main") == git(main, "rev-parse", "main")
     assert rejected.read_text() == "rejected\n"
+    parent_base = git(main, "rev-parse", "main")
     main.rename(tmp_path / "offline-parent")
-    with pytest.raises(RuntimeError, match="Cannot fetch Branch Diff base owner/repo:main"):
-        prepare_branch_diff(
-            str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
-        )
+    assert prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+    ) == (checkout, parent_base)
 
 
 @pytest.mark.parametrize("reported", [True, False], ids=["porcelain", "no-fetch-report"])
@@ -5012,7 +5014,14 @@ def test_dashboard_fork_diff_does_not_use_stale_base_when_cache_write_is_rejecte
     if reported and not helper._can_report_upstream_fetch(main):
         pytest.skip("requires Git fetch porcelain support")
     if not reported:
-        monkeypatch.setattr(helper, "_can_report_upstream_fetch", lambda _: False)
+        run = subprocess.run
+
+        def without_fetch_report(command, **kwargs):
+            if command == ["git", "fetch", "-h"]:
+                return subprocess.CompletedProcess(command, 129, stdout=b"usage: git fetch")
+            return run(command, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", without_fetch_report)
     pr = make_pr()
     checkout, cached_ref = prepare_branch_diff(
         str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
@@ -5040,23 +5049,27 @@ def test_dashboard_fork_diff_does_not_use_stale_base_when_cache_write_is_rejecte
         git(main, "branch", "another-parent-branch")
         assert open_diff(helper) == (checkout, cached_ref)
 
+    git(main, "commit", "--allow-empty", "-m", "Advance parent before merging the proposal")
+    assert open_diff(helper) == (checkout, git(main, "rev-parse", "main"))
+
     git(main, "merge", "--no-edit", "issue-42")
     new_base = git(main, "rev-parse", "main")
-    assert open_diff(helper) == (checkout, new_base)
-    assert helper.get_changed_files(new_base, checkout) == []
+    assert ensure_worktree(str(tmp_path), pr, git=helper, github_client=github) == str(checkout)
     assert git(checkout, "rev-parse", "upstream/main") == new_base
     assert git(checkout, "rev-parse", cached_ref) == old_base
-
-    assert open_diff(helper) == (checkout, new_base)
     with monkeypatch.context() as offline:
         offline.setenv("GIT_ALLOW_PROTOCOL", "")
         assert open_diff(helper, refresh=False) == (checkout, new_base)
+    assert open_diff(helper) == (checkout, new_base)
+    assert helper.get_changed_files(new_base, checkout) == []
 
     hook.unlink()
-    git(main, "commit", "--allow-empty", "-m", "Advance parent after restoring cache writes")
+    git(main, "reset", "--hard", old_base)
     helper.fetch_upstream(checkout)
-    assert open_diff(helper, refresh=False) == (checkout, cached_ref)
-    assert git(checkout, "rev-parse", cached_ref) == git(main, "rev-parse", "main")
+    with monkeypatch.context() as offline:
+        offline.setenv("GIT_ALLOW_PROTOCOL", "")
+        assert open_diff(helper, refresh=False) == (checkout, cached_ref)
+    assert git(checkout, "rev-parse", cached_ref) == old_base
 
 
 def test_failed_fork_base_setup_does_not_publish_checkout(tmp_path, monkeypatch, fork_comparison):
