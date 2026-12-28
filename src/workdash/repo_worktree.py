@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal
 
-from .git import CheckoutRollbackError, GitHelper, WorktreeBranchMissingError, verify_pr_checkout
+from .git import CheckoutRollbackError, GitHelper, WorktreeBranchChangedError, verify_pr_checkout
 from .github_client import GitHubClient
 from .log_diagnostics import safe_error
 from .models import (
@@ -789,8 +789,8 @@ def _prepare_worktree(
                     pull_existing=ordinary_issue,
                     publication=_unpublished_path(path, _destination_key(path.resolve())),
                 )
-            except WorktreeBranchMissingError:
-                # Reselect after releasing the branch guards so fallback discovery can fetch.
+            except WorktreeBranchChangedError:
+                # Reselect outside the branch guards so reuse and fallback discovery can fetch.
                 continue
             creation.published = path.resolve()
         if diverged:

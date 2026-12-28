@@ -47,8 +47,8 @@ class CheckoutRollbackError(RuntimeError):
     """The owned checkout could not be fully discarded after preparation failed."""
 
 
-class WorktreeBranchMissingError(RuntimeError):
-    """The selected local branch no longer exists and no fallback was supplied."""
+class WorktreeBranchChangedError(RuntimeError):
+    """Branch ownership or availability changed before worktree registration."""
 
 
 class GitHelper:
@@ -1151,6 +1151,12 @@ class GitHelper:
                 try:
                     # A root switch must not claim a new branch before creation or rollback finishes.
                     checkout_guard.enter_context(self.branch_checkout_lock(main_path, branch))
+                    # A default-branch switch can claim the branch after checkout selection.
+                    if self.find_worktree_for_branch(main_path, branch) == main_path.resolve():
+                        raise WorktreeBranchChangedError(
+                            f"Failed to create worktree for branch {branch}: {str(wt_path)!r}: "
+                            f"the branch is now checked out in {main_path}."
+                        )
                     # A fetch can prune even a checked-out ref. Exclude only that ref until publication.
                     common_dir = self.get_git_path("config", main_path).parent.resolve()
                     checkout_guard.enter_context(
@@ -1165,7 +1171,7 @@ class GitHelper:
                             errors="replace",
                         )
                         if local_ref.returncode == 1:
-                            raise WorktreeBranchMissingError(
+                            raise WorktreeBranchChangedError(
                                 f"Local branch {branch} no longer exists in {main_path}."
                             )
                         local_ref.check_returncode()

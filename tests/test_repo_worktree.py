@@ -3722,6 +3722,57 @@ def test_pr_action_reselects_checkout_when_root_leaves_head_branch(
         github.fetch_worktree_head.assert_called_once_with(pr)
 
 
+def test_pr_terminal_reuses_root_that_claims_head_before_registration(
+    tmp_path, monkeypatch, local_origin
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    origin, git, github = local_origin
+    git(origin, "switch", "feature-branch")
+    (origin / "proposal.txt").write_text("PR contents\n")
+    git(origin, "add", "proposal.txt")
+    git(origin, "commit", "-m", "PR head")
+    git(origin, "branch", "issue-44")
+    git(origin, "switch", "main")
+    workdir = tmp_path / "work"
+    main = workdir / "owner_repo"
+    git(tmp_path, "clone", "https://github.com/owner/repo.git", str(main))
+    helper = GitHelper()
+    branch_lock = helper.branch_checkout_lock
+    registering, release = Event(), Event()
+
+    def pause_before_branch_lock(path, branch):
+        registering.set()
+        assert release.wait(5)
+        return branch_lock(path, branch)
+
+    monkeypatch.setattr(helper, "branch_checkout_lock", pause_before_branch_lock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        opening = pool.submit(
+            ensure_worktree,
+            str(workdir),
+            make_pr(),
+            git=helper,
+            github_client=github,
+            for_terminal=True,
+        )
+        try:
+            assert registering.wait(5), "the PR did not reach registration"
+            assert git(main, "branch", "--show-current") == "main"
+            git(origin, "switch", "feature-branch")
+            issue = ensure_worktree(str(workdir), make_issue(44), github_client=github)
+            assert git(issue, "branch", "--show-current") == "issue-44"
+            assert git(main, "branch", "--show-current") == "feature-branch"
+        finally:
+            release.set()
+        checkout = Path(opening.result(5))
+
+    assert checkout == main
+    assert (checkout / "proposal.txt").read_text() == "PR contents\n"
+    assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/feature-branch"
+    assert not (workdir / "owner_repo_42").exists()
+
+
 @pytest.mark.parametrize("blocked", ["current", "behind", "root-merge"])
 def test_current_default_does_not_block_independent_issue_checkouts(
     tmp_path, monkeypatch, checkout_clone, pause_git_hook, blocked
