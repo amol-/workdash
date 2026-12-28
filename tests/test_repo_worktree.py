@@ -3541,8 +3541,24 @@ def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
         "Publish file",
     )
     published = git(main, "rev-parse", "HEAD")
+    advanced = published
+    if merging:
+        git(main, "config", "--file", str(conditional), key, "advanced@example.com")
+        git(
+            main,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-am",
+            "Change shared include",
+        )
+        advanced = git(main, "rev-parse", "HEAD")
     origin = tmp_path / "origin.git"
     git(tmp_path, "clone", "--bare", str(main), str(origin))
+    if merging:
+        git(origin, "update-ref", "refs/heads/main", published)
     git(main, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     git(main, "fetch", "origin")
@@ -3576,10 +3592,20 @@ def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
             str(tmp_path), make_issue(43), git=helper, github_client=MagicMock()
         ) as path:
             assert git(path, "branch", "--show-current") == ""
-            assert git(path, "rev-parse", "HEAD") == published
+            assert git(path, "rev-parse", "HEAD") == advanced
             assert (Path(path) / "published.txt").read_text() == "upstream change\n"
         assert not Path(path).exists()
 
+    if merging:
+        run = subprocess.run
+
+        def advance_origin_before_merge(command, **kwargs):
+            if command[:3] == ["git", "merge", "--ff-only"] and kwargs.get("cwd") == main:
+                git(origin, "update-ref", "refs/heads/main", advanced)
+                git(main, "update-ref", "refs/remotes/origin/main", advanced)
+            return run(command, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", advance_origin_before_merge)
     if key == "remote.origin.tagOpt":
         git(
             main, "config", "--add", f"url.{origin}.insteadOf", "https://github.com/parent/repo.git"
@@ -3592,6 +3618,8 @@ def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
         switching.result(5)
 
     assert git(main, "branch", "--show-current") == "main"
+    assert git(main, "rev-parse", "HEAD") == published
+    assert git(main, "rev-parse", "origin/main") == advanced
     assert git(main, "config", "--get", key) == value
 
 
