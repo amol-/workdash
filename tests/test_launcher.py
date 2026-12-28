@@ -2528,6 +2528,85 @@ def test_launch_pane_and_wait_blocks_on_the_pane_command(
     ]
 
 
+def test_launch_pane_sets_tmpdir_when_prefix_given(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_blocking_zellij,
+    tmp_path,
+) -> None:
+    """The pane wrapper sets TMPDIR to <prefix>/<pane_id> when a prefix is given."""
+    output_file = tmp_path / "tmpdir.txt"
+    prefix = str(tmp_path / "workdash-8765")
+    # Simulate a stale TMPDIR from a previous session with the same pane ID.
+    stale_dir = Path(prefix) / "5"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "leftover.txt").write_text("stale")
+    real_run = subprocess.run
+
+    def start(argv, *, timeout, **kwargs):
+        # Execute the actual wrapper command the pane would run, as Zellij would.
+        wrapper_argv = argv[argv.index("--") + 1 :]
+        result = real_run(
+            wrapper_argv,
+            env={**os.environ, "ZELLIJ_PANE_ID": "5"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
+
+    monkeypatch.setattr(subprocess, "run", start)
+
+    launcher_module.Zellij().launch_pane_and_wait(
+        "/tmp/owner_repo_52",
+        ["/bin/sh", "-c", f'echo "$TMPDIR" > {output_file}'],
+        context="Failed to generate analysis",
+        work_action="analyse",
+        zellij_session="workdash-8765",
+        group=None,
+        tmpdir_prefix=prefix,
+    )
+
+    assert output_file.read_text().strip() == f"{prefix}/5"
+    # The wrapper must have created the TMPDIR directory
+    assert (Path(prefix) / "5").is_dir()
+    # Stale content from a previous session must be cleared
+    assert not (Path(prefix) / "5" / "leftover.txt").exists()
+
+
+def test_launch_pane_does_not_set_tmpdir_without_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_blocking_zellij,
+    tmp_path,
+) -> None:
+    """The pane wrapper does not touch TMPDIR when no prefix is given."""
+    output_file = tmp_path / "tmpdir.txt"
+    real_run = subprocess.run
+
+    def start(argv, *, timeout, **kwargs):
+        wrapper_argv = argv[argv.index("--") + 1 :]
+        result = real_run(
+            wrapper_argv,
+            env={**os.environ, "ZELLIJ_PANE_ID": "5", "TMPDIR": "/custom/tmp"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
+
+    monkeypatch.setattr(subprocess, "run", start)
+
+    launcher_module.Zellij().launch_pane_and_wait(
+        "/tmp/owner_repo_52",
+        ["/bin/sh", "-c", f'echo "$TMPDIR" > {output_file}'],
+        context="Failed to generate analysis",
+        work_action="analyse",
+        zellij_session="workdash-8765",
+        group=None,
+    )
+
+    assert output_file.read_text().strip() == "/custom/tmp"
+
+
 def test_launch_pane_and_wait_returns_the_pane_id_when_the_client_exits_early(
     monkeypatch: pytest.MonkeyPatch,
     fake_blocking_zellij,

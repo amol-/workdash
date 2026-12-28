@@ -4189,10 +4189,14 @@ def test_starting_the_server_starts_autoclose_and_stopping_it_ends_its_worker() 
     server.start()
     worker = session.autoclose._worker
     assert worker is not None and worker.is_alive()
+    tmpdir_worker = session.tmpdir_cleaner._worker
+    assert tmpdir_worker is not None and tmpdir_worker.is_alive()
 
     server.stop()
     worker.join(timeout=5)
     assert not worker.is_alive()
+    tmpdir_worker.join(timeout=5)
+    assert not tmpdir_worker.is_alive()
 
 
 def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
@@ -7888,7 +7892,15 @@ def test_zellij_replacement_tracks_terminal_and_coding_lifecycle(monkeypatch, tm
             self.launches = []
 
         def launch_pane(
-            self, repo_path, command, *, context, work_action, zellij_session, group=None
+            self,
+            repo_path,
+            command,
+            *,
+            context,
+            work_action,
+            zellij_session,
+            group=None,
+            tmpdir_prefix=None,
         ):
             self.launches.append((repo_path, command, context, work_action, zellij_session, group))
             pane_number = len(self.launches)
@@ -8143,7 +8155,9 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
     analysis_launches = []
     coding_launches = []
 
-    def launch_pane_and_wait(repo_path, command, *, context, work_action, zellij_session, group):
+    def launch_pane_and_wait(
+        repo_path, command, *, context, work_action, zellij_session, group, tmpdir_prefix=None
+    ):
         analysis_launches.append(
             {
                 "repo_path": repo_path,
@@ -8151,6 +8165,7 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
                 "work_action": work_action,
                 "zellij_session": zellij_session,
                 "group": group,
+                "tmpdir_prefix": tmpdir_prefix,
             }
         )
         subprocess.run(command, cwd=repo_path, capture_output=True, text=True)
@@ -8177,6 +8192,7 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
     assert launch["repo_path"] == str(worktree)
     assert (launch["work_action"], launch["group"]) == ("analyse", "repo")
     assert launch["zellij_session"] == "workdash-main"
+    assert launch["tmpdir_prefix"] == "/tmp/workdash-main"
     shell_command = launch["command"][2]
     assert launch["command"][:2] == ["/bin/sh", "-c"]
     assert f"-ic '{agent} " in shell_command
@@ -8194,6 +8210,7 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
         "work_action": "code",
         "zellij_session": "workdash-main",
         "group": "team",
+        "tmpdir_prefix": "/tmp/workdash-main",
     }
     assert command[1] == "-ic"
     agent, prompt = shlex.split(command[2])

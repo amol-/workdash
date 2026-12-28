@@ -235,7 +235,9 @@ def test_analyze_agent_reading_stdin_gets_eof_instead_of_blocking(
 
     install_gh(monkeypatch, gh)
 
-    def launch_pane_and_wait(repo_path, command, *, context, work_action, zellij_session, group):
+    def launch_pane_and_wait(
+        repo_path, command, *, context, work_action, zellij_session, group, tmpdir_prefix=None
+    ):
         read_fd, write_fd = os.pipe()
         try:
             pane = subprocess.Popen(
@@ -553,7 +555,15 @@ def test_analyze_kills_the_orphaned_pane_when_its_zellij_client_exits_early(
     panes = []
 
     def early_client_exit(
-        repo_path, command, *, context, work_action, zellij_session, group, pane_callback=None
+        repo_path,
+        command,
+        *,
+        context,
+        work_action,
+        zellij_session,
+        group,
+        pane_callback=None,
+        tmpdir_prefix=None,
     ):
         # The Zellij client dies right after the pane starts; the pane keeps running.
         process = subprocess.Popen(command, cwd=repo_path, start_new_session=True)
