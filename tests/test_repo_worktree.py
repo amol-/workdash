@@ -5072,6 +5072,109 @@ def test_dashboard_fork_diff_does_not_use_stale_base_when_cache_write_is_rejecte
     assert git(checkout, "rev-parse", cached_ref) == old_base
 
 
+def test_alternate_parent_diff_uses_fetched_commit_when_cache_write_is_rejected(
+    tmp_path, monkeypatch, fork_comparison
+):
+    main, fork, git, github = fork_comparison
+    helper = GitHelper()
+    if not helper._supports_fetch_porcelain(main):
+        pytest.skip("requires Git fetch porcelain support")
+    pr = make_pr()
+    checkout, cached_ref = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+    )
+    old_base = git(checkout, "rev-parse", cached_ref)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "reference-transaction"
+    hook.write_text(
+        '#!/bin/sh\nif [ "$1" = prepared ] && grep -q " refs/workdash/"; then exit 1; fi\n'
+    )
+    hook.chmod(0o755)
+    git(checkout, "config", "core.hooksPath", str(hooks))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    git(
+        checkout, "config", "--global", "remote.upstream.url", "https://github.com/sibling/repo.git"
+    )
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
+    monkeypatch.setenv("GIT_CONFIG_KEY_2", f"url.{fork}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_2", "https://github.com/sibling/repo.git")
+    sibling_tip = git(fork, "rev-parse", "issue-42")
+    git(checkout, "update-ref", "refs/remotes/upstream/main", sibling_tip)
+    git(main, "merge", "--no-edit", "issue-42")
+    new_base = git(main, "rev-parse", "main")
+    commands, reports = [], []
+    run = subprocess.run
+
+    def observe_fetch(command, **kwargs):
+        if "https://github.com/owner/repo.git" not in command:
+            return run(command, **kwargs)
+        commands.append(command)
+        try:
+            return run(command, **kwargs)
+        except subprocess.CalledProcessError as exc:
+            reports.append(exc.stdout or "")
+            raise
+
+    monkeypatch.setattr(subprocess, "run", observe_fetch)
+
+    def open_diff(refresh):
+        return prepare_branch_diff(
+            str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=refresh
+        )
+
+    expected = old_base
+    for _ in range(2):
+        commands.clear()
+        reports.clear()
+        path, base = open_diff(True)
+        [command] = commands
+        [report] = reports
+        assert "fetch" in command and "--dry-run" not in command
+        # Git 2.43 reports the fetched tip before the hook aborts; Git 2.56.1 does not.
+        if any(
+            line[:2] in {"  ", "+ ", "* ", "= "} and line.endswith(f" {new_base} {cached_ref}")
+            for line in report.split("\n")
+        ):
+            expected = new_base
+        assert path == checkout
+        assert git(checkout, "rev-parse", base) == expected
+
+    commands.clear()
+    path, base = open_diff(False)
+    assert commands == []
+    assert path == checkout
+    assert git(checkout, "rev-parse", base) == expected
+    assert git(checkout, "rev-parse", "upstream/main") == sibling_tip
+    assert git(checkout, "rev-parse", cached_ref) == old_base
+
+    git(checkout, "config", "--global", "remote.upstream.url", "https://github.com/owner/repo.git")
+    git(main, "update-ref", "-d", "refs/heads/main")
+    for refresh in (True, False, True):
+        with pytest.raises(RuntimeError, match="Branch Diff base owner/repo:main.*not available"):
+            open_diff(refresh)
+
+
+@pytest.mark.parametrize("reported", [True, False], ids=["porcelain", "no-fetch-report"])
+def test_fork_comparison_accepts_unicode_whitespace_in_refs(
+    tmp_path, monkeypatch, fork_comparison, reported
+):
+    main, _, git, github = fork_comparison
+    helper = GitHelper()
+    if not reported:
+        monkeypatch.setattr(helper, "_can_report_upstream_fetch", lambda _: False)
+    branch = "release\u2028v1\u00a0notes"
+    git(main, "branch", branch)
+    github.fetch_branchdiff_comparison.return_value = (branch, ("issue-42", "fork/repo"))
+
+    checkout, comparison = prepare_branch_diff(
+        str(tmp_path), make_pr(), git=helper, github_client=github, refresh_existing_upstream=False
+    )
+
+    assert git(checkout, "rev-parse", comparison) == git(main, "rev-parse", branch)
+    assert helper.get_changed_files(comparison, checkout) == ["proposal.txt"]
+
+
 def test_failed_fork_base_setup_does_not_publish_checkout(tmp_path, monkeypatch, fork_comparison):
     _, _, git, github = fork_comparison
     clone = tmp_path / "fork_repo"

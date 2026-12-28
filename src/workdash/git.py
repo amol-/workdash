@@ -44,7 +44,7 @@ class GitHelper:
     """Git operations for Workdash. All Git interactions must go through this object."""
 
     def __init__(self) -> None:
-        self._comparison_fallbacks: dict[tuple[Path, str], tuple[str | None, str]] = {}
+        self._comparison_fallbacks: dict[tuple[Path, str], tuple[str | None, str | None]] = {}
 
     def get_repo_root(self, repo_path: Path | None = None) -> Path:
         """Get the repository root for any path inside a git worktree."""
@@ -727,7 +727,7 @@ class GitHelper:
         # A parent tracking ref must come from the same-named branch of upstream.
         upstream = "refs/remotes/upstream/"
         trusted = False
-        for entry in specs.stdout.splitlines():
+        for entry in specs.stdout.split("\n"):
             setting, _, spec = entry.partition(" ")
             source, _, target = spec.partition(":")
             if not target or source.startswith("^"):
@@ -837,7 +837,7 @@ class GitHelper:
         common_dir = self.get_git_path("config", checkout).parent.resolve()
         key = (common_dir, ref)
 
-        def cached_base() -> str | None:
+        def cached_base(expected_sha: str | None = None) -> str | None:
             result = subprocess.run(
                 ["git", "show-ref", "--hash", "--verify", ref],
                 cwd=checkout,
@@ -846,19 +846,11 @@ class GitHelper:
             )
             cached_sha = result.stdout.strip() if result.returncode == 0 else None
             if (fallback := self._comparison_fallbacks.get(key)) and fallback[0] == cached_sha:
-                # The commit can disappear if Git prunes it without a persistent ref.
-                result = subprocess.run(
-                    ["git", "cat-file", "-t", fallback[1]],
-                    cwd=checkout,
-                    capture_output=True,
-                    text=True,
-                )
-                return (
-                    fallback[1]
-                    if result.returncode == 0 and result.stdout.strip() == "commit"
-                    else None
-                )
-            return ref if cached_sha else None
+                sha = fallback[1]
+                # Git can prune a commit retained only in memory.
+                if sha is None or expected_sha is None or sha == expected_sha:
+                    return sha if sha and self._has_comparison_commit(checkout, sha) else None
+            return ref if cached_sha and expected_sha in {None, cached_sha} else None
 
         if not refresh and (base := cached_base()):
             return base
@@ -874,6 +866,7 @@ class GitHelper:
                         f"https://github.com/{repo}.git",
                         namespace,
                         default=not upstream_url,
+                        fallback_ref=ref,
                     )
             except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
                 if base := cached_base():
@@ -881,7 +874,9 @@ class GitHelper:
                 raise RuntimeError(
                     f"Cannot fetch Branch Diff base {repo}:{branch} in {checkout}: {safe_error(exc)}"
                 ) from exc
-            if (ref not in confirmed or confirmed[ref] is not None) and (base := cached_base()):
+            if (ref not in confirmed or confirmed[ref] is not None) and (
+                base := cached_base(confirmed.get(ref))
+            ):
                 return base
             raise RuntimeError(f"Branch Diff base {repo}:{branch} is not available in {checkout}.")
 
@@ -1311,7 +1306,7 @@ class GitHelper:
             capture_output=True,
             text=True,
         )
-        return dict(line.split() for line in result.stdout.splitlines() if line)
+        return dict(line.split(" ", 1) for line in result.stdout.split("\n") if line)
 
     def _refresh_upstream_comparison(self, checkout: Path, namespace: str) -> dict[str, str | None]:
         if self._can_report_upstream_fetch(checkout):
@@ -1342,7 +1337,13 @@ class GitHelper:
             return confirmed
 
     def _fetch_comparison_refs(
-        self, checkout: Path, remote: str, namespace: str, *, default: bool = False
+        self,
+        checkout: Path,
+        remote: str,
+        namespace: str,
+        *,
+        default: bool = False,
+        fallback_ref: str | None = None,
     ) -> dict[str, str | None]:
         result = subprocess.run(
             ["git", "config", "--get-all", "remote.upstream.fetch"],
@@ -1352,7 +1353,7 @@ class GitHelper:
         )
         if result.returncode != 1:
             result.check_returncode()
-        specs = result.stdout.splitlines()
+        specs = [line for line in result.stdout.split("\n") if line]
         prefix = "refs/remotes/upstream/"
         if default and not any(not spec.startswith("^") for spec in specs):
             specs.append(f"+refs/heads/*:{prefix}*")
@@ -1366,28 +1367,40 @@ class GitHelper:
                 scoped.append(f"{source}:{namespace}/{destination.removeprefix(prefix)}")
         if any(not spec.startswith("^") for spec in scoped):
             reported = self._supports_fetch_porcelain(checkout)
-            result = subprocess.run(
-                [
-                    "git",
-                    *_FETCH_CONFIG,
-                    "fetch",
-                    "--atomic",
-                    "--prune",
-                    "--no-write-fetch-head",
-                    "--no-tags",
-                    "--no-prune-tags",
-                    "--no-recurse-submodules",
-                    "--refmap=",
-                    *(["--porcelain", "--verbose"] if reported else []),
-                    "--",
-                    remote,
-                    *scoped,
-                ],
-                cwd=checkout,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            command = [
+                "git",
+                *_FETCH_CONFIG,
+                "fetch",
+                "--atomic",
+                "--prune",
+                "--no-write-fetch-head",
+                "--no-tags",
+                "--no-prune-tags",
+                "--no-recurse-submodules",
+                "--refmap=",
+                *(["--porcelain", "--verbose"] if reported else []),
+            ]
+            try:
+                result = subprocess.run(
+                    [*command, "--", remote, *scoped],
+                    cwd=checkout,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except subprocess.CalledProcessError as exc:
+                if not reported or fallback_ref is None:
+                    raise
+                # Some Git versions report received refs before aborting the transaction.
+                proof = self._reported_comparison_refs(exc.stdout or "", f"{namespace}/", namespace)
+                if fallback_ref not in proof:
+                    raise
+                sha = proof[fallback_ref]
+                if sha is not None and not self._has_comparison_commit(checkout, sha):
+                    raise
+                confirmed = {fallback_ref: sha}
+                self._retain_comparison_proof(checkout, confirmed)
+                return confirmed
             if reported:
                 confirmed = self._reported_comparison_refs(
                     result.stdout, f"{namespace}/", namespace
@@ -1474,15 +1487,17 @@ class GitHelper:
         output: str, prefix: str, namespace: str
     ) -> dict[str, str | None]:
         confirmed: dict[str, str | None] = {}
-        for line in output.splitlines():
-            fields = line[2:].split()
+        for line in output.split("\n"):
+            fields = line[2:].split(" ", 2)
             if len(fields) != 3 or not fields[2].startswith(prefix):
                 continue
             _, sha, ref = fields
             scoped = f"{namespace}/{ref.removeprefix(prefix)}"
             if line[:2] == "- ":
                 confirmed[scoped] = None
-            elif line[:2] in {"  ", "+ ", "t ", "* ", "= "}:
+            elif line[:2] in {"  ", "+ ", "t ", "* ", "= "} and re.fullmatch(
+                r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha
+            ):
                 confirmed[scoped] = sha
         return confirmed
 
@@ -1511,6 +1526,12 @@ class GitHelper:
         else:
             self._retain_comparison_proof(checkout, confirmed, written=True)
 
+    def _has_comparison_commit(self, checkout: Path, sha: str) -> bool:
+        result = subprocess.run(
+            ["git", "cat-file", "-t", sha], cwd=checkout, capture_output=True, text=True
+        )
+        return result.returncode == 0 and result.stdout.strip() == "commit"
+
     def _retain_comparison_proof(
         self, checkout: Path, confirmed: dict[str, str | None], *, written: bool = False
     ) -> None:
@@ -1525,7 +1546,7 @@ class GitHelper:
             )
             for ref, sha in confirmed.items():
                 key = (common_dir, ref)
-                if written or sha is None or refs.get(ref) == sha:
+                if written or refs.get(ref) == sha:
                     self._comparison_fallbacks.pop(key, None)
                 else:
                     self._comparison_fallbacks[key] = (refs.get(ref), sha)
