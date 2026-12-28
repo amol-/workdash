@@ -4788,6 +4788,12 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
     stop_autodispatch = session.stop_autodispatch_sessions
     drain_requests = app_module._ThreadedWSGIServer.drain_requests
     shutdown_request = app_module.WSGIServer.shutdown_request
+    process_request = app_module._ThreadedWSGIServer.process_request
+    admitted = SimpleQueue()
+
+    def observe_admission(httpd, request, address):
+        process_request(httpd, request, address)
+        admitted.put((request, address[1]))
 
     def observe_drain(httpd):
         shutdown_phases.put("drain")
@@ -4795,7 +4801,8 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
 
     def observe_response_end(httpd, request):
         shutdown_request(httpd, request)
-        response_finished.set()
+        if request is action_socket:
+            response_finished.set()
 
     def observe_teardown():
         teardown_observations.append(
@@ -4804,7 +4811,9 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
         shutdown_phases.put("teardown")
         stop_autodispatch()
 
+    monkeypatch.setattr(app_module._ControlRequestHandler, "timeout", 0.5)
     monkeypatch.setattr(app_module._ThreadedWSGIServer, "drain_requests", observe_drain)
+    monkeypatch.setattr(app_module._ThreadedWSGIServer, "process_request", observe_admission)
     monkeypatch.setattr(app_module.WSGIServer, "shutdown_request", observe_response_end)
     monkeypatch.setattr(session, "stop_autodispatch_sessions", observe_teardown)
     monkeypatch.setattr(session, "start_autodispatch", delayed_start)
@@ -4821,15 +4830,35 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
         ),
         daemon=True,
     )
-    request.start()
     stop = threading.Thread(target=server.stop, daemon=True)
+    stalled = []
+    action_socket = None
+    request.start()
     try:
         assert entered.wait(5)
+        action_socket, _ = admitted.get(timeout=5)
+        for data in (
+            b"",
+            b"POST /api/v0/list HTTP/1.0\r\nContent-Type: application/json\r\nX-Workdash:",
+        ):
+            connection = socket.create_connection(("127.0.0.1", port), timeout=5)
+            stalled.append(connection)
+            connection.sendall(data)
+            assert admitted.get(timeout=5)[1] == connection.getsockname()[1]
         stop.start()
         assert shutdown_phases.get(timeout=5) == "drain", "teardown skipped the request drain"
         assert bind_error() == errno.EADDRINUSE
+        for connection in stalled:
+            assert connection.recv(1) == b""
+        assert not start_returned.is_set()
+        assert not teardown_observations
+        release.set()
+        stop.join(5)
+        assert not stop.is_alive(), "shutdown waited for a stalled client to disconnect"
     finally:
         release.set()
+        for connection in stalled:
+            connection.close()
         request.join(5)
         if stop.ident is None:
             stop.start()
@@ -4842,6 +4871,111 @@ def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
     assert bind_error() is None
     assert results[0]["id"] == sessions[0]["id"]
     assert sessions[0]["status"] == "stopped"
+
+
+def test_json_upload_can_pause_after_headers(monkeypatch) -> None:
+    import socket
+    from http.client import HTTPResponse
+    from time import sleep
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = probe.getsockname()
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="Upload test item")],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=address,
+    )
+    headers_received = Event()
+    get_environ = app_module._ControlRequestHandler.get_environ
+
+    def observe_headers(handler):
+        environ = get_environ(handler)
+        headers_received.set()
+        return environ
+
+    header_timeout = 0.25
+    monkeypatch.setattr(app_module._ControlRequestHandler, "timeout", header_timeout)
+    monkeypatch.setattr(app_module._ControlRequestHandler, "get_environ", observe_headers)
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    try:
+        with socket.create_connection(address, timeout=5) as connection:
+            connection.sendall(
+                (
+                    f"POST /api/v0/list HTTP/1.0\r\nX-Workdash: {session.version}\r\n"
+                    "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{"
+                ).encode()
+            )
+            assert headers_received.wait(5)
+            sleep(2 * header_timeout)
+            connection.sendall(b"}")
+            with HTTPResponse(connection) as response:
+                response.begin()
+                assert response.status == 200
+                assert json.load(response)["result"]["items"][0]["title"] == "Upload test item"
+    finally:
+        server.stop()
+
+
+def test_slow_artifact_download_outlasts_header_timeout(tmp_path, monkeypatch) -> None:
+    import socket
+    from http.client import HTTPResponse
+    from time import sleep
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = probe.getsockname()
+    session = WorkdashSession(
+        config=WorkdashConfig(),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="one")],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=address,
+    )
+    artifacts = tmp_path / ".workdash"
+    artifacts.mkdir()
+    payload = b"artifact contents\n" * (256 * 1024)
+    (artifacts / "report.bin").write_bytes(payload)
+    monkeypatch.setattr(
+        control_module,
+        "existing_worktree_path",
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, tmp_path),
+    )
+    accept = app_module._ThreadedWSGIServer.get_request
+
+    def accept_with_small_send_buffer(httpd):
+        connection, peer = accept(httpd)
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32 * 1024)
+        return connection, peer
+
+    header_timeout = 0.25
+    monkeypatch.setattr(
+        app_module._ThreadedWSGIServer, "get_request", accept_with_small_send_buffer
+    )
+    monkeypatch.setattr(app_module._ControlRequestHandler, "timeout", header_timeout)
+    server = app_module.WorkdashControlServer(session)
+    server.start()
+    try:
+        with socket.socket() as connection:
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+            connection.settimeout(5)
+            connection.connect(address)
+            connection.sendall(
+                b"GET /api/items/owner/repo%23ISSUE-1/files/.workdash/report.bin HTTP/1.0\r\n\r\n"
+            )
+            with HTTPResponse(connection) as response:
+                response.begin()
+                assert response.status == 200
+                # The artifact cannot fit in the socket buffers while the client pauses.
+                sleep(2 * header_timeout)
+                assert response.read() == payload
+    finally:
+        server.stop()
 
 
 def test_listener_bind_failure_releases_all_earlier_sockets(monkeypatch) -> None:
@@ -5517,7 +5651,7 @@ def test_compressed_item_file_response(
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     app = make_control_app(session)
     path = f"/api/items/owner/repo%23ISSUE-1/files/.workdash/{filename}"
@@ -5578,7 +5712,7 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree_path),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree_path),
     )
     app = make_control_app(session)
 
@@ -5643,12 +5777,14 @@ def test_item_files_http_confinement(tmp_path, monkeypatch, symlinked_worktree):
     assert get(base, peer="192.0.2.7").status_int == 403
     session.backend.github_client.fetch_item.return_value = None
     assert get("/api/items/owner/repo%23ISSUE-2/files/").status_int == 404
-    monkeypatch.setattr(control_module, "existing_worktree_path", lambda *args, pinned, git: None)
+    monkeypatch.setattr(
+        control_module, "existing_worktree_path", lambda *args, pinned, git, **kwargs: None
+    )
     assert get(base).status_int == 404
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     (artifacts / "review.md").unlink()
     (artifacts / "escape").unlink()
@@ -5695,7 +5831,7 @@ def test_item_files_reject_symlink_substitution(tmp_path, monkeypatch, component
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     app = make_control_app(session)
 
@@ -5792,7 +5928,7 @@ def test_item_files_reject_worktree_symlink_substitution(tmp_path, monkeypatch, 
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     monkeypatch.setattr(control_module.os, "open", open_with_replacement)
     app = make_control_app(session)
@@ -5825,7 +5961,7 @@ def test_item_files_listing_validates_pinned_entries_after_replacement(tmp_path,
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     original_listdir = control_module.os.listdir
 
@@ -5865,7 +6001,7 @@ def test_item_files_listing_rejects_directory_substitution(tmp_path, monkeypatch
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     original_open = control_module.os.open
     replaced = False
@@ -6106,11 +6242,11 @@ def test_item_files_pins_worktree_before_git_validation(tmp_path, monkeypatch):
     original = GitHelper.worktree_proves_item
     descriptors = []
 
-    def replace_during_validation(self, candidate, item, *, directory):
+    def replace_during_validation(self, candidate, item, *, directory, **kwargs):
         descriptors.append(int(directory.name))
         checkout.rename(tmp_path / "old")
         checkout.symlink_to(outside)
-        return original(self, candidate, item, directory=directory)
+        return original(self, candidate, item, directory=directory, **kwargs)
 
     monkeypatch.setattr(GitHelper, "worktree_proves_item", replace_during_validation)
     session = WorkdashSession(
@@ -8259,6 +8395,36 @@ def test_cli_reports_tracking_failure_without_losing_existing_pr_branch(
     assert f"worktree {worktree}" not in git(main, "worktree", "list", "--porcelain").splitlines()
 
 
+def test_code_rechecks_pr_tracking_after_the_merge_hook(monkeypatch, tmp_path, local_checkout_git):
+    session, checkout, _, launch = _coding_session(monkeypatch, tmp_path, [])
+    checkout.rmdir()
+    main, origin = tmp_path / "owner_repo", tmp_path / "origin"
+    git = local_checkout_git
+    git(origin, "switch", "-c", "feature")
+    git(main, "fetch", "origin")
+    git(main, "worktree", "add", "--track", "-b", "feature", str(checkout), "origin/feature")
+    git(origin, "commit", "--allow-empty", "-qm", "Published work")
+    hook = main / ".git/hooks/post-merge"
+    hook.write_text("#!/bin/sh\ngit config branch.feature.merge refs/heads/main\n")
+    hook.chmod(0o755)
+    pr = replace(
+        _work_item(number=1, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+    )
+    session.work_items = [pr]
+    github = session.backend.github_client = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("feature", pr.repo)
+    github.fetch_linked_issues_for_pull_request.return_value = ()
+    monkeypatch.setattr(control_module, "prepare_worktree", repo_worktree.prepare_worktree)
+
+    with pytest.raises(RuntimeError, match="Cannot verify worktree .* owner/repo's branch feature"):
+        session.code(target="owner/repo#PR-1")
+
+    launch.assert_not_called()
+    assert git(checkout, "config", "branch.feature.merge") == "refs/heads/main"
+    assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "feature")
+
+
 def test_dispatch_checks_out_pull_request_head_branch(monkeypatch, tmp_path, local_checkout_git):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
@@ -9531,7 +9697,7 @@ def test_fork_terminal_lookup_is_read_only_during_checkout_creation(tmp_path, mo
     session.git.find_worktree_for_branch.return_value = None
     session.git.local_branch_exists.return_value = False
     session.git.create_worktree.side_effect = lambda _main, path, *a, **k: path.mkdir()
-    session.git.worktree_proves_item.side_effect = lambda path, *_: (
+    session.git.worktree_proves_item.side_effect = lambda path, *_, **kwargs: (
         path.name == "contributor_repo_7"
     )
     session.git.branch_tracks_repository.return_value = True
@@ -9829,7 +9995,7 @@ def test_browser_read_exemption_requires_a_canonical_path(tmp_path, monkeypatch)
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     app = make_control_app(session)
 
@@ -9958,7 +10124,7 @@ def test_static_controller_serves_artifact_names_with_literal_percent(tmp_path, 
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     app = make_control_app(session)
 
@@ -10189,7 +10355,7 @@ def test_static_controller_rejects_trailing_slash_on_artifacts(tmp_path, monkeyp
     monkeypatch.setattr(
         control_module,
         "existing_worktree_path",
-        lambda *args, pinned, git: _pin_test_worktree(pinned, worktree),
+        lambda *args, pinned, git, **kwargs: _pin_test_worktree(pinned, worktree),
     )
     app = make_control_app(session)
 

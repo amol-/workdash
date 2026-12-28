@@ -43,9 +43,6 @@ class CheckoutRollbackError(RuntimeError):
 class GitHelper:
     """Git operations for Workdash. All Git interactions must go through this object."""
 
-    def __init__(self) -> None:
-        self._comparison_fallbacks: dict[tuple[Path, str], tuple[str | None, str | None]] = {}
-
     def get_repo_root(self, repo_path: Path | None = None) -> Path:
         """Get the repository root for any path inside a git worktree."""
         if repo_path is None:
@@ -402,6 +399,7 @@ class GitHelper:
         item: WorkItem,
         *,
         directory: Path | None = None,
+        include_diff_marker: bool = False,
     ) -> bool:
         if item.todo_target is not None:
             # A targeted todo works on the target's code, so its worktree is a
@@ -428,8 +426,12 @@ class GitHelper:
             return True
         if item.item_type != WorkItemType.PR:
             return False
-        upstream = self.remote_repo(directory or candidate, "upstream")
-        return upstream is not None and upstream.lower() == item.repo.lower()
+        worktree = directory or candidate
+        upstream = self.remote_repo(worktree, "upstream")
+        if upstream is not None and upstream.lower() == item.repo.lower():
+            return True
+        # A remembered draft can outlive a branch switch, so it cannot prove PR ownership.
+        return include_diff_marker and self._fork_diff_marker(worktree, item).is_file()
 
     def is_worktree_root(self, candidate: Path) -> bool:
         try:
@@ -630,6 +632,7 @@ class GitHelper:
         *,
         expected_head: tuple[str, str] | None = None,
         wait_for_fetch: bool = True,
+        fork_parent: str | None = None,
     ) -> bool:
         """Fast-forward and report whether the configured origin fetch ran successfully."""
         pull_errors = (
@@ -639,7 +642,10 @@ class GitHelper:
         )
         with self.checkout_refresh_lock(worktree), pull_errors:
             merge_head, fetched_origin = self._fetch_for_pull(
-                worktree, expected_head=expected_head, wait_for_fetch=wait_for_fetch
+                worktree,
+                expected_head=expected_head,
+                wait_for_fetch=wait_for_fetch,
+                fork_parent=fork_parent,
             )
             if merge_head:
                 # Let pull honor Git's checkout settings without fetching shared refs again.
@@ -666,8 +672,11 @@ class GitHelper:
         return False
 
     def refresh_pr_head(self, worktree: Path, head: tuple[str, str]) -> bool:
-        """Best-effort fast-forward only after verifying the PR's tracking branch."""
-        return self.pull_ff_only(worktree, expected_head=head)
+        """Best-effort fast-forward while requiring the PR's tracking branch."""
+        fetched = self.pull_ff_only(worktree, expected_head=head)
+        # A merge hook can change tracking even when the refresh is best effort.
+        verify_pr_checkout(worktree, head, git=self)
+        return fetched
 
     def fetch_origin(self, main_path: Path) -> None:
         """Refresh and prune origin tracking refs without reserving the checkout."""
@@ -706,7 +715,7 @@ class GitHelper:
                     f"Cannot inspect or configure upstream in {checkout}: {safe_error(exc)}"
                 ) from exc
             if parent:
-                self._refresh_upstream_comparison(checkout, self._fork_diff_namespace(parent))
+                self._refresh_upstream_comparison(checkout, parent)
             else:
                 self._fetch_remote(checkout, "upstream")
 
@@ -715,6 +724,11 @@ class GitHelper:
         _, parent = self._upstream_source(checkout)
         local_parent = self._github_upstream_repo(self.remote_url(checkout, "upstream") or "")
         if parent is None or (local_parent or "").lower() != parent:
+            return
+        try:
+            if self._conflicting_github_rewrite(checkout, "upstream", parent):
+                return
+        except (subprocess.CalledProcessError, OSError):
             return
         specs = subprocess.run(
             ["git", "config", "--get-regexp", r"^remote\.(origin|upstream)\.fetch$"],
@@ -830,6 +844,25 @@ class GitHelper:
                 f"Failed to fetch the published commit in {worktree}: {safe_error(exc)}"
             ) from exc
 
+    def record_fork_diff_checkout(
+        self, checkout: Path, item: WorkItem, head: tuple[str, str]
+    ) -> None:
+        """Remember a fork checkout only when it independently matches the PR head."""
+        branch, repo = head
+        if (
+            not self.repository_matches(checkout, repo)
+            or self.get_current_branch(checkout) != branch
+        ):
+            return
+        try:
+            marker = self._fork_diff_marker(checkout, item)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        except (OSError, subprocess.CalledProcessError) as exc:
+            logging.getLogger(__name__).warning(
+                "Could not record Branch Diff checkout in %s: %s", checkout, safe_error(exc)
+            )
+
     def fork_diff_base(
         self,
         checkout: Path,
@@ -843,73 +876,40 @@ class GitHelper:
         namespace = self._fork_diff_namespace(repo)
         ref = f"{namespace}/{branch}"
         common_dir = self.get_git_path("config", checkout).parent.resolve()
-        key = (common_dir, ref)
 
-        def cached_base(expected_sha: str | None = None) -> str | None:
-            result = subprocess.run(
-                ["git", "show-ref", "--hash", "--verify", ref],
-                cwd=checkout,
-                capture_output=True,
-                text=True,
-            )
-            cached_sha = result.stdout.strip() if result.returncode == 0 else None
-            if (fallback := self._comparison_fallbacks.get(key)) and fallback[0] == cached_sha:
-                sha = fallback[1]
-                # Git can prune a commit retained only in memory.
-                if sha is None or expected_sha is None or sha == expected_sha:
-                    return sha if sha and self._has_comparison_commit(checkout, sha) else None
-            return ref if cached_sha and expected_sha in {None, cached_sha} else None
-
-        if not refresh and (base := cached_base()):
-            return base
+        if not refresh and self._comparison_ref_matches(checkout, ref):
+            return ref
         with _git_write_lock(common_dir):
             try:
                 upstream_url, parent = self._upstream_source(checkout)
                 if parent == repo.lower():
-                    confirmed = self._refresh_upstream_comparison(checkout, namespace)
+                    self._refresh_upstream_comparison(checkout, parent)
                 else:
                     # A published diff must not repoint the remote used by other worktrees.
-                    confirmed = self._fetch_comparison_refs(
+                    self._fetch_comparison_refs(
                         checkout,
                         f"https://github.com/{repo}.git",
-                        namespace,
+                        repo.lower(),
                         default=not upstream_url,
-                        fallback_ref=ref,
                     )
             except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
-                if base := cached_base():
-                    return base
-                proof = self._comparison_fallbacks.get(key)
-                if (
-                    base_oids
-                    and not (proof and proof[1] is None)
-                    and (legacy_oid := self.verified_legacy_diff_base(checkout, branch, base_oids))
+                if self._comparison_ref_matches(checkout, ref):
+                    return ref
+                if base_oids and (
+                    legacy_oid := self._verified_legacy_diff_base(checkout, branch, base_oids)
                 ):
                     self._write_comparison_refs(checkout, {ref: legacy_oid})
-                    return cached_base(legacy_oid) or legacy_oid
+                    return (
+                        ref
+                        if self._comparison_ref_matches(checkout, ref, legacy_oid)
+                        else legacy_oid
+                    )
                 raise RuntimeError(
                     f"Cannot fetch Branch Diff base {repo}:{branch} in {checkout}: {safe_error(exc)}"
                 ) from exc
-            if (ref not in confirmed or confirmed[ref] is not None) and (
-                base := cached_base(confirmed.get(ref))
-            ):
-                return base
+            if self._comparison_ref_matches(checkout, ref):
+                return ref
             raise RuntimeError(f"Branch Diff base {repo}:{branch} is not available in {checkout}.")
-
-    def verified_legacy_diff_base(
-        self, checkout: Path, branch: str, base_oids: tuple[str, ...]
-    ) -> str | None:
-        """Verify a legacy tracking ref by commit, independently of the upstream URL."""
-        with suppress(OSError):
-            result = subprocess.run(
-                ["git", "rev-parse", "--verify", f"refs/remotes/upstream/{branch}^{{commit}}"],
-                cwd=checkout,
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and (oid := result.stdout.strip()) in base_oids:
-                return oid
-        return None
 
     def refresh_same_repository_diff_base(self, checkout: Path) -> None:
         """Refresh comparison refs using origin's configured fetch policy."""
@@ -1333,6 +1333,18 @@ class GitHelper:
         parent = self._github_upstream_repo(url) if ":" in url else None
         return url, parent.lower() if parent else None
 
+    def _conflicting_github_rewrite(self, checkout: Path, remote: str, repo: str) -> str | None:
+        """Keep the configured identity for transport rewrites that do not name a GitHub repo."""
+        result = subprocess.run(
+            ["git", "ls-remote", "--get-url", "--", remote],
+            cwd=checkout,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        effective = self._github_upstream_repo(result.stdout.strip())
+        return effective.lower() if effective and effective.lower() != repo else None
+
     @staticmethod
     def _fetch_destination(destination: str) -> str:
         """Match Git's literal ref expansion; wildcard destinations expand as written."""
@@ -1341,6 +1353,36 @@ class GitHelper:
         if destination.startswith(("heads/", "tags/", "remotes/")):
             return f"refs/{destination}"
         return f"refs/heads/{destination}"
+
+    def _fork_diff_marker(self, checkout: Path, item: WorkItem) -> Path:
+        identity = sha256(f"{item.repo.lower()}#{item.number}".encode()).hexdigest()
+        return self.get_git_path(f"workdash/branchdiff-prs/{identity}", checkout)
+
+    def _comparison_ref_matches(
+        self, checkout: Path, ref: str, expected_sha: str | None = None
+    ) -> bool:
+        result = subprocess.run(
+            ["git", "show-ref", "--hash", "--verify", ref],
+            cwd=checkout,
+            capture_output=True,
+            text=True,
+        )
+        return result.returncode == 0 and expected_sha in {None, result.stdout.strip()}
+
+    def _verified_legacy_diff_base(
+        self, checkout: Path, branch: str, base_oids: tuple[str, ...]
+    ) -> str | None:
+        """Verify a legacy tracking ref by commit, independently of the upstream URL."""
+        with suppress(OSError):
+            result = subprocess.run(
+                ["git", "rev-parse", "--verify", f"refs/remotes/upstream/{branch}^{{commit}}"],
+                cwd=checkout,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0 and (oid := result.stdout.strip()) in base_oids:
+                return oid
+        return None
 
     def _comparison_ref_snapshot(self, checkout: Path, prefix: str) -> dict[str, str]:
         result = subprocess.run(
@@ -1357,43 +1399,33 @@ class GitHelper:
         )
         return dict(line.split(" ", 1) for line in result.stdout.split("\n") if line)
 
-    def _refresh_upstream_comparison(self, checkout: Path, namespace: str) -> dict[str, str | None]:
-        if self._can_report_upstream_fetch(checkout):
-            return self._fetch_remote(checkout, "upstream", comparison_namespace=namespace)
-
-        prefix = "refs/remotes/upstream/"
-        previous = None
-        with suppress(subprocess.CalledProcessError, OSError):
-            previous = self._comparison_ref_snapshot(checkout, prefix)
+    def _refresh_upstream_comparison(self, checkout: Path, parent: str) -> None:
         self._fetch_remote(checkout, "upstream")
-        confirmed: dict[str, str | None] = {}
-        if previous is not None:
-            with suppress(subprocess.CalledProcessError, OSError):
-                current = self._comparison_ref_snapshot(checkout, prefix)
-                # Only a ref changed by this fetch can be attributed to the selected parent.
-                confirmed = {
-                    f"{namespace}/{ref.removeprefix(prefix)}": current.get(ref)
-                    for ref in previous.keys() | current.keys()
-                    if current.get(ref) != previous.get(ref)
-                }
-        self._retain_comparison_proof(checkout, confirmed)
         try:
-            return self._fetch_comparison_refs(checkout, "upstream", namespace)
-        except (subprocess.CalledProcessError, OSError) as exc:
+            _, current_parent = self._upstream_source(checkout)
+            if current_parent != parent:
+                logging.getLogger(__name__).warning(
+                    "Could not cache Branch Diff refs for %s in %s: upstream changed during fetch",
+                    parent,
+                    checkout,
+                )
+                return
+            # Prune the comparison refs even if upstream was pruned on an earlier fetch.
+            self._fetch_comparison_refs(checkout, "upstream", parent)
+        except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
             logging.getLogger(__name__).warning(
                 "Could not cache Branch Diff refs in %s: %s", checkout, safe_error(exc)
             )
-            return confirmed
 
     def _fetch_comparison_refs(
         self,
         checkout: Path,
         remote: str,
-        namespace: str,
+        parent: str,
         *,
         default: bool = False,
-        fallback_ref: str | None = None,
-    ) -> dict[str, str | None]:
+    ) -> None:
+        namespace = self._fork_diff_namespace(parent)
         result = subprocess.run(
             ["git", "config", "--get-all", "remote.upstream.fetch"],
             cwd=checkout,
@@ -1415,95 +1447,11 @@ class GitHelper:
             elif destination.startswith(prefix):
                 scoped.append(f"{source}:{namespace}/{destination.removeprefix(prefix)}")
         if any(not spec.startswith("^") for spec in scoped):
-            reported = self._supports_fetch_porcelain(checkout)
-            command = [
-                "git",
-                *_FETCH_CONFIG,
-                "fetch",
-                "--atomic",
-                "--prune",
-                "--no-write-fetch-head",
-                "--no-tags",
-                "--no-prune-tags",
-                "--no-recurse-submodules",
-                "--refmap=",
-                *(["--porcelain", "--verbose"] if reported else []),
-            ]
-            try:
-                result = subprocess.run(
-                    [*command, "--", remote, *scoped],
-                    cwd=checkout,
-                    check=True,
-                    capture_output=True,
-                    text=True,
+            if self._conflicting_github_rewrite(checkout, remote, parent):
+                raise RuntimeError(
+                    "Git rewrites the comparison remote to a different GitHub repository."
                 )
-            except subprocess.CalledProcessError as exc:
-                if not reported or fallback_ref is None:
-                    raise
-                # Some Git versions report received refs before aborting the transaction.
-                proof = self._reported_comparison_refs(exc.stdout or "", f"{namespace}/", namespace)
-                if fallback_ref not in proof:
-                    raise
-                sha = proof[fallback_ref]
-                if sha is not None and not self._has_comparison_commit(checkout, sha):
-                    raise
-                confirmed = {fallback_ref: sha}
-                self._retain_comparison_proof(checkout, confirmed)
-                return confirmed
-            if reported:
-                confirmed = self._reported_comparison_refs(
-                    result.stdout, f"{namespace}/", namespace
-                )
-                self._retain_comparison_proof(checkout, confirmed, written=True)
-                return confirmed
-            if self._comparison_fallbacks:
-                with suppress(subprocess.CalledProcessError, OSError):
-                    common_dir = self.get_git_path("config", checkout).parent.resolve()
-                    refs = self._comparison_ref_snapshot(checkout, f"{namespace}/")
-                    for key, (previous, _) in self._comparison_fallbacks.copy().items():
-                        if (
-                            key[0] == common_dir
-                            and key[1].startswith(f"{namespace}/")
-                            and refs.get(key[1]) != previous
-                        ):
-                            self._comparison_fallbacks.pop(key, None)
-        return {}
-
-    @staticmethod
-    def _fork_diff_namespace(repo: str) -> str:
-        # GitHub names such as .github are not valid components in Git ref paths.
-        return f"refs/workdash/branchdiff/{sha256(repo.lower().encode()).hexdigest()}"
-
-    def _can_report_upstream_fetch(self, checkout: Path) -> bool:
-        # Porcelain turns off submodule fetches. Keep the ordinary fetch unchanged in those clones.
-        with suppress(subprocess.CalledProcessError, OSError):
-            if (checkout / ".gitmodules").exists() or self.get_git_path(
-                "modules", checkout
-            ).exists():
-                return False
-            if subprocess.run(
-                ["git", "ls-files", "--", ".gitmodules"],
-                cwd=checkout,
-                check=True,
-                capture_output=True,
-            ).stdout:
-                return False
-            return self._supports_fetch_porcelain(checkout)
-        return False
-
-    def _supports_fetch_porcelain(self, checkout: Path) -> bool:
-        with suppress(OSError):
-            return (
-                b"porcelain"
-                in subprocess.run(["git", "fetch", "-h"], cwd=checkout, capture_output=True).stdout
-            )
-        return False
-
-    def _fetch_remote(
-        self, checkout: Path, remote: str, *, comparison_namespace: str | None = None
-    ) -> dict[str, str | None]:
-        try:
-            result = subprocess.run(
+            subprocess.run(
                 [
                     "git",
                     *_FETCH_CONFIG,
@@ -1511,7 +1459,35 @@ class GitHelper:
                     "--atomic",
                     "--prune",
                     "--no-write-fetch-head",
-                    *(["--porcelain", "--verbose"] if comparison_namespace else []),
+                    "--no-tags",
+                    "--no-prune-tags",
+                    "--no-recurse-submodules",
+                    "--refmap=",
+                    "--",
+                    remote,
+                    *scoped,
+                ],
+                cwd=checkout,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+    @staticmethod
+    def _fork_diff_namespace(repo: str) -> str:
+        # GitHub names such as .github are not valid components in Git ref paths.
+        return f"refs/workdash/branchdiff/{sha256(repo.lower().encode()).hexdigest()}"
+
+    def _fetch_remote(self, checkout: Path, remote: str) -> None:
+        try:
+            subprocess.run(
+                [
+                    "git",
+                    *_FETCH_CONFIG,
+                    "fetch",
+                    "--atomic",
+                    "--prune",
+                    "--no-write-fetch-head",
                     remote,
                 ],
                 cwd=checkout,
@@ -1523,41 +1499,12 @@ class GitHelper:
             raise RuntimeError(
                 f"Failed to fetch {remote} in {checkout}: {safe_error(exc)}"
             ) from exc
-        if not comparison_namespace:
-            return {}
-        confirmed = self._reported_comparison_refs(
-            result.stdout, "refs/remotes/upstream/", comparison_namespace
-        )
-        self._write_comparison_refs(checkout, confirmed)
-        return confirmed
 
-    @staticmethod
-    def _reported_comparison_refs(
-        output: str, prefix: str, namespace: str
-    ) -> dict[str, str | None]:
-        confirmed: dict[str, str | None] = {}
-        for line in output.split("\n"):
-            fields = line[2:].split(" ", 2)
-            if len(fields) != 3 or not fields[2].startswith(prefix):
-                continue
-            _, sha, ref = fields
-            scoped = f"{namespace}/{ref.removeprefix(prefix)}"
-            if line[:2] == "- ":
-                confirmed[scoped] = None
-            elif line[:2] in {"  ", "+ ", "t ", "* ", "= "} and re.fullmatch(
-                r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha
-            ):
-                confirmed[scoped] = sha
-        return confirmed
-
-    def _write_comparison_refs(self, checkout: Path, confirmed: dict[str, str | None]) -> None:
-        """Keep the optional ref transaction separate from the fetch that confirmed the refs."""
+    def _write_comparison_refs(self, checkout: Path, confirmed: dict[str, str]) -> None:
+        """Cache previously verified refs without requiring the write to succeed."""
         if not confirmed:
             return
-        payload = "".join(
-            f"update {ref} {sha}\n" if sha is not None else f"delete {ref}\n"
-            for ref, sha in confirmed.items()
-        )
+        payload = "".join(f"update {ref} {sha}\n" for ref, sha in confirmed.items())
         try:
             subprocess.run(
                 ["git", "update-ref", "--no-deref", "--stdin"],
@@ -1568,37 +1515,9 @@ class GitHelper:
                 text=True,
             )
         except (subprocess.CalledProcessError, OSError) as exc:
-            self._retain_comparison_proof(checkout, confirmed)
             logging.getLogger(__name__).warning(
                 "Could not cache Branch Diff refs in %s: %s", checkout, safe_error(exc)
             )
-        else:
-            self._retain_comparison_proof(checkout, confirmed, written=True)
-
-    def _has_comparison_commit(self, checkout: Path, sha: str) -> bool:
-        result = subprocess.run(
-            ["git", "cat-file", "-t", sha], cwd=checkout, capture_output=True, text=True
-        )
-        return result.returncode == 0 and result.stdout.strip() == "commit"
-
-    def _retain_comparison_proof(
-        self, checkout: Path, confirmed: dict[str, str | None], *, written: bool = False
-    ) -> None:
-        if not confirmed or (written and not self._comparison_fallbacks):
-            return
-        with suppress(subprocess.CalledProcessError, OSError):
-            common_dir = self.get_git_path("config", checkout).parent.resolve()
-            refs = (
-                {}
-                if written
-                else self._comparison_ref_snapshot(checkout, "refs/workdash/branchdiff/")
-            )
-            for ref, sha in confirmed.items():
-                key = (common_dir, ref)
-                if written or refs.get(ref) == sha:
-                    self._comparison_fallbacks.pop(key, None)
-                else:
-                    self._comparison_fallbacks[key] = (refs.get(ref), sha)
 
     def _set_branch_upstream(
         self, main_path: Path, wt_path: Path, branch: str, undo: dict[str, bytes | None] | None
@@ -1857,7 +1776,12 @@ class GitHelper:
             ) from exc
 
     def _fetch_for_pull(
-        self, worktree: Path, *, expected_head: tuple[str, str] | None, wait_for_fetch: bool
+        self,
+        worktree: Path,
+        *,
+        expected_head: tuple[str, str] | None,
+        wait_for_fetch: bool,
+        fork_parent: str | None = None,
     ) -> tuple[str | None, bool]:
         """Fetch the upstream and report the merge candidate and configured origin fetch status."""
         fetch_lock = self._repository_write_lock(worktree)
@@ -1886,6 +1810,26 @@ class GitHelper:
                     text=True,
                 ).stdout.strip()
                 remote = configured_remote or remote
+            if expected_head is None and fork_parent is not None and remote == "upstream":
+                _, source = self._upstream_source(worktree)
+                fork = self.remote_repo(worktree, "origin")
+                # Another PR can repoint this shared alias; skip rather than merge unrelated work.
+                if source is None or source not in {fork_parent.lower(), (fork or "").lower()}:
+                    logging.getLogger(__name__).warning(
+                        "Skipped working-branch refresh in %s: upstream source %s "
+                        "is neither the selected fork nor its parent.",
+                        worktree,
+                        source if source and is_repository_name(source) else "(unrecognized)",
+                    )
+                    return None, False
+                if rewritten := self._conflicting_github_rewrite(worktree, remote, source):
+                    logging.getLogger(__name__).warning(
+                        "Skipped working-branch refresh in %s: Git rewrites upstream from %s to %s.",
+                        worktree,
+                        source if is_repository_name(source) else "(unrecognized)",
+                        rewritten if is_repository_name(rewritten) else "(unrecognized)",
+                    )
+                    return None, False
             refspecs = subprocess.run(
                 ["git", "config", "--get-all", f"remote.{remote}.fetch"],
                 cwd=worktree,

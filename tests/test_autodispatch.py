@@ -2258,7 +2258,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
             return "branch", "owner/repo"
 
     class FakeGit(GitHelper):
-        def worktree_proves_item(self, path, item):
+        def worktree_proves_item(self, path, item, **kwargs):
             return True
 
         def refresh_pr_head(self, path, head):

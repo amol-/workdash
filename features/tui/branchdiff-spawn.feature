@@ -30,5 +30,7 @@ Feature: Review pull request changes from the dashboard
     Then the renderer is no longer listed as changed and the header still shows pull request #9
     When I open another comparison after the pull request is retargeted to the parent default branch
     Then that pane shows the default renderer and the contributor's proposed renderer side by side
+    When the parent repository is unreachable and I reopen the comparison with its default branch from the dashboard
+    Then that pane shows the default renderer and the contributor's proposed renderer side by side
     When I press "r" in the original diff pane
     Then the renderer is no longer listed as changed and the header still shows pull request #9

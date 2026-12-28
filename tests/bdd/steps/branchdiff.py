@@ -1154,6 +1154,15 @@ def _open_default_comparison(scenario_state, monkeypatch, request):
     scenario_state["default_diff_screen"] = default_pane["pr_diff_screen"]
 
 
+@when(
+    "the parent repository is unreachable and I reopen the comparison with its default branch from the dashboard"
+)
+def _reopen_default_comparison_offline(scenario_state, tmp_path, monkeypatch, request):
+    with monkeypatch.context() as offline:
+        offline.setenv("GIT_CONFIG_KEY_0", f"url.{tmp_path / 'offline-parent'}.insteadOf")
+        _open_default_comparison(scenario_state, offline, request)
+
+
 @then("that pane shows the default renderer and the contributor's proposed renderer side by side")
 def _see_default_comparison(scenario_state):
     screen = scenario_state["default_diff_screen"]

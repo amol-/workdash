@@ -9,6 +9,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Literal
@@ -65,9 +66,12 @@ def existing_worktree_path(
     *,
     pinned: contextlib.ExitStack | None = None,
     git: GitHelper | None = None,
+    include_diff_marker: bool = False,
 ) -> Path | tuple[Path, int] | None:
     """Find a locally proven worktree without creating, fetching, or querying GitHub."""
-    return _existing_worktree_path(workdir, item, pinned=pinned, git=git)
+    return _existing_worktree_path(
+        workdir, item, pinned=pinned, git=git, include_diff_marker=include_diff_marker
+    )
 
 
 def worktree_branch(
@@ -116,6 +120,7 @@ def ensure_worktree(
     github_client=None,
     todo_repository: str = "",
     expected_head: tuple[str, str] | None = None,
+    for_terminal: bool = False,
 ) -> str:
     """Ensure a worktree exists for the given work item and return its path.
 
@@ -125,14 +130,25 @@ def ensure_worktree(
     :param str workdir: Base working directory (may use ~ for home).
     :param WorkItem item: The work item to prepare a worktree for.
     """
-    checkout = prepare_worktree(
-        workdir,
-        item,
-        git=git,
-        github_client=github_client,
-        todo_repository=todo_repository,
-        expected_head=expected_head,
-    )
+    if for_terminal and item.item_type == WorkItemType.PR:
+        git = git if git is not None else GitHelper()
+        github = github_client if github_client is not None else GitHubClient()
+        existing, head = _terminal_target(workdir, item, git=git, github=github)
+        if head is None:
+            checkout = _reuse_worktree(existing, item, git)
+        else:
+            checkout = _prepare_item_worktree(
+                workdir, item, git=git, github=github, todo_repository=todo_repository, head=head
+            )
+    else:
+        checkout = prepare_worktree(
+            workdir,
+            item,
+            git=git,
+            github_client=github_client,
+            todo_repository=todo_repository,
+            expected_head=expected_head,
+        )
     checkout.refresh()
     return str(checkout.path)
 
@@ -146,14 +162,15 @@ class PreparedWorktree:
     _head: tuple[str, str] | None = None
     _refresh: bool = False
     claim_paths: tuple[Path, ...] = ()
-    _refresh_upstream: bool = False
+    _fork_parent: str | None = None
 
     def refresh(self) -> None:
         """Refresh the working branch and best-effort fork comparison refs."""
         self._refresh_branch()
-        if self._refresh_upstream:
+        if self._fork_parent is not None:
             with contextlib.suppress(RuntimeError):
                 self._git.fetch_upstream(self.path)
+            verify_pr_checkout(self.path, self._head, git=self._git)
 
     def _refresh_branch(self) -> bool:
         """Apply the action's tracking requirement, even after joining a creator."""
@@ -162,7 +179,7 @@ class PreparedWorktree:
                 return self._git.refresh_pr_head(self.path, self._head)
             verify_pr_checkout(self.path, self._head, git=self._git)
         elif self._refresh:
-            return _pull_existing(self.path, git=self._git)
+            return _pull_existing(self.path, git=self._git, fork_parent=self._fork_parent)
         return False
 
 
@@ -193,11 +210,8 @@ def existing_terminal_worktree(
     workdir: str, item: WorkItem, *, git: GitHelper, github_client: GitHubClient
 ) -> Path | None:
     """Find the terminal's checkout without creating it or waiting for publication."""
-    existing = existing_worktree_path(workdir, item, git=git)
-    if existing is not None:
-        return existing
-    repo, branch = worktree_branch(item, github_client=github_client)
-    return existing_worktree_for_branch(workdir, repo, branch, git=git)
+    existing, _ = _terminal_target(workdir, item, git=git, github=github_client)
+    return existing
 
 
 @dataclass(frozen=True)
@@ -281,20 +295,21 @@ def prepare_branch_diff(
             github=github_client,
             todo_repository=todo_repository,
             head=head,
-            working_repo=None if same_repo else repo,
-            legacy_diff_base=(base, legacy_base_oids) if legacy_base_oids else None,
+            fork_diff_repo=None if same_repo else repo,
         )
         if not same_repo:
             if refresh_existing_upstream:
                 checkout._refresh_branch()
             # A new checkout already fetched the selected parent's refs.
-            return checkout.path, git.fork_diff_base(
+            comparison = git.fork_diff_base(
                 checkout.path,
                 item.repo,
                 base,
-                refresh=refresh_existing_upstream and checkout._refresh_upstream,
+                refresh=refresh_existing_upstream and checkout._fork_parent is not None,
                 base_oids=legacy_base_oids,
             )
+            git.record_fork_diff_checkout(checkout.path, item, head)
+            return checkout.path, comparison
         if refresh_existing_upstream and not checkout._refresh_branch():
             git.refresh_same_repository_diff_base(checkout.path)
         return checkout.path, f"origin/{base}"
@@ -533,6 +548,31 @@ class _CheckoutCreation:
     joined: set[Path] = field(default_factory=set)
 
 
+def _terminal_target(
+    workdir: str, item: WorkItem, *, git: GitHelper, github: GitHubClient
+) -> tuple[Path | None, tuple[str, str] | None]:
+    """Return the visible path and the head to prepare for normal branch reuse or creation."""
+    existing = existing_worktree_path(workdir, item, git=git)
+    if existing is not None:
+        return existing, None
+
+    def remembered_draft() -> Path | None:
+        if item.item_type == WorkItemType.PR:
+            return existing_worktree_path(workdir, item, git=git, include_diff_marker=True)
+        return None
+
+    try:
+        repo, branch = worktree_branch(item, github_client=github)
+    except RuntimeError:
+        if draft := remembered_draft():
+            return draft, None
+        raise
+    existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
+    if existing is None and (draft := remembered_draft()):
+        return draft, None
+    return existing, (branch, repo)
+
+
 def _prepare_item_worktree(
     workdir: str,
     item: WorkItem,
@@ -541,17 +581,20 @@ def _prepare_item_worktree(
     github: GitHubClient,
     todo_repository: str,
     head: tuple[str, str] | None = None,
-    working_repo: str | None = None,
+    fork_diff_repo: str | None = None,
     for_editor: bool = False,
-    legacy_diff_base: tuple[str, tuple[str, ...]] | None = None,
 ) -> PreparedWorktree:
     def find_existing() -> Path | None:
-        path = existing_worktree_path(workdir, item, git=git)
+        path = (
+            existing_worktree_path(workdir, item, git=git, include_diff_marker=True)
+            if for_editor or fork_diff_repo is not None
+            else existing_worktree_path(workdir, item, git=git)
+        )
         # A fork diff needs fork files, but repository filtering must not change item ranking.
         if (
             path is not None
-            and working_repo is not None
-            and not git.repository_matches(path, working_repo)
+            and fork_diff_repo is not None
+            and not git.repository_matches(path, fork_diff_repo)
         ):
             return None
         return path
@@ -580,8 +623,7 @@ def _prepare_item_worktree(
         git=git,
         github=github,
         todo_repository=todo_repository,
-        for_editor=for_editor,
-        legacy_diff_base=legacy_diff_base,
+        repoint_upstream_on_reuse=not for_editor and fork_diff_repo is None,
         linked_issues=tuple(
             number
             for number in accepted_worktree_numbers(item)
@@ -603,8 +645,7 @@ def _prepare_worktree(
     github: GitHubClient,
     todo_repository: str = "",
     linked_issues: tuple[int, ...] = (),
-    for_editor: bool = False,
-    legacy_diff_base: tuple[str, tuple[str, ...]] | None = None,
+    repoint_upstream_on_reuse: bool = True,
 ) -> PreparedWorktree:
     """Reserve the preferred path and branch, then recheck for a published checkout."""
     branch, repo = branch_repo
@@ -637,7 +678,7 @@ def _prepare_worktree(
             )
             current, existing = recheck()
             if existing is not None:
-                break
+                return _reuse_worktree(existing, item, git, creation)
             if current != path:
                 path = current
                 continue
@@ -650,17 +691,6 @@ def _prepare_worktree(
             _require_repository_paths(repo, path, git=git)
             existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
             if existing is not None:
-                if (
-                    not for_editor
-                    and parent is not None
-                    and (git.remote_repo(main, "upstream") or "").lower() != parent.lower()
-                    # A verified CLI comparison can resolve its base without repointing upstream.
-                    and not (
-                        legacy_diff_base
-                        and git.verified_legacy_diff_base(existing, *legacy_diff_base)
-                    )
-                ):
-                    git.fetch_upstream(main, parent)
                 break
             if path.exists():
                 raise RuntimeError(f"Worktree path {path} is already occupied.")
@@ -697,6 +727,15 @@ def _prepare_worktree(
             )
         return PreparedWorktree(path, git)
 
+    if (
+        repoint_upstream_on_reuse
+        and parent is not None
+        and (git.remote_repo(main, "upstream") or "").lower() != parent.lower()
+    ):
+        tracking = git.get_tracking_branch(existing)
+        # If upstream tracks the working branch, leave it to the best-effort refresh.
+        if tracking is None or tracking[0] != "upstream":
+            git.fetch_upstream(main, parent)
     return _reuse_worktree(existing, item, git, creation)
 
 
@@ -707,14 +746,18 @@ def _reuse_worktree(
         path,
         git,
         _refresh=creation is None or path.resolve() not in creation.joined,
-        _refresh_upstream=(
-            item.item_type == WorkItemType.PR and not git.repository_matches(path, item.repo)
+        _fork_parent=(
+            item.repo
+            if item.item_type == WorkItemType.PR and not git.repository_matches(path, item.repo)
+            else None
         ),
     )
 
 
-def _pull_existing(existing: Path, *, git: GitHelper) -> bool:
+def _pull_existing(existing: Path, *, git: GitHelper, fork_parent: str | None = None) -> bool:
     with contextlib.suppress(subprocess.CalledProcessError, OSError):
+        if fork_parent is not None:
+            return git.pull_ff_only(existing, fork_parent=fork_parent)
         return git.pull_ff_only(existing)
     return False
 
@@ -939,17 +982,21 @@ def _existing_worktree_path(
     *,
     pinned: contextlib.ExitStack | None = None,
     git: GitHelper | None = None,
+    include_diff_marker: bool = False,
 ) -> Path | tuple[Path, int] | None:
     base = Path(workdir).expanduser()
     if not base.is_dir():
         return None
     git = git if git is not None else GitHelper()
+    proves_item = git.worktree_proves_item
+    if include_diff_marker:
+        proves_item = partial(proves_item, include_diff_marker=True)
     matches = []
     for candidate in _worktree_candidates(base, item):
         if not _is_published(candidate):
             continue
         if pinned is None:
-            if git.worktree_proves_item(candidate, item):
+            if proves_item(candidate, item):
                 matches.append((candidate, None))
             continue
         try:
@@ -958,7 +1005,7 @@ def _existing_worktree_path(
             continue
         pinned.callback(os.close, fd)
         directory = Path(f"/dev/fd/{fd}")
-        if git.worktree_proves_item(candidate, item, directory=directory):
+        if proves_item(candidate, item, directory=directory):
             matches.append((candidate, fd))
     # A checkout named after the item's own number is beyond doubt this item's,
     # so it wins over any closing issue's directory when several exist. Anything

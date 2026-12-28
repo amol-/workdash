@@ -9,7 +9,7 @@ from importlib.metadata import version
 from ipaddress import ip_address
 from pathlib import Path
 from socketserver import ThreadingMixIn
-from wsgiref.simple_server import WSGIServer, make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from tg import MinimalApplicationConfigurator, TGController, expose
 from webob.exc import HTTPNotFound
@@ -125,7 +125,13 @@ class WorkdashControlServer:
                 primary_host,
                 *(host for host, _ips in listeners if host != primary_host),
             ]:
-                httpd = make_server(host, port, threaded_app, server_class=_ThreadedWSGIServer)
+                httpd = make_server(
+                    host,
+                    port,
+                    threaded_app,
+                    server_class=_ThreadedWSGIServer,
+                    handler_class=_ControlRequestHandler,
+                )
                 self._httpds.append(httpd)
                 if ip_address(httpd.server_address[0]).is_unspecified:
                     raise OSError("Wildcard listener binds are not allowed")
@@ -185,6 +191,22 @@ class WorkdashControlServer:
             thread.join()
         self._httpds.clear()
         self._threads.clear()
+
+
+class _ControlRequestHandler(WSGIRequestHandler):
+    timeout = 5
+
+    def handle(self):
+        try:
+            super().handle()
+        except TimeoutError:
+            if self.connection.gettimeout() is None:
+                raise
+
+    def get_environ(self):
+        # Bound idle connections without cutting off slow uploads or long-running actions.
+        self.connection.settimeout(None)
+        return super().get_environ()
 
 
 class _ThreadedWSGIServer(ThreadingMixIn, WSGIServer):

@@ -1831,6 +1831,7 @@ class WorkdashSession:
             git=self.git,
             github_client=self.backend.github_client,
             todo_repository=self.config.todo_repository,
+            for_terminal=True,
         )
         launch = launch_terminal_context(
             repo_path,
@@ -2507,7 +2508,9 @@ class WorkdashSession:
         """Pin the item's existing checkout until the caller closes the stack."""
         return cast(
             "tuple[Path, int] | None",
-            existing_worktree_path(self.config.workdir, item, pinned=stack, git=self.git),
+            existing_worktree_path(
+                self.config.workdir, item, pinned=stack, git=self.git, include_diff_marker=True
+            ),
         )
 
     def require_item(self, target: str) -> WorkItem:

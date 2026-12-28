@@ -358,7 +358,7 @@ def _open_terminals_during_checkout(target, scenario_state, tmp_path, monkeypatc
 
     git = MagicMock(spec=GitHelper)
     git.repository_matches.side_effect = lambda _, repo: repo == first.repo
-    git.worktree_proves_item.side_effect = lambda path, item: (
+    git.worktree_proves_item.side_effect = lambda path, item, **kwargs: (
         branches.get(path) == f"issue-{item.number}"
     )
     git.find_worktree_for_branch.return_value = None
