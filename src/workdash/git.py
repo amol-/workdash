@@ -678,8 +678,11 @@ class GitHelper:
         """Set the fork's parent when preparing a checkout, then fetch its base refs."""
         with self._repository_write_lock(checkout):
             try:
-                _, parent = self._upstream_source(checkout)
-                if repo is not None and parent != repo.lower():
+                url, parent = self._upstream_source(checkout)
+                if repo is not None and (
+                    parent != repo.lower()
+                    or (self.remote_repo(checkout, "upstream") or "").lower() != repo.lower()
+                ):
                     existing = subprocess.run(
                         ["git", "remote", "get-url", "upstream"],
                         cwd=checkout,
@@ -688,7 +691,13 @@ class GitHelper:
                     )
                     action = "set-url" if existing.returncode == 0 else "add"
                     subprocess.run(
-                        ["git", "remote", action, "upstream", f"https://github.com/{repo}.git"],
+                        [
+                            "git",
+                            "remote",
+                            action,
+                            "upstream",
+                            url if parent == repo.lower() else f"https://github.com/{repo}.git",
+                        ],
                         cwd=checkout,
                         check=True,
                         capture_output=True,
@@ -718,26 +727,27 @@ class GitHelper:
         )
         if specs.returncode != 1:
             specs.check_returncode()
-        # Trust gh's tracking refs only if no extra mapping could populate them from elsewhere.
-        tracking = {
-            "remote.origin.fetch +refs/heads/*:refs/remotes/origin/*",
-            "remote.upstream.fetch +refs/heads/*:refs/remotes/upstream/*",
-        }
-        positive = {
-            spec for spec in specs.stdout.splitlines() if not spec.partition(" ")[2].startswith("^")
-        }
-        if not tracking <= positive:
-            return
+        # A parent tracking ref must come from the same-named branch of upstream.
         upstream = "refs/remotes/upstream/"
-        for extra in positive - tracking:
-            target = extra.partition(" ")[2].partition(":")[2].lower()
-            prefix, wildcard, _ = target.partition("*")
-            if target and (
-                not target.startswith("refs/")
-                or prefix.startswith(upstream)
-                or (wildcard and upstream.startswith(prefix))
-            ):
+        trusted = False
+        for entry in specs.stdout.splitlines():
+            setting, _, spec = entry.partition(" ")
+            source, _, target = spec.partition(":")
+            if not target or source.startswith("^"):
+                continue
+            if not target.startswith("refs/"):
                 return
+            prefix, wildcard, _ = target.lower().partition("*")
+            if prefix.startswith(upstream) or (wildcard and upstream.startswith(prefix)):
+                if (
+                    setting != "remote.upstream.fetch"
+                    or not target.startswith(upstream)
+                    or source.removeprefix("+") != f"refs/heads/{target.removeprefix(upstream)}"
+                ):
+                    return
+                trusted = True
+        if not trusted:
+            return
         namespace = self._fork_diff_namespace(parent)
         refs = subprocess.run(
             [

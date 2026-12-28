@@ -5210,22 +5210,37 @@ def test_fork_branch_diff_reopens_local_draft(tmp_path, fork_comparison, dashboa
     assert helper.get_tracking_branch(checkout) == (("origin", "local-draft") if tracked else None)
 
 
+@pytest.mark.parametrize("global_only", [False, True], ids=["local-upstream", "global-upstream"])
 def test_sibling_fork_diff_reopens_a_reused_checkout_after_switching_to_a_draft(
-    tmp_path, monkeypatch, fork_comparison
+    tmp_path, monkeypatch, fork_comparison, global_only
 ):
     _, fork, git, github = fork_comparison
     sibling = tmp_path / "sibling.git"
     git(tmp_path, "clone", "--bare", str(fork), str(sibling))
+    sibling_url = (
+        "git@github.com:sibling/repo.git" if global_only else "https://github.com/sibling/repo.git"
+    )
     monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
     monkeypatch.setenv("GIT_CONFIG_KEY_2", f"url.{sibling}.insteadOf")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_2", "https://github.com/sibling/repo.git")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_2", sibling_url)
     helper = GitHelper()
     checkout = Path(
         ensure_worktree(
             str(tmp_path), make_issue(repo="fork/repo"), git=helper, github_client=github
         )
     )
-    git(checkout, "remote", "add", "-f", "upstream", "https://github.com/owner/repo.git")
+    if global_only:
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+        git(checkout, "config", "--global", "remote.upstream.url", sibling_url)
+        git(
+            checkout,
+            "config",
+            "--global",
+            "remote.upstream.fetch",
+            "+refs/heads/*:refs/remotes/upstream/*",
+        )
+    else:
+        git(checkout, "remote", "add", "-f", "upstream", "https://github.com/owner/repo.git")
     pr = make_pr(42, "sibling/repo")
 
     def open_diff():
@@ -5242,6 +5257,7 @@ def test_sibling_fork_diff_reopens_a_reused_checkout_after_switching_to_a_draft(
     assert open_diff() == (checkout, comparison)
     assert "+local draft edit" in git(checkout, "diff", comparison, "--", "proposal.txt")
     assert git(checkout, "branch", "--show-current") == "local-draft"
+    assert helper.remote_url(checkout, "upstream") == sibling_url
 
 
 def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_comparison):
@@ -5313,26 +5329,34 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
 
 
 @pytest.mark.parametrize(
-    "extra_remote", [None, "origin", "upstream"], ids=["default", "extra-origin", "extra-upstream"]
+    "extra_mapping",
+    [None, "extra-origin", "extra-upstream", "redundant-upstream", "competing-origin"],
 )
 def test_first_fork_cli_diff_uses_the_fresh_clones_parent_cache_offline(
-    tmp_path, monkeypatch, fork_comparison, extra_remote
+    tmp_path, monkeypatch, fork_comparison, extra_mapping
 ):
-    main, _, git, github = fork_comparison
-    if extra_remote:
+    main, fork, git, github = fork_comparison
+    competing = extra_mapping == "competing-origin"
+    if extra_mapping:
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
-        git(
-            main,
-            "config",
-            "--global",
-            f"remote.{extra_remote}.fetch",
-            "+refs/heads/main:refs/custom/main",
+        remote = extra_mapping.rsplit("-", 1)[-1]
+        dest = (
+            "refs/remotes/upstream/main"
+            if competing or extra_mapping == "redundant-upstream"
+            else "refs/custom/main"
         )
+        git(main, "config", "--global", f"remote.{remote}.fetch", f"+refs/heads/main:{dest}")
+        if competing:
+            git(main, "config", "--global", "remote.upstream.fetch", "^refs/heads/main")
     clone = github.clone_repository.side_effect
 
     def gh_clone(repo, path):
         clone(repo, path)
         git(path, "remote", "add", "-f", "upstream", "https://github.com/owner/repo.git")
+        if competing:
+            fork_tip = git(fork, "rev-parse", "main")
+            assert git(path, "rev-parse", "upstream/main") == fork_tip
+            assert fork_tip != git(main, "rev-parse", "main")
 
     github.clone_repository.side_effect = gh_clone
     helper = GitHelper()
@@ -5344,12 +5368,24 @@ def test_first_fork_cli_diff_uses_the_fresh_clones_parent_cache_offline(
     expected_base = git(main, "rev-parse", "main")
     main.rename(tmp_path / "offline-parent")
 
-    path, base = prepare_branch_diff(
-        str(tmp_path), make_pr(), git=helper, github_client=github, refresh_existing_upstream=False
-    )
-    assert path == checkout
-    assert git(path, "rev-parse", base) == expected_base
-    assert helper.get_changed_files(base, path) == ["proposal.txt"]
+    def open_diff():
+        return prepare_branch_diff(
+            str(tmp_path),
+            make_pr(),
+            git=helper,
+            github_client=github,
+            refresh_existing_upstream=False,
+        )
+
+    if competing:
+        assert git(checkout, "rev-parse", "upstream/main") == git(fork, "rev-parse", "main")
+        with pytest.raises(RuntimeError, match="Cannot fetch Branch Diff base owner/repo:main"):
+            open_diff()
+    else:
+        path, base = open_diff()
+        assert path == checkout
+        assert git(path, "rev-parse", base) == expected_base
+        assert helper.get_changed_files(base, path) == ["proposal.txt"]
 
 
 def test_warm_fork_cli_diff_uses_cached_comparison_when_parent_is_offline(
