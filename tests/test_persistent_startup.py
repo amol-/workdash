@@ -136,14 +136,6 @@ def test_old_zellij_client_cannot_verify_a_dashboard_instance(monkeypatch):
         )
 
 
-def test_inside_start_names_only_the_dashboard_own_pane(monkeypatch):
-    calls = []
-    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr(launcher.subprocess, "run", lambda command, **kwargs: calls.append(command))
-    launcher.zellij.name_dashboard_pane("project", "3")
-    assert [command[-3:] for command in calls] == [["-p", "terminal_3", "workdash tui"]]
-
-
 def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
     calls = []
     with DashboardRecords().dashboard_registration(

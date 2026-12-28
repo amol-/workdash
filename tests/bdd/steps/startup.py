@@ -15,10 +15,12 @@ import pytest
 from pytest_bdd import given, parsers, then, when
 
 from test_zellij_integration import (
+    _approve_workdash_plugin,
     _cleanup_sessions,
     _dashboard_startup_environment,
     _free_dashboard_address,
     _private_socket_dir,
+    _private_zellij_env,
     _run_dashboard_terminal,
     _session_name_for_address,
     _shared_socket_dir,
@@ -203,14 +205,23 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
             action("write-chars", "--pane-id", pane_id, command)
             action("send-keys", "--pane-id", pane_id, "Enter")
 
-        def wait_for_text(text):
+        def wait_for_text(text, *, dashboard=False):
             deadline = time.monotonic() + 15
+            screen = ""
             while time.monotonic() < deadline:
-                screen = action("dump-screen", "--pane-id", pane_id)
+                target = pane_id
+                if dashboard:
+                    panes = json.loads(action("list-panes", "--json", "--all"))
+                    tui = next((p for p in panes if p["title"] == "workdash tui"), None)
+                    if tui is None:
+                        time.sleep(0.1)
+                        continue
+                    target = f"terminal_{tui['id']}"
+                screen = action("dump-screen", "--pane-id", target)
                 if text in screen:
                     return screen
                 time.sleep(0.1)
-            pytest.fail(f"{pane_id} did not show {text!r}:\n{screen}")
+            pytest.fail(f"pane did not show {text!r}:\n{screen}")
 
         yield type_command, wait_for_text
 
@@ -235,20 +246,25 @@ def _sign_in_to_github(startup_pane):
     type_command("gh auth login")
 
 
-@then(parsers.parse('the dashboard opens in the current pane and shows "{title}"'))
+@then(parsers.parse('the dashboard opens and shows "{title}"'))
 def _dashboard_opens_showing_the_issue(title, startup_pane):
     _, wait_for_text = startup_pane
-    wait_for_text(title)
+    wait_for_text(title, dashboard=True)
 
 
 @given(
-    "the dashboard is running in the session named after its address and the active tab is a work tab",
+    "the dashboard is running in a detached session last used on a work tab",
     target_fixture="dashboard_return",
 )
-def _dashboard_in_other_tab(tmp_path):
+def _dashboard_in_other_tab(tmp_path, monkeypatch):
     if not shutil.which("zellij"):
         pytest.skip("Zellij is not installed")
-    with running_dashboard_return(tmp_path, new_last_input=True) as dashboard:
+    with (
+        _private_zellij_env(monkeypatch),
+        running_dashboard_return(tmp_path, last_detach=True) as dashboard,
+    ):
+        dashboard["leave_draft"]()
+        dashboard["detach"]()
         yield dashboard
 
 
@@ -260,13 +276,11 @@ def _move_config_aside(dashboard_return, tmp_path):
 
 
 @when(
-    "the user runs `workdash --refresh` from another terminal and sends input there",
+    "the user runs `workdash --refresh` from another terminal",
     target_fixture="returning_cli_output",
 )
 def _reattach_with_refresh(dashboard_return):
-    output = dashboard_return["attach"]()
-    dashboard_return["send_input_before_focus"]()
-    return output
+    return dashboard_return["attach"](refresh=True)
 
 
 @then("Workdash reports that the new options are ignored")
@@ -282,6 +296,7 @@ def _press_filter_in_returning_terminal(dashboard_return):
 @then("the filter opens in the original dashboard without starting a second dashboard")
 def _original_dashboard_opens_filter(dashboard_return):
     dashboard_return["verify_original_dashboard"]()
+    dashboard_return["verify_shell_draft"]()
 
 
 @then("Workdash does not prompt for setup or recreate the configuration file")
@@ -580,6 +595,16 @@ def _dashboard_no_longer_reachable(address_recovery):
 )
 def _quit_unrecorded_dashboard(address_recovery):
     env = address_recovery["env"]
+    action = address_recovery["action"]
+    dashboard_id = next(
+        pane
+        for pane, title in address_recovery["terminal_panes"]().items()
+        if title == "workdash tui"
+    )
+    action("write-chars", "--pane-id", f"terminal_{dashboard_id}", " ")
+    _approve_workdash_plugin(
+        lambda *args: subprocess.CompletedProcess(args, 0, stdout=action(*args))
+    )
     dashboard = address_recovery["quit_dashboard"]()
     records = Path(env["HOME"]) / ".config/workdash/sessions"
     next(records.rglob(f"{_session_name_for_address(env['WORKDASH_HOST'])}.json")).unlink()
@@ -603,18 +628,18 @@ def _unknown_address_is_reported(address_recovery, same_port_conflict, legacy_da
 
 @when("the user runs `workdash` in a pane that inherited the address")
 def _reopen_legacy_dashboard(address_recovery, legacy_dashboard):
-    dashboard, _ = legacy_dashboard
-    pane = f"terminal_{dashboard}"
     action = address_recovery["action"]
-    action("write-chars", "--pane-id", pane, "env -u WORKDASH_SESSION_ADDRESS workdash")
-    action("send-keys", "--pane-id", pane, "Enter")
+    action("new-pane", "--close-on-exit", "--", "env", "-u", "WORKDASH_SESSION_ADDRESS", "workdash")
 
 
 @then("the dashboard serves the original address and preserves the other panes")
 def _legacy_dashboard_is_recovered(address_recovery, legacy_dashboard):
-    _, before = legacy_dashboard
+    dashboard, before = legacy_dashboard
     address_recovery["wait_for_dashboard"](address_recovery["env"]["WORKDASH_HOST"])
-    assert address_recovery["terminal_panes"]() == before
+    after = address_recovery["terminal_panes"]()
+    assert {
+        pane: title for pane, title in before.items() if pane != dashboard
+    }.items() <= after.items()
 
 
 def _configure_conflicting_default_layout(exited_dashboard, tmp_path):
@@ -823,8 +848,15 @@ def _select_dashboard_tab_after_restoring_session(exited_dashboard):
     while not session.run(*action, "list-clients").stdout.splitlines()[1:]:
         assert time.monotonic() < deadline, "Zellij terminal did not attach"
         time.sleep(0.1)
-    result = session.run(*action, "go-to-tab-name", "work")
+    result = session.run(*action, "go-to-tab-name", "dashboard")
     assert result.returncode == 0, result.stderr
+    panes = session.run(*action, "list-panes", "--json", "--all")
+    dashboard = next(pane for pane in json.loads(panes.stdout) if pane["title"] == "workdash tui")
+    result = session.run(*action, "focus-pane-id", f"terminal_{dashboard['id']}")
+    assert result.returncode == 0 or (
+        result.returncode == 2
+        and result.stderr.strip() == f"Pane Terminal({dashboard['id']}) is already focused"
+    ), result.stderr
     os.write(terminal, b" ")
 
 
@@ -839,7 +871,7 @@ def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard):
             plugins = _workdash_plugin_panes(json.loads(panes.stdout))
             if plugins:
                 [plugin] = plugins
-                assert plugin["tab_name"] == "work"
+                assert plugin["tab_name"] == "dashboard"
                 break
         assert time.monotonic() < deadline, "Workdash permission pane did not open"
         time.sleep(0.1)
@@ -897,12 +929,14 @@ def _agent_layout_and_prompt(dashboard_lifecycle, original_panes):
 
 
 @given(
-    "a Workdash session already exists with a legacy shell pane", target_fixture="existing_session"
+    "a Workdash session has a running dashboard and a legacy shell pane with the user's work, but no conversational agent",
+    target_fixture="existing_session",
 )
-def _existing_session(tmp_path):
-    with _shared_socket_dir() as sockets:
-        for lifecycle in dashboard_restart(tmp_path, sockets):
-            yield lifecycle, lifecycle["launch_legacy_dashboard"]()
+def _existing_session(dashboard_lifecycle):
+    panes = dashboard_lifecycle["launch_legacy_dashboard"]()
+    dashboard_lifecycle["verify_dashboard_and_shell"](panes)
+    dashboard_lifecycle["approve_plugin"]()
+    return dashboard_lifecycle, panes
 
 
 @given("a dashboard is running alongside a sibling shell", target_fixture="original_panes")
@@ -913,6 +947,7 @@ def _dashboard_with_sibling_shell(dashboard_lifecycle):
 @then("the dashboard responds to `/` and its sibling shell accepts work")
 def _dashboard_and_shell_are_usable(dashboard_lifecycle, original_panes):
     dashboard_lifecycle["verify_dashboard_and_shell"](original_panes)
+    dashboard_lifecycle["approve_plugin"]()
 
 
 @when("the user runs `workdash --refresh` in the sibling shell")
@@ -930,16 +965,24 @@ def _reopened_dashboard_preserves_shell_work(dashboard_lifecycle, reopened_panes
     dashboard_lifecycle["verify_reopened_dashboard_and_shell"](reopened_panes[:2])
 
 
-@when("the user opens Workdash again")
+@when("the user opens Workdash again without detaching the first terminal")
 def _reattach(existing_session):
     lifecycle, panes = existing_session
     lifecycle["reattach"](panes)
 
 
-@then("Workdash reuses the existing session without launching a conversational agent")
-def _existing_agent_preserved(existing_session):
+@then(
+    "the `dashboard` tab contains the original running `workdash tui` pane above a `workdash assistant` pane running the configured conversational agent"
+)
+def _restored_assistant(existing_session):
     lifecycle, panes = existing_session
-    lifecycle["verify_legacy_layout"](panes)
+    lifecycle["verify_restored_assistant"](panes)
+
+
+@then("the legacy shell pane and the user's work remain available in the `user` tab")
+def _moved_shell(existing_session):
+    lifecycle, panes = existing_session
+    lifecycle["verify_moved_shell"](panes)
 
 
 @given(
