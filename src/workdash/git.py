@@ -25,7 +25,7 @@ from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 _GitLock = LockType | RLock
 _repository_locks_guard = Lock()
 _repository_locks: WeakValueDictionary[Path | tuple[Path, str], _GitLock] = WeakValueDictionary()
-_root_switch_destinations: dict[Path, str] = {}  # Protected by each repository's writer.
+_root_switches: dict[Path, tuple[str, set[str] | None]] = {}  # Protected by the writer.
 
 
 # Linked worktree HEADs are private; fetch never updates them.
@@ -704,7 +704,7 @@ class GitHelper:
         """Set the fork's parent when preparing a checkout, then fetch its base refs."""
         selected_url = None
 
-        def select_upstream() -> str:
+        def prepare_upstream() -> str:
             nonlocal selected_url
             if (
                 selected_url is None
@@ -735,7 +735,7 @@ class GitHelper:
             return "upstream"
 
         try:
-            with self._fetch_write_guard(checkout, select_upstream):
+            with self._fetch_write_guard(checkout, "upstream", select_remote=prepare_upstream):
                 source = self._native_upstream_fetch_source(checkout)
                 self._fetch_remote(checkout, "upstream")
                 if source is None or self._native_upstream_fetch_source(checkout) != source:
@@ -926,7 +926,7 @@ class GitHelper:
             return None
 
         try:
-            with self._fetch_write_guard(checkout, select_upstream):
+            with self._fetch_write_guard(checkout, "upstream", select_remote=select_upstream):
                 if parent == repo.lower():
                     if refresh and refresh_tracking:
                         self._refresh_upstream_comparison(checkout, parent)
@@ -1420,6 +1420,7 @@ class GitHelper:
             cwd=checkout,
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             check=True,
         ).stdout.removesuffix("\n")
 
@@ -1939,7 +1940,9 @@ class GitHelper:
         write_guard = ExitStack()
         try:
             remote, refspecs = write_guard.enter_context(
-                self._fetch_write_guard(worktree, select_remote, wait=wait_for_fetch)
+                self._fetch_write_guard(
+                    worktree, None, select_remote=select_remote, wait=wait_for_fetch
+                )
             )
             if remote is None:
                 return None, False
@@ -2038,10 +2041,6 @@ class GitHelper:
         ref = f"refs/heads/{branch}" if branch is not None else None
         args = ["--exit-code", "--heads", "origin", ref] if ref else ["--symref", "origin", "HEAD"]
 
-        def confirmed_origin() -> str | None:
-            # A root switch can change effective origin even though its name stays fixed.
-            return "origin" if self._fetch_url(checkout, "origin") == url else None
-
         while True:
             url = self._fetch_url(checkout, "origin")
             result = subprocess.run(
@@ -2067,10 +2066,9 @@ class GitHelper:
                         f"Failed to find origin/{branch}: {result.stderr.strip() or 'branch not found'}"
                     )
                 source_ref = ref
-            with self._fetch_write_guard(checkout, confirmed_origin, source_ref=source_ref) as (
-                remote,
-                specs,
-            ):
+            with self._fetch_write_guard(
+                checkout, "origin", source_ref=source_ref, expected_url=url
+            ) as (remote, specs):
                 if remote is not None:
                     yield source_ref if result.returncode == 0 else None, specs
                     return
@@ -2079,12 +2077,17 @@ class GitHelper:
     def _fetch_write_guard(
         self,
         checkout: Path,
-        select_remote: str | Callable[[], str | None],
+        known_remote: str | None,
         *,
+        select_remote: Callable[[], str | None] | None = None,
         source_ref: str | None = None,
+        expected_url: str | None = None,
         wait: bool = True,
     ) -> Iterator[tuple[str | None, list[str]]]:
-        """Keep the writer only once no configured fetch destination is busy."""
+        """Keep the writer only once no configured fetch destination is busy.
+
+        A known remote can bypass unrelated switches even when it needs preparation.
+        """
         common_dir = self.get_git_path("config", checkout).parent.resolve()
         writer = _git_write_lock(common_dir)
         resolved = checkout.resolve()
@@ -2093,18 +2096,34 @@ class GitHelper:
                 if not writer.acquire(blocking=wait):
                     break
                 locks.callback(writer.release)
-                destination = _root_switch_destinations.get(resolved)
-                switch_pending = destination is not None and subprocess.run(
-                    ["git", "symbolic-ref", "--quiet", "HEAD"],
-                    cwd=checkout,
-                    capture_output=True,
-                ).stdout != os.fsencode(f"{destination}\n")
+                destination, affected_remotes = _root_switches.get(resolved, (None, None))
+                switch_pending = (
+                    destination is not None
+                    and (
+                        affected_remotes is None
+                        or known_remote is None
+                        or known_remote in affected_remotes
+                    )
+                    and subprocess.run(
+                        ["git", "symbolic-ref", "--quiet", "HEAD"],
+                        cwd=checkout,
+                        capture_output=True,
+                    ).stdout
+                    != os.fsencode(f"{destination}\n")
+                )
                 if switch_pending:
                     busy = self.checkout_refresh_lock(checkout)
                 else:
                     # Once HEAD has moved, the hook can finish on its own; the writer
                     # prevents a new switch from changing which config the fetch reads.
-                    remote = select_remote() if callable(select_remote) else select_remote
+                    remote = select_remote() if select_remote is not None else known_remote
+                    if (
+                        expected_url is not None
+                        and remote is not None
+                        and self._fetch_url(checkout, remote) != expected_url
+                    ):
+                        # Discovery must use the same transport as the guarded fetch.
+                        remote = None
                     specs = self._fetch_refspecs(checkout, remote) if remote is not None else []
                     for ref in sorted(self._fetch_branch_refs(checkout, specs, source_ref)):
                         busy = self._branch_ref_lock(common_dir, ref)
@@ -2129,21 +2148,22 @@ class GitHelper:
     @contextmanager
     def _root_switch_config(self, checkout: Path, destination: str) -> Iterator[None]:
         """Coordinate branch-dependent fetch config without locking through native hooks."""
-        if not self._conditional_fetch_config(checkout):
+        affected_remotes = self._conditional_fetch_config(checkout)
+        if affected_remotes is not None and not affected_remotes:
             yield
             return
         root = checkout.resolve()
         writer = self._repository_write_lock(checkout)
         with writer:
-            _root_switch_destinations[root] = destination
+            _root_switches[root] = (destination, affected_remotes)
         try:
             yield
         finally:
             with writer:
-                del _root_switch_destinations[root]
+                del _root_switches[root]
 
-    def _conditional_fetch_config(self, checkout: Path) -> bool:
-        """Check whether conditional includes might change remote identity or fetch policy."""
+    def _conditional_fetch_config(self, checkout: Path) -> set[str] | None:
+        """Return remotes affected by conditional includes, or None for any remote."""
         includes = subprocess.run(
             [
                 "git",
@@ -2159,18 +2179,27 @@ class GitHelper:
             capture_output=True,
         )
         if includes.returncode:
-            return includes.returncode != 1 or bool(includes.stderr)
+            return set() if includes.returncode == 1 and not includes.stderr else None
+        affected_remotes: set[str] = set()
+        roots = (Path(os.path.abspath(checkout)), checkout.resolve())
         records = includes.stdout.removesuffix(b"\0").split(b"\0")
         for origin, entry in zip(records[::2], records[1::2], strict=True):
             _, _, value = entry.partition(b"\n")
             if not origin.startswith(b"file:") or not value:
-                return True
+                return None
             source = Path(os.fsdecode(origin.removeprefix(b"file:")))
             path = checkout / source.parent / os.fsdecode(value)
             # Keep the guard for missing or uninspectable files and nested includes,
             # rather than trying to evaluate Git's include graph ourselves.
             if not os.path.isfile(path):
-                return True
+                return None
+            # A switch can replace either an included file or a tracked symlink to it.
+            if any(
+                candidate.is_relative_to(root) and not candidate.is_relative_to(root / ".git")
+                for candidate in (Path(os.path.abspath(path)), path.resolve())
+                for root in roots
+            ):
+                return None
             relevant = subprocess.run(
                 [
                     "git",
@@ -2178,15 +2207,23 @@ class GitHelper:
                     "--file",
                     str(path),
                     "--no-includes",
+                    "--name-only",
+                    "--null",
                     "--get-regexp",
-                    r"^(remote\.|url\.|fetch\.|branch\..*\.remote$|include(if)?\.)",
+                    r"^(remote\.|remotes\.|url\.|fetch\.|branch\.|include(if)?\.)",
                 ],
                 cwd=checkout,
                 capture_output=True,
             )
-            if relevant.returncode != 1 or relevant.stderr:
-                return True
-        return False
+            if relevant.returncode not in (0, 1) or relevant.stderr:
+                return None
+            for key in relevant.stdout.split(b"\0")[:-1]:
+                name, _, setting = key.removeprefix(b"remote.").rpartition(b".")
+                # A remote URL can activate hasconfig includes that affect other remotes.
+                if not key.startswith(b"remote.") or not name or setting == b"url":
+                    return None
+                affected_remotes.add(os.fsdecode(name))
+        return affected_remotes
 
     def _fetch_refspecs(self, checkout: Path, remote: str) -> list[str]:
         result = subprocess.run(

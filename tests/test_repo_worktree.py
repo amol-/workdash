@@ -3489,8 +3489,17 @@ def test_review_and_issue_checkouts_can_finish_during_root_checkout_hook(
     )
 
 
-def test_identity_only_branch_include_does_not_block_analysis_during_root_switch(
-    tmp_path, checkout_clone, monkeypatch, pause_git_hook
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("user.email", "root@example.com"),
+        ("remote.upstream.tagOpt", "--no-tags"),
+        ("remote.origin.tagOpt", "--no-tags"),
+    ],
+    ids=["identity-only", "upstream-only", "origin-only"],
+)
+def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
+    tmp_path, checkout_clone, monkeypatch, pause_git_hook, key, value
 ):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -3520,7 +3529,7 @@ def test_identity_only_branch_include_does_not_block_analysis_during_root_switch
     git(main, "remote", "set-head", "origin", "main")
     git(main, "switch", "previous-default")
     conditional = main / ".git/on-main.gitconfig"
-    git(main, "config", "--file", str(conditional), "user.email", "root@example.com")
+    git(main, "config", "--file", str(conditional), key, value)
     git(main, "config", "includeIf.onbranch:main.path", conditional.name)
     gate, wait_for_hook = pause_git_hook
     git(
@@ -3532,7 +3541,14 @@ def test_identity_only_branch_include_does_not_block_analysis_during_root_switch
     git(main, "config", "filter.pause-switch.required", "true")
     helper = GitHelper()
 
-    def analyze():
+    def fetch_unrelated():
+        if key == "remote.origin.tagOpt":
+            helper.fetch_upstream(main, "parent/repo")
+            assert (
+                git(main, "config", "remote.upstream.url") == "https://github.com/parent/repo.git"
+            )
+            assert git(main, "rev-parse", "upstream/main") == published
+            return
         with analysis_worktree(
             str(tmp_path), make_issue(43), git=helper, github_client=MagicMock()
         ) as path:
@@ -3541,15 +3557,19 @@ def test_identity_only_branch_include_does_not_block_analysis_during_root_switch
             assert (Path(path) / "published.txt").read_text() == "upstream change\n"
         assert not Path(path).exists()
 
+    if key == "remote.origin.tagOpt":
+        git(
+            main, "config", "--add", f"url.{origin}.insteadOf", "https://github.com/parent/repo.git"
+        )
     with ThreadPoolExecutor(max_workers=2) as pool:
         switching = pool.submit(helper.fast_forward_default_branch, main)
         with wait_for_hook("Git switch did not reach the checkout filter", worker=switching):
-            pool.submit(analyze).result(3)
+            pool.submit(fetch_unrelated).result(3)
             assert git(main, "branch", "--show-current") == "previous-default"
         switching.result(5)
 
     assert git(main, "branch", "--show-current") == "main"
-    assert git(main, "config", "user.email") == "root@example.com"
+    assert git(main, "config", "--get", key) == value
 
 
 @pytest.mark.parametrize("blocked", ["current", "behind", "root-merge"])
@@ -4919,20 +4939,39 @@ def test_origin_discovery_does_not_block_unrelated_checkout(
     assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-43"
 
 
+def test_origin_discovery_accepts_rewritten_local_path_with_non_utf8_bytes(
+    tmp_path, checkout_clone, monkeypatch
+):
+    main, git = checkout_clone
+    mirror = tmp_path / os.fsdecode(b"mirror-\xff.git")
+    git(tmp_path, "clone", "--bare", str(main), str(mirror))
+    git(mirror, "branch", "-m", "main", "mirror-default")
+    git(main, "update-ref", "-d", "refs/remotes/origin/issue-43")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{mirror}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
+
+    helper = GitHelper()
+    helper.refresh_origin_head(main)
+    assert git(main, "symbolic-ref", "refs/remotes/origin/HEAD") == (
+        "refs/remotes/origin/mirror-default"
+    )
+    assert git(main, "rev-parse", "origin/HEAD") == git(mirror, "rev-parse", "HEAD")
+    assert helper.fetch_origin_branch(main, "issue-43")
+    assert git(main, "rev-parse", "origin/issue-43") == git(mirror, "rev-parse", "issue-43")
+
+
 @pytest.mark.parametrize("first", ["fetch", "switch"])
+@pytest.mark.parametrize("include_location", ["external", "tracked"])
 def test_root_fetch_uses_one_branch_conditional_config_during_switch(
-    tmp_path, checkout_clone, monkeypatch, observe_lock_contention, first
+    tmp_path, checkout_clone, monkeypatch, observe_lock_contention, first, include_location
 ):
     from concurrent.futures import ThreadPoolExecutor
 
     main, git = checkout_clone
     remote = tmp_path / "remote.git"
-    git(tmp_path, "clone", "--bare", str(main), str(remote))
-    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
-    git(main, "fetch", "origin")
-    git(main, "remote", "set-head", "origin", "main")
-    git(main, "switch", "-c", "previous-default")
-    conditional = tmp_path / "on-main.gitconfig"
+    conditional = (main if include_location == "tracked" else tmp_path) / "on-main.gitconfig"
     git(
         tmp_path,
         "config",
@@ -4941,6 +4980,19 @@ def test_root_fetch_uses_one_branch_conditional_config_during_switch(
         "remote.origin.fetch",
         "+refs/heads/main:refs/heads/only-on-main",
     )
+    if include_location == "tracked":
+        git(main, "config", "user.name", "Test")
+        git(main, "config", "user.email", "test@example.com")
+        git(main, "add", conditional.name)
+        git(main, "commit", "-m", "Map a local branch on main")
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    git(main, "fetch", "origin")
+    git(main, "remote", "set-head", "origin", "main")
+    git(main, "switch", "-c", "previous-default")
+    if include_location == "tracked":
+        conditional.write_text("[user]\n\temail = previous@example.com\n")
+        git(main, "commit", "-am", "Keep only identity on previous default")
     git(main, "config", "includeIf.onbranch:main.path", str(conditional))
     paused, resume = Event(), Event()
     run = subprocess.run
