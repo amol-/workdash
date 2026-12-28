@@ -232,10 +232,14 @@ def test_root_switch_excludes_registration_only_for_its_destination(
     assert GitHelper().get_current_branch(unrelated_path) == "unrelated"
 
 
-def test_root_switch_waits_for_new_named_worktree(tmp_path, monkeypatch, observe_lock_contention):
+@pytest.mark.parametrize("fail_checkout", [False, True], ids=["success", "rollback"])
+def test_root_switch_waits_for_new_named_worktree(
+    tmp_path, monkeypatch, observe_lock_contention, fail_checkout
+):
     repo = tmp_path / "repo"
     repo.mkdir()
     head = commit_everything(repo)
+    subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
     subprocess.run(["git", "update-ref", "refs/remotes/origin/feature", head], cwd=repo, check=True)
     subprocess.run(
         ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feature"],
@@ -245,36 +249,67 @@ def test_root_switch_waits_for_new_named_worktree(tmp_path, monkeypatch, observe
     wait_for_branch = observe_lock_contention(
         git_module._repository_locks, ((repo / ".git").resolve(), "refs/heads/feature")
     )
-    branch_written, finish_creation = Event(), Event()
-    run = subprocess.run
+    checkout = tmp_path / "feature"
+    if fail_checkout:
+        hook = repo / ".git/hooks/post-checkout"
+        hook.write_text(
+            '#!/bin/sh\n[ "${PWD##*/}" = feature ] || exit 0\n'
+            "echo 'Linked checkout hook failed' >&2\nexit 1\n"
+        )
+        hook.chmod(0o755)
+        subprocess.run(["git", "config", "core.hooksPath", str(hook.parent)], cwd=repo, check=True)
 
-    def pause_after_branch_write(command, **kwargs):
+    paused, resume = Event(), Event()
+    run = subprocess.run
+    helper = GitHelper()
+
+    def pause_during_creation(command, **kwargs):
+        if fail_checkout and command == ["git", "branch", "-D", "feature"]:
+            paused.set()
+            assert resume.wait(10)
+        if fail_checkout and command == ["git", "switch", "feature"]:
+            # The root must recreate the branch, not reuse the provisional ref.
+            assert not helper.local_branch_exists(repo, "feature")
         result = run(command, **kwargs)
-        if command == ["git", "branch", "feature", "origin/feature"]:
-            branch_written.set()
-            assert finish_creation.wait(10)
+        if not fail_checkout and command == ["git", "branch", "feature", "origin/feature"]:
+            paused.set()
+            assert resume.wait(10)
         return result
 
-    monkeypatch.setattr(subprocess, "run", pause_after_branch_write)
-    checkout = tmp_path / "feature"
-    helper = GitHelper()
+    monkeypatch.setattr(subprocess, "run", pause_during_creation)
     with ThreadPoolExecutor(max_workers=2) as pool:
         adding = pool.submit(helper.create_worktree, repo, checkout, "feature", "origin/feature")
         try:
-            assert branch_written.wait(5), "Git did not write the new local branch"
+            assert paused.wait(5), "named checkout did not reach the pause point"
+            if fail_checkout:
+                assert not checkout.exists()
+                assert helper.local_branch_exists(repo, "feature")
             switching = pool.submit(helper.fast_forward_default_branch, repo)
             assert wait_for_branch(), "root switch did not wait for the in-flight named worktree"
         finally:
-            finish_creation.set()
-        adding.result(5)
-        with pytest.raises(
-            RuntimeError, match=r"Failed to fast-forward the default branch \(feature\)"
-        ):
+            resume.set()
+        if fail_checkout:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Failed to create worktree for branch feature: .*Linked checkout hook failed",
+            ):
+                adding.result(5)
             switching.result(5)
+        else:
+            adding.result(5)
+            with pytest.raises(
+                RuntimeError, match=r"Failed to fast-forward the default branch \(feature\)"
+            ):
+                switching.result(5)
 
-    assert helper.get_current_branch(repo) == "main"
-    assert helper.get_current_branch(checkout) == "feature"
-    assert helper.get_head_sha(checkout) == head
+    if fail_checkout:
+        assert not checkout.exists()
+        assert helper.get_current_branch(repo) == "feature"
+        assert helper.get_head_sha(repo) == head
+    else:
+        assert helper.get_current_branch(repo) == "main"
+        assert helper.get_current_branch(checkout) == "feature"
+        assert helper.get_head_sha(checkout) == head
 
 
 def test_create_worktree_surfaces_bounded_hook_diagnostic_without_logging_it(tmp_path):
