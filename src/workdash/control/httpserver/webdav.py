@@ -5,14 +5,14 @@ import json
 import os
 import re
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
-from ...analysis_cache import sanitize_cache_filename_component
+from ...analysis_cache import analysis_publication_guard, sanitize_cache_filename_component
 
 
 def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):
@@ -122,13 +122,14 @@ def _sync_projection(cache_root, sync_state, method, path, depth):
     cached = sync_state.get("items", {}).get(path)
     if method in ("GET", "HEAD") and cached:
         data, modified, source, metadata, signature = cached
-        stat = None
-        if source and not any(p.is_symlink() for p in (source, *source.parents)):
-            with suppress(OSError):
-                stat = source.stat()
-        current = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size) if stat else None
-        if metadata:
-            current = (current, _file_signature(metadata))
+        with analysis_publication_guard(metadata) if metadata else nullcontext():
+            stat = None
+            if source and not any(p.is_symlink() for p in (source, *source.parents)):
+                with suppress(OSError):
+                    stat = source.stat()
+            current = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size) if stat else None
+            if metadata:
+                current = (current, _file_signature(metadata))
         if source is None or current == signature:
             entries, writable, note_paths = {path: (data, modified)}, {}, {}
         else:
@@ -159,8 +160,11 @@ def _sync_projection(cache_root, sync_state, method, path, depth):
                     time.time_ns() // 1_000_000, sync_state.get("clock", 0) + 1
                 )
             for name, digest in fingerprints.items():
-                source, metadata = sources.get(name, (None, None))
-                stat = source.stat() if source else None
+                source, metadata, stat, metadata_signature = sources.get(
+                    name, (None, None, None, None)
+                )
+                if source and not metadata:
+                    stat = source.stat()
                 if name not in changes:
                     modified = entries[name][1]
                     changes[name] = (
@@ -181,7 +185,7 @@ def _sync_projection(cache_root, sync_state, method, path, depth):
                 entries[name] = (data, modified)
                 signature = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size) if stat else None
                 if metadata:
-                    signature = (signature, _file_signature(metadata))
+                    signature = (signature, metadata_signature)
                 if name not in note_paths or note_paths[name] is not None:
                     items[name] = (*entries[name], source, metadata, signature)
             if root_listing:
@@ -332,50 +336,9 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
 
     root_id = hashlib.md5(b"workdash", usedforsecurity=False).hexdigest()
     entries[f"{root_id}.md"] = (_serialize_item("Workdash", root_id, "", 0), 0)
-    notebooks = {}
     note_paths = {}
     sources = {}
-    for repo, owner, name, kind, number, analysis, metadata, modified in _discover_analyses(
-        cache_root
-    ):
-        notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
-        notebooks[notebook_id] = repo
-        note_id = hashlib.md5(
-            f"analysis:{repo}:{kind}:{number}".encode(), usedforsecurity=False
-        ).hexdigest()
-        folder_name = f"{notebook_id}.md"
-        folder_mtime = max(modified, entries.get(folder_name, (None, 0))[1])
-        entries[folder_name] = (
-            _serialize_item(f"{owner}__{name}", notebook_id, root_id, folder_mtime),
-            folder_mtime,
-        )
-        parent_id = hashlib.md5(f"analyses:{repo}".encode(), usedforsecurity=False).hexdigest()
-        item_name = f"{note_id}.md"
-        sources[item_name] = (analysis, metadata)
-        try:
-            data = (
-                _serialize_item(
-                    f"{kind}-{number}",
-                    note_id,
-                    parent_id,
-                    modified,
-                    analysis.read_text(encoding="utf-8"),
-                )
-                if needed(item_name)
-                else b""
-            )
-            entries[item_name] = (data, modified)
-        except (OSError, UnicodeError):
-            pass
-        virtual_repo = f"{owner}__{name}"
-        entries[virtual_repo] = (None, modified)
-        entries[f"{virtual_repo}/analyses"] = (None, modified)
-        virtual_analysis = f"{virtual_repo}/analyses/{kind}-{number}.md"
-        with suppress(OSError):
-            entries[virtual_analysis] = (
-                analysis.read_bytes() if needed(virtual_analysis) else b"",
-                modified,
-            )
+    notebooks = _project_analyses(cache_root, entries, needed, sources, root_id)
 
     for owner_dir, repo_dir in _discover_note_repositories(cache_root):
         repo = f"{owner_dir.name}/{repo_dir.name}"
@@ -391,6 +354,76 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
     writable = _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sources)
 
     return entries, writable, note_paths, sources
+
+
+def _project_analyses(cache_root, entries, needed, sources, root_id):
+    notebooks = {}
+    analyses = cache_root / "analyses"
+    for metadata in sorted(analyses.glob("*.json")):
+        # Capture identity, body, and signatures together, not across the whole listing.
+        with analysis_publication_guard(metadata):
+            try:
+                if metadata.is_symlink():
+                    continue
+                item = json.loads(metadata.read_text(encoding="utf-8"))["work_item"]
+                repo = item["repo"]
+                if not isinstance(repo, str) or not isinstance(item["item_type"], str):
+                    continue
+                owner, name = repo.split("/")
+                number = item["number"]
+                kind = {"issue": "ISSUE", "pr": "PR"}[item["item_type"].lower()]
+                if not owner or not name or type(number) is not int or number < 1:
+                    continue
+                prefix = f"{sanitize_cache_filename_component(owner)}_{sanitize_cache_filename_component(name)}_{kind}"
+                if metadata.name != f"{prefix}{number}.json":
+                    continue
+                analysis = analyses / f"{prefix}-{number}.md"
+                if analysis.is_symlink() or not analysis.is_file():
+                    continue
+                stat = analysis.stat()
+                modified = stat.st_mtime
+            except (ValueError, KeyError, TypeError, UnicodeError):
+                continue
+            notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
+            notebooks[notebook_id] = repo
+            note_id = hashlib.md5(
+                f"analysis:{repo}:{kind}:{number}".encode(), usedforsecurity=False
+            ).hexdigest()
+            folder_name = f"{notebook_id}.md"
+            folder_mtime = max(modified, entries.get(folder_name, (None, 0))[1])
+            entries[folder_name] = (
+                _serialize_item(f"{owner}__{name}", notebook_id, root_id, folder_mtime),
+                folder_mtime,
+            )
+            parent_id = hashlib.md5(f"analyses:{repo}".encode(), usedforsecurity=False).hexdigest()
+            item_name = f"{note_id}.md"
+            try:
+                data = (
+                    _serialize_item(
+                        f"{kind}-{number}",
+                        note_id,
+                        parent_id,
+                        modified,
+                        analysis.read_text(encoding="utf-8"),
+                    )
+                    if needed(item_name)
+                    else b""
+                )
+                entries[item_name] = (data, modified)
+                if data:
+                    sources[item_name] = (analysis, metadata, stat, _file_signature(metadata))
+            except (OSError, UnicodeError):
+                pass
+            virtual_repo = f"{owner}__{name}"
+            entries[virtual_repo] = (None, modified)
+            entries[f"{virtual_repo}/analyses"] = (None, modified)
+            virtual_analysis = f"{virtual_repo}/analyses/{kind}-{number}.md"
+            with suppress(OSError):
+                entries[virtual_analysis] = (
+                    analysis.read_bytes() if needed(virtual_analysis) else b"",
+                    modified,
+                )
+    return notebooks
 
 
 def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sources):
@@ -453,7 +486,7 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sourc
                 data = b""
                 item_path = f"{note_id}.md"
                 note_paths[item_path] = note_path if item_path not in note_paths else None
-                sources[item_path] = (note_path, None)
+                sources[item_path] = (note_path, None, None, None)
                 if needed(item_path):
                     try:
                         body = note_path.read_text(encoding="utf-8")
@@ -480,33 +513,6 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sourc
                 entries[item_path] = (data, modified)
 
     return writable
-
-
-def _discover_analyses(cache_root: Path):
-    analyses = cache_root / "analyses"
-    for metadata in sorted(analyses.glob("*.json")):
-        try:
-            if metadata.is_symlink():
-                continue
-            item = json.loads(metadata.read_text(encoding="utf-8"))["work_item"]
-            repo = item["repo"]
-            if not isinstance(repo, str) or not isinstance(item["item_type"], str):
-                continue
-            owner, name = repo.split("/")
-            number = item["number"]
-            kind = {"issue": "ISSUE", "pr": "PR"}[item["item_type"].lower()]
-            if not owner or not name or type(number) is not int or number < 1:
-                continue
-            prefix = f"{sanitize_cache_filename_component(owner)}_{sanitize_cache_filename_component(name)}_{kind}"
-            if metadata.name != f"{prefix}{number}.json":
-                continue
-            analysis = analyses / f"{prefix}-{number}.md"
-            if analysis.is_symlink() or not analysis.is_file():
-                continue
-            modified = analysis.stat().st_mtime
-        except (ValueError, KeyError, TypeError, UnicodeError):
-            continue
-        yield repo, owner, name, kind, number, analysis, metadata, modified
 
 
 def _discover_note_repositories(cache_root: Path):

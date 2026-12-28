@@ -17,6 +17,8 @@ from .models import WorkItem, WorkItemType
 
 ANALYSIS_CACHE_SCHEMA_VERSION = 3
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+_publication_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
+_publication_locks_guard = Lock()
 
 
 class AnalysisCacheWorkItemDocument(TypedDict):
@@ -59,8 +61,6 @@ class AnalysisCache:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self._publication_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
-        self._lock = Lock()
 
     def build_cache_path(self, item: WorkItem) -> Path:
         """Return the cache file path for a work item."""
@@ -142,13 +142,13 @@ class AnalysisCache:
     def is_valid(self, item: WorkItem) -> bool:
         """Check whether a valid cache entry exists for a work item."""
 
-        with self._publication_guard(item):
+        with analysis_publication_guard(self.build_cache_path(item)):
             return self._load_cached_payload(item)
 
     def load_analysis_date(self, item: WorkItem) -> datetime | None:
         """Return the modification time of the analysis markdown file, if valid."""
 
-        with self._publication_guard(item):
+        with analysis_publication_guard(self.build_cache_path(item)):
             if not self._load_cached_payload(item):
                 return None
             try:
@@ -158,7 +158,7 @@ class AnalysisCache:
         return datetime.fromtimestamp(mtime, tz=UTC)
 
     def load_analysis(self, item: WorkItem) -> str | None:
-        with self._publication_guard(item):
+        with analysis_publication_guard(self.build_cache_path(item)):
             if not self._load_cached_payload(item):
                 return None
             try:
@@ -186,7 +186,7 @@ class AnalysisCache:
                 staged.append((temporary_path, path))
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     handle.write(content)
-            with self._publication_guard(item):
+            with analysis_publication_guard(metadata):
                 os.replace(*staged[0])
                 if analysis:
                     try:
@@ -199,8 +199,11 @@ class AnalysisCache:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(temporary_path)
 
-    def _publication_guard(self, item: WorkItem) -> Lock:
-        # Distinct item names can share these files; the guard covers only cache I/O.
-        destination = self.build_analysis_path(item).resolve()
-        with self._lock:
-            return self._publication_locks.setdefault(destination, Lock())
+
+def analysis_publication_guard(metadata: Path) -> Lock:
+    """Guard the JSON and Markdown pair, even when item names share the same filenames."""
+
+    # WebDAV discovers the metadata filename before it knows the item's identity.
+    destination = metadata.parent.resolve() / metadata.name
+    with _publication_locks_guard:
+        return _publication_locks.setdefault(destination, Lock())

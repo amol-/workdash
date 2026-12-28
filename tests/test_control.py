@@ -12251,7 +12251,7 @@ def test_analysis_get_waits_for_matching_cache_publication(
     cache = backend.analysis_cache
     cache.save(first, "First repository report")
     wait_for_get = observe_lock_contention(
-        cache._publication_locks, cache.build_analysis_path(second).resolve()
+        cache_module._publication_locks, cache.build_cache_path(second).resolve()
     )
     session = WorkdashSession(
         config=config,
