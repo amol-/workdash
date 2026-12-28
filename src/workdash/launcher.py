@@ -606,16 +606,16 @@ def _zellij_startup_layout(
         f"            pane {{ plugin location={plugin}; }}\n"
         "        }\n"
         '        pane split_direction="horizontal" {\n'
-        f'            pane name="workdash tui" command={command} size="75%" close_on_exit=true {{\n'
+        f'            pane name="workdash tui" command={command} size="50%" close_on_exit=true {{\n'
         f"                args {args}\n"
         "            }\n"
-        f'            pane name="workdash assistant" size="25%" cwd={_quote_kdl_string(str(Path(workdir).expanduser()))} command={_quote_kdl_string(os.environ.get("SHELL", "/bin/sh"))} {{\n'
+        f'            pane name="workdash assistant" size="50%" cwd={_quote_kdl_string(str(Path(workdir).expanduser()))} command={_quote_kdl_string(os.environ.get("SHELL", "/bin/sh"))} {{\n'
         f'                args "-ic" {_quote_kdl_string(agent)}\n'
         "            }\n"
         "        }\n"
         "    }\n"
         '    swap_tiled_layout name="workdash-dashboard" {\n'
-        '        tab max_panes=4 { pane split_direction="horizontal" { pane size="75%"; pane size="25%"; }; }\n'
+        '        tab max_panes=4 { pane split_direction="horizontal" { pane size="50%"; pane size="50%"; }; }\n'
         "    }\n"
         "}\n"
     )
@@ -2285,8 +2285,8 @@ class Zellij:
                 panes, _workdash_plugin_path("Failed to restore dashboard")
             )
         tab_panes = [pane for pane in panes if pane.get("tab_id") == dashboard.get("tab_id")]
-        moving, wrong_assistants, assistant_retained, uncertain = (
-            Zellij._classify_and_close_stale_panes(session, tab_panes, dashboard, plugin, config)
+        moving, assistant_retained = Zellij._classify_and_close_stale_panes(
+            session, tab_panes, dashboard, plugin
         )
         if moving:
             # The dashboard loads its plugin asynchronously after a client attaches.
@@ -2300,40 +2300,7 @@ class Zellij:
             zellij.move_live_panes_to_group_tab(
                 session, moving, "user", context="Failed to restore dashboard"
             )
-            for wrong in wrong_assistants:
-                _run_launch_command(
-                    [
-                        _resolve_zellij_binary(),
-                        "--session",
-                        session,
-                        "action",
-                        "rename-pane",
-                        "-p",
-                        wrong,
-                        "previous assistant",
-                    ],
-                    context="Failed to rename previous assistant",
-                )
-        if uncertain:
-            raise RuntimeError(
-                f"Cannot verify the assistant command in pane terminal_{uncertain}. "
-                "Move the pane to the user tab and retry; it will remain running."
-            )
         if assistant_retained:
-            if assistant_retained.get("title") == "workdash agent":
-                _run_launch_command(
-                    [
-                        _resolve_zellij_binary(),
-                        "--session",
-                        session,
-                        "action",
-                        "rename-pane",
-                        "-p",
-                        f"terminal_{assistant_retained['id']}",
-                        "workdash assistant",
-                    ],
-                    context="Failed to rename Workdash assistant",
-                )
             Zellij._restore_dashboard_geometry(session, pane_id, assistant_retained)
             return
         workdir = str(Path(config["workdir"]).expanduser())
@@ -2358,26 +2325,36 @@ class Zellij:
         except RuntimeError as error:
             if f"Pane Terminal({pane_id}) is already focused" not in str(error):
                 raise
-        if (
-            _launch_zellij_pane(
-                [os.environ.get("SHELL", "/bin/sh"), "-ic", agent],
-                context="Failed to restore Workdash assistant",
-                zellij_session=session,
-                cwd=workdir,
-                name="workdash assistant",
-                tab_id=dashboard["tab_id"],
-                direction="down",
-            )
-            is None
-        ):
+        assistant_pane_id = _launch_zellij_pane(
+            [os.environ.get("SHELL", "/bin/sh"), "-ic", agent],
+            context="Failed to restore Workdash assistant",
+            zellij_session=session,
+            cwd=workdir,
+            name="workdash assistant",
+            tab_id=dashboard["tab_id"],
+            direction="down",
+        )
+        if assistant_pane_id is None:
             raise RuntimeError("Failed to restore Workdash assistant: the pane never ran")
+        # Reassert the reserved title; the agent may rename its own pane at startup.
+        _run_launch_command(
+            [
+                _resolve_zellij_binary(),
+                "--session",
+                session,
+                "action",
+                "rename-pane",
+                "-p",
+                assistant_pane_id,
+                "workdash assistant",
+            ],
+            context="Failed to rename Workdash assistant",
+        )
 
     @staticmethod
-    def _classify_and_close_stale_panes(session, tab_panes, dashboard, plugin, config):
+    def _classify_and_close_stale_panes(session, tab_panes, dashboard, plugin):
         moving = []
-        wrong_assistants = []
         assistant_retained = None
-        uncertain = None
         for pane in tab_panes:
             if (
                 pane is dashboard
@@ -2386,31 +2363,13 @@ class Zellij:
                 or pane.get("plugin_url") in ("zellij:tab-bar", "zellij:status-bar")
             ):
                 continue
-            if pane.get("is_plugin") is not True and pane.get("title") in (
-                "workdash tui",
-                "workdash assistant",
-                "workdash agent",
-            ):
+            if pane.get("is_plugin") is not True and pane.get("title") == "workdash assistant":
                 if pane.get("exited") is True or pane.get("is_held") is True:
                     Zellij.close_zellij_pane(session, f"terminal_{pane['id']}")
                     continue
-                if pane.get("title") in (
-                    "workdash assistant",
-                    "workdash agent",
-                ) and is_live_zellij_pane(pane):
-                    command = pane.get("pane_command")
-                    _, configured = _split_agent_assignments(config["conversational_agent_command"])
-                    if not isinstance(command, str) or not command or not configured:
-                        uncertain = pane["id"]
-                        continue
-                    # Zellij flattens argv, so different argument boundaries can look identical.
-                    expected = " ".join(configured)
-                    if assistant_retained is None and (
-                        command == expected or command.startswith(expected + " ")
-                    ):
-                        assistant_retained = pane
-                        continue
-                    wrong_assistants.append(f"terminal_{pane['id']}")
+                if is_live_zellij_pane(pane) and assistant_retained is None:
+                    assistant_retained = pane
+                    continue
             if (
                 is_live_zellij_pane(pane)
                 or pane.get("is_held") is True
@@ -2418,7 +2377,7 @@ class Zellij:
             ):
                 kind = "plugin" if pane.get("is_plugin") is True else "terminal"
                 moving.append(f"{kind}_{pane['id']}")
-        return moving, wrong_assistants, assistant_retained, uncertain
+        return moving, assistant_retained
 
     @staticmethod
     def _restore_dashboard_geometry(session, pane_id, assistant_retained):

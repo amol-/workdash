@@ -1374,9 +1374,9 @@ def test_exec_zellij_wrapped_workdash_creates_layout_then_attaches(
     assert (
         layout.index('pane split_direction="horizontal"')
         < layout.index(
-            'pane name="workdash tui" command="/usr/local/bin/workdash" size="75%" close_on_exit=true'
+            'pane name="workdash tui" command="/usr/local/bin/workdash" size="50%" close_on_exit=true'
         )
-        < layout.index('pane name="workdash assistant" size="25%"')
+        < layout.index('pane name="workdash assistant" size="50%"')
     )
     assert 'args "--persistent-pane" "--refresh"' in layout
     assert "kill-session" not in layout
