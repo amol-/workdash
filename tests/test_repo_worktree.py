@@ -5210,16 +5210,18 @@ def test_fork_branch_diff_reopens_local_draft(tmp_path, fork_comparison, dashboa
     assert helper.get_tracking_branch(checkout) == (("origin", "local-draft") if tracked else None)
 
 
-@pytest.mark.parametrize("global_only", [False, True], ids=["local-upstream", "global-upstream"])
+@pytest.mark.parametrize(
+    "global_upstream",
+    [None, "git@github.com:sibling/repo.git", "ssh://git@ssh.github.com:443/sibling/repo.git"],
+    ids=["local-upstream", "global-upstream", "global-upstream-443"],
+)
 def test_sibling_fork_diff_reopens_a_reused_checkout_after_switching_to_a_draft(
-    tmp_path, monkeypatch, fork_comparison, global_only
+    tmp_path, monkeypatch, fork_comparison, global_upstream
 ):
     _, fork, git, github = fork_comparison
     sibling = tmp_path / "sibling.git"
     git(tmp_path, "clone", "--bare", str(fork), str(sibling))
-    sibling_url = (
-        "git@github.com:sibling/repo.git" if global_only else "https://github.com/sibling/repo.git"
-    )
+    sibling_url = global_upstream or "https://github.com/sibling/repo.git"
     monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
     monkeypatch.setenv("GIT_CONFIG_KEY_2", f"url.{sibling}.insteadOf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_2", sibling_url)
@@ -5229,7 +5231,7 @@ def test_sibling_fork_diff_reopens_a_reused_checkout_after_switching_to_a_draft(
             str(tmp_path), make_issue(repo="fork/repo"), git=helper, github_client=github
         )
     )
-    if global_only:
+    if global_upstream:
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
         git(checkout, "config", "--global", "remote.upstream.url", sibling_url)
         git(
@@ -5287,16 +5289,40 @@ def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_
     assert "+selected PR edit" in git(path, "diff", base, "--", "proposal.txt")
 
 
-@pytest.mark.parametrize("policy", ["refreshed-by-code", "excluded-base", "narrow-base"])
+@pytest.mark.parametrize(
+    "policy", ["refreshed-by-code", "excluded-base", "narrow-base", "shorthand-base"]
+)
 def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comparison, policy):
     main, _, git, github = fork_comparison
     helper = GitHelper()
     pr = make_pr()
-    if policy == "narrow-base":
+    if policy in {"narrow-base", "shorthand-base"}:
         clone = tmp_path / "fork_repo"
         github.clone_repository("fork/repo", clone)
-        git(clone, "remote", "add", "-t", "main", "upstream", "https://github.com/owner/repo.git")
-        ensure_worktree(str(tmp_path), pr, git=helper, github_client=github)
+        if policy == "shorthand-base":
+            monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+            git(
+                clone,
+                "config",
+                "--global",
+                "remote.upstream.fetch",
+                "+refs/heads/main:remotes/upstream/main",
+            )
+            git(clone, "config", "remote.upstream.url", "https://github.com/owner/repo.git")
+        else:
+            git(
+                clone,
+                "remote",
+                "add",
+                "-t",
+                "main",
+                "upstream",
+                "https://github.com/owner/repo.git",
+            )
+        checkout, base = prepare_branch_diff(
+            str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+        )
+        assert git(checkout, "rev-parse", base) == git(main, "rev-parse", "main")
         github.fetch_branchdiff_comparison.return_value = ("issue-43", ("issue-42", "fork/repo"))
         with pytest.raises(
             RuntimeError, match=r"Branch Diff base owner/repo:issue-43.*not available"
@@ -5328,9 +5354,42 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
     assert helper.get_changed_files(base, checkout) == (["proposal.txt"] if excluded else [])
 
 
+def test_dashboard_fork_diff_refreshes_through_github_ssh_over_443(
+    tmp_path, monkeypatch, fork_comparison
+):
+    main, _, git, github = fork_comparison
+    helper = GitHelper()
+    pr = make_pr()
+    checkout, base = prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
+    )
+    assert helper.get_changed_files(base, checkout) == ["proposal.txt"]
+    git(main, "merge", "--no-edit", "issue-42")
+    ssh_url = "ssh://git@ssh.github.com:443/owner/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    git(checkout, "config", "--global", "remote.upstream.url", ssh_url)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{tmp_path / 'offline-https'}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_KEY_2", f"url.{main}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_2", ssh_url)
+
+    assert prepare_branch_diff(
+        str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=True
+    ) == (checkout, base)
+    assert git(checkout, "rev-parse", base) == git(main, "rev-parse", "main")
+    assert helper.get_changed_files(base, checkout) == []
+
+
 @pytest.mark.parametrize(
     "extra_mapping",
-    [None, "extra-origin", "extra-upstream", "redundant-upstream", "competing-origin"],
+    [
+        None,
+        "extra-origin",
+        "extra-upstream",
+        "redundant-upstream",
+        "shorthand-upstream",
+        "competing-origin",
+    ],
 )
 def test_first_fork_cli_diff_uses_the_fresh_clones_parent_cache_offline(
     tmp_path, monkeypatch, fork_comparison, extra_mapping
@@ -5340,11 +5399,11 @@ def test_first_fork_cli_diff_uses_the_fresh_clones_parent_cache_offline(
     if extra_mapping:
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
         remote = extra_mapping.rsplit("-", 1)[-1]
-        dest = (
-            "refs/remotes/upstream/main"
-            if competing or extra_mapping == "redundant-upstream"
-            else "refs/custom/main"
-        )
+        dest = {
+            "redundant-upstream": "refs/remotes/upstream/main",
+            "shorthand-upstream": "remotes/upstream/main",
+            "competing-origin": "refs/remotes/upstream/main",
+        }.get(extra_mapping, "refs/custom/main")
         git(main, "config", "--global", f"remote.{remote}.fetch", f"+refs/heads/main:{dest}")
         if competing:
             git(main, "config", "--global", "remote.upstream.fetch", "^refs/heads/main")

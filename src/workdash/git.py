@@ -447,11 +447,9 @@ class GitHelper:
             return False
 
     def remote_repo(self, candidate: Path, remote_name: str) -> str | None:
-        remote_url = self.remote_url(candidate, remote_name)
-        identity = self.repository_identity(remote_url or "")
-        if identity is None or identity[0] != "github.com":
-            return None
-        return identity[1]
+        return self._github_remote_repo(
+            self.remote_url(candidate, remote_name) or "", upstream=remote_name == "upstream"
+        )
 
     def remote_for_repository(self, checkout: Path, repo: str) -> str | None:
         """Find a configured remote for a GitHub repository without contacting it."""
@@ -735,6 +733,7 @@ class GitHelper:
             source, _, target = spec.partition(":")
             if not target or source.startswith("^"):
                 continue
+            target = self._upstream_fetch_destination(target)
             if not target.startswith("refs/"):
                 return
             prefix, wildcard, _ = target.lower().partition("*")
@@ -1280,6 +1279,15 @@ class GitHelper:
             return ""
         return f"{parts[-2]}/{parts[-1]}"
 
+    def _github_remote_repo(self, url: str, *, upstream: bool) -> str | None:
+        identity = self.repository_identity(url)
+        if identity and (
+            identity[0] == "github.com"
+            or (upstream and identity[0] == "ssh.github.com:443" and url.startswith("ssh://"))
+        ):
+            return identity[1]
+        return None
+
     def _upstream_source(self, checkout: Path) -> tuple[str, str | None]:
         # Fetch uses the first raw URL. Git's URL rewriting may change its transport.
         urls = subprocess.run(
@@ -1291,8 +1299,12 @@ class GitHelper:
         if urls.returncode != 1:
             urls.check_returncode()
         url = urls.stdout.partition("\0")[0]
-        identity = self.repository_identity(url) if ":" in url else None
-        return url, identity[1].lower() if identity and identity[0] == "github.com" else None
+        parent = self._github_remote_repo(url, upstream=True) if ":" in url else None
+        return url, parent.lower() if parent else None
+
+    @staticmethod
+    def _upstream_fetch_destination(destination: str) -> str:
+        return f"refs/{destination}" if destination.startswith("remotes/upstream/") else destination
 
     def _upstream_comparison_specs(
         self, checkout: Path, namespace: str, *, default: bool = False
@@ -1312,6 +1324,7 @@ class GitHelper:
         scoped = []
         for spec in specs:
             source, _, destination = spec.partition(":")
+            destination = self._upstream_fetch_destination(destination)
             if spec.startswith("^"):
                 scoped.append(spec)
             elif destination.startswith(prefix):
