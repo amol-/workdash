@@ -4632,6 +4632,47 @@ def test_fetch_waiting_for_checkout_does_not_block_unrelated_checkout(
     )
 
 
+@pytest.mark.parametrize(
+    "lookup_args",
+    [["--symref", "origin", "HEAD"], ["--exit-code", "--heads", "origin", "refs/heads/issue-43"]],
+    ids=["default", "named"],
+)
+def test_origin_discovery_does_not_block_unrelated_checkout(
+    tmp_path, checkout_clone, monkeypatch, lookup_args
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(main, "branch", "issue-44")
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "branch", "-D", "issue-43", "issue-44")
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    discovering, resume = Event(), Event()
+    run = subprocess.run
+
+    def pause_lookup(command, **kwargs):
+        if command == ["git", "ls-remote", *lookup_args] and not discovering.is_set():
+            discovering.set()
+            assert resume.wait(15)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", pause_lookup)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creating = pool.submit(ensure_worktree, str(tmp_path), make_issue(43))
+        try:
+            assert discovering.wait(5), "issue 43 did not start remote discovery"
+            unrelated = pool.submit(ensure_worktree, str(tmp_path), make_issue(44)).result(5)
+            assert git(unrelated, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-44"
+            assert git(unrelated, "rev-parse", "HEAD") == git(remote, "rev-parse", "issue-44")
+            assert not creating.done()
+        finally:
+            resume.set()
+        checkout = creating.result(5)
+    assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-43"
+
+
 @pytest.mark.parametrize("first", ["fetch", "switch"])
 def test_root_fetch_uses_one_branch_conditional_config_during_switch(
     tmp_path, checkout_clone, monkeypatch, observe_lock_contention, first
@@ -4694,7 +4735,9 @@ def test_root_fetch_uses_one_branch_conditional_config_during_switch(
         assert git(main, "rev-parse", "only-on-main") == git(remote, "rev-parse", "main")
 
 
-@pytest.mark.parametrize("case", ["default-url-change", "review-url-change", "default-same-url"])
+@pytest.mark.parametrize(
+    "case", ["default-url-change", "review-url-change", "review-missing", "default-same-url"]
+)
 def test_explicit_origin_fetch_uses_one_remote_during_root_switch(
     tmp_path, checkout_clone, monkeypatch, observe_lock_contention, case
 ):
@@ -4717,15 +4760,25 @@ def test_explicit_origin_fetch_uses_one_remote_during_root_switch(
     git(main, "switch", "-c", "previous-default")
     git(main, "fetch", "origin")
     git(main, "remote", "set-head", "origin", "main")
-    git(main, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/busy")
+    review_branch = "mirror-default" if case == "review-missing" else "main"
+    git(
+        main,
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        f"+refs/heads/{review_branch}:refs/heads/busy",
+    )
 
     run = subprocess.run
     default_lookups = []
+    review_lookups = []
 
     def record_lookup(command, **kwargs):
         result = run(command, **kwargs)
         if command[:3] == ["git", "ls-remote", "--symref"]:
             default_lookups.append(result.stdout)
+        elif command[:3] == ["git", "ls-remote", "--exit-code"]:
+            review_lookups.append(result.returncode)
         return result
 
     monkeypatch.setattr(subprocess, "run", record_lookup)
@@ -4734,8 +4787,10 @@ def test_explicit_origin_fetch_uses_one_remote_during_root_switch(
     wait_for_fetch = observe_lock_contention(git_module._repository_locks, busy)
     with ThreadPoolExecutor(max_workers=2) as pool:
         with git_module._repository_locks[busy]:
-            if case == "review-url-change":
-                refreshing = pool.submit(helper.fetch_origin_branch, main, "main", missing_ok=True)
+            if case.startswith("review-"):
+                refreshing = pool.submit(
+                    helper.fetch_origin_branch, main, review_branch, missing_ok=True
+                )
             else:
                 refreshing = pool.submit(helper.refresh_origin_head, main)
             assert wait_for_fetch(), "refresh did not wait for the primary's local destination"
@@ -4745,6 +4800,11 @@ def test_explicit_origin_fetch_uses_one_remote_during_root_switch(
     assert git(main, "branch", "--show-current") == "main"
     if case == "review-url-change":
         assert result is False
+        assert review_lookups == [0, 2]
+    elif case == "review-missing":
+        assert result is True
+        assert review_lookups == [2, 0]
+        assert git(main, "rev-parse", "origin/mirror-default") == git(mirror, "rev-parse", "HEAD")
     elif case == "default-url-change":
         assert git(main, "symbolic-ref", "refs/remotes/origin/HEAD") == (
             "refs/remotes/origin/mirror-default"

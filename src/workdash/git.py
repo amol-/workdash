@@ -810,20 +810,11 @@ class GitHelper:
         refspec = f"+{ref}:refs/remotes/origin/{branch}"
         try:
             # Callers use the tracking ref or a known SHA, so checkout-local work needn't wait.
-            with self._fetch_write_guard(main_path, "origin", source_ref=ref) as (_, fetch_specs):
-                result = subprocess.run(
-                    ["git", "ls-remote", "--exit-code", "--heads", "origin", ref],
-                    cwd=main_path,
-                    capture_output=True,
-                    text=True,
-                    errors="surrogateescape",
-                )
-                if result.returncode == 2 and missing_ok:
-                    return False
-                if result.returncode:
-                    raise RuntimeError(
-                        f"Failed to find origin/{branch}: {result.stderr.strip() or 'branch not found'}"
-                    )
+            with self._origin_fetch_guard(main_path, branch) as (found_ref, fetch_specs):
+                if found_ref is None:
+                    if missing_ok:
+                        return False
+                    raise RuntimeError(f"Failed to find origin/{branch}: branch not found")
                 subprocess.run(
                     [
                         "git",
@@ -974,40 +965,9 @@ class GitHelper:
 
     def refresh_origin_head(self, main_path: Path, *, configure_fetch: bool = True) -> None:
         """Fetch the current default branch and update origin/HEAD."""
-        default_ref = ""
-        origin_url = None
-
-        def discover_default_ref() -> str:
-            nonlocal default_ref, origin_url
-            url = self._fetch_url(main_path, "origin")
-            # Waiting for a checkout can change Git's effective origin without changing its name.
-            if url == origin_url:
-                return default_ref
-            remote_head = subprocess.run(
-                ["git", "ls-remote", "--symref", "origin", "HEAD"],
-                cwd=main_path,
-                check=True,
-                capture_output=True,
-                text=True,
-                errors="surrogateescape",
-            ).stdout
-            default_ref = next(
-                (
-                    line.removeprefix("ref: ").partition("\t")[0]
-                    for line in remote_head.split("\n")
-                    if line.startswith("ref: ")
-                ),
-                "",
-            )
-            if not default_ref.startswith("refs/heads/"):
+        with self._origin_fetch_guard(main_path) as (default_ref, fetch_specs):
+            if default_ref is None:
                 raise RuntimeError("Failed to determine origin's default branch.")
-            origin_url = url
-            return default_ref
-
-        with self._fetch_write_guard(main_path, "origin", source_ref=discover_default_ref) as (
-            _,
-            fetch_specs,
-        ):
             branch = default_ref.removeprefix("refs/heads/")
             fetch_spec = f"+{default_ref}:refs/remotes/origin/{branch}"
             if (
@@ -2043,12 +2003,57 @@ class GitHelper:
             write_guard.close()
 
     @contextmanager
+    def _origin_fetch_guard(
+        self, checkout: Path, branch: str | None = None
+    ) -> Iterator[tuple[str | None, list[str]]]:
+        """Discover a named branch or HEAD without blocking writes in the clone."""
+        ref = f"refs/heads/{branch}" if branch is not None else None
+        args = ["--exit-code", "--heads", "origin", ref] if ref else ["--symref", "origin", "HEAD"]
+
+        def confirmed_origin() -> str | None:
+            # A root switch can change effective origin even though its name stays fixed.
+            return "origin" if self._fetch_url(checkout, "origin") == url else None
+
+        while True:
+            url = self._fetch_url(checkout, "origin")
+            result = subprocess.run(
+                ["git", "ls-remote", *args],
+                cwd=checkout,
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+            )
+            if ref is None:
+                result.check_returncode()
+                source_ref = next(
+                    (
+                        line.removeprefix("ref: ").partition("\t")[0]
+                        for line in result.stdout.split("\n")
+                        if line.startswith("ref: refs/heads/")
+                    ),
+                    None,
+                )
+            else:
+                if result.returncode not in (0, 2):
+                    raise RuntimeError(
+                        f"Failed to find origin/{branch}: {result.stderr.strip() or 'branch not found'}"
+                    )
+                source_ref = ref
+            with self._fetch_write_guard(checkout, confirmed_origin, source_ref=source_ref) as (
+                remote,
+                specs,
+            ):
+                if remote is not None:
+                    yield source_ref if result.returncode == 0 else None, specs
+                    return
+
+    @contextmanager
     def _fetch_write_guard(
         self,
         checkout: Path,
         select_remote: str | Callable[[], str | None],
         *,
-        source_ref: str | Callable[[], str] | None = None,
+        source_ref: str | None = None,
         wait: bool = True,
     ) -> Iterator[tuple[str | None, list[str]]]:
         """Keep the writer only once no configured fetch destination is busy."""
@@ -2073,8 +2078,7 @@ class GitHelper:
                     # prevents a new switch from changing which config the fetch reads.
                     remote = select_remote() if callable(select_remote) else select_remote
                     specs = self._fetch_refspecs(checkout, remote) if remote is not None else []
-                    source = source_ref() if callable(source_ref) else source_ref
-                    for ref in sorted(self._fetch_branch_refs(checkout, specs, source)):
+                    for ref in sorted(self._fetch_branch_refs(checkout, specs, source_ref)):
                         busy = self._branch_ref_lock(common_dir, ref)
                         if not busy.acquire(blocking=False):
                             break
