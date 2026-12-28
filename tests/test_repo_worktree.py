@@ -7602,6 +7602,26 @@ def test_dashboard_fork_diff_refreshes_through_configured_github_url(
     assert helper.get_changed_files(base, checkout) == []
 
 
+def test_first_fork_checkout_is_published_with_non_utf8_parent_ref(tmp_path, fork_comparison):
+    parent, fork, git, github = fork_comparison
+    git(parent, "branch", b"topic-\xff")
+    clone = github.clone_repository.side_effect
+
+    def gh_clone(repo, path):
+        clone(repo, path)
+        git(path, "remote", "add", "-f", "upstream", "https://github.com/owner/repo.git")
+
+    github.clone_repository.side_effect = gh_clone
+    item = make_issue(repo="fork/repo")
+    checkout = Path(ensure_worktree(str(tmp_path), item, github_client=github, for_terminal=True))
+
+    assert git(checkout, "rev-parse", b"refs/remotes/upstream/topic-\xff") == git(
+        parent, "rev-parse", "main"
+    )
+    assert git(checkout, "rev-parse", "HEAD") == git(fork, "rev-parse", "issue-42")
+    assert existing_worktree_for_branch(str(tmp_path), item.repo, "issue-42") == checkout
+
+
 @pytest.mark.parametrize(
     "extra_mapping",
     [

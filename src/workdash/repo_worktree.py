@@ -935,7 +935,9 @@ def _ensure_clone(
                     git.clone_repository(repo, main)
                 else:
                     github.clone_repository(repo, main)
-                    git.cache_cloned_upstream(main)
+                    # Branch Diff can refresh its cache separately; it must not block publication.
+                    with contextlib.suppress(subprocess.CalledProcessError, OSError, UnicodeError):
+                        git.cache_cloned_upstream(main)
                 if not git.repository_matches(main, repo):
                     raise RuntimeError(f"Clone at {main} does not match {repo}.")
             except BaseException:
