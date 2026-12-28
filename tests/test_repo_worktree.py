@@ -107,7 +107,16 @@ def _simulate_checkout_git(cmd, cwd, origin="https://github.com/owner/repo.git")
         return subprocess.CompletedProcess(cmd, 0, stdout=str(cwd / ".git" / cmd[-1]))
     if cmd == ["git", "reset", "--hard", "--no-recurse-submodules"]:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-    if cmd[:4] == ["git", "config", "--null", "--get-regexp"]:
+    if cmd[:4] == ["git", "config", "--null", "--get-regexp"] or cmd == [
+        "git",
+        "config",
+        "--includes",
+        "--type=path",
+        "--null",
+        "--show-origin",
+        "--get-regexp",
+        r"^includeif\.(onbranch:|hasconfig:).*\.path$",
+    ]:
         return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
     if cmd == ["git", "rev-parse", "--show-toplevel"] and cwd.name == "owner_repo":
         return _git_show_toplevel(cmd, cwd)
