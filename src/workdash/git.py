@@ -1072,11 +1072,14 @@ class GitHelper:
                             "finish or abort the in-progress revert before retrying."
                         )
                 else:
-                    # Git checks occupancy before it moves HEAD; exclude registration of
-                    # just this branch without blocking other checkouts on the switch hook.
+                    # Git selects the tree and checks occupancy before moving HEAD.
+                    # Guard just the destination so unrelated checkouts can still proceed.
+                    branch_ref = f"refs/heads/{default_branch}"
+                    common_dir = self.get_git_path("config", main_path).parent.resolve()
                     with (
                         self.branch_checkout_lock(main_path, default_branch),
-                        self._root_checkout_config(main_path, f"refs/heads/{default_branch}"),
+                        self._branch_ref_lock(common_dir, branch_ref),
+                        self._root_checkout_config(main_path, branch_ref),
                     ):
                         subprocess.run(
                             ["git", "switch", default_branch],

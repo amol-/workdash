@@ -238,6 +238,47 @@ def test_root_switch_excludes_registration_only_for_its_destination(
     assert GitHelper().get_current_branch(unrelated_path) == "unrelated"
 
 
+def test_root_switch_stays_clean_during_a_fetch_mapped_to_its_destination(
+    tmp_path, monkeypatch, pause_git_hook
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    origin, repo, linked = (tmp_path / name for name in ("origin", "repo", "linked"))
+    origin.mkdir()
+    commit_everything(origin)
+    git(origin, "switch", "-c", "next")
+    (origin / ".gitattributes").write_text("published.txt filter=pause-switch\n")
+    (origin / "published.txt").write_text("published\n")
+    old_tip = commit_everything(origin, "Publish the next branch")
+    git(tmp_path, "clone", "--branch", "main", str(origin), str(repo))
+    git(repo, "branch", "next", "origin/next")
+    git(repo, "remote", "set-head", "origin", "next")
+    git(repo, "config", "--add", "remote.origin.fetch", "+refs/heads/next:refs/heads/next")
+    git(repo, "worktree", "add", "-b", "topic", str(linked))
+    (origin / "advanced.txt").write_text("upstream advance\n")
+    commit_everything(origin, "Advance next")
+
+    gate, wait_for_hook = pause_git_hook
+    # The smudge filter pauses after Git selects the old tree but before HEAD moves.
+    git(repo, "config", "filter.pause-switch.smudge", f"{gate}; cat")
+    git(repo, "config", "filter.pause-switch.clean", "cat")
+    git(repo, "config", "filter.pause-switch.required", "true")
+    helper = GitHelper()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        switching = pool.submit(helper.fast_forward_default_branch, repo)
+        with wait_for_hook("Git switch did not reach the checkout filter", worker=switching):
+            helper.pull_ff_only(linked, wait_for_fetch=False)
+        switching.result(5)
+
+    assert git(repo, "branch", "--show-current") == "next"
+    assert git(repo, "status", "--porcelain") == ""
+    assert git(repo, "rev-parse", "HEAD") == old_tip
+
+
 @pytest.mark.parametrize("fail_checkout", [False, True], ids=["success", "rollback"])
 def test_root_switch_waits_for_new_named_worktree(
     tmp_path, monkeypatch, observe_lock_contention, fail_checkout
