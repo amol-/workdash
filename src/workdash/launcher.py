@@ -53,6 +53,9 @@ _ZELLIJ_PANE_LAUNCH_ATTEMPTS = 3
 _ZELLIJ_PANE_POLL_SECONDS = 0.2
 _ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS = 5.0
 _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS = 5.0
+# Each resize moves the shared border only ~5% of the tab dimension, so
+# converging to 50/50 needs a bounded loop rather than a fixed call count.
+_GEOMETRY_RESTORE_TIMEOUT_SECONDS = 15.0
 _PANE_WRAPPER_NAME = "workdash-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 # Terminal control sequences in text captured from a pane or an error message.
@@ -2442,44 +2445,114 @@ class Zellij:
                         context="Failed to restore dashboard geometry",
                     )
             else:
-                # Apply the 50/50 swap layout; older sessions may lack it.
-                result = subprocess.run(
-                    [
-                        _resolve_zellij_binary(),
-                        "--session",
-                        session,
-                        "action",
-                        "apply-tiled-swap-layout",
-                        "--tab-id",
-                        str(dashboard["tab_id"]),
-                        "workdash-dashboard",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-                )
-                if result.returncode:
-                    logger.warning(
-                        "Cannot restore dashboard geometry; arrange the panes vertically"
+                # Side-by-side layouts need the swap layout to change split
+                # direction; vertical-but-imbalanced stacks are fixed by direct
+                # resize alone, since old sessions serialize a stale swap layout.
+                if dashboard.get("pane_x") != assistant.get("pane_x") or dashboard.get(
+                    "pane_columns"
+                ) != assistant.get("pane_columns"):
+                    result = subprocess.run(
+                        [
+                            _resolve_zellij_binary(),
+                            "--session",
+                            session,
+                            "action",
+                            "apply-tiled-swap-layout",
+                            "--tab-id",
+                            str(dashboard["tab_id"]),
+                            "workdash-dashboard",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
                     )
-                else:
+                    if result.returncode:
+                        logger.warning(
+                            "Cannot restore dashboard geometry; arrange the panes vertically"
+                        )
+                        return
+                    # Re-read after the swap before resizing.
                     panes = Zellij.load_zellij_panes(session)
                     dashboard = find_zellij_pane(panes, pane_id)
                     assistant = find_zellij_pane(panes, str(assistant_retained["id"]))
-                    if dashboard and assistant and dashboard["pane_y"] > assistant["pane_y"]:
-                        _run_launch_command(
-                            [
-                                _resolve_zellij_binary(),
-                                "--session",
-                                session,
-                                "action",
-                                "move-pane",
-                                "up",
-                                "--pane-id",
-                                f"terminal_{pane_id}",
-                            ],
-                            context="Failed to restore dashboard geometry",
+                    if not dashboard or not assistant:
+                        logger.warning(
+                            "Cannot restore dashboard geometry; arrange the panes vertically"
                         )
+                        return
+
+                # Converge to 50/50 by moving the shared border: each resize
+                # shifts it only ~5%, so loop until balanced or the deadline.
+                deadline = time.monotonic() + _GEOMETRY_RESTORE_TIMEOUT_SECONDS
+                converged = False
+                while time.monotonic() < deadline:
+                    panes = Zellij.load_zellij_panes(session)
+                    dashboard = find_zellij_pane(panes, pane_id)
+                    assistant = find_zellij_pane(panes, str(assistant_retained["id"]))
+                    if not dashboard or not assistant:
+                        break
+                    dashboard_rows = dashboard.get("pane_rows")
+                    assistant_rows = assistant.get("pane_rows")
+                    if not isinstance(dashboard_rows, int) or not isinstance(assistant_rows, int):
+                        break
+                    if abs(dashboard_rows - assistant_rows) <= 1:
+                        converged = True
+                        break
+                    # Resize the top pane's shared (down) border toward balance.
+                    if dashboard["pane_y"] < assistant["pane_y"]:
+                        top_id = pane_id
+                        top_rows, bottom_rows = dashboard_rows, assistant_rows
+                    else:
+                        top_id = assistant_retained["id"]
+                        top_rows, bottom_rows = assistant_rows, dashboard_rows
+                    if top_rows > bottom_rows:
+                        resize = ["resize", "decrease", "down"]
+                    else:
+                        resize = ["resize", "increase", "down"]
+                    result = subprocess.run(
+                        [
+                            _resolve_zellij_binary(),
+                            "--session",
+                            session,
+                            "action",
+                            *resize,
+                            "--pane-id",
+                            f"terminal_{top_id}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                    )
+                    if result.returncode:
+                        logger.warning(
+                            "Cannot restore dashboard geometry; arrange the panes vertically"
+                        )
+                        return
+                    time.sleep(_ZELLIJ_PANE_POLL_SECONDS)
+                if not converged:
+                    logger.warning(
+                        "Cannot restore dashboard geometry; arrange the panes vertically"
+                    )
+                    return
+
+                # Fix ordering: dashboard above assistant.
+                panes = Zellij.load_zellij_panes(session)
+                dashboard = find_zellij_pane(panes, pane_id)
+                assistant = find_zellij_pane(panes, str(assistant_retained["id"]))
+                if dashboard and assistant and dashboard["pane_y"] > assistant["pane_y"]:
+                    _run_launch_command(
+                        [
+                            _resolve_zellij_binary(),
+                            "--session",
+                            session,
+                            "action",
+                            "move-pane",
+                            "up",
+                            "--pane-id",
+                            f"terminal_{pane_id}",
+                        ],
+                        context="Failed to restore dashboard geometry",
+                    )
 
     def _group_tab_id(
         self, zellij: str, session: str, group: str | None, *, context: str

@@ -986,3 +986,162 @@ def test_reattach_closes_suspended_reserved_assistant(monkeypatch, tmp_path, sta
     assert closed == ["terminal_5"]
     assert moved == []
     assert len(launches) == 1 and launches[0]["name"] == "workdash assistant"
+
+
+def _geometry_pane(pane_id, *, pane_y, pane_rows, pane_x=0, pane_columns=80):
+    return {
+        "id": pane_id,
+        "tab_id": 1,
+        "pane_x": pane_x,
+        "pane_y": pane_y,
+        "pane_columns": pane_columns,
+        "pane_rows": pane_rows,
+        "is_plugin": False,
+        "is_floating": False,
+        "is_suppressed": False,
+        "is_fullscreen": False,
+    }
+
+
+def test_restore_geometry_resizes_imbalanced_vertical_directly(monkeypatch):
+    import subprocess
+
+    from workdash import launcher
+
+    reads = []
+
+    def load_panes(session):
+        reads.append(session)
+        if len(reads) <= 2:
+            # Initial read and first loop pass: 75/25 vertical stack.
+            return [
+                _geometry_pane(4, pane_y=0, pane_rows=37),
+                _geometry_pane(5, pane_y=37, pane_rows=13),
+            ]
+        # Next loop pass: converged to 50/50.
+        return [
+            _geometry_pane(4, pane_y=0, pane_rows=25),
+            _geometry_pane(5, pane_y=25, pane_rows=25),
+        ]
+
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(launcher.Zellij, "load_zellij_panes", load_panes)
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(launcher, "_run_launch_command", lambda *a, **k: None)
+    monkeypatch.setattr(launcher.time, "sleep", lambda *a: None)
+
+    launcher.Zellij._restore_dashboard_geometry("session", "4", {"id": 5})
+
+    # Vertical-but-imbalanced skips the swap layout and resizes directly.
+    assert not any("apply-tiled-swap-layout" in cmd for cmd in commands)
+    assert [
+        "zellij",
+        "--session",
+        "session",
+        "action",
+        "resize",
+        "decrease",
+        "down",
+        "--pane-id",
+        "terminal_4",
+    ] in commands
+
+
+def test_restore_geometry_balanced_vertical_needs_no_resize(monkeypatch):
+    import subprocess
+
+    from workdash import launcher
+
+    panes = [
+        _geometry_pane(4, pane_y=0, pane_rows=25),
+        _geometry_pane(5, pane_y=25, pane_rows=25),
+    ]
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(launcher.Zellij, "load_zellij_panes", lambda session: panes)
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(launcher, "_run_launch_command", lambda *a, **k: None)
+
+    launcher.Zellij._restore_dashboard_geometry("session", "4", {"id": 5})
+
+    # Already balanced and vertical: no swap layout, no resize.
+    assert commands == []
+
+
+def test_restore_geometry_side_by_side_swaps_then_resizes(monkeypatch):
+    import subprocess
+
+    from workdash import launcher
+
+    reads = []
+
+    def load_panes(session):
+        reads.append(session)
+        if len(reads) == 1:
+            # Initial read: side-by-side layout.
+            return [
+                _geometry_pane(4, pane_y=0, pane_rows=50, pane_x=0, pane_columns=40),
+                _geometry_pane(5, pane_y=0, pane_rows=50, pane_x=40, pane_columns=40),
+            ]
+        if len(reads) <= 3:
+            # After the swap layout and first loop pass: vertical but still 75/25.
+            return [
+                _geometry_pane(4, pane_y=0, pane_rows=37),
+                _geometry_pane(5, pane_y=37, pane_rows=13),
+            ]
+        # Next loop pass: converged to 50/50.
+        return [
+            _geometry_pane(4, pane_y=0, pane_rows=25),
+            _geometry_pane(5, pane_y=25, pane_rows=25),
+        ]
+
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(launcher.Zellij, "load_zellij_panes", load_panes)
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(launcher, "_run_launch_command", lambda *a, **k: None)
+    monkeypatch.setattr(launcher.time, "sleep", lambda *a: None)
+
+    launcher.Zellij._restore_dashboard_geometry("session", "4", {"id": 5})
+
+    # Side-by-side applies the swap layout first, then resizes directly.
+    swap = [
+        "zellij",
+        "--session",
+        "session",
+        "action",
+        "apply-tiled-swap-layout",
+        "--tab-id",
+        "1",
+        "workdash-dashboard",
+    ]
+    assert swap in commands
+    resize = [
+        "zellij",
+        "--session",
+        "session",
+        "action",
+        "resize",
+        "decrease",
+        "down",
+        "--pane-id",
+        "terminal_4",
+    ]
+    assert resize in commands
+    assert commands.index(swap) < commands.index(resize)

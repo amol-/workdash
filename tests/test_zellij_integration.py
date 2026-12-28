@@ -2858,6 +2858,56 @@ def test_reattach_restores_dashboard_above_existing_assistant(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_reattach_converges_old_session_to_50_50_split(tmp_path):
+    with _private_socket_dir() as sockets:
+        for lifecycle in dashboard_restart(tmp_path, sockets):
+            script = tmp_path / "workdash"
+            script.write_text(
+                script.read_text().replace(
+                    repr(str(tmp_path / "agent")), repr(f"{sys.executable} {tmp_path / 'agent'}")
+                )
+            )
+            # Simulate an old session: remove the swap layout so reattach
+            # cannot rely on apply-tiled-swap-layout and must resize directly.
+            script.write_text(
+                script.read_text().replace(
+                    "raise SystemExit(cli.main())",
+                    "import workdash.launcher as launcher\n"
+                    "startup_layout = launcher._zellij_startup_layout\n"
+                    "def layout(*args, **kwargs):\n"
+                    "    value = startup_layout(*args, **kwargs)\n"
+                    "    return value[:value.index('    swap_tiled_layout')] + '}\\n'\n"
+                    "launcher._zellij_startup_layout = layout\n"
+                    "raise SystemExit(cli.main())",
+                )
+            )
+            dashboard, assistant = lifecycle["launch_dashboard"]()
+            lifecycle["verify_agent_layout"]((dashboard, assistant))
+            # Prove the patch applied: the session must lack the swap layout,
+            # otherwise reattach could silently succeed via the swap layout.
+            assert "swap_tiled_layout" not in lifecycle["action"]("dump-layout")
+
+            def geometry():
+                panes = json.loads(lifecycle["action"]("list-panes", "--json", "--all"))
+                return {f"terminal_{p['id']}": p for p in panes if not p["is_plugin"]}
+
+            before = geometry()
+            assert before[dashboard]["pane_x"] == before[assistant]["pane_x"]
+            assert abs(before[dashboard]["pane_rows"] - before[assistant]["pane_rows"]) > 1
+            lifecycle["close_first_terminal"]((dashboard, assistant))
+            lifecycle["reattach"]((dashboard, assistant), clients_expected=1)
+            after = lifecycle["wait_for"](
+                geometry,
+                lambda g: (
+                    set(g) == {dashboard, assistant}
+                    and abs(g[dashboard]["pane_rows"] - g[assistant]["pane_rows"]) <= 1
+                ),
+                "dashboard and assistant did not converge to a 50/50 split",
+            )
+            assert after[dashboard]["pane_y"] < after[assistant]["pane_y"]
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
 def test_reattach_repairs_side_by_side_dashboard(tmp_path):
     with _private_socket_dir() as sockets:
         for lifecycle in dashboard_restart(tmp_path, sockets):
