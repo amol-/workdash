@@ -717,15 +717,15 @@ def _prepare_worktree(
                     )
             else:
                 start_ref = f"origin/{branch}" if is_pr else "origin/HEAD"
-            with _unpublished_path(path, _destination_key(path.resolve())):
-                diverged = git.create_worktree(
-                    main,
-                    path,
-                    branch,
-                    start_ref,
-                    pr_head_repo=repo if is_pr else None,
-                    pull_existing=ordinary_issue,
-                )
+            diverged = git.create_worktree(
+                main,
+                path,
+                branch,
+                start_ref,
+                pr_head_repo=repo if is_pr else None,
+                pull_existing=ordinary_issue,
+                publication=_unpublished_path(path, _destination_key(path.resolve())),
+            )
             creation.published = path.resolve()
         if diverged:
             raise RuntimeError(
@@ -863,7 +863,7 @@ def _checkout_presence(path: Path) -> Literal["absent", "private", "directory", 
 
 
 @contextlib.contextmanager
-def _unpublished_path(path: Path, key: _DestinationKey):
+def _unpublished_path(path: Path, key: _DestinationKey) -> Iterator[None]:
     # The caller already holds the physical destination reservation.
     occupied = path.exists()
     with _creation_lock:

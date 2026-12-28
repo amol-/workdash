@@ -14,7 +14,7 @@ from textwrap import dedent
 from threading import Barrier, Event, Lock, Thread
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import ANY, MagicMock, call
 
 import pytest
 from webob import Request
@@ -8093,6 +8093,7 @@ def test_dispatch_uses_newly_actionable_pr_before_launch(monkeypatch, tmp_path):
         "origin/pr-52-branch",
         pr_head_repo="owner/other",
         pull_existing=False,
+        publication=ANY,
     )
     launch.assert_called_once()
     assert Path(launch.call_args.args[0]) == checkout
@@ -11951,18 +11952,15 @@ def test_checkout_waiter_leaves_http_listener_available(
     )
     monkeypatch.setattr(control_module, "ensure_worktree", repo_worktree.ensure_worktree)
     preparing, release = Event(), Event()
-    create_worktree = session.git.create_worktree
     follower_target = "owner/repo#ISSUE-42"
 
-    def prepare(main, path, *args, **kwargs):
-        create_worktree(main, path, *args, **kwargs)
+    def prepare(path, **_kwargs):
         if path == worktree:
             preparing.set()
             assert release.wait(5)
             (path / "generated.txt").write_text("ready\n")
 
-    monkeypatch.setattr(session.git, "create_worktree", prepare)
-    monkeypatch.setattr(session.git, "pull_ff_only", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(session.git, "pull_ff_only", prepare)
 
     def open_terminal(cwd, **_):
         branch = "issue-42" if Path(cwd) == worktree else "issue-43"

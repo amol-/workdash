@@ -8,8 +8,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+from _thread import LockType, RLock
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from errno import ENOEXEC
 from hashlib import sha256
 from pathlib import Path
@@ -21,8 +22,9 @@ from weakref import WeakValueDictionary
 from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 
+_GitLock = LockType | RLock
 _repository_locks_guard = Lock()
-_repository_locks: WeakValueDictionary[Path | tuple[Path, str], Lock] = WeakValueDictionary()
+_repository_locks: WeakValueDictionary[Path | tuple[Path, str], _GitLock] = WeakValueDictionary()
 _root_switch_destinations: dict[Path, str] = {}  # Protected by each repository's writer.
 
 
@@ -624,11 +626,11 @@ class GitHelper:
                 f"Failed to clone {url}: {(error.stderr or '').strip() or f'exit code {error.returncode}'}"
             ) from error
 
-    def checkout_refresh_lock(self, worktree: Path) -> Lock:
+    def checkout_refresh_lock(self, worktree: Path) -> _GitLock:
         """Exclude refresh and keep FETCH_HEAD stable throughout a checkout operation."""
         return _git_write_lock((worktree.resolve(), "FETCH_HEAD"))
 
-    def branch_checkout_lock(self, repo_path: Path, branch: str) -> Lock:
+    def branch_checkout_lock(self, repo_path: Path, branch: str) -> _GitLock:
         """Keep the branch from being checked out while its location matters."""
         return _git_write_lock(
             (self.get_git_path("config", repo_path).parent.resolve(), f"refs/heads/{branch}")
@@ -1114,12 +1116,14 @@ class GitHelper:
         *,
         pr_head_repo: str | None = None,
         pull_existing: bool = False,
+        publication: AbstractContextManager[None] | None = None,
     ) -> bool:
         """Prepare a worktree, rolling back failures. Return whether the PR branch diverged.
 
         Reuse the local branch if it exists; start_ref is the fallback for a missing branch.
         For PR heads, require tracking from the specified repository; other callers may
-        request a best-effort pull when reusing a branch.
+        request a best-effort pull when reusing a branch. The publication context keeps
+        the checkout private until preparation succeeds or rollback finishes.
         """
         if wt_path.exists():
             raise RuntimeError(f"Worktree path {wt_path} is already occupied.")
@@ -1132,6 +1136,13 @@ class GitHelper:
                 try:
                     # A root switch must not claim a new branch before creation or rollback finishes.
                     checkout_guard.enter_context(self.branch_checkout_lock(main_path, branch))
+                    # A fetch can prune even a checked-out ref. Exclude only that ref until publication.
+                    common_dir = self.get_git_path("config", main_path).parent.resolve()
+                    checkout_guard.enter_context(
+                        self._branch_ref_lock(common_dir, f"refs/heads/{branch}")
+                    )
+                    if publication is not None:
+                        checkout_guard.enter_context(publication)
                     if start_ref is not None:
                         # Branch creation can also write shared tracking config.
                         with self._repository_write_lock(main_path):
@@ -1210,6 +1221,13 @@ class GitHelper:
                     # Publish the usable local branch rather than queue its optional refresh.
                     with suppress(subprocess.CalledProcessError, OSError):
                         self.pull_ff_only(wt_path, wait_for_fetch=False)
+                    # Even a successful fetch can prune the local branch under a configured refspec.
+                    if subprocess.run(
+                        ["git", "rev-parse", "--verify", "HEAD"], cwd=wt_path, capture_output=True
+                    ).returncode:
+                        raise RuntimeError(
+                            f"Cannot publish worktree {wt_path}: {branch} has no valid HEAD after refresh."
+                        )
             except BaseException:
                 try:
                     if moved_tip is not None:
@@ -1701,43 +1719,35 @@ class GitHelper:
                 errors="replace",
             )
 
-        branch_ref = (
-            nullcontext()
-            if detach
-            else self._branch_ref_lock(
-                self.get_git_path("config", repo_path).parent.resolve(), f"refs/heads/{ref}"
-            )
-        )
-        with branch_ref:
-            with self._registration_lock(repo_path):
-                subprocess.run(
-                    ["git", "worktree", "add", "--no-checkout", *args],
-                    cwd=repo_path,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                )
-                configured = self._post_checkout_config(repo_path)
-                if configured != self._post_checkout_config(path):
-                    add_with_native_hooks()
-                    return
+        with self._registration_lock(repo_path):
             subprocess.run(
-                ["git", "reset", "--hard", "--no-recurse-submodules"],
-                cwd=path,
+                ["git", "worktree", "add", "--no-checkout", *args],
+                cwd=repo_path,
                 check=True,
                 capture_output=True,
                 text=True,
                 errors="replace",
             )
-            # Reset can materialize a tracked hook or config include.
-            if configured and (
-                configured != self._post_checkout_config(path)
-                or self._post_checkout_file(repo_path) != self._post_checkout_file(path)
-            ):
-                with self._registration_lock(repo_path):
-                    add_with_native_hooks()
+            configured = self._post_checkout_config(repo_path)
+            if configured != self._post_checkout_config(path):
+                add_with_native_hooks()
                 return
+        subprocess.run(
+            ["git", "reset", "--hard", "--no-recurse-submodules"],
+            cwd=path,
+            check=True,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        # Reset can materialize a tracked hook or config include.
+        if configured and (
+            configured != self._post_checkout_config(path)
+            or self._post_checkout_file(repo_path) != self._post_checkout_file(path)
+        ):
+            with self._registration_lock(repo_path):
+                add_with_native_hooks()
+            return
         env = None
         if configured:
             command = ["git", "hook", "run"]
@@ -1830,10 +1840,11 @@ class GitHelper:
         )
 
     @staticmethod
-    def _branch_ref_lock(common_dir: Path, ref: str) -> Lock:
-        return _git_write_lock((common_dir, f"branch-ref:{ref}"))
+    def _branch_ref_lock(common_dir: Path, ref: str) -> _GitLock:
+        # Creation already holds this ref when its own best-effort fetch runs.
+        return _git_write_lock((common_dir, f"branch-ref:{ref}"), RLock)
 
-    def _registration_lock(self, repo_path: Path) -> Lock:
+    def _registration_lock(self, repo_path: Path) -> _GitLock:
         return _git_write_lock(
             (self.get_git_path("config", repo_path).parent.resolve(), "worktree")
         )
@@ -2203,7 +2214,7 @@ class GitHelper:
                         refs.add(ref)
         return refs
 
-    def _repository_write_lock(self, repo_path: Path) -> Lock:
+    def _repository_write_lock(self, repo_path: Path) -> _GitLock:
         """Serialize even disjoint writes rather than classify Git refspecs and tags."""
         return _git_write_lock(self.get_git_path("config", repo_path).parent.resolve())
 
@@ -2266,9 +2277,11 @@ def _checkout_error(error: subprocess.CalledProcessError | OSError) -> str:
     return f"{failure}: {diagnostic}" if diagnostic else failure
 
 
-def _git_write_lock(key: Path | tuple[Path, str]) -> Lock:
+def _git_write_lock(
+    key: Path | tuple[Path, str], lock_type: Callable[[], _GitLock] = Lock
+) -> _GitLock:
     with _repository_locks_guard:
         lock = _repository_locks.get(key)
         if lock is None:
-            _repository_locks[key] = lock = Lock()
+            _repository_locks[key] = lock = lock_type()
         return lock
