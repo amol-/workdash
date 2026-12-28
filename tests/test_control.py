@@ -9394,6 +9394,46 @@ def test_terminal_api_opens_issue_worktree(monkeypatch, tmp_path, issue_checkout
     launch.assert_called_once_with(str(worktree), zellij_session="workdash-main", group="repo")
 
 
+def test_terminal_api_reports_checkout_hint_without_hook_xtrace(
+    monkeypatch, tmp_path, local_checkout_git, caplog
+):
+    main = tmp_path / "owner_repo"
+    local_checkout_git(main, "branch", "issue-1")
+    trace_value = "synthetic-expanded-value"
+    monkeypatch.setenv("WORKDASH_TEST_HOOK_VALUE", trace_value)
+    hook = main / ".git/hooks/post-checkout"
+    hook.write_text(
+        "#!/bin/sh\n"
+        "set -x\n"
+        '[ -n "$WORKDASH_TEST_HOOK_VALUE" ] || exit 0\n'
+        "echo 'Install the project toolchain' >&2\n"
+        "exit 1\n"
+    )
+    hook.chmod(0o755)
+    local_checkout_git(main, "config", "--local", "core.hooksPath", str(hook.parent))
+    session = WorkdashSession(
+        config=WorkdashConfig(workdir=str(tmp_path)),
+        backend=MagicMock(),
+        work_items=[_work_item(number=1, title="Issue")],
+        suggestion_markers={},
+        zellij_session=None,
+        primary_address=("127.0.0.1", 18765),
+    )
+    launch = MagicMock()
+    monkeypatch.setattr(control_module, "launch_terminal_context", launch)
+
+    response = _post_item_action(session, "terminal", "owner/repo#ISSUE-1")
+
+    assert response.status_int == 500, response.text
+    message = response.json["error"]["message"]
+    assert str(tmp_path / "owner_repo_1") in message
+    assert "Install the project toolchain" in message
+    assert trace_value not in response.text
+    assert "Control request failed:" in caplog.text
+    assert trace_value not in caplog.text
+    launch.assert_not_called()
+
+
 def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, tmp_path):
     item = _work_item(number=1, title="Issue")
     session = WorkdashSession(

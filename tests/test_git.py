@@ -264,32 +264,6 @@ def test_create_worktree_surfaces_bounded_hook_diagnostic_without_logging_it(tmp
     assert not GitHelper().local_branch_exists(repo, "issue-42")
 
 
-def test_create_worktree_omits_hook_xtrace_but_keeps_recovery_hint(tmp_path, monkeypatch):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    commit_everything(repo)
-    monkeypatch.setenv("WORKDASH_TEST_HOOK_VALUE", "synthetic-expanded-value")
-    hook = repo / ".git/hooks/post-checkout"
-    hook.write_text(
-        "#!/bin/sh\n"
-        "set -x\n"
-        '[ -n "$WORKDASH_TEST_HOOK_VALUE" ] || exit 0\n'
-        "echo 'Install the project toolchain' >&2\n"
-        "exit 1\n"
-    )
-    hook.chmod(0o755)
-    subprocess.run(["git", "config", "core.hooksPath", str(hook.parent)], cwd=repo, check=True)
-    checkout = tmp_path / "checkout"
-
-    with pytest.raises(RuntimeError, match="Install the project toolchain") as failure:
-        GitHelper().create_worktree(repo, checkout, "issue-42", "HEAD")
-
-    message = str(failure.value)
-    assert "synthetic-expanded-value" in failure.value.__cause__.stderr
-    assert "synthetic-expanded-value" not in message
-    assert message.endswith("Git failed (exit 1): Install the project toolchain")
-
-
 def test_create_worktree_omits_git_echoed_smudge_command(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
