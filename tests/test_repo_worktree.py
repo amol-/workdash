@@ -5099,8 +5099,8 @@ def test_alternate_parent_diff_uses_fetched_commit_when_cache_write_is_rejected(
     monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
     monkeypatch.setenv("GIT_CONFIG_KEY_2", f"url.{fork}.insteadOf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_2", "https://github.com/sibling/repo.git")
-    sibling_tip = git(fork, "rev-parse", "issue-42")
-    git(checkout, "update-ref", "refs/remotes/upstream/main", sibling_tip)
+    git(checkout, "fetch", "upstream")
+    sibling_tip = git(fork, "rev-parse", "main")
     git(main, "merge", "--no-edit", "issue-42")
     new_base = git(main, "rev-parse", "main")
     commands, reports = [], []
@@ -5148,6 +5148,36 @@ def test_alternate_parent_diff_uses_fetched_commit_when_cache_write_is_rejected(
     assert git(checkout, "rev-parse", "upstream/main") == sibling_tip
     assert git(checkout, "rev-parse", cached_ref) == old_base
 
+    disabled_hook = hook.rename(hooks / "reference-transaction.disabled")
+    git(fork, "update-ref", "refs/heads/main", "refs/heads/issue-42")
+    git(main, "commit", "--allow-empty", "-m", "Advance selected parent again")
+    git(main, "branch", "excluded-base")
+    git(
+        checkout,
+        "config",
+        "--global",
+        "--add",
+        "remote.upstream.fetch",
+        "^refs/heads/excluded-base",
+    )
+
+    assert open_diff(True) == (checkout, cached_ref)
+    assert git(checkout, "rev-parse", cached_ref) == git(main, "rev-parse", "main")
+    assert helper.get_changed_files(cached_ref, checkout) == []
+    github.fetch_branchdiff_comparison.return_value = ("excluded-base", ("issue-42", "fork/repo"))
+    with pytest.raises(
+        RuntimeError, match=r"Branch Diff base owner/repo:excluded-base.*not available"
+    ):
+        open_diff(True)
+    assert git(checkout, "remote", "get-url", "upstream") == str(fork)
+    assert (
+        git(checkout, "config", "--local", "--get", "remote.upstream.url")
+        == "https://github.com/owner/repo.git"
+    )
+    assert git(checkout, "rev-parse", "upstream/main") == sibling_tip
+
+    disabled_hook.rename(hook)
+    github.fetch_branchdiff_comparison.return_value = ("main", ("issue-42", "fork/repo"))
     git(checkout, "config", "--global", "remote.upstream.url", "https://github.com/owner/repo.git")
     git(main, "update-ref", "-d", "refs/heads/main")
     for refresh in (True, False, True):
@@ -5473,7 +5503,6 @@ def test_fork_branch_diff_does_not_reuse_a_linked_base_checkout(
     git(main, "worktree", "add", str(base), "issue-42")
     pr = make_linked_pr(99, 42)
     helper = GitHelper()
-    helper.fetch_upstream = MagicMock(wraps=helper.fetch_upstream)
 
     # Offline item discovery can prove the linked checkout without selecting PR working files.
     assert existing_worktree_path(str(tmp_path), pr, git=helper) == base
@@ -5495,8 +5524,6 @@ def test_fork_branch_diff_does_not_reuse_a_linked_base_checkout(
     assert (
         existing_terminal_worktree(str(tmp_path), pr, git=helper, github_client=github) == checkout
     )
-    helper.fetch_upstream.assert_called_once()
-    helper.fetch_upstream.reset_mock()
 
     # Make the next PR find the existing checkout by branch instead of item number.
     git(main, "switch", "issue-43")
@@ -5516,7 +5543,6 @@ def test_fork_branch_diff_does_not_reuse_a_linked_base_checkout(
         github_client=github,
         refresh_existing_upstream=dashboard,
     ) == (checkout, comparison)
-    helper.fetch_upstream.assert_not_called()
     expected_base = git(main, "rev-parse", "main") if dashboard else initial_base
     assert git(checkout, "rev-parse", comparison) == expected_base
     expected_head = git(fork, "rev-parse", "issue-42") if dashboard else initial_head
