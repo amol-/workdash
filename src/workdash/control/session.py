@@ -64,6 +64,7 @@ from ..repo_worktree import (
     worktree_path,
 )
 from ..review import review_pull_request
+from ..tmpdir import TmpdirCleaner
 from ..work_instruction import NOTHING_TO_DO, autostart_briefing
 from ..work_state import (
     IssueWorkState,
@@ -246,6 +247,7 @@ class WorkdashSession:
             git=self._git,
             github_client=getattr(backend, "github_client", None),
         )
+        self.tmpdir_cleaner = TmpdirCleaner(zellij_session) if zellij_session is not None else None
         self._review_lock = threading.Lock()
         self._active_reviews: dict[
             tuple[str, int], tuple[dict[str, object], Future[dict[str, object]]]
