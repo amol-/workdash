@@ -5592,11 +5592,8 @@ def test_fork_checkout_succeeds_when_private_comparison_refs_are_rejected(
     checkout = Path(ensure_worktree(str(tmp_path), item, git=helper, github_client=github))
     assert git(checkout, "rev-parse", "HEAD") == git(fork, "rev-parse", "issue-42")
     assert git(checkout, "rev-parse", "upstream/main") == git(main, "rev-parse", "main")
-    if preparation == "fresh-clone":
-        assert rejected.read_text() == "rejected\n"
-        main.rename(tmp_path / "offline-parent")
-    else:
-        assert not rejected.exists()
+    assert rejected.read_text() == "rejected\n"
+    main.rename(tmp_path / "offline-parent")
     with pytest.raises(RuntimeError, match="Cannot fetch Branch Diff base owner/repo:main"):
         prepare_branch_diff(
             str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=False
@@ -6401,11 +6398,20 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
             str(tmp_path), pr, git=helper, github_client=github, refresh_existing_upstream=dashboard
         )
 
+    run = MagicMock(wraps=subprocess.run)
+    monkeypatch.setattr(git_module.subprocess, "run", run)
     checkout = terminal_checkout()
     initial_base = git(main, "rev-parse", "main")
     assert git(checkout, "rev-parse", "upstream/main") == initial_base
-    assert not git(checkout, "for-each-ref", "refs/workdash/branchdiff/")
-    path, base = open_diff(dashboard=False)
+    git(main, "commit", "--allow-empty", "-m", "Advance parent before the first comparison")
+    github.fetch_branchdiff_comparison.return_value = (
+        "main",
+        ("issue-42", "fork/repo"),
+        (git(main, "rev-parse", "main"), git(main, "rev-parse", "main~2")),
+    )
+    with monkeypatch.context() as patch:
+        patch.setenv("GIT_ALLOW_PROTOCOL", "")
+        path, base = open_diff(dashboard=False)
     assert path == checkout
     assert git(checkout, "rev-parse", base) == initial_base
     assert helper.get_changed_files(base, checkout) == ["proposal.txt"]
@@ -6427,31 +6433,27 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
         github.fetch_branchdiff_comparison.return_value = ("main", ("issue-43", "fork/repo"), None)
         pr = make_pr(43)
 
-    with monkeypatch.context() as patch:
-        run = MagicMock(wraps=subprocess.run)
-        patch.setattr(git_module.subprocess, "run", run)
-        if policy == "new-dashboard-checkout":
-            checkout, comparison = open_diff(dashboard=True)
-            assert checkout == tmp_path / "fork_repo_43"
-            assert comparison == base
-        else:
-            assert terminal_checkout() == checkout
-            git(main, "commit", "--allow-empty", "-m", "Advance parent after the terminal fetch")
-            github.fetch_branchdiff_comparison.return_value = (
-                "main",
-                ("issue-42", "fork/repo"),
-                (git(main, "rev-parse", "main"), initial_base),
-            )
-            main.rename(tmp_path / "offline-parent")
-            assert open_diff(dashboard=False) == (checkout, base)
+    if policy == "new-dashboard-checkout":
+        checkout, comparison = open_diff(dashboard=True)
+        assert checkout == tmp_path / "fork_repo_43"
+        assert comparison == base
+    else:
+        assert terminal_checkout() == checkout
+        git(main, "commit", "--allow-empty", "-m", "Advance parent after the terminal fetch")
+        github.fetch_branchdiff_comparison.return_value = (
+            "main",
+            ("issue-42", "fork/repo"),
+            (git(main, "rev-parse", "main"), initial_base),
+        )
+        main.rename(tmp_path / "offline-parent")
+        assert open_diff(dashboard=False) == (checkout, base)
     fetches = [cmd for call in run.call_args_list if "fetch" in (cmd := call.args[0])]
     parent_fetches = [
         cmd for cmd in fetches if "upstream" in cmd or "https://github.com/owner/repo.git" in cmd
     ]
-    expected_fetches = (
-        ["upstream", "upstream"] if policy == "terminal-tracks-upstream" else ["upstream"]
+    assert [cmd[-1] for cmd in parent_fetches] == ["upstream"] * (
+        3 if policy == "terminal-tracks-upstream" else 2
     )
-    assert [cmd[-1] for cmd in parent_fetches] == expected_fetches
     assert git(checkout, "rev-parse", "upstream/main") == new_base
     assert git(checkout, "rev-parse", base) == new_base
     assert helper.get_changed_files(base, checkout) == []

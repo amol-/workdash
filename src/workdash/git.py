@@ -724,16 +724,16 @@ class GitHelper:
                 refs = self._comparison_ref_snapshot(checkout, _UPSTREAM_REFS, namespace)
             except (subprocess.CalledProcessError, OSError, UnicodeError):
                 return  # Branch Diff can refresh its cache separately.
-            # Native pruning only verifies missing branches within the configured mapping.
+            # A single snapshot is enough to seed comparisons and verify pruning in the mapping.
             updates = {}
-            for ref, sha in refs.items():
-                if not ref.startswith(namespace):
-                    continue
-                branch = ref.removeprefix(namespace)
+            for ref in refs:
+                prefix = namespace if ref.startswith(namespace) else _UPSTREAM_REFS
+                branch = ref.removeprefix(prefix)
                 if tracked_branch == "*" or branch == tracked_branch:
+                    comparison = f"{namespace}{branch}"
                     tip = refs.get(f"{_UPSTREAM_REFS}{branch}")
-                    if tip != sha:
-                        updates[ref] = tip
+                    if tip != refs.get(comparison):
+                        updates[comparison] = tip
             self._write_comparison_refs(checkout, updates)
 
     def cache_cloned_upstream(self, checkout: Path) -> None:
