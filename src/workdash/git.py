@@ -1118,95 +1118,100 @@ class GitHelper:
         tracking_undo: dict[str, bytes | None] = {}
         moved_tip = None
         adding = False
-        try:
+        with ExitStack() as checkout_guard:
             try:
-                if start_ref is not None:
-                    # Branch creation can write shared tracking config; checkout need not wait on it.
-                    with self._repository_write_lock(main_path):
-                        if not self.local_branch_exists(main_path, branch):
-                            try:
-                                subprocess.run(
-                                    ["git", "branch", branch, start_ref],
-                                    cwd=main_path,
-                                    check=True,
-                                    capture_output=True,
-                                    text=True,
-                                    errors="replace",
-                                )
-                            except subprocess.CalledProcessError:
-                                # Git can write the ref before it fails to configure tracking.
-                                if self.local_branch_exists(main_path, branch):
-                                    created_branch = branch
-                                raise
-                            created_branch = branch
-                adding = True
-                self._add_worktree(main_path, wt_path, branch)
-                if created_branch is not None or pr_head_repo is not None:
-                    self._set_branch_upstream(
-                        main_path,
-                        wt_path,
-                        branch,
-                        tracking_undo if created_branch is None else None,
-                    )
-            except FileNotFoundError as exc:
-                raise RuntimeError(
-                    f"Failed to create worktree for branch {branch}: {str(wt_path)!r}: "
-                    "git is not installed or not on PATH."
-                ) from exc
-            except (subprocess.CalledProcessError, OSError) as exc:
-                raise RuntimeError(
-                    f"Failed to create worktree for branch {branch}: {str(wt_path)!r}: "
-                    f"{_checkout_error(exc)}"
-                ) from exc
-            if pr_head_repo is not None:
-                # Verify before moving an existing branch; a verified divergent checkout is kept.
-                head = (branch, pr_head_repo)
-                verify_pr_checkout(wt_path, head, git=self)
-                diverged = False
-                if created_branch is None:
-                    try:
-                        # Another checkout can fetch into the shared tracking ref.
-                        upstream_sha = subprocess.run(
-                            ["git", "rev-parse", "--verify", f"refs/remotes/origin/{branch}"],
-                            cwd=wt_path,
-                            check=True,
-                            capture_output=True,
-                            text=True,
-                        ).stdout.strip()
-                        ahead, behind = self.get_ahead_behind(upstream_sha, wt_path)
-                        diverged = bool(ahead and behind)
-                        if not diverged:
-                            old_tip = self.get_head_sha(wt_path) if behind else None
-                            subprocess.run(
-                                ["git", "merge", "--ff-only", upstream_sha],
+                try:
+                    # A root switch must not claim a new branch before creation or rollback finishes.
+                    checkout_guard.enter_context(self._branch_checkout_lock(main_path, branch))
+                    if start_ref is not None:
+                        # Branch creation can also write shared tracking config.
+                        with self._repository_write_lock(main_path):
+                            if not self.local_branch_exists(main_path, branch):
+                                try:
+                                    subprocess.run(
+                                        ["git", "branch", branch, start_ref],
+                                        cwd=main_path,
+                                        check=True,
+                                        capture_output=True,
+                                        text=True,
+                                        errors="replace",
+                                    )
+                                except subprocess.CalledProcessError:
+                                    # Git can write the ref before it fails to configure tracking.
+                                    if self.local_branch_exists(main_path, branch):
+                                        created_branch = branch
+                                    raise
+                                created_branch = branch
+                    adding = True
+                    self._add_worktree(main_path, wt_path, branch)
+                    if created_branch is not None or pr_head_repo is not None:
+                        self._set_branch_upstream(
+                            main_path,
+                            wt_path,
+                            branch,
+                            tracking_undo if created_branch is None else None,
+                        )
+                except FileNotFoundError as exc:
+                    raise RuntimeError(
+                        f"Failed to create worktree for branch {branch}: {str(wt_path)!r}: "
+                        "git is not installed or not on PATH."
+                    ) from exc
+                except (subprocess.CalledProcessError, OSError) as exc:
+                    raise RuntimeError(
+                        f"Failed to create worktree for branch {branch}: {str(wt_path)!r}: "
+                        f"{_checkout_error(exc)}"
+                    ) from exc
+                if pr_head_repo is not None:
+                    # Verify before moving an existing branch; a verified divergent checkout is kept.
+                    head = (branch, pr_head_repo)
+                    verify_pr_checkout(wt_path, head, git=self)
+                    diverged = False
+                    if created_branch is None:
+                        try:
+                            # Another checkout can fetch into the shared tracking ref.
+                            upstream_sha = subprocess.run(
+                                ["git", "rev-parse", "--verify", f"refs/remotes/origin/{branch}"],
                                 cwd=wt_path,
                                 check=True,
                                 capture_output=True,
                                 text=True,
-                                errors="replace",  # Merge hooks may emit non-text bytes.
-                            )
-                            if old_tip is not None:
-                                moved_tip = old_tip, upstream_sha
-                                verify_pr_checkout(wt_path, head, git=self)
-                    except (subprocess.CalledProcessError, OSError) as exc:
-                        raise RuntimeError(
-                            f"Failed to update {branch} from origin/{branch} in {wt_path}: "
-                            f"{safe_error(exc)}"
-                        ) from exc
-                return diverged
-            elif created_branch is None and pull_existing:
-                # Publish the usable local branch rather than queue its optional refresh.
-                with suppress(subprocess.CalledProcessError, OSError):
-                    self.pull_ff_only(wt_path, wait_for_fetch=False)
-        except BaseException:
-            try:
-                if moved_tip is not None:
-                    self._undo_pr_fast_forward(main_path, branch, *moved_tip)
-                if tracking_undo:
-                    self._restore_local_tracking(main_path, branch, tracking_undo)
-            finally:
-                self._discard_worktree_creation(main_path, wt_path, created_branch, adding=adding)
-            raise
+                            ).stdout.strip()
+                            ahead, behind = self.get_ahead_behind(upstream_sha, wt_path)
+                            diverged = bool(ahead and behind)
+                            if not diverged:
+                                old_tip = self.get_head_sha(wt_path) if behind else None
+                                subprocess.run(
+                                    ["git", "merge", "--ff-only", upstream_sha],
+                                    cwd=wt_path,
+                                    check=True,
+                                    capture_output=True,
+                                    text=True,
+                                    errors="replace",  # Merge hooks may emit non-text bytes.
+                                )
+                                if old_tip is not None:
+                                    moved_tip = old_tip, upstream_sha
+                                    verify_pr_checkout(wt_path, head, git=self)
+                        except (subprocess.CalledProcessError, OSError) as exc:
+                            raise RuntimeError(
+                                f"Failed to update {branch} from origin/{branch} in {wt_path}: "
+                                f"{safe_error(exc)}"
+                            ) from exc
+                    return diverged
+                elif created_branch is None and pull_existing:
+                    # Publish the usable local branch rather than queue its optional refresh.
+                    with suppress(subprocess.CalledProcessError, OSError):
+                        self.pull_ff_only(wt_path, wait_for_fetch=False)
+            except BaseException:
+                try:
+                    if moved_tip is not None:
+                        self._undo_pr_fast_forward(main_path, branch, *moved_tip)
+                    if tracking_undo:
+                        self._restore_local_tracking(main_path, branch, tracking_undo)
+                finally:
+                    self._discard_worktree_creation(
+                        main_path, wt_path, created_branch, adding=adding
+                    )
+                raise
         return False
 
     @contextmanager
@@ -1674,7 +1679,6 @@ class GitHelper:
 
     def _add_worktree(self, repo_path: Path, path: Path, ref: str, *, detach: bool = False) -> None:
         args = [*(["--detach"] if detach else []), str(path), ref]
-        branch_guard = nullcontext() if detach else self._branch_checkout_lock(repo_path, ref)
 
         def add_with_native_hooks() -> None:
             self._remove_worktree(repo_path, path)
@@ -1687,7 +1691,7 @@ class GitHelper:
                 errors="replace",
             )
 
-        with branch_guard, self._registration_lock(repo_path):
+        with self._registration_lock(repo_path):
             subprocess.run(
                 ["git", "worktree", "add", "--no-checkout", *args],
                 cwd=repo_path,
@@ -1714,7 +1718,7 @@ class GitHelper:
             if configured != self._post_checkout_config(path) or (
                 self._post_checkout_file(repo_path) != self._post_checkout_file(path)
             ):
-                with branch_guard, self._registration_lock(repo_path):
+                with self._registration_lock(repo_path):
                     add_with_native_hooks()
                 return
             command = ["git", "hook", "run"]
