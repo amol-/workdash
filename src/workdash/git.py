@@ -730,16 +730,12 @@ class GitHelper:
             return
         upstream = "refs/remotes/upstream/"
         for extra in positive - tracking:
-            setting, _, spec = extra.partition(" ")
-            target = spec.partition(":")[2].lower()
+            target = extra.partition(" ")[2].partition(":")[2].lower()
             prefix, wildcard, _ = target.partition("*")
-            if setting != "remote.origin.fetch" or (
-                target
-                and (
-                    not target.startswith("refs/")
-                    or prefix.startswith(upstream)
-                    or (wildcard and upstream.startswith(prefix))
-                )
+            if target and (
+                not target.startswith("refs/")
+                or prefix.startswith(upstream)
+                or (wildcard and upstream.startswith(prefix))
             ):
                 return
         namespace = self._fork_diff_namespace(parent)

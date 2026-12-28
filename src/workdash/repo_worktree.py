@@ -573,7 +573,6 @@ def _prepare_item_worktree(
         git=git,
         github=github,
         todo_repository=todo_repository,
-        configure_reused_upstream=working_repo is None,
         linked_issues=tuple(
             number
             for number in accepted_worktree_numbers(item)
@@ -595,7 +594,6 @@ def _prepare_worktree(
     github: GitHubClient,
     todo_repository: str = "",
     linked_issues: tuple[int, ...] = (),
-    configure_reused_upstream: bool = True,
 ) -> PreparedWorktree:
     """Reserve the preferred path and branch, then recheck for a published checkout."""
     branch, repo = branch_repo
@@ -642,8 +640,7 @@ def _prepare_worktree(
             existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
             if existing is not None:
                 if (
-                    configure_reused_upstream
-                    and parent is not None
+                    parent is not None
                     and (git.remote_repo(main, "upstream") or "").lower() != parent.lower()
                 ):
                     git.fetch_upstream(main, parent)
