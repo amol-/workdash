@@ -932,89 +932,6 @@ def test_pr_reuses_local_branch_created_by_fetch(tmp_path, local_origin, hook_fa
     assert git(main, "rev-parse", f"refs/heads/{branch}") == git(origin, "rev-parse", branch)
 
 
-@pytest.mark.usefixtures("stub_pr_tracking")
-def test_ensure_worktree_pr_with_existing_local_branch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A PR's existing local branch is checked out without resetting it."""
-    (tmp_path / "owner_repo").mkdir()
-    calls: list[list[str]] = []
-
-    def fake_run(*args, **kwargs):
-        cmd = args[0]
-        if result := _simulate_checkout_git(cmd, kwargs.get("cwd")):
-            return result
-        calls.append(cmd)
-        if cmd == ["git", "rev-parse", "--show-toplevel"]:
-            return _git_show_toplevel(cmd, kwargs["cwd"])
-        if cmd == ["git", "config", "--local", "--get", "remote.origin.url"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout="https://github.com/owner/repo.git", stderr=""
-            )
-        if cmd[0] == "gh" and cmd[1] == "pr" and cmd[2] == "view":
-            return subprocess.CompletedProcess(cmd, 0, stdout=_SAME_REPO_HEAD_INFO, stderr="")
-        if cmd[:4] == _FETCH:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
-        if cmd == ["git", "symbolic-ref", "--quiet", "HEAD"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="refs/heads/main\n", stderr="")
-        if cmd == [
-            "git",
-            "show-ref",
-            "--hash",
-            "--verify",
-            "refs/heads/main",
-            "refs/remotes/origin/main",
-        ]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout="same-commit\nsame-commit\n", stderr=""
-            )
-        if cmd == ["git", "rev-parse", "--verify", "refs/remotes/origin/feature-branch"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="f" * 40 + "\n", stderr="")
-        if cmd == ["git", "rev-list", "--left-right", "--count", "f" * 40 + "...HEAD"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="1\t0\n", stderr="")
-        if cmd == ["git", "rev-parse", "HEAD"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="e" * 40 + "\n", stderr="")
-        if cmd == ["git", "merge", "--ff-only", "f" * 40]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "config"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"] / ".git/config"))
-        if cmd[0] == "git" and cmd[1] == "show-ref":
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[0] == "git" and cmd[1] == "branch" and cmd[2] == "-f":
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "add":
-            (tmp_path / "owner_repo_42").mkdir(exist_ok=True)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:5] == ["git", "config", "--local", "--null", "--get"]:
-            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
-        if cmd[0] == "git" and cmd[1] == "config":
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "list":
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        raise AssertionError(f"Unexpected command: {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    result = ensure_worktree(str(tmp_path), make_pr())
-
-    assert result == str(tmp_path / "owner_repo_42")
-    branch_cmds = [c for c in calls if c[0] == "git" and c[1] == "branch" and c[2] == "-f"]
-    assert not branch_cmds
-    wt_add = [c for c in calls if c[0] == "git" and c[1] == "worktree" and c[2] == "add"][0]
-    assert "-b" not in wt_add
-    assert "feature-branch" in wt_add
-    config_cmds = [c for c in calls if c[0] == "git" and c[1] == "config"]
-    assert ["git", "config", "branch.feature-branch.remote", "origin"] in config_cmds
-    assert [
-        "git",
-        "config",
-        "branch.feature-branch.merge",
-        "refs/heads/feature-branch",
-    ] in config_cmds
-
-
 def test_ensure_worktree_clone_failure_raises(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2994,6 +2911,12 @@ def test_failed_pr_tracking_verification_preserves_existing_branch(
     git(origin, "commit", "--allow-empty", "-m", "Advance PR head")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     git(clone, "config", "--global", f"branch.{branch}.merge", "refs/heads/other")
+    marker = tmp_path / "post-merge-ran"
+    if tracking == "backup":
+        monkeypatch.setenv("POST_MERGE_MARKER", str(marker))
+        hook = clone / ".git/hooks/post-merge"
+        hook.write_text('#!/bin/sh\ntouch "$POST_MERGE_MARKER"\n')
+        hook.chmod(0o755)
 
     error = (
         "Failed to configure tracking" if tracking == "multiple-merge" else "Cannot verify worktree"
@@ -3001,6 +2924,8 @@ def test_failed_pr_tracking_verification_preserves_existing_branch(
     with pytest.raises(RuntimeError, match=error):
         prepare_worktree(str(workdir), make_pr(), github_client=github)
 
+    if tracking == "backup":
+        assert not marker.exists()
     assert git(clone, "rev-parse", f"origin/{branch}") == git(origin, "rev-parse", branch)
     assert git(clone, "rev-parse", branch) == original_tip
     assert not (workdir / "owner_repo_42").exists()
@@ -4960,7 +4885,6 @@ def fork_comparison(tmp_path, monkeypatch, checkout_clone):
     "parent_state",
     [
         "offline",
-        "historical-match",
         "repointed",
         "wrong-tip",
         "no-live-base",
@@ -4984,7 +4908,7 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
     assert git(checkout, "rev-parse", "upstream/release") == base_sha
     assert not git(checkout, "for-each-ref", "refs/workdash/branchdiff/")
     (checkout / "proposal.txt").write_text("local proposal edit\n")
-    if parent_state in {"historical-match", "cache-write-rejected"}:
+    if parent_state == "cache-write-rejected":
         historical_sha = base_sha
         git(parent, "switch", "release")
         git(parent, "commit", "--allow-empty", "-m", "Advance parent after the last fetch")
@@ -5032,7 +4956,7 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
             refresh_existing_upstream=dashboard,
         )
 
-    if parent_state in {"offline", "historical-match", "repointed", "cache-write-rejected"}:
+    if parent_state in {"offline", "repointed", "cache-write-rejected"}:
         if parent_state == "offline":
             with pytest.raises(
                 RuntimeError, match="Cannot fetch Branch Diff base owner/repo:release"
@@ -5064,6 +4988,10 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
     else:
         with pytest.raises(RuntimeError, match="Branch Diff base owner/repo:release"):
             open_diff()
+        scoped_refs = git(
+            checkout, "for-each-ref", "--format=%(refname)", "refs/workdash/branchdiff/"
+        )
+        assert not any(ref.endswith("/release") for ref in scoped_refs.splitlines())
 
 
 def test_new_fork_pr_uses_the_clones_shared_upstream(tmp_path, monkeypatch, fork_comparison):

@@ -3203,7 +3203,8 @@ def test_editor_reuses_fork_checkout_without_fetching_or_repointing_upstream(
         zellij_session=None,
         primary_address=("127.0.0.1", 18765),
     )
-    monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", MagicMock())
+    launch_editor = MagicMock()
+    monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch_editor)
     with monkeypatch.context() as edit:
         run = MagicMock(wraps=subprocess.run)
         edit.setattr(subprocess, "run", run)
@@ -3211,8 +3212,93 @@ def test_editor_reuses_fork_checkout_without_fetching_or_repointing_upstream(
         assert not any("fetch" in call.args[0][:4] for call in run.call_args_list)
 
     assert result["cwd"] == str(checkout)
+    launch_editor.assert_called_once()
+    assert launch_editor.call_args.kwargs["cwd"] == str(checkout)
     assert git(checkout, "config", "--local", "--get-all", "remote.upstream.url") == upstream
     assert repo_worktree.existing_worktree_path(str(tmp_path), original) == checkout
+
+
+def test_edit_branchdiff_opens_the_last_verified_fork_base_after_upgrade(
+    monkeypatch, tmp_path, local_checkout_git
+):
+    session, _, _, _ = _coding_session(monkeypatch, tmp_path, [])
+    pr = replace(
+        _work_item(number=7, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.REVIEW_REQUESTED_PR,
+        repo="owner/.github",
+    )
+    session.work_items = [pr]
+    git = local_checkout_git
+    main, origin, parent = tmp_path / "owner_repo", tmp_path / "origin", tmp_path / "parent"
+    checkout = tmp_path / "owner_repo_7"
+    parent_url = "https://github.com/owner/.github.git"
+    git(tmp_path, "clone", str(origin), str(parent))
+    git(parent, "switch", "-c", "release")
+    git(main, "config", f"url.{parent}.insteadOf", parent_url)
+    git(main, "remote", "add", "-f", "upstream", parent_url)
+    historical_base = git(main, "rev-parse", "upstream/release")
+    git(origin, "switch", "-c", "proposal")
+    (origin / "proposal.txt").write_text("published proposal\n")
+    git(origin, "add", "proposal.txt")
+    git(origin, "commit", "-qm", "Publish proposal")
+    git(main, "fetch", "origin")
+    git(main, "worktree", "add", "-b", "proposal", str(checkout), "origin/proposal")
+    assert not git(checkout, "for-each-ref", "refs/workdash/branchdiff/")
+    (checkout / "proposal.txt").write_text("local proposal edit\n")
+    git(
+        parent,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Advance parent",
+    )
+    live_base = git(parent, "rev-parse", "release")
+    parent.rename(tmp_path / "offline-parent")
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        if command[0] != "gh":
+            return real_run(command, *args, **kwargs)
+        assert command[:3] == ["gh", "api", "graphql"]
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                {
+                    "baseRefName": "release",
+                    "baseRefOid": historical_base,
+                    "baseRef": {"target": {"oid": live_base}},
+                    "headRefName": "proposal",
+                    "headRepository": {"name": "repo"},
+                    "headRepositoryOwner": {"login": "owner"},
+                }
+            ),
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    launch_pane = MagicMock(
+        return_value=SimpleNamespace(
+            session="workdash-main", pane_id="terminal_40", pane_title="diff", cwd=str(checkout)
+        )
+    )
+    monkeypatch.setattr(control_module.launcher.zellij, "launch_pane", launch_pane)
+
+    assert (
+        session.edit(target="owner/.github#REVIEW-7", editor="branchdiff")["status"] == "launched"
+    )
+
+    launch_pane.assert_called_once()
+    cwd, command = launch_pane.call_args.args
+    assert cwd == str(checkout)
+    invocation = shlex.split(command[-1])
+    assert invocation[:2] == ["workdash", "branchdiff"]
+    comparison = invocation[2]
+    assert git(cwd, "rev-parse", comparison) == historical_base
+    assert "+local proposal edit" in git(cwd, "diff", comparison, "--", "proposal.txt")
 
 
 def test_fork_branchdiff_reuses_a_clean_checkout_without_refreshing_it_from_cli(
