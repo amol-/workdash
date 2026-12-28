@@ -6465,8 +6465,10 @@ def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
     pr = make_pr()
     clone = tmp_path / "fork_repo"
     github.clone_repository("fork/repo", clone)
-    git(clone, "remote", "add", "-t", "main", "upstream", "https://github.com/owner/repo.git")
+    git(clone, "remote", "add", "upstream", "https://github.com/owner/repo.git")
     historical_base = git(main, "rev-parse", "main")
+    git(main, "branch", "release", "main^")
+    release_tip = git(main, "rev-parse", "release")
 
     def open_diff():
         return prepare_branch_diff(
@@ -6475,6 +6477,14 @@ def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
 
     checkout, comparison = open_diff()
     assert helper.get_changed_files(comparison, checkout) == ["proposal.txt"]
+    github.fetch_branchdiff_comparison.return_value = ("release", ("issue-42", "fork/repo"), None)
+    release_checkout, release_base = open_diff()
+    assert release_checkout == checkout
+    assert git(release_checkout, "rev-parse", release_base) == release_tip
+
+    git(clone, "remote", "set-branches", "upstream", "main")
+    # A missing ref outside the narrow mapping is not proof the parent branch was deleted.
+    git(clone, "update-ref", "-d", "refs/remotes/upstream/release")
     git(main, "merge", "--no-edit", "issue-42")
     fetched_base = git(main, "rev-parse", "main")
     with monkeypatch.context() as patch:
@@ -6489,7 +6499,14 @@ def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
             ("issue-42", "fork/repo"),
             (git(main, "rev-parse", "main"), historical_base),
         )
+        main.rename(tmp_path / "offline-parent")
         path, base = open_diff()
+        github.fetch_branchdiff_comparison.return_value = (
+            "release",
+            ("issue-42", "fork/repo"),
+            None,
+        )
+        release_checkout, release_base = open_diff()
     parent_fetches = [
         cmd
         for call in run.call_args_list
@@ -6501,6 +6518,8 @@ def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
     assert git(path, "rev-parse", "upstream/main") == fetched_base
     assert git(path, "rev-parse", base) == fetched_base
     assert helper.get_changed_files(base, path) == []
+    assert release_checkout == checkout
+    assert git(release_checkout, "rev-parse", release_base) == release_tip
 
 
 def test_fork_terminal_prune_removes_a_warm_cli_comparison(tmp_path, fork_comparison):
