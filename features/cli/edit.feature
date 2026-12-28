@@ -6,7 +6,7 @@ Feature: Open an editor for a work item from the command line
   When Branch Diff reuses a fork checkout, it compares the current files
   against the last verified local copy of the parent branch. Opening the work
   item's terminal can update that copy; reopening the diff from the CLI does
-  not itself refresh it.
+  not itself refresh it, even on the first opening after a Workdash upgrade.
 
   @id:F-CLI-EDIT-S001
   Scenario: Open a terminal editor in a Zellij pane for an issue

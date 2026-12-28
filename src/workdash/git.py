@@ -909,6 +909,18 @@ class GitHelper:
         ref = f"{namespace}/{branch}"
         if not refresh and self._comparison_ref_matches(checkout, ref):
             return ref
+        if not refresh and base_oids:
+            # Preserve a verified pre-upgrade base before a fetch can advance it.
+            with self._repository_write_lock(checkout):
+                if self._comparison_ref_matches(checkout, ref):
+                    return ref
+                if legacy_oid := self._verified_legacy_diff_base(checkout, branch, base_oids):
+                    self._write_comparison_refs(checkout, {ref: legacy_oid})
+                    return (
+                        ref
+                        if self._comparison_ref_matches(checkout, ref, legacy_oid)
+                        else legacy_oid
+                    )
         upstream_url, parent = "", None
 
         def select_upstream() -> str | None:
@@ -939,15 +951,6 @@ class GitHelper:
             with self._repository_write_lock(checkout):
                 if self._comparison_ref_matches(checkout, ref):
                     return ref
-                if base_oids and (
-                    legacy_oid := self._verified_legacy_diff_base(checkout, branch, base_oids)
-                ):
-                    self._write_comparison_refs(checkout, {ref: legacy_oid})
-                    return (
-                        ref
-                        if self._comparison_ref_matches(checkout, ref, legacy_oid)
-                        else legacy_oid
-                    )
             raise RuntimeError(
                 f"Cannot fetch Branch Diff base {repo}:{branch} in {checkout}: {safe_error(exc)}"
             ) from exc

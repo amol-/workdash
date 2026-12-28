@@ -5885,6 +5885,7 @@ def fork_comparison(tmp_path, monkeypatch, checkout_clone):
         "no-live-base",
         "deleted",
         "cache-write-rejected",
+        "parent-merged-proposal",
     ],
 )
 def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
@@ -5903,11 +5904,13 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
     assert git(checkout, "rev-parse", "upstream/release") == base_sha
     assert not git(checkout, "for-each-ref", "refs/workdash/branchdiff/")
     (checkout / "proposal.txt").write_text("local proposal edit\n")
-    if parent_state == "cache-write-rejected":
+    if parent_state in {"cache-write-rejected", "parent-merged-proposal"}:
         historical_sha = base_sha
         git(parent, "switch", "release")
-        git(parent, "commit", "--allow-empty", "-m", "Advance parent after the last fetch")
-    live_sha = git(parent, "rev-parse", "release")
+        if parent_state == "parent-merged-proposal":
+            git(parent, "merge", "--no-edit", "issue-42")
+        else:
+            git(parent, "commit", "--allow-empty", "-m", "Advance parent after the last fetch")
     if parent_state == "wrong-tip":
         # The URL may point at the right parent while the ref still reflects an earlier remote.
         git(clone, "update-ref", "refs/remotes/upstream/release", "origin/issue-42")
@@ -5915,8 +5918,11 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
         git(clone, "remote", "set-url", "upstream", "https://github.com/sibling/repo.git")
     if parent_state == "deleted":
         git(parent, "branch", "-D", "release")
-    else:
+    elif parent_state != "parent-merged-proposal":
         monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{tmp_path / 'unavailable.git'}.insteadOf")
+    live_sha = (
+        None if parent_state in {"deleted", "no-live-base"} else git(parent, "rev-parse", "release")
+    )
     if parent_state == "cache-write-rejected":
         hook = clone / ".git/hooks/reference-transaction"
         hook.write_text(
@@ -5932,8 +5938,8 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
         assert command[-2:] == ["--jq", ".data.repository.pullRequest"]
         payload = {
             "baseRefName": "release",
-            "baseRefOid": base_sha if parent_state == "no-live-base" else historical_sha,
-            "baseRef": None if parent_state == "no-live-base" else {"target": {"oid": live_sha}},
+            "baseRefOid": base_sha if live_sha is None else historical_sha,
+            "baseRef": {"target": {"oid": live_sha}} if live_sha else None,
             "headRefName": "issue-42",
             "headRepository": {"name": "repo"},
             "headRepositoryOwner": {"login": "fork"},
@@ -5951,7 +5957,7 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
             refresh_existing_upstream=dashboard,
         )
 
-    if parent_state in {"offline", "repointed", "cache-write-rejected"}:
+    if parent_state in {"offline", "repointed", "cache-write-rejected", "parent-merged-proposal"}:
         if parent_state == "offline":
             with pytest.raises(
                 RuntimeError, match="Cannot fetch Branch Diff base owner/repo:release"
@@ -5959,8 +5965,11 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
                 open_diff(dashboard=True)
         path, comparison = open_diff()
         assert path == checkout
+        diff = git(checkout, "diff", comparison, "--", "proposal.txt")
+        assert "+local proposal edit" in diff
+        if parent_state == "parent-merged-proposal":
+            assert "-fork proposal" not in diff
         assert git(checkout, "rev-parse", comparison) == base_sha
-        assert "+local proposal edit" in git(checkout, "diff", comparison, "--", "proposal.txt")
         assert git(checkout, "rev-parse", "upstream/release") == base_sha
         if parent_state == "cache-write-rejected":
             assert comparison == base_sha
@@ -5969,8 +5978,10 @@ def test_fork_diff_after_upgrade_requires_the_legacy_ref_to_match_github(
             monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{parent}.insteadOf")
             git(parent, "switch", "release")
             git(parent, "merge", "--no-edit", "issue-42")
+        if parent_state in {"offline", "parent-merged-proposal"}:
             assert open_diff(dashboard=True) == (checkout, comparison)
             assert git(checkout, "rev-parse", comparison) == git(parent, "rev-parse", "release")
+            assert "-fork proposal" in git(checkout, "diff", comparison, "--", "proposal.txt")
         if parent_state == "repointed":
             assert git(checkout, "config", "remote.upstream.url") == (
                 "https://github.com/sibling/repo.git"
