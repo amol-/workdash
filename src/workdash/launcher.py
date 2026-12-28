@@ -2418,9 +2418,15 @@ class Zellij:
                 logger.warning(
                     "Cannot safely restore dashboard geometry; arrange the panes vertically"
                 )
-            elif dashboard.get("pane_x") == assistant.get("pane_x") and dashboard.get(
-                "pane_columns"
-            ) == assistant.get("pane_columns"):
+            elif (
+                dashboard.get("pane_x") == assistant.get("pane_x")
+                and dashboard.get("pane_columns") == assistant.get("pane_columns")
+                and not (
+                    isinstance(dashboard.get("pane_rows"), int)
+                    and isinstance(assistant.get("pane_rows"), int)
+                    and abs(dashboard["pane_rows"] - assistant["pane_rows"]) > 1
+                )
+            ):
                 if dashboard["pane_y"] > assistant["pane_y"]:
                     _run_launch_command(
                         [
@@ -2436,7 +2442,7 @@ class Zellij:
                         context="Failed to restore dashboard geometry",
                     )
             else:
-                # Older sessions lack this layout; leave their running panes untouched.
+                # Apply the 50/50 swap layout; older sessions may lack it.
                 result = subprocess.run(
                     [
                         _resolve_zellij_binary(),
