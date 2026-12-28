@@ -82,15 +82,16 @@ def test_get_repo_root_rejects_a_non_git_directory(tmp_path: Path) -> None:
         GitHelper().get_repo_root(tmp_path)
 
 
-def test_get_current_branch_returns_the_checked_out_branch(tmp_path: Path) -> None:
-    subprocess.run(["git", "init", "-q", "-b", "feature"], cwd=tmp_path, check=True)
+def test_get_current_branch_returns_the_exact_checked_out_branch(tmp_path: Path) -> None:
+    branch = "main\N{NO-BREAK SPACE}"
+    subprocess.run(["git", "init", "-q", "-b", branch], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
     subprocess.run(
         ["git", "commit", "-q", "--allow-empty", "-m", "initial"], cwd=tmp_path, check=True
     )
 
-    assert GitHelper().get_current_branch(tmp_path) == "feature"
+    assert GitHelper().get_current_branch(tmp_path) == branch
 
 
 def test_get_current_branch_raises_when_git_fails(tmp_path: Path) -> None:

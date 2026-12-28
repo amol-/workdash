@@ -92,7 +92,7 @@ class GitHelper:
         )
         if result.returncode != 0:
             raise RuntimeError("Failed to determine the current branch.")
-        return result.stdout.strip().removeprefix("refs/heads/")
+        return result.stdout.removesuffix("\n").removeprefix("refs/heads/")
 
     def get_head_sha(self, repo_path: Path) -> str:
         """Get the full SHA of the commit checked out at ``repo_path``."""
@@ -128,7 +128,7 @@ class GitHelper:
         )
         if head.returncode != 0:
             return None
-        branch = head.stdout.strip().removeprefix("refs/heads/")
+        branch = head.stdout.removesuffix("\n").removeprefix("refs/heads/")
         remote = subprocess.run(
             ["git", "config", "--get", f"branch.{branch}.remote"],
             cwd=repo_path,
@@ -534,7 +534,7 @@ class GitHelper:
                 capture_output=True,
                 text=True,
             )
-            remote, ref = result.stdout.strip().split("\t")
+            remote, ref = result.stdout.removesuffix("\n").split("\t")
             upstream = subprocess.run(
                 ["git", "rev-parse", "--verify", "@{upstream}"],
                 cwd=candidate,

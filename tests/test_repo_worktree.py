@@ -3623,58 +3623,103 @@ def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
     assert git(main, "config", "--get", key) == value
 
 
-def test_pr_terminal_reselects_checkout_when_root_leaves_head_branch(
-    tmp_path, monkeypatch, checkout_clone, pause_git_hook, observe_lock_contention
+@pytest.mark.parametrize("action", ["terminal", "analysis", "branch-diff"])
+@pytest.mark.parametrize("head_repo", ["owner/repo", "fork/repo"])
+def test_pr_action_reselects_checkout_when_root_leaves_head_branch(
+    tmp_path,
+    monkeypatch,
+    checkout_clone,
+    pause_git_hook,
+    observe_lock_contention,
+    action,
+    head_repo,
 ):
     from concurrent.futures import ThreadPoolExecutor
 
+    from workdash.repo_worktree import analysis_worktree
+
     main, git = checkout_clone
+    branch = (
+        "main\N{NO-BREAK SPACE}" if (action, head_repo) == ("terminal", "owner/repo") else "main"
+    )
+    git(main, "branch", "-m", branch)
+    git(main, "config", "user.name", "Test")
+    git(main, "config", "user.email", "test@example.com")
+    (main / "published.txt").write_text("PR contents\n")
+    git(main, "add", "published.txt")
+    git(main, "commit", "-m", "PR head")
+    if head_repo != "owner/repo":
+        parent = tmp_path / "parent.git"
+        git(tmp_path, "clone", "--bare", str(main), str(parent))
+        main = main.rename(tmp_path / "fork_repo")
+        git(main, "remote", "set-url", "origin", f"https://github.com/{head_repo}.git")
+        git(main, "remote", "add", "upstream", "https://github.com/owner/repo.git")
+        git(main, "config", f"url.{parent}.insteadOf", "https://github.com/owner/repo.git")
     git(main, "switch", "-c", "next")
     (main / ".gitattributes").write_text("published.txt filter=pause-switch\n")
     (main / "published.txt").write_text("next default\n")
     git(main, "add", ".gitattributes", "published.txt")
-    git(main, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Next")
-    git(main, "switch", "main")
+    git(main, "commit", "-m", "Next")
+    git(main, "switch", branch)
     origin = tmp_path / "origin.git"
     git(tmp_path, "clone", "--bare", str(main), str(origin))
-    git(main, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
+    git(main, "config", f"url.{origin}.insteadOf", f"https://github.com/{head_repo}.git")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     git(main, "fetch", "origin")
-    git(main, "remote", "set-head", "origin", "main")
-    git(main, "branch", "--set-upstream-to=origin/main", "main")
+    git(main, "remote", "set-head", "origin", branch)
+    git(main, "branch", f"--set-upstream-to=origin/{branch}", branch)
     github = MagicMock()
-    github.fetch_worktree_head.return_value = ("main", "owner/repo")
+    github.fetch_worktree_head.return_value = (branch, head_repo)
+    github.fetch_branchdiff_comparison.return_value = ("main", (branch, head_repo), None)
     git(origin, "branch", "issue-44", "next")
+    workdir = str(tmp_path)
+    pr = make_pr()
+    helper = GitHelper()
 
-    def terminal_checkout():
-        return Path(
-            ensure_worktree(str(tmp_path), make_pr(), github_client=github, for_terminal=True)
-        )
+    def open_pr():
+        if action == "analysis":
+            with analysis_worktree(workdir, pr, git=helper, github_client=github) as path:
+                return Path(path), (Path(path) / "published.txt").read_text()
+        if action == "branch-diff":
+            path, comparison = prepare_branch_diff(
+                workdir, pr, git=helper, github_client=github, refresh_existing_upstream=True
+            )
+            assert git(path, "rev-parse", comparison) == git(origin, "rev-parse", "main")
+        else:
+            path = Path(ensure_worktree(workdir, pr, github_client=github, for_terminal=True))
+        return path, (path / "published.txt").read_text()
 
-    assert terminal_checkout() == main
+    assert open_pr() == (main, "PR contents\n")
+    github.reset_mock()
     git(origin, "symbolic-ref", "HEAD", "refs/heads/next")
     gate, wait_for_filter = pause_git_hook
     git(
         main,
         "config",
         "filter.pause-switch.smudge",
-        f'[ "${{PWD##*/}}" != owner_repo ] || {gate}; cat',
+        f'[ "${{PWD##*/}}" != {main.name} ] || {gate}; cat',
     )
     git(main, "config", "filter.pause-switch.required", "true")
     wait_for_refresh = observe_lock_contention(git_module._repository_locks, (main, "FETCH_HEAD"))
+    issue_item = make_issue(44)
+    issue_item.repo = head_repo
     with ThreadPoolExecutor(max_workers=2) as pool:
-        issue = pool.submit(prepare_worktree, str(tmp_path), make_issue(44), github_client=github)
+        issue = pool.submit(prepare_worktree, workdir, issue_item, github_client=github)
         with wait_for_filter("Git did not reach the root checkout filter", worker=issue):
-            assert git(main, "branch", "--show-current") == "main"
-            terminal = pool.submit(terminal_checkout)
-            assert wait_for_refresh(), "the PR terminal did not wait for the root refresh"
-        assert issue.result(5).path == tmp_path / "owner_repo_44"
-        checkout = terminal.result(5)
+            assert helper.get_current_branch(main) == branch
+            opening = pool.submit(open_pr)
+            assert wait_for_refresh(), f"{action} did not wait for the root refresh"
+        assert issue.result(5).path == tmp_path / f"{main.name}_44"
+        checkout, contents = opening.result(5)
 
     assert git(main, "branch", "--show-current") == "next"
-    assert git(checkout, "branch", "--show-current") == "main"
-    assert checkout == tmp_path / "owner_repo_42"
-    assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "main")
+    assert checkout == tmp_path / f"{main.name}_42"
+    assert helper.get_current_branch(checkout) == branch
+    assert contents == "PR contents\n"
+    if action == "branch-diff":
+        github.fetch_branchdiff_comparison.assert_called_once_with(pr)
+    else:
+        github.fetch_worktree_head.assert_called_once_with(pr)
 
 
 @pytest.mark.parametrize("blocked", ["current", "behind", "root-merge"])

@@ -130,38 +130,43 @@ def ensure_worktree(
     :param str workdir: Base working directory (may use ~ for home).
     :param WorkItem item: The work item to prepare a worktree for.
     """
+    git = git if git is not None else GitHelper()
+    github = github_client if github_client is not None else GitHubClient()
+    head = None
     if for_terminal and item.item_type == WorkItemType.PR:
-        git = git if git is not None else GitHelper()
-        github = github_client if github_client is not None else GitHubClient()
         existing, head = _terminal_target(workdir, item, git=git, github=github)
-        while head is not None:
+        if head is None:
+            checkout = _reuse_worktree(existing, item, git)
+            checkout.refresh()
+            return str(checkout.path)
+        expected_head = None
+
+    while True:
+        if head is not None:
             checkout = _prepare_item_worktree(
                 workdir, item, git=git, github=github, todo_repository=todo_repository, head=head
             )
+        else:
+            checkout = prepare_worktree(
+                workdir,
+                item,
+                git=git,
+                github_client=github,
+                todo_repository=todo_repository,
+                expected_head=expected_head,
+            )
+        try:
             checkout.refresh()
-            branch, repo = head
-            if (
-                repo.lower() != item.repo.lower()
-                or checkout.path.resolve() != main_repo_path(workdir, repo).resolve()
-            ):
-                return str(checkout.path)
-            # Refresh can wait for the root to switch. Revalidate after that wait,
-            # without holding the root lock during selection or creation.
-            with git.checkout_refresh_lock(checkout.path):
-                if git.get_current_branch(checkout.path) == branch:
-                    return str(checkout.path)
-        checkout = _reuse_worktree(existing, item, git)
-    else:
-        checkout = prepare_worktree(
-            workdir,
-            item,
-            git=git,
-            github_client=github_client,
-            todo_repository=todo_repository,
-            expected_head=expected_head,
-        )
-    checkout.refresh()
-    return str(checkout.path)
+        except _RootBranchChanged:
+            if expected_head is not None:
+                raise
+            head = checkout._root_pr_head
+        else:
+            return str(checkout.path)
+
+
+class _RootBranchChanged(RuntimeError):
+    """The shared clone no longer holds the selected PR branch."""
 
 
 @dataclass(frozen=True)
@@ -174,6 +179,7 @@ class PreparedWorktree:
     _refresh: bool = False
     claim_paths: tuple[Path, ...] = ()
     _fork_parent: str | None = None
+    _root_pr_head: tuple[str, str] | None = None
 
     def refresh(self) -> None:
         """Refresh the working branch and best-effort fork comparison refs."""
@@ -182,6 +188,8 @@ class PreparedWorktree:
             with contextlib.suppress(RuntimeError):
                 self._git.fetch_upstream(self.path)
             verify_pr_checkout(self.path, self._head, git=self._git)
+        if not self._matches_selected_root_branch():
+            raise _RootBranchChanged(f"Checkout {self.path} changed branches. Retry the action.")
 
     def _refresh_branch(self) -> bool:
         """Apply the action's tracking requirement, even after joining a creator."""
@@ -192,6 +200,14 @@ class PreparedWorktree:
         elif self._refresh:
             return _pull_existing(self.path, git=self._git, fork_parent=self._fork_parent)
         return False
+
+    def _matches_selected_root_branch(self) -> bool:
+        if self._root_pr_head is None:
+            return True
+        # Refresh can wait for the root to switch; check before using its files,
+        # without holding the lock during reselection or the action itself.
+        with self._git.checkout_refresh_lock(self.path):
+            return self._git.get_current_branch(self.path) == self._root_pr_head[0]
 
 
 def prepare_worktree(
@@ -205,16 +221,22 @@ def prepare_worktree(
     for_editor: bool = False,
 ) -> PreparedWorktree:
     """Resolve or create a worktree. Editors leave published checkouts unchanged."""
-    checkout = _prepare_item_worktree(
-        workdir,
-        item,
-        git=git if git is not None else GitHelper(),
-        github=github_client if github_client is not None else GitHubClient(),
-        todo_repository=todo_repository,
-        head=expected_head,
-        for_editor=for_editor,
-    )
-    return replace(checkout, _head=expected_head) if expected_head is not None else checkout
+    git = git if git is not None else GitHelper()
+    github = github_client if github_client is not None else GitHubClient()
+    head = expected_head
+    while True:
+        checkout = _prepare_item_worktree(
+            workdir,
+            item,
+            git=git,
+            github=github,
+            todo_repository=todo_repository,
+            head=head,
+            for_editor=for_editor,
+        )
+        if not for_editor or checkout._matches_selected_root_branch():
+            return replace(checkout, _head=expected_head) if expected_head is not None else checkout
+        head = checkout._root_pr_head
 
 
 def existing_terminal_worktree(
@@ -299,32 +321,36 @@ def prepare_branch_diff(
         _, repo = head
         same_repo = repo.lower() == item.repo.lower()
         legacy_base_oids = base_oids if not same_repo and not refresh_existing_upstream else None
-        checkout = _prepare_item_worktree(
-            workdir,
-            item,
-            git=git,
-            github=github_client,
-            todo_repository=todo_repository,
-            head=head,
-            fork_diff_repo=None if same_repo else repo,
-        )
-        if not same_repo:
-            if refresh_existing_upstream:
-                checkout._refresh_branch()
-            # Creation already fetched tracking refs, but those may not seed the comparison.
-            comparison = git.fork_diff_base(
-                checkout.path,
-                item.repo,
-                base,
-                refresh=refresh_existing_upstream,
-                refresh_tracking=checkout._fork_parent is not None,
-                base_oids=legacy_base_oids,
+        while True:
+            checkout = _prepare_item_worktree(
+                workdir,
+                item,
+                git=git,
+                github=github_client,
+                todo_repository=todo_repository,
+                head=head,
+                fork_diff_repo=None if same_repo else repo,
             )
-            git.record_fork_diff_checkout(checkout.path, item, head)
-            return checkout.path, comparison
-        if refresh_existing_upstream and not checkout._refresh_branch():
-            git.refresh_same_repository_diff_base(checkout.path)
-        return checkout.path, f"origin/{base}"
+            if same_repo:
+                if refresh_existing_upstream and not checkout._refresh_branch():
+                    git.refresh_same_repository_diff_base(checkout.path)
+                comparison = f"origin/{base}"
+            else:
+                if refresh_existing_upstream:
+                    checkout._refresh_branch()
+                # Creation already fetched tracking refs, but may not have seeded the comparison.
+                comparison = git.fork_diff_base(
+                    checkout.path,
+                    item.repo,
+                    base,
+                    refresh=refresh_existing_upstream,
+                    refresh_tracking=checkout._fork_parent is not None,
+                    base_oids=legacy_base_oids,
+                )
+            if checkout._matches_selected_root_branch():
+                if not same_repo:
+                    git.record_fork_diff_checkout(checkout.path, item, head)
+                return checkout.path, comparison
     checkout = prepare_worktree(
         workdir, item, git=git, github_client=github_client, todo_repository=todo_repository
     )
@@ -381,7 +407,12 @@ class PullRequestCheckout:
             )
             verify_pr_checkout(checkout.path, self._head, git=self._git)
         claims = (canonical,) if checkout.path == canonical else (canonical, checkout.path)
-        return replace(checkout, _head=self._head, claim_paths=claims)
+        return replace(
+            checkout,
+            _head=self._head,
+            claim_paths=claims,
+            _root_pr_head=self._head_if_root(checkout.path),
+        )
 
     def exists(self) -> bool:
         return _checkout_presence(self.path) == "directory"
@@ -448,10 +479,21 @@ class PullRequestCheckout:
         verify_pr_checkout(self.path, self._head, git=self._git)
 
     def refresh(self) -> None:
-        self._git.refresh_pr_head(self.path, self._head)
+        PreparedWorktree(
+            self.path,
+            self._git,
+            self._head,
+            _refresh=True,
+            _root_pr_head=self._head_if_root(self.path),
+        ).refresh()
 
     def has_unpublished_work(self, head_sha: str, *, allow_behind: bool) -> bool:
         return self._git.has_unpublished_work(self.path, head_sha, allow_behind=allow_behind)
+
+    def _head_if_root(self, path: Path) -> tuple[str, str] | None:
+        if path.resolve() == main_repo_path(self._workdir, self._head[1]).resolve():
+            return self._head
+        return None
 
     def _current_selection(self) -> "PullRequestCheckout":
         return select_pull_request_checkout(
@@ -758,7 +800,10 @@ def _prepare_worktree(
         # If upstream tracks the working branch, leave it to the best-effort refresh.
         if tracking is None or tracking[0] != "upstream":
             git.fetch_upstream(main, parent)
-    return _reuse_worktree(existing, item, git, creation)
+    checkout = _reuse_worktree(existing, item, git, creation)
+    if is_pr and existing.resolve() == main.resolve():
+        return replace(checkout, _root_pr_head=branch_repo)
+    return checkout
 
 
 def _reuse_worktree(

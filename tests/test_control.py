@@ -8496,6 +8496,53 @@ def test_code_rechecks_pr_tracking_after_the_merge_hook(monkeypatch, tmp_path, l
     assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "feature")
 
 
+@pytest.mark.parametrize("action", ["edit", "code"])
+def test_pr_launch_does_not_use_root_after_branch_switch(
+    monkeypatch, tmp_path, local_checkout_git, observe_lock_contention, action
+):
+    session, checkout, _, launch_agent = _coding_session(monkeypatch, tmp_path, [])
+    checkout.rmdir()
+    main = tmp_path / "owner_repo"
+    git = local_checkout_git
+    # Tracking alone does not distinguish the two local branches.
+    git(main, "branch", "--track", "next", "origin/main")
+    pr = replace(
+        _work_item(number=1, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+    )
+    session.work_items = [pr]
+    session.config = replace(
+        session.config, editors={"code": EditorConfig(command="code", needs_pane=False)}
+    )
+    github = session.backend.github_client = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("main", pr.repo)
+    github.fetch_linked_issues_for_pull_request.return_value = ()
+    monkeypatch.setattr(control_module, "prepare_worktree", repo_worktree.prepare_worktree)
+    launch_editor = MagicMock()
+    monkeypatch.setattr(control_module.agent_execution.executor, "launch_editor", launch_editor)
+    wait_for_root = observe_lock_contention(git_module._repository_locks, (main, "FETCH_HEAD"))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with session.git.checkout_refresh_lock(main):
+            opening = pool.submit(getattr(session, action), target="owner/repo#PR-1")
+            assert wait_for_root(), f"{action} did not wait for the root switch"
+            origin = tmp_path / "origin"
+            git(origin, "branch", "next")
+            git(origin, "switch", "next")
+            git(main, "fetch", "origin")
+            git(main, "remote", "set-head", "origin", "next")
+            git(main, "switch", "next")
+        if action == "code":
+            with pytest.raises(RuntimeError, match="changed branches.*Retry"):
+                opening.result(5)
+            launch_agent.assert_not_called()
+        else:
+            assert Path(opening.result(5)["cwd"]) == checkout
+            assert git(checkout, "branch", "--show-current") == "main"
+            launch_editor.assert_called_once_with(["code"], cwd=str(checkout))
+    assert git(main, "branch", "--show-current") == "next"
+
+
 def test_dispatch_checks_out_pull_request_head_branch(monkeypatch, tmp_path, local_checkout_git):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
