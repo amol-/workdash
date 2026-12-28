@@ -107,7 +107,7 @@ def _simulate_checkout_git(cmd, cwd, origin="https://github.com/owner/repo.git")
         return subprocess.CompletedProcess(cmd, 0, stdout=str(cwd / ".git" / cmd[-1]))
     if cmd == ["git", "reset", "--hard", "--no-recurse-submodules"]:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-    if cmd[:4] == ["git", "config", "--null", "--get-regexp"] or cmd == [
+    if cmd[:4] == ["git", "config", "--null", "--get-regexp"] or cmd[:7] == [
         "git",
         "config",
         "--includes",
@@ -115,7 +115,6 @@ def _simulate_checkout_git(cmd, cwd, origin="https://github.com/owner/repo.git")
         "--null",
         "--show-origin",
         "--get-regexp",
-        r"^includeif\.(onbranch:|hasconfig:).*\.path$",
     ]:
         return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
     if cmd == ["git", "rev-parse", "--show-toplevel"] and cwd.name == "owner_repo":
@@ -4962,16 +4961,57 @@ def test_origin_discovery_accepts_rewritten_local_path_with_non_utf8_bytes(
     assert git(main, "rev-parse", "origin/issue-43") == git(mirror, "rev-parse", "issue-43")
 
 
+def test_upstream_fetch_reselects_requested_parent_after_waiting(
+    tmp_path, checkout_clone, monkeypatch, observe_lock_contention
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, git = checkout_clone
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    for parent in ("first", "second"):
+        remote = tmp_path / f"{parent}.git"
+        git(tmp_path, "clone", "--bare", str(main), str(remote))
+        git(main, "config", f"url.{remote}.insteadOf", f"https://github.com/{parent}/repo.git")
+    requested = tmp_path / "first.git"
+    expected = git(
+        requested,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        "HEAD^{tree}",
+        "-p",
+        "HEAD",
+        "-m",
+        "Advance the requested parent",
+    )
+    git(requested, "update-ref", "refs/heads/main", expected)
+    git(main, "remote", "add", "upstream", "https://github.com/original/repo.git")
+    git(main, "config", "--add", "remote.upstream.fetch", "+refs/heads/main:refs/heads/busy")
+    busy = (main.resolve() / ".git", "branch-ref:refs/heads/busy")
+    wait_for_fetch = observe_lock_contention(git_module._repository_locks, busy)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with git_module._repository_locks[busy]:
+            fetching = pool.submit(GitHelper().fetch_upstream, main, "first/repo")
+            assert wait_for_fetch()
+            assert git(main, "config", "remote.upstream.url") == "https://github.com/first/repo.git"
+            git(main, "remote", "set-url", "upstream", "https://github.com/second/repo.git")
+        fetching.result(5)
+    assert git(main, "rev-parse", "upstream/main") == expected
+
+
 @pytest.mark.parametrize("first", ["fetch", "switch"])
-@pytest.mark.parametrize("include_location", ["external", "tracked"])
-def test_root_fetch_uses_one_branch_conditional_config_during_switch(
+@pytest.mark.parametrize("include_location", ["external", "tracked", "tracked-shared"])
+def test_fetch_uses_one_included_config_during_root_switch(
     tmp_path, checkout_clone, monkeypatch, observe_lock_contention, first, include_location
 ):
     from concurrent.futures import ThreadPoolExecutor
 
     main, git = checkout_clone
     remote = tmp_path / "remote.git"
-    conditional = (main if include_location == "tracked" else tmp_path) / "on-main.gitconfig"
+    tracked = include_location != "external"
+    conditional = (main if tracked else tmp_path) / "on-main.gitconfig"
     git(
         tmp_path,
         "config",
@@ -4980,7 +5020,7 @@ def test_root_fetch_uses_one_branch_conditional_config_during_switch(
         "remote.origin.fetch",
         "+refs/heads/main:refs/heads/only-on-main",
     )
-    if include_location == "tracked":
+    if tracked:
         git(main, "config", "user.name", "Test")
         git(main, "config", "user.email", "test@example.com")
         git(main, "add", conditional.name)
@@ -4990,14 +5030,26 @@ def test_root_fetch_uses_one_branch_conditional_config_during_switch(
     git(main, "fetch", "origin")
     git(main, "remote", "set-head", "origin", "main")
     git(main, "switch", "-c", "previous-default")
-    if include_location == "tracked":
+    if tracked:
         conditional.write_text("[user]\n\temail = previous@example.com\n")
         git(main, "commit", "-am", "Keep only identity on previous default")
-    git(main, "config", "includeIf.onbranch:main.path", str(conditional))
+    fetch_path = main
+    if include_location == "tracked-shared":
+        fetch_path = tmp_path / "owner_repo_42"
+        git(main, "worktree", "add", str(fetch_path), "issue-42")
+        git(main, "config", "include.path", str(conditional))
+    else:
+        git(main, "config", "includeIf.onbranch:main.path", str(conditional))
     paused, resume = Event(), Event()
     run = subprocess.run
     helper = GitHelper()
-    fetch, switch = helper.fetch_origin, helper.fast_forward_default_branch
+
+    def fetch():
+        helper.fetch_origin(fetch_path)
+
+    def switch():
+        helper.fast_forward_default_branch(main)
+
     if first == "fetch":
         first_op, second_op = fetch, switch
         paused_command = [*_FETCH, "--atomic", "--prune", "--no-write-fetch-head", "origin"]
@@ -5016,10 +5068,10 @@ def test_root_fetch_uses_one_branch_conditional_config_during_switch(
     monkeypatch.setattr(subprocess, "run", pause_git)
     wait_for_second = observe_lock_contention(git_module._repository_locks, wait_key)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first_task = pool.submit(first_op, main)
+        first_task = pool.submit(first_op)
         try:
             assert paused.wait(5)
-            second_task = pool.submit(second_op, main)
+            second_task = pool.submit(second_op)
             assert wait_for_second(), f"the second operation did not wait for the {first}"
             assert git(main, "branch", "--show-current") == "previous-default"
         finally:

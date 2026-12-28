@@ -25,7 +25,7 @@ from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 _GitLock = LockType | RLock
 _repository_locks_guard = Lock()
 _repository_locks: WeakValueDictionary[Path | tuple[Path, str], _GitLock] = WeakValueDictionary()
-_root_switches: dict[Path, tuple[str, set[str] | None]] = {}  # Protected by the writer.
+_root_switches: dict[Path, tuple[Path, str, set[str] | None]] = {}  # Protected by the writer.
 
 
 # Linked worktree HEADs are private; fetch never updates them.
@@ -702,17 +702,11 @@ class GitHelper:
 
     def fetch_upstream(self, checkout: Path, repo: str | None = None) -> None:
         """Set the fork's parent when preparing a checkout, then fetch its base refs."""
-        selected_url = None
 
         def prepare_upstream() -> str:
-            nonlocal selected_url
-            if (
-                selected_url is None
-                and repo is not None
-                and (
-                    self._upstream_source(checkout)[1] != repo.lower()
-                    or (self.remote_repo(checkout, "upstream") or "").lower() != repo.lower()
-                )
+            if repo is not None and (
+                self._upstream_source(checkout)[1] != repo.lower()
+                or (self.remote_repo(checkout, "upstream") or "").lower() != repo.lower()
             ):
                 existing = subprocess.run(
                     ["git", "remote", "get-url", "upstream"],
@@ -728,10 +722,6 @@ class GitHelper:
                     capture_output=True,
                     text=True,
                 )
-            url = self._fetch_url(checkout, "upstream")
-            if selected_url is not None and url != selected_url:
-                raise RuntimeError(f"Upstream changed while waiting to fetch in {checkout}.")
-            selected_url = url
             return "upstream"
 
         try:
@@ -2096,7 +2086,9 @@ class GitHelper:
                 if not writer.acquire(blocking=wait):
                     break
                 locks.callback(writer.release)
-                destination, affected_remotes = _root_switches.get(resolved, (None, None))
+                root, destination, affected_remotes = _root_switches.get(
+                    common_dir
+                ) or _root_switches.get(resolved, (resolved, None, None))
                 switch_pending = (
                     destination is not None
                     and (
@@ -2106,13 +2098,13 @@ class GitHelper:
                     )
                     and subprocess.run(
                         ["git", "symbolic-ref", "--quiet", "HEAD"],
-                        cwd=checkout,
+                        cwd=root,
                         capture_output=True,
                     ).stdout
                     != os.fsencode(f"{destination}\n")
                 )
                 if switch_pending:
-                    busy = self.checkout_refresh_lock(checkout)
+                    busy = self.checkout_refresh_lock(root)
                 else:
                     # Once HEAD has moved, the hook can finish on its own; the writer
                     # prevents a new switch from changing which config the fetch reads.
@@ -2148,22 +2140,24 @@ class GitHelper:
     @contextmanager
     def _root_switch_config(self, checkout: Path, destination: str) -> Iterator[None]:
         """Coordinate branch-dependent fetch config without locking through native hooks."""
-        affected_remotes = self._conditional_fetch_config(checkout)
-        if affected_remotes is not None and not affected_remotes:
+        shared, affected_remotes = self._switch_fetch_config(checkout)
+        if not shared and affected_remotes is not None and not affected_remotes:
             yield
             return
         root = checkout.resolve()
-        writer = self._repository_write_lock(checkout)
+        common_dir = self.get_git_path("config", checkout).parent.resolve()
+        writer = _git_write_lock(common_dir)
+        key = common_dir if shared else root
         with writer:
-            _root_switches[root] = (destination, affected_remotes)
+            _root_switches[key] = (root, destination, affected_remotes)
         try:
             yield
         finally:
             with writer:
-                del _root_switches[root]
+                del _root_switches[key]
 
-    def _conditional_fetch_config(self, checkout: Path) -> set[str] | None:
-        """Return remotes affected by conditional includes, or None for any remote."""
+    def _switch_fetch_config(self, checkout: Path) -> tuple[bool, set[str] | None]:
+        """Report whether includes affect linked worktrees and which remotes may change."""
         includes = subprocess.run(
             [
                 "git",
@@ -2173,33 +2167,40 @@ class GitHelper:
                 "--null",
                 "--show-origin",
                 "--get-regexp",
-                r"^includeif\.(onbranch:|hasconfig:).*\.path$",
+                r"^include(if\..*)?\.path$",
             ],
             cwd=checkout,
             capture_output=True,
         )
         if includes.returncode:
-            return set() if includes.returncode == 1 and not includes.stderr else None
-        affected_remotes: set[str] = set()
+            return (
+                (False, set()) if includes.returncode == 1 and not includes.stderr else (True, None)
+            )
+        affected_remotes: set[str] | None = set()
         roots = (Path(os.path.abspath(checkout)), checkout.resolve())
         records = includes.stdout.removesuffix(b"\0").split(b"\0")
         for origin, entry in zip(records[::2], records[1::2], strict=True):
-            _, _, value = entry.partition(b"\n")
+            include_key, _, value = entry.partition(b"\n")
             if not origin.startswith(b"file:") or not value:
-                return None
+                return True, None
             source = Path(os.fsdecode(origin.removeprefix(b"file:")))
             path = checkout / source.parent / os.fsdecode(value)
-            # Keep the guard for missing or uninspectable files and nested includes,
-            # rather than trying to evaluate Git's include graph ourselves.
-            if not os.path.isfile(path):
-                return None
-            # A switch can replace either an included file or a tracked symlink to it.
+            # A switch can replace either an included file or a tracked symlink to it,
+            # changing what linked worktrees read through the shared Git config.
             if any(
                 candidate.is_relative_to(root) and not candidate.is_relative_to(root / ".git")
-                for candidate in (Path(os.path.abspath(path)), path.resolve())
+                for candidate in (Path(os.path.abspath(path)), Path(os.path.realpath(path)))
                 for root in roots
             ):
-                return None
+                return True, None
+            if affected_remotes is None or not include_key.startswith(
+                (b"includeif.onbranch:", b"includeif.hasconfig:")
+            ):
+                continue
+            # Leave nested or unreadable conditional includes to Git.
+            if not os.path.isfile(path):
+                affected_remotes = None
+                continue
             relevant = subprocess.run(
                 [
                     "git",
@@ -2216,14 +2217,16 @@ class GitHelper:
                 capture_output=True,
             )
             if relevant.returncode not in (0, 1) or relevant.stderr:
-                return None
+                affected_remotes = None
+                continue
             for key in relevant.stdout.split(b"\0")[:-1]:
                 name, _, setting = key.removeprefix(b"remote.").rpartition(b".")
                 # A remote URL can activate hasconfig includes that affect other remotes.
                 if not key.startswith(b"remote.") or not name or setting == b"url":
-                    return None
+                    affected_remotes = None
+                    break
                 affected_remotes.add(os.fsdecode(name))
-        return affected_remotes
+        return False, affected_remotes
 
     def _fetch_refspecs(self, checkout: Path, remote: str) -> list[str]:
         result = subprocess.run(
