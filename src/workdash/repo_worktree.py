@@ -300,12 +300,13 @@ def prepare_branch_diff(
         if not same_repo:
             if refresh_existing_upstream:
                 checkout._refresh_branch()
-            # A new checkout already fetched the selected parent's refs.
+            # Creation already fetched tracking refs, but those may not seed the comparison.
             comparison = git.fork_diff_base(
                 checkout.path,
                 item.repo,
                 base,
-                refresh=refresh_existing_upstream and checkout._fork_parent is not None,
+                refresh=refresh_existing_upstream,
+                refresh_tracking=checkout._fork_parent is not None,
                 base_oids=legacy_base_oids,
             )
             git.record_fork_diff_checkout(checkout.path, item, head)

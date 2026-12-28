@@ -887,6 +887,7 @@ class GitHelper:
         branch: str,
         *,
         refresh: bool,
+        refresh_tracking: bool = True,
         base_oids: tuple[str, ...] | None = None,
     ) -> str:
         """Use a comparison cache that is independent of the clone's upstream alias."""
@@ -900,7 +901,7 @@ class GitHelper:
             try:
                 upstream_url, parent = self._upstream_source(checkout)
                 if parent == repo.lower():
-                    if refresh:
+                    if refresh and refresh_tracking:
                         self._refresh_upstream_comparison(checkout, parent)
                     else:
                         self._fetch_comparison_refs(checkout, "upstream", parent)

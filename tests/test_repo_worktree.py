@@ -6322,6 +6322,32 @@ def test_fork_branch_diff_skips_ambiguous_linked_issue_checkouts(tmp_path, fork_
     assert "+selected PR edit" in git(path, "diff", base, "--", "proposal.txt")
 
 
+def test_new_dashboard_fork_diff_refreshes_warm_base_with_shorthand_mapping(
+    tmp_path, fork_comparison
+):
+    main, fork, git, github = fork_comparison
+    helper = GitHelper()
+    clone = tmp_path / "fork_repo"
+    github.clone_repository("fork/repo", clone)
+    git(clone, "config", "remote.upstream.url", "https://github.com/owner/repo.git")
+    git(clone, "config", "remote.upstream.fetch", "+refs/heads/main:remotes/upstream/main")
+
+    checkout, base = prepare_branch_diff(
+        str(tmp_path), make_pr(), git=helper, github_client=github, refresh_existing_upstream=True
+    )
+    assert helper.get_changed_files(base, checkout) == ["proposal.txt"]
+
+    git(main, "merge", "--no-edit", "issue-42")
+    git(fork, "update-ref", "refs/heads/issue-43", "issue-42")
+    github.fetch_branchdiff_comparison.return_value = ("main", ("issue-43", "fork/repo"), None)
+    new_checkout, new_base = prepare_branch_diff(
+        str(tmp_path), make_pr(43), git=helper, github_client=github, refresh_existing_upstream=True
+    )
+    assert new_checkout == tmp_path / "fork_repo_43"
+    assert git(new_checkout, "rev-parse", new_base) == git(main, "rev-parse", "main")
+    assert helper.get_changed_files(new_base, new_checkout) == []
+
+
 @pytest.mark.parametrize(
     "policy",
     [
@@ -6451,9 +6477,11 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
     parent_fetches = [
         cmd for cmd in fetches if "upstream" in cmd or "https://github.com/owner/repo.git" in cmd
     ]
-    assert [cmd[-1] for cmd in parent_fetches] == ["upstream"] * (
+    tracking_fetches = [cmd for cmd in parent_fetches if "--refmap=" not in cmd]
+    assert [cmd[-1] for cmd in tracking_fetches] == ["upstream"] * (
         3 if policy == "terminal-tracks-upstream" else 2
     )
+    assert len(parent_fetches) == len(tracking_fetches) + (policy == "new-dashboard-checkout")
     assert git(checkout, "rev-parse", "upstream/main") == new_base
     assert git(checkout, "rev-parse", base) == new_base
     assert helper.get_changed_files(base, checkout) == []
