@@ -807,23 +807,23 @@ class GitHelper:
         self, main_path: Path, branch: str, *, missing_ok: bool = False
     ) -> bool:
         ref = f"refs/heads/{branch}"
-        result = subprocess.run(
-            ["git", "ls-remote", "--exit-code", "--heads", "origin", ref],
-            cwd=main_path,
-            capture_output=True,
-            text=True,
-            errors="surrogateescape",
-        )
-        if result.returncode == 2 and missing_ok:
-            return False
-        if result.returncode:
-            raise RuntimeError(
-                f"Failed to find origin/{branch}: {result.stderr.strip() or 'branch not found'}"
-            )
         refspec = f"+{ref}:refs/remotes/origin/{branch}"
         try:
             # Callers use the tracking ref or a known SHA, so checkout-local work needn't wait.
             with self._fetch_write_guard(main_path, "origin", source_ref=ref) as (_, fetch_specs):
+                result = subprocess.run(
+                    ["git", "ls-remote", "--exit-code", "--heads", "origin", ref],
+                    cwd=main_path,
+                    capture_output=True,
+                    text=True,
+                    errors="surrogateescape",
+                )
+                if result.returncode == 2 and missing_ok:
+                    return False
+                if result.returncode:
+                    raise RuntimeError(
+                        f"Failed to find origin/{branch}: {result.stderr.strip() or 'branch not found'}"
+                    )
                 subprocess.run(
                     [
                         "git",
@@ -974,30 +974,42 @@ class GitHelper:
 
     def refresh_origin_head(self, main_path: Path, *, configure_fetch: bool = True) -> None:
         """Fetch the current default branch and update origin/HEAD."""
-        remote_head = subprocess.run(
-            ["git", "ls-remote", "--symref", "origin", "HEAD"],
-            cwd=main_path,
-            check=True,
-            capture_output=True,
-            text=True,
-            errors="surrogateescape",
-        ).stdout
-        default_ref = next(
-            (
-                line.removeprefix("ref: ").partition("\t")[0]
-                for line in remote_head.split("\n")
-                if line.startswith("ref: ")
-            ),
-            None,
-        )
-        if default_ref is None or not default_ref.startswith("refs/heads/"):
-            raise RuntimeError("Failed to determine origin's default branch.")
-        branch = default_ref.removeprefix("refs/heads/")
-        fetch_spec = f"+{default_ref}:refs/remotes/origin/{branch}"
-        with self._fetch_write_guard(main_path, "origin", source_ref=default_ref) as (
+        default_ref = ""
+        origin_url = None
+
+        def discover_default_ref() -> str:
+            nonlocal default_ref, origin_url
+            url = self._fetch_url(main_path, "origin")
+            # Waiting for a checkout can change Git's effective origin without changing its name.
+            if url == origin_url:
+                return default_ref
+            remote_head = subprocess.run(
+                ["git", "ls-remote", "--symref", "origin", "HEAD"],
+                cwd=main_path,
+                check=True,
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+            ).stdout
+            default_ref = next(
+                (
+                    line.removeprefix("ref: ").partition("\t")[0]
+                    for line in remote_head.split("\n")
+                    if line.startswith("ref: ")
+                ),
+                "",
+            )
+            if not default_ref.startswith("refs/heads/"):
+                raise RuntimeError("Failed to determine origin's default branch.")
+            origin_url = url
+            return default_ref
+
+        with self._fetch_write_guard(main_path, "origin", source_ref=discover_default_ref) as (
             _,
             fetch_specs,
         ):
+            branch = default_ref.removeprefix("refs/heads/")
+            fetch_spec = f"+{default_ref}:refs/remotes/origin/{branch}"
             if (
                 configure_fetch
                 and fetch_spec not in fetch_specs
@@ -2036,7 +2048,7 @@ class GitHelper:
         checkout: Path,
         select_remote: str | Callable[[], str | None],
         *,
-        source_ref: str | None = None,
+        source_ref: str | Callable[[], str] | None = None,
         wait: bool = True,
     ) -> Iterator[tuple[str | None, list[str]]]:
         """Keep the writer only once no configured fetch destination is busy."""
@@ -2061,7 +2073,8 @@ class GitHelper:
                     # prevents a new switch from changing which config the fetch reads.
                     remote = select_remote() if callable(select_remote) else select_remote
                     specs = self._fetch_refspecs(checkout, remote) if remote is not None else []
-                    for ref in sorted(self._fetch_branch_refs(checkout, specs, source_ref)):
+                    source = source_ref() if callable(source_ref) else source_ref
+                    for ref in sorted(self._fetch_branch_refs(checkout, specs, source)):
                         busy = self._branch_ref_lock(common_dir, ref)
                         if not busy.acquire(blocking=False):
                             break
@@ -2071,7 +2084,7 @@ class GitHelper:
                         return
             if not wait:
                 break
-            # Other checkouts need the writer. Re-read remote selection and mappings after waiting.
+            # Other checkouts need the writer. Redo selection and mappings after waiting.
             if switch_pending:
                 # Git doesn't signal when HEAD moves, and the refresh lock outlives that move.
                 if busy.acquire(timeout=0.1):

@@ -1795,13 +1795,18 @@ def test_issue_branch_selection_with_real_git(tmp_path, monkeypatch, case):
         assert git(worktree, "rev-parse", "HEAD") == expected
 
 
-def test_origin_branch_lookup_does_not_treat_remote_failure_as_missing(tmp_path, monkeypatch):
-    def fail(command, **kwargs):
-        return subprocess.CompletedProcess(command, 128, stdout="", stderr="access denied")
+def test_origin_branch_lookup_does_not_treat_remote_failure_as_missing(checkout_clone, monkeypatch):
+    main, _ = checkout_clone
+    run = subprocess.run
 
-    monkeypatch.setattr(subprocess, "run", fail)
-    with pytest.raises(RuntimeError, match="access denied"):
-        GitHelper().fetch_origin_branch(tmp_path, "issue-42", missing_ok=True)
+    def fail_lookup(command, **kwargs):
+        if command[:2] == ["git", "ls-remote"]:
+            return subprocess.CompletedProcess(command, 128, stdout="", stderr="access denied")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_lookup)
+    with pytest.raises(RuntimeError, match="Failed to find origin/issue-42: access denied"):
+        GitHelper().fetch_origin_branch(main, "issue-42", missing_ok=True)
 
 
 @pytest.mark.parametrize(
@@ -4687,6 +4692,68 @@ def test_root_fetch_uses_one_branch_conditional_config_during_switch(
         assert not git(main, "branch", "--list", "only-on-main")
     else:
         assert git(main, "rev-parse", "only-on-main") == git(remote, "rev-parse", "main")
+
+
+@pytest.mark.parametrize("case", ["default-url-change", "review-url-change", "default-same-url"])
+def test_explicit_origin_fetch_uses_one_remote_during_root_switch(
+    tmp_path, checkout_clone, monkeypatch, observe_lock_contention, case
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, git = checkout_clone
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    primary = tmp_path / "primary.git"
+    mirror = tmp_path / "mirror.git"
+    git(tmp_path, "clone", "--bare", str(main), str(primary))
+    if case == "default-same-url":
+        git(main, "remote", "set-url", "origin", str(primary))
+    else:
+        git(tmp_path, "clone", "--bare", str(primary), str(mirror))
+        git(mirror, "branch", "-m", "main", "mirror-default")
+        git(main, "remote", "set-url", "origin", str(mirror))
+        conditional = tmp_path / "on-previous-default.gitconfig"
+        git(main, "config", "--file", str(conditional), f"url.{primary}.insteadOf", str(mirror))
+        git(main, "config", "includeIf.onbranch:previous-default.path", str(conditional))
+    git(main, "switch", "-c", "previous-default")
+    git(main, "fetch", "origin")
+    git(main, "remote", "set-head", "origin", "main")
+    git(main, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/busy")
+
+    run = subprocess.run
+    default_lookups = []
+
+    def record_lookup(command, **kwargs):
+        result = run(command, **kwargs)
+        if command[:3] == ["git", "ls-remote", "--symref"]:
+            default_lookups.append(result.stdout)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", record_lookup)
+    helper = GitHelper()
+    busy = (main.resolve() / ".git", "branch-ref:refs/heads/busy")
+    wait_for_fetch = observe_lock_contention(git_module._repository_locks, busy)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with git_module._repository_locks[busy]:
+            if case == "review-url-change":
+                refreshing = pool.submit(helper.fetch_origin_branch, main, "main", missing_ok=True)
+            else:
+                refreshing = pool.submit(helper.refresh_origin_head, main)
+            assert wait_for_fetch(), "refresh did not wait for the primary's local destination"
+            pool.submit(helper.fast_forward_default_branch, main).result(5)
+        result = refreshing.result(5)
+
+    assert git(main, "branch", "--show-current") == "main"
+    if case == "review-url-change":
+        assert result is False
+    elif case == "default-url-change":
+        assert git(main, "symbolic-ref", "refs/remotes/origin/HEAD") == (
+            "refs/remotes/origin/mirror-default"
+        )
+        assert git(main, "rev-parse", "origin/HEAD") == git(mirror, "rev-parse", "HEAD")
+    else:
+        assert len(default_lookups) == 1
+        assert git(main, "symbolic-ref", "refs/remotes/origin/HEAD") == "refs/remotes/origin/main"
+        assert git(main, "rev-parse", "refs/heads/busy") == git(primary, "rev-parse", "HEAD")
 
 
 def test_excluded_fetch_mapping_does_not_delay_unrelated_checkout(
