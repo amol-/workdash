@@ -3024,7 +3024,11 @@ def test_split_checkout_hook_matches_native_checkout(
         shadow.mkdir()
         (shadow / "git-sh-setup").write_text("exit 42\n")
         monkeypatch.setenv("PATH", f"{shadow}{os.pathsep}{os.environ['PATH']}")
-        shell_setup = ". git-sh-setup\nif read -r unexpected; then exit 43; fi\n"
+        monkeypatch.delenv("GIT_EXEC_PATH", raising=False)
+        shell_setup = (
+            'test -r "${GIT_EXEC_PATH:?missing Git exec path}/git-sh-setup"\n'
+            ". git-sh-setup\nif read -r unexpected; then exit 43; fi\n"
+        )
     hook.write_text(
         f"{shebang}"
         "set -e\n"
@@ -4031,6 +4035,53 @@ def test_merge_defers_while_fork_default_checkout_is_being_cloned(
     assert merge_status(checkout) == "unpublished"
 
 
+def test_root_switch_to_pr_branch_waits_until_merge_finishes(
+    tmp_path, checkout_clone, observe_lock_contention
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from workdash.repo_worktree import select_pull_request_checkout
+
+    main, git = checkout_clone
+    remote = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(remote, "branch", "feature")
+    git(remote, "branch", "issue-44")
+    git(remote, "symbolic-ref", "HEAD", "refs/heads/feature")
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    hook = main / ".git/hooks/post-checkout"
+    hook.write_text('#!/bin/sh\n[ "${PWD##*/}" != owner_repo ] || touch unpublished\n')
+    hook.chmod(0o755)
+    helper = GitHelper()
+    issue, pr = make_issue(), make_pr(99)
+    head = ("feature", pr.repo)
+    sha = git(remote, "rev-parse", "feature")
+    wait_for_switch = observe_lock_contention(
+        git_module._repository_locks, (main / ".git", "refs/heads/feature")
+    )
+
+    def select():
+        return select_pull_request_checkout(
+            str(tmp_path), issue, pr, head, explicit=True, git=helper
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        checkout = select()
+        assert not checkout.exists()
+        with checkout.protect_merge(sha) as status:
+            assert status == "authorized"
+            creating = pool.submit(ensure_worktree, str(tmp_path), make_issue(44), git=helper)
+            assert wait_for_switch(), "the root switch did not wait for the merge"
+            assert git(main, "branch", "--show-current") == "main"
+            assert not (main / "unpublished").exists()
+        assert creating.result(5) == str(tmp_path / "owner_repo_44")
+
+    checkout = select()
+    assert checkout.path == main
+    with checkout.protect_merge(sha) as status:
+        assert status == "unpublished"
+
+
 def test_fork_default_checkout_cannot_fast_forward_during_merge(
     tmp_path, monkeypatch, checkout_clone, observe_lock_contention
 ):
@@ -4366,6 +4417,322 @@ def test_pr_creation_coordinates_pull_from_origin(
         checkout = Path(creating.result(5))
     assert git(checkout, "branch", "--show-current") == "issue-43"
     assert git(existing, "rev-parse", "HEAD") == new
+
+
+@pytest.mark.parametrize(
+    ("fetch", "source", "name", "wildcard"),
+    [
+        pytest.param("pull", "incoming-", b"43", False, id="pull-exact"),
+        pytest.param("pull", "incoming-", b"43", True, id="pull-wildcard"),
+        pytest.param("review", "in\u2028coming-", b"43", True, id="review-unicode"),
+        pytest.param("default", "incoming-", b"43", True, id="default"),
+        pytest.param("origin", "incoming-", b"\xff", False, id="origin-non-utf8-exact"),
+        pytest.param("origin", "incoming-", b"\xff", True, id="origin-non-utf8-wildcard"),
+    ],
+)
+def test_checkout_waits_for_fetch_writing_its_local_branch(
+    tmp_path, checkout_clone, observe_lock_contention, pause_git_hook, fetch, source, name, wildcard
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    git(main, "fetch", "origin")
+    git(main, "worktree", "add", str(tmp_path / "owner_repo_42"), "issue-42")
+    git(main, "branch", "unrelated")
+    old = git(remote, "rev-parse", "main")
+    advanced = git(
+        remote,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        f"{old}^{{tree}}",
+        "-p",
+        old,
+        "-m",
+        "advance issue 43",
+    )
+    suffix = os.fsdecode(name)
+    branch = f"issue-{suffix}"
+    remote_branch = f"{source}{suffix}"
+    ref = f"refs/heads/{branch}"
+    remote_ref = f"refs/heads/{remote_branch}"
+    pattern = "*" if wildcard else suffix
+    git(main, "update-ref", ref, old)
+    git(remote, "update-ref", remote_ref, advanced)
+    if fetch == "default":
+        git(remote, "symbolic-ref", "HEAD", remote_ref)
+    git(
+        main,
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        f"+refs/heads/{source}{pattern}:refs/heads/issue-{pattern}",
+    )
+    if fetch in {"review", "default"}:
+        git(main, "config", "--add", "remote.origin.fetch", f"^{remote_ref}")
+    gate, wait_for_hook = pause_git_hook
+    paused = tmp_path / "paused"
+    hook = main / ".git/hooks/reference-transaction"
+    hook.write_bytes(
+        os.fsencode(
+            "#!/bin/sh\n"
+            f'if [ "$1" = prepared ] && LC_ALL=C grep -aFxq "{old} {advanced} {ref}" && '
+            f'mkdir "{paused}" 2>/dev/null; then\n'
+            f"  exec {gate}\n"
+            "fi\n"
+        )
+    )
+    hook.chmod(0o755)
+    wait_for_branch = observe_lock_contention(
+        git_module._repository_locks, (main / ".git", f"branch-ref:{ref}")
+    )
+    checkout = tmp_path / "owner_repo_43"
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        if fetch == "review":
+            fetching = pool.submit(GitHelper().fetch_origin_branch, main, remote_branch)
+        elif fetch == "default":
+            fetching = pool.submit(GitHelper().refresh_origin_head, main)
+        elif fetch == "origin":
+            fetching = pool.submit(GitHelper().fetch_origin, main)
+        else:
+            fetching = pool.submit(ensure_worktree, str(tmp_path), make_issue(42))
+        with wait_for_hook(f"fetch did not start updating {ref!r}", worker=fetching):
+            if fetch == "origin":
+                # Issue checkouts derive their branch names from the issue number.
+                creating = pool.submit(GitHelper().create_worktree, main, checkout, branch, None)
+            else:
+                creating = pool.submit(ensure_worktree, str(tmp_path), make_issue(43))
+            assert wait_for_branch(), "checkout setup did not wait for the fetch's branch update"
+            assert git(main, "rev-parse", ref) == old
+            unrelated = tmp_path / "unrelated"
+            pool.submit(GitHelper().create_worktree, main, unrelated, "unrelated", None).result(5)
+            assert git(unrelated, "branch", "--show-current") == "unrelated"
+        fetching.result(5)
+        creating.result(5)
+    assert subprocess.check_output(["git", "symbolic-ref", "HEAD"], cwd=checkout) == (
+        b"refs/heads/issue-" + name + b"\n"
+    )
+    assert git(checkout, "rev-parse", "HEAD") == advanced != old
+
+
+def test_fetch_waiting_for_checkout_does_not_block_unrelated_checkout(
+    tmp_path, checkout_clone, monkeypatch, observe_lock_contention
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(main, "branch", "issue-44")
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "branch", "-D", "issue-44")
+    old = git(remote, "rev-parse", "issue-43")
+    advanced = git(
+        remote,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        f"{old}^{{tree}}",
+        "-p",
+        old,
+        "-m",
+        "advance issue 43",
+    )
+    source = "refs/heads/issue-43"
+    target = "refs/heads/fetch-target"
+    git(remote, "update-ref", source, advanced)
+    git(main, "update-ref", target, old)
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    git(main, "fetch", "origin")
+    existing = tmp_path / "owner_repo_42"
+    checkout = tmp_path / "owner_repo_43"
+    git(main, "worktree", "add", str(existing), "issue-42")
+    git(main, "config", "extensions.worktreeConfig", "true")
+    git(
+        existing,
+        "config",
+        "--worktree",
+        "--add",
+        "remote.origin.fetch",
+        f"+{source}:{source}",
+    )
+    resetting, resume = Event(), Event()
+    run = subprocess.run
+
+    def pause_checkout(command, **kwargs):
+        if command[:3] == ["git", "reset", "--hard"] and kwargs.get("cwd") == checkout:
+            resetting.set()
+            assert resume.wait(15)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", pause_checkout)
+    wait_for_branch = observe_lock_contention(
+        git_module._repository_locks, (main / ".git", f"branch-ref:{source}")
+    )
+    target_key = (main / ".git", f"branch-ref:{target}")
+    wait_for_target = observe_lock_contention(git_module._repository_locks, target_key)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        # Hold the new target's guard without starting a second checkout.
+        with git_module._repository_locks[target_key]:
+            creating = pool.submit(ensure_worktree, str(tmp_path), make_issue(43))
+            try:
+                assert resetting.wait(5)
+                refreshing = pool.submit(ensure_worktree, str(tmp_path), make_issue(42))
+                assert wait_for_branch(), "refresh did not wait for the pending checkout"
+                unrelated = pool.submit(ensure_worktree, str(tmp_path), make_issue(44))
+                assert Path(unrelated.result(5)) == tmp_path / "owner_repo_44"
+                assert not refreshing.done()
+                git(existing, "config", "--worktree", "remote.origin.fetch", f"+{source}:{target}")
+            finally:
+                resume.set()
+            assert wait_for_target(), "refresh did not wait for the newly configured destination"
+            assert git(main, "rev-parse", target) == old
+        assert creating.result(5) == str(checkout)
+        assert refreshing.result(5) == str(existing)
+    assert git(main, "rev-parse", target) == advanced
+    assert git(tmp_path / "owner_repo_44", "rev-parse", "HEAD") == git(
+        remote, "rev-parse", "issue-44"
+    )
+
+
+def test_root_switch_waits_for_fetch_using_branch_conditional_config(
+    tmp_path, checkout_clone, monkeypatch, observe_lock_contention
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    git(main, "fetch", "origin")
+    git(main, "remote", "set-head", "origin", "main")
+    git(main, "switch", "-c", "previous-default")
+    conditional = tmp_path / "on-main.gitconfig"
+    git(
+        tmp_path,
+        "config",
+        "--file",
+        str(conditional),
+        "remote.origin.fetch",
+        "+refs/heads/main:refs/heads/only-on-main",
+    )
+    git(main, "config", "includeIf.onbranch:main.path", str(conditional))
+    fetching, resume = Event(), Event()
+    run = subprocess.run
+
+    def pause_fetch(command, **kwargs):
+        if command == [*_FETCH, "--atomic", "--prune", "--no-write-fetch-head", "origin"]:
+            fetching.set()
+            assert resume.wait(10)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", pause_fetch)
+    wait_for_switch = observe_lock_contention(
+        git_module._repository_locks, (main.resolve(), "branch-config")
+    )
+    helper = GitHelper()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fetch = pool.submit(helper.fetch_origin, main)
+        try:
+            assert fetching.wait(5)
+            switch = pool.submit(helper.fast_forward_default_branch, main)
+            assert wait_for_switch(), "root switch did not wait for the guarded fetch"
+            assert git(main, "branch", "--show-current") == "previous-default"
+        finally:
+            resume.set()
+        fetch.result(5)
+        switch.result(5)
+    assert git(main, "branch", "--show-current") == "main"
+    assert not git(main, "branch", "--list", "only-on-main")
+
+
+def test_excluded_fetch_mapping_does_not_delay_unrelated_checkout(
+    tmp_path, checkout_clone, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(main, "branch", "issue-44")
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(main, "branch", "-D", "issue-44")
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    git(remote, "branch", "incoming-43")
+    git(main, "config", "--add", "remote.origin.fetch", "+refs/heads/incoming-*:refs/heads/issue-*")
+    git(main, "config", "--add", "remote.origin.fetch", "^refs/heads/incoming-43")
+    checkout = tmp_path / "owner_repo_43"
+    resetting, resume = Event(), Event()
+    run = subprocess.run
+
+    def pause_checkout(command, **kwargs):
+        if command[:3] == ["git", "reset", "--hard"] and kwargs.get("cwd") == checkout:
+            resetting.set()
+            assert resume.wait(10)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", pause_checkout)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creating = pool.submit(ensure_worktree, str(tmp_path), make_issue(43))
+        try:
+            assert resetting.wait(5)
+            unrelated = pool.submit(ensure_worktree, str(tmp_path), make_issue(44)).result(5)
+            assert git(unrelated, "rev-parse", "HEAD") == git(remote, "rev-parse", "issue-44")
+        finally:
+            resume.set()
+        assert creating.result(5) == str(checkout)
+    assert git(checkout, "rev-parse", "HEAD") == git(remote, "rev-parse", "issue-43")
+
+
+@pytest.mark.parametrize("default_branch", [False, True], ids=["review", "default"])
+def test_explicit_fetch_does_not_wait_for_an_unrelated_local_branch(
+    tmp_path, checkout_clone, monkeypatch, default_branch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    main, git = checkout_clone
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "clone", "--bare", str(main), str(remote))
+    git(remote, "branch", "review-head")
+    git(remote, "symbolic-ref", "HEAD", "refs/heads/review-head")
+    git(main, "config", f"url.{remote}.insteadOf", "https://github.com/owner/repo.git")
+    git(main, "config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+    checkout = tmp_path / "issue-43"
+    resetting, resume = Event(), Event()
+    run = subprocess.run
+
+    def pause_checkout(command, **kwargs):
+        if command[:3] == ["git", "reset", "--hard"] and kwargs.get("cwd") == checkout:
+            resetting.set()
+            assert resume.wait(10)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", pause_checkout)
+    helper = GitHelper()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creating = pool.submit(helper.create_worktree, main, checkout, "issue-43", None)
+        try:
+            assert resetting.wait(5)
+            if default_branch:
+                fetching = pool.submit(helper.refresh_origin_head, main)
+            else:
+                fetching = pool.submit(helper.fetch_origin_branch, main, "review-head")
+            fetching.result(5)
+        finally:
+            resume.set()
+        creating.result(5)
+
+    sha = git(remote, "rev-parse", "review-head")
+    assert git(main, "rev-parse", "refs/remotes/origin/review-head") == sha
+    assert git(main, "rev-parse", "refs/heads/review-head") == sha
 
 
 def test_review_fetch_coordinates_tracking_ref_updates(

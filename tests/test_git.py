@@ -116,7 +116,13 @@ def test_fetch_origin_runs_git_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
     assert calls[-1] == (
         [*_FETCH, "--atomic", "--prune", "--no-write-fetch-head", "origin"],
-        {"cwd": tmp_path, "check": True, "capture_output": True, "text": True},
+        {
+            "cwd": tmp_path,
+            "check": True,
+            "capture_output": True,
+            "text": True,
+            "errors": "surrogateescape",
+        },
     )
 
 

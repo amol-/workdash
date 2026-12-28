@@ -401,6 +401,15 @@ class PullRequestCheckout:
                     yield "defer"
                     return
                 locks.callback(refresh.release)
+            branch, repo = self._head
+            main = main_repo_path(self._workdir, repo)
+            if _checkout_presence(main) == "directory":
+                # A root switch could otherwise put the PR head in an unchecked checkout.
+                branch_lock = self._git.branch_checkout_lock(main, branch)
+                if not branch_lock.acquire(blocking=False):
+                    yield "defer"
+                    return
+                locks.callback(branch_lock.release)
             current = self._current_selection()
             if current != self or _checkout_presence(current.path) == "private":
                 yield "defer"
