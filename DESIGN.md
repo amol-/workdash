@@ -32,6 +32,20 @@ error that says what went wrong, which issue, PR, or checkout was affected, and
 what the user can do next if known. Do not add recovery logic for rare cases
 that a person or the coding agent can resolve.
 
+## Dashboard session lifecycle
+
+On start or attach, a responding dashboard identifies its own Zellij session and
+TUI pane. Use that identity directly; do not reconstruct it from pane titles or
+add a separate tab-ownership protocol. If no server responds, use the
+`workdash-<port>` session and start the TUI using the existing startup checks.
+
+The `dashboard` tab and its panes titled `workdash ...` are reserved for
+Workdash. It may close or replace a reserved pane that is exited or running the
+wrong command. Keep a running TUI or assistant performing its expected role;
+move unrelated panes to `user` without killing them. Restore the TUI above the
+configured assistant, and leave work-group and item layouts intact. For ambiguous
+or exceptional states, prefer a clear error over complex recovery heuristics.
+
 ## Session and host rules
 
 **The Workdash TUI is intended for Zellij sessions created or recovered by its
@@ -72,8 +86,9 @@ otherwise, start Workdash outside Zellij.
   the command's environment, using a Zellij config without conflicting address or
   socket settings. Both variables accept `HOST[:PORT]`. Alternatively, delete the
   saved session and start fresh.
-- Concurrent dashboard restarts are not coordinated. A launcher refuses if it
-  observes a changed address record, but does not reconcile duplicate tabs.
+- Concurrent dashboard restarts and layout repairs are not coordinated. A
+  launcher refuses if it observes a changed address record, but does not
+  reconcile duplicate tabs or assistant panes.
 - Client commands may target any server. Their `--host` overrides
   `WORKDASH_HOST` only for that invocation.
 

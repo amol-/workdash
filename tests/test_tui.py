@@ -2249,7 +2249,7 @@ def test_terminal_failure_reports_details_and_clears_progress(
         )
 
     def fail_launch(command, *, timeout=None, **_kwargs):
-        if "list-panes" in command:
+        if "list-tabs" in command:
             return subprocess.CompletedProcess(command, 0, stdout="[]", stderr="")
         if "new-tab" in command:
             return subprocess.CompletedProcess(command, 0, stdout="2\n", stderr="")

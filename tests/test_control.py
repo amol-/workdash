@@ -4702,6 +4702,7 @@ def test_listeners_share_sources_and_stop_all_sockets_and_threads(monkeypatch, t
                 "addresses": [f"{address}:{port}" for address in hosts],
                 "session_id": None,
                 "socket_namespace": None,
+                "pane_id": None,
             }
         list_workdash_panes.assert_not_called()
         create_todo.assert_not_called()
@@ -5180,6 +5181,7 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
         zellij_session="project",
         zellij_session_id="test-instance",
         zellij_socket_namespace="test-namespace",
+        dashboard_pane_id="3",
         primary_address=("127.0.0.1", port),
     )
     server = app_module.WorkdashControlServer(session)
@@ -5205,6 +5207,7 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
                 "session": "project",
                 "session_id": "test-instance",
                 "socket_namespace": "test-namespace",
+                "pane_id": "3",
                 "primary_address": f"127.0.0.1:{port}",
             }
         request = opened[0]
@@ -5248,8 +5251,10 @@ def test_show_config_api_reports_session_agents_and_primary_address(monkeypatch)
             agents={
                 "codex": AgentConfig(analyze="codex exec", launch="codex"),
                 "claude": AgentConfig(analyze="claude -p", launch="claude"),
-                "pi": AgentConfig(launch="pi"),
+                "pi": AgentConfig(launch="pi --model 'custom model'"),
             },
+            conversational_agent="pi",
+            workdir="~/configured-workdir",
         ),
         backend=MagicMock(),
         work_items=[],
@@ -5272,8 +5277,10 @@ def test_show_config_api_reports_session_agents_and_primary_address(monkeypatch)
     assert payload["ok"] is True
     assert payload["result"] == {
         "agents": {"analyze": ["codex", "claude"], "code": ["codex", "claude", "pi"]},
+        "conversational_agent_command": ["pi", "--model", "custom model"],
         "editors": [],
         "server": {"host": "127.0.0.1", "port": 18765},
+        "workdir": "~/configured-workdir",
     }
 
 
@@ -9348,7 +9355,7 @@ def test_terminal_uses_current_zellij_session_without_an_override(monkeypatch, t
     )
 
     def run_zellij(argv, **kwargs):
-        if "list-panes" in argv:
+        if "list-tabs" in argv:
             return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
         if "new-tab" in argv:
             assert "--name=repo" in argv

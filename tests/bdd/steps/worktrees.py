@@ -145,6 +145,8 @@ def worktree_remote(tmp_path, monkeypatch, scenario_state):
                     "reviewThreads": {"nodes": []},
                 }
                 payload = json.dumps({"data": {"repository": {"pullRequest": discussion}}})
+            case _ if Path(command[0]).name == "zellij" and "list-tabs" in command:
+                payload = "[]"
             case _ if Path(command[0]).name == "zellij" and "new-tab" in command:
                 name = next(
                     arg.removeprefix("--name=") for arg in command if arg.startswith("--name=")

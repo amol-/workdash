@@ -83,6 +83,7 @@ class _DashboardIdentity(TypedDict):
     session_id: str | None
     socket_namespace: str | None
     primary_address: str | None
+    pane_id: str | None
 
 
 def probe_dashboard_session(address: str) -> _DashboardIdentity | None:
@@ -101,11 +102,15 @@ def probe_dashboard_session(address: str) -> _DashboardIdentity | None:
             session, info = client._dashboard_info(timeout=_DASHBOARD_PROBE_TIMEOUT_SECONDS)
             session_id = info.get("session_id")
             namespace = info.get("socket_namespace")
+            pane_id = info.get("pane_id")
             primary = info.get("primary_address")
             return {
                 "session": session,
                 "session_id": session_id if isinstance(session_id, str) and session_id else None,
                 "socket_namespace": namespace if isinstance(namespace, str) and namespace else None,
+                "pane_id": pane_id
+                if isinstance(pane_id, str) and pane_id.isascii() and pane_id.isdecimal()
+                else None,
                 "primary_address": primary if isinstance(primary, str) and primary else None,
             }
         except WorkdashControlError as error:

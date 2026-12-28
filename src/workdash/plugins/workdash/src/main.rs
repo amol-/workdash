@@ -77,6 +77,7 @@ fn execute(request_line: &str) -> serde_json::Value {
         Err(_) => return error_response("invalid_request"),
     };
     match request.get("command").and_then(|command| command.as_str()) {
+        Some("readiness") => serde_json::json!({"ok": true}),
         Some("move_panes") => move_panes(&request),
         _ => error_response("unknown_command"),
     }
@@ -101,11 +102,8 @@ fn move_panes(request: &serde_json::Value) -> serde_json::Value {
     };
     match get_tab_info(target_tab_id) {
         None => error_response("target_missing"),
-        // Zellij 0.46.1 moves panes by tab position, so a target whose stable ID
-        // no longer matches its position cannot be addressed safely.
-        Some(tab) if tab.position != target_tab_id => error_response("target_diverged"),
-        Some(tab) => {
-            break_panes_to_tab_with_index(&panes, tab.position, false);
+        Some(_) => {
+            break_panes_to_tab_with_id(&panes, target_tab_id, false);
             serde_json::json!({"ok": true})
         }
     }

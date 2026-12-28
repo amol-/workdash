@@ -112,7 +112,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             address=control_address, json_output=options.json_output
         )
 
-    if os.getenv("ZELLIJ"):
+    if options.persistent_pane or os.getenv("ZELLIJ"):
         return _run_dashboard_tui(options, control_address)
     return _launch_dashboard(options, control_address)
 
@@ -577,6 +577,7 @@ class WorkdashCommands:
             zellij_session=zellij_session,
             primary_address=control_address,
             zellij_session_id=os.getenv("ZELLIJ_SESSION_ID"),
+            dashboard_pane_id=os.getenv("ZELLIJ_PANE_ID"),
             zellij_socket_namespace=records.socket_namespace,
         )
         app = WorkdashApp(
@@ -698,7 +699,9 @@ class WorkdashCommands:
         return config, backend
 
 
-def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> int:
+def _launch_dashboard(
+    options: CLIOptions, control_address: tuple[str, int], config: WorkdashConfig | None = None
+) -> int:
     pane_args = [
         flag
         for flag, enabled in (
@@ -714,9 +717,10 @@ def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> 
     except FileNotFoundError:
         original_path = os.environ.get("PATH")
         try:
-            launcher.zellij.exec_zellij_wrapped_workdash(
+            if launcher.zellij.exec_zellij_wrapped_workdash(
                 pane_args, control_address=control_address, attach_only=True
-            )
+            ):
+                return 0
         except launcher.ZellijBinaryUnavailableError:
             # First-time setup can install the Zellij binary.
             pass
@@ -738,12 +742,13 @@ def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> 
         if config_access_error is not None:
             print(f"Error: {config_access_error}", file=sys.stderr, flush=True)
             return None
-        return WorkdashCommands()._preflight_dashboard()
+        return config if config is not None else WorkdashCommands()._preflight_dashboard()
 
     try:
-        launcher.zellij.exec_zellij_wrapped_workdash(
+        if launcher.zellij.exec_zellij_wrapped_workdash(
             pane_args, preflight, control_address=control_address
-        )
+        ):
+            return 0
     except (launcher.ZellijBinaryUnavailableError, launcher.ZellijVersionError) as error:
         # Zellij cannot launch the dashboard. A broken config needs --configure,
         # which also installs the pinned Zellij; --dependencies cannot fix it, so
@@ -767,6 +772,7 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
     session_id = os.getenv("ZELLIJ_SESSION_ID")
     host, port = control_address
     address = f"{host}:{port}"
+
     try:
         records = DashboardRecords()
         previous = records.load(session)
@@ -797,6 +803,9 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         if launcher.dashboard_is_running(
             session, control_address=control_address, session_id=session_id
         ):
+            if not options.persistent_pane:
+                return _launch_dashboard(options, control_address)
+            launcher.restore_running_dashboard(session, address, session_id)
             print("Workdash is already running; new options are ignored.", flush=True)
             return 0
     except RuntimeError as error:
@@ -823,17 +832,21 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         return 1
 
     commands = WorkdashCommands()
-    if commands._preflight_dashboard() is None:
+    config = commands._preflight_dashboard()
+    if config is None:
         return 1
 
     try:
         if launcher.dashboard_is_running(
             session, control_address=control_address, session_id=session_id
         ):
+            if not options.persistent_pane:
+                return _launch_dashboard(options, control_address)
+            launcher.restore_running_dashboard(session, address, session_id)
             print(f"Workdash is already running at {address}; use that dashboard.", flush=True)
             return 0
-        if not options.persistent_pane and (pane := os.getenv("ZELLIJ_PANE_ID")):
-            launcher.zellij.name_dashboard_pane(session, pane)
+        if not options.persistent_pane:
+            return _launch_dashboard(options, control_address, config)
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr, flush=True)
         return 1

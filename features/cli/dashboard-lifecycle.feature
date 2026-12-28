@@ -128,8 +128,10 @@ Feature: Start and reopen a persistent dashboard
     When the user starts a new Workdash session
     Then the dashboard is above the conversational agent in the work directory, prompted to help manage Workdash projects using its CLI and control skill
 
-  @id:F-STARTUP-ZELLIJ-WRAPPER-S029
-  Scenario: Reattach without starting another conversational agent
-    Given a Workdash session already exists with a legacy shell pane
-    When the user opens Workdash again
-    Then Workdash reuses the existing session without launching a conversational agent
+  @id:F-STARTUP-ZELLIJ-WRAPPER-S029 @private_zellij_server
+  Scenario: Restore the conversational agent when reattaching
+    Given the user has configured a conversational agent
+    And a Workdash session has a running dashboard and a legacy shell pane with the user's work, but no conversational agent
+    When the user opens Workdash again without detaching the first terminal
+    Then the `dashboard` tab contains the original running `workdash tui` pane above a `workdash assistant` pane running the configured conversational agent
+    And the legacy shell pane and the user's work remain available in the `user` tab
