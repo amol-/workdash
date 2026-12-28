@@ -884,6 +884,7 @@ class GitHelper:
         branch: str,
         *,
         refresh: bool,
+        live_base_oid: str | None = None,
         base_oids: tuple[str, ...] | None = None,
     ) -> str:
         """Use a comparison cache that is independent of the clone's upstream alias."""
@@ -892,6 +893,13 @@ class GitHelper:
         common_dir = self.get_git_path("config", checkout).parent.resolve()
 
         if not refresh and self._comparison_ref_matches(checkout, ref):
+            # Use live proof for this launch without interpreting refspecs or rewriting the cache.
+            if (
+                live_base_oid
+                and not self._comparison_ref_matches(checkout, ref, live_base_oid)
+                and self._verified_legacy_diff_base(checkout, branch, (live_base_oid,))
+            ):
+                return live_base_oid
             return ref
         with _git_write_lock(common_dir):
             try:
@@ -1397,7 +1405,7 @@ class GitHelper:
     def _verified_legacy_diff_base(
         self, checkout: Path, branch: str, base_oids: tuple[str, ...]
     ) -> str | None:
-        """Verify a legacy tracking ref by commit, independently of the upstream URL."""
+        """Verify a tracking ref by commit, independently of the upstream URL."""
         with suppress(OSError):
             result = subprocess.run(
                 ["git", "rev-parse", "--verify", f"refs/remotes/upstream/{branch}^{{commit}}"],
@@ -2003,7 +2011,9 @@ def _checkout_error(error: subprocess.CalledProcessError | OSError) -> str:
         stderr,
     )
     sensitive = re.compile(
-        r"^(?:error|fatal): cannot (?:run|exec|fork\(\) for)\b"
+        # Shell xtrace can expose expanded arguments without a credential label.
+        r"^[ \t]*\++[ \t]"
+        r"|^(?:error|fatal): cannot (?:run|exec|fork\(\) for)\b"
         r"|\b(?:authorization\s*:|(?:password|passwd|token|credential|api[-_ ]key)\s*[:=])",
         re.IGNORECASE,
     )

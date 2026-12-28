@@ -6457,6 +6457,66 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
     assert helper.get_changed_files(base, checkout) == []
 
 
+@pytest.mark.parametrize("dashboard", [False, True], ids=["cli", "new-dashboard-checkout"])
+def test_warm_fork_diff_uses_live_base_fetched_with_narrow_upstream(
+    tmp_path, monkeypatch, fork_comparison, dashboard
+):
+    main, fork, git, github = fork_comparison
+    helper = GitHelper()
+    clone = tmp_path / "fork_repo"
+    github.clone_repository("fork/repo", clone)
+    git(clone, "remote", "add", "-t", "main", "upstream", "https://github.com/owner/repo.git")
+    historical_base = git(main, "rev-parse", "main")
+    live_base = historical_base
+    github.fetch_branchdiff_comparison.side_effect = lambda item: (
+        "main",
+        (f"issue-{item.number}", "fork/repo"),
+        (live_base, historical_base),
+    )
+
+    def open_diff(number=42, *, dashboard=False):
+        return prepare_branch_diff(
+            str(tmp_path),
+            make_pr(number),
+            git=helper,
+            github_client=github,
+            refresh_existing_upstream=dashboard,
+        )
+
+    checkout, comparison = open_diff()
+    assert helper.get_changed_files(comparison, checkout) == ["proposal.txt"]
+    git(main, "merge", "--no-edit", "issue-42")
+    live_base = git(main, "rev-parse", "main")
+    assert open_diff() == (checkout, comparison)
+    assert git(checkout, "rev-parse", comparison) == historical_base
+
+    if dashboard:
+        git(fork, "update-ref", "refs/heads/issue-43", "issue-42")
+
+    with monkeypatch.context() as patch:
+        run = MagicMock(wraps=subprocess.run)
+        patch.setattr(git_module.subprocess, "run", run)
+        if dashboard:
+            path, base = open_diff(43, dashboard=True)
+            assert path == tmp_path / "fork_repo_43"
+        else:
+            assert ensure_worktree(
+                str(tmp_path), make_pr(), git=helper, github_client=github, for_terminal=True
+            ) == str(checkout)
+            path, base = open_diff()
+            assert path == checkout
+    parent_fetches = [
+        cmd
+        for call in run.call_args_list
+        if "fetch" in (cmd := call.args[0])
+        and ("upstream" in cmd or "https://github.com/owner/repo.git" in cmd)
+    ]
+    assert [cmd[-1] for cmd in parent_fetches] == ["upstream"]
+    assert git(path, "rev-parse", "upstream/main") == live_base
+    assert git(path, "rev-parse", base) == live_base
+    assert helper.get_changed_files(base, path) == []
+
+
 def test_fork_terminal_prune_removes_a_warm_cli_comparison(tmp_path, fork_comparison):
     main, _, git, github = fork_comparison
     git(main, "branch", "release")

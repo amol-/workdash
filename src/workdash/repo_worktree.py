@@ -306,6 +306,7 @@ def prepare_branch_diff(
                 item.repo,
                 base,
                 refresh=refresh_existing_upstream and checkout._fork_parent is not None,
+                live_base_oid=base_oids[0] if base_oids else None,
                 base_oids=legacy_base_oids,
             )
             git.record_fork_diff_checkout(checkout.path, item, head)
