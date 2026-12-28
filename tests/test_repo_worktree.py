@@ -3385,7 +3385,7 @@ def test_uncontended_local_issue_worktree_refreshes_before_returning(
 
 
 def test_review_and_issue_checkouts_can_finish_during_root_checkout_hook(
-    tmp_path, checkout_clone, pause_git_hook
+    tmp_path, checkout_clone, monkeypatch, observe_lock_contention, pause_git_hook
 ):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -3419,12 +3419,30 @@ def test_review_and_issue_checkouts_can_finish_during_root_checkout_hook(
             assert git(path, "branch", "--show-current") == ""
         assert not Path(path).exists()
 
+    switching, resume = Event(), Event()
+    run = subprocess.run
+
+    def pause_switch(command, **kwargs):
+        if command == ["git", "switch", "main"] and kwargs.get("cwd") == main:
+            switching.set()
+            assert resume.wait(10)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", pause_switch)
+    wait_for_fetch = observe_lock_contention(git_module._repository_locks, (main, "FETCH_HEAD"))
     with ThreadPoolExecutor(max_workers=2) as pool:
         refreshing = pool.submit(GitHelper().fast_forward_default_branch, main)
+        try:
+            assert switching.wait(5)
+            opening = pool.submit(ensure_worktree, str(tmp_path), make_issue(44))
+            assert wait_for_fetch(), "the issue fetch did not wait for the root switch"
+            assert git(main, "branch", "--show-current") == "previous-default"
+        finally:
+            resume.set()
         with wait_for_hook("the root checkout hook did not start", worker=refreshing):
             assert git(main, "branch", "--show-current") == "main"
             assert git(main, "config", "user.email") == "root@example.com"
-            issue = pool.submit(ensure_worktree, str(tmp_path), make_issue(44)).result(3)
+            issue = opening.result(3)
             assert Path(issue) == tmp_path / "owner_repo_44"
             assert git(issue, "rev-parse", "HEAD") == git(origin, "rev-parse", "issue-44")
             pool.submit(review).result(3)

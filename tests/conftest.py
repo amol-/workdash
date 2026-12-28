@@ -132,13 +132,13 @@ def observe_lock_contention(monkeypatch):
         contenders = Semaphore(0)
 
         class ObservedLock:
-            def acquire(self, blocking=True):
+            def acquire(self, blocking=True, timeout=-1):
                 if lock.acquire(blocking=False):
                     return True
                 if not blocking:
                     return False
                 contenders.release()
-                return lock.acquire()
+                return lock.acquire(timeout=timeout)
 
             def release(self):
                 lock.release()

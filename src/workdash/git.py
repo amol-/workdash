@@ -2049,11 +2049,12 @@ class GitHelper:
                     break
                 locks.callback(writer.release)
                 destination = _root_switch_destinations.get(resolved)
-                if destination is not None and subprocess.run(
+                switch_pending = destination is not None and subprocess.run(
                     ["git", "symbolic-ref", "--quiet", "HEAD"],
                     cwd=checkout,
                     capture_output=True,
-                ).stdout != os.fsencode(f"{destination}\n"):
+                ).stdout != os.fsencode(f"{destination}\n")
+                if switch_pending:
                     busy = self.checkout_refresh_lock(checkout)
                 else:
                     # Once HEAD has moved, the hook can finish on its own; the writer
@@ -2071,8 +2072,13 @@ class GitHelper:
             if not wait:
                 break
             # Other checkouts need the writer. Re-read remote selection and mappings after waiting.
-            with busy:
-                pass
+            if switch_pending:
+                # Git doesn't signal when HEAD moves, and the refresh lock outlives that move.
+                if busy.acquire(timeout=0.1):
+                    busy.release()
+            else:
+                with busy:
+                    pass
         yield None, []
 
     @contextmanager
