@@ -131,8 +131,8 @@ def build_review_prompt(
     :param Path context_file: File holding the GitHub context the review reads.
     :param Path | None previous_output: Output of a failed attempt, when retrying.
     :param int review_round: How many implement actions Workdash has dispatched for
-        this work. From the third review loop the prompt tells the reviewer to focus
-        on important issues only.
+        this work. From the third review loop onward the prompt tells the reviewer to
+        report CRITICAL findings only.
     """
 
     prompt = render_prompt(
