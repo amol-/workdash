@@ -4189,10 +4189,14 @@ def test_starting_the_server_starts_autoclose_and_stopping_it_ends_its_worker() 
     server.start()
     worker = session.autoclose._worker
     assert worker is not None and worker.is_alive()
+    tmpdir_worker = session.tmpdir_cleaner._worker
+    assert tmpdir_worker is not None and tmpdir_worker.is_alive()
 
     server.stop()
     worker.join(timeout=5)
     assert not worker.is_alive()
+    tmpdir_worker.join(timeout=5)
+    assert not tmpdir_worker.is_alive()
 
 
 def test_shutdown_waits_for_inflight_autodispatch_start(monkeypatch) -> None:
@@ -8161,6 +8165,7 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
                 "work_action": work_action,
                 "zellij_session": zellij_session,
                 "group": group,
+                "tmpdir_prefix": tmpdir_prefix,
             }
         )
         subprocess.run(command, cwd=repo_path, capture_output=True, text=True)
@@ -8187,6 +8192,7 @@ def test_session_analyzes_and_launches_coding_agent_with_real_executor(
     assert launch["repo_path"] == str(worktree)
     assert (launch["work_action"], launch["group"]) == ("analyse", "repo")
     assert launch["zellij_session"] == "workdash-main"
+    assert launch["tmpdir_prefix"] == "/tmp/workdash-main"
     shell_command = launch["command"][2]
     assert launch["command"][:2] == ["/bin/sh", "-c"]
     assert f"-ic '{agent} " in shell_command

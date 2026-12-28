@@ -2563,6 +2563,8 @@ def test_launch_pane_sets_tmpdir_when_prefix_given(
     )
 
     assert output_file.read_text().strip() == f"{prefix}/5"
+    # The wrapper must have created the TMPDIR directory
+    assert (Path(prefix) / "5").is_dir()
 
 
 def test_launch_pane_does_not_set_tmpdir_without_prefix(
