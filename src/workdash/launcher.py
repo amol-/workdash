@@ -635,6 +635,7 @@ def _launch_zellij_pane(
     blocking: bool = False,
     pane_callback: Callable[[str | None], None] | None = None,
     checked_executable: str | None = None,
+    tmpdir_prefix: str | None = None,
 ) -> str | None:
     """Launch one Zellij pane and return its ID once the pane proves it started.
 
@@ -660,6 +661,14 @@ def _launch_zellij_pane(
                     '[ -f "$cmd" ] && [ -x "$cmd" ] && break; done; '
                 )
             preflight += '[ -f "$cmd" ] && [ -x "$cmd" ] || claim=missing; '
+        tmpdir_setup = ""
+        if tmpdir_prefix is not None:
+            tmpdir_setup = (
+                f"TMPDIR_PREFIX={shlex.quote(tmpdir_prefix)}; "
+                'TMPDIR="$TMPDIR_PREFIX/$ZELLIJ_PANE_ID"; '
+                'mkdir -p "$TMPDIR"; '
+                "export TMPDIR; "
+            )
         argv = [
             zellij,
             *session_args,
@@ -684,7 +693,7 @@ def _launch_zellij_pane(
             + preflight
             # Find ln even under a restricted PATH, without changing the command's PATH.
             + '[ -n "$ZELLIJ_PANE_ID" ] && command -p ln -s "$claim" "$1" 2>/dev/null '
-            '&& [ "$claim" != missing ] || exit 1; shift 2; exec "$@"',
+            '&& [ "$claim" != missing ] || exit 1; ' + tmpdir_setup + 'shift 2; exec "$@"',
             _PANE_WRAPPER_NAME,
         ]
         last_timeout = None
@@ -1495,6 +1504,7 @@ class Zellij:
         work_action: str,
         zellij_session: str | None = None,
         group: str | None = None,
+        tmpdir_prefix: str | None = None,
     ) -> ZellijPaneLaunch:
         target_session = (zellij_session or "").strip()
         if not target_session and not os.getenv("ZELLIJ", "").strip():
@@ -1513,6 +1523,7 @@ class Zellij:
             tab_id=self._group_tab_id(
                 _resolve_zellij_binary(), target_session, group, context=context
             ),
+            tmpdir_prefix=tmpdir_prefix,
         )
         if pane_id is None:
             raise RuntimeError(f"{context}: the Zellij pane never ran")
@@ -1533,6 +1544,7 @@ class Zellij:
         zellij_session: str | None,
         group: str | None,
         pane_callback: Callable[[str | None], None] | None = None,
+        tmpdir_prefix: str | None = None,
     ) -> str:
         """Run a command in a new Zellij pane, wait for it to exit, and return the pane ID."""
         target_session = (zellij_session or "").strip()
@@ -1549,6 +1561,7 @@ class Zellij:
             ),
             blocking=True,
             pane_callback=pane_callback,
+            tmpdir_prefix=tmpdir_prefix,
         )
         if pane_id is None:
             raise RuntimeError(f"{context}: the Zellij pane never ran")

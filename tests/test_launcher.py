@@ -2528,6 +2528,66 @@ def test_launch_pane_and_wait_blocks_on_the_pane_command(
     ]
 
 
+def test_launch_pane_sets_tmpdir_when_prefix_given(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_blocking_zellij,
+) -> None:
+    """The pane wrapper script sets TMPDIR to <prefix>/<pane_id> when a prefix is given."""
+    launches: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        launches.append(command)
+        mark_pane_started(command, "5")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    launcher_module.Zellij().launch_pane_and_wait(
+        "/tmp/owner_repo_52",
+        ["/bin/bash", "-ic", "agent"],
+        context="Failed to generate analysis",
+        work_action="analyse",
+        zellij_session="workdash-8765",
+        group=None,
+        tmpdir_prefix="/tmp/workdash-8765",
+    )
+
+    assert len(launches) == 1
+    wrapper_script = launches[0][launches[0].index("--") + 3]
+    assert "TMPDIR_PREFIX=/tmp/workdash-8765" in wrapper_script
+    assert 'TMPDIR="$TMPDIR_PREFIX/$ZELLIJ_PANE_ID"' in wrapper_script
+    assert 'mkdir -p "$TMPDIR"' in wrapper_script
+    assert "export TMPDIR" in wrapper_script
+
+
+def test_launch_pane_does_not_set_tmpdir_without_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_blocking_zellij,
+) -> None:
+    """The pane wrapper script does not set TMPDIR when no prefix is given."""
+    launches: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        launches.append(command)
+        mark_pane_started(command, "5")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    launcher_module.Zellij().launch_pane_and_wait(
+        "/tmp/owner_repo_52",
+        ["/bin/bash", "-ic", "agent"],
+        context="Failed to generate analysis",
+        work_action="analyse",
+        zellij_session="workdash-8765",
+        group=None,
+    )
+
+    assert len(launches) == 1
+    wrapper_script = launches[0][launches[0].index("--") + 3]
+    assert "TMPDIR" not in wrapper_script
+
+
 def test_launch_pane_and_wait_returns_the_pane_id_when_the_client_exits_early(
     monkeypatch: pytest.MonkeyPatch,
     fake_blocking_zellij,

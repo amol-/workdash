@@ -155,9 +155,13 @@ class WorkdashControlServer:
             thread.start()
             self._threads.append(thread)
         self._session.autoclose.start()
+        if self._session.tmpdir_cleaner is not None:
+            self._session.tmpdir_cleaner.start()
 
     def stop(self) -> None:
         self._session.autoclose.stop()
+        if self._session.tmpdir_cleaner is not None:
+            self._session.tmpdir_cleaner.stop()
         for httpd in self._httpds[: len(self._threads)]:
             httpd.shutdown()
         self._session.stop_autodispatch_sessions()
