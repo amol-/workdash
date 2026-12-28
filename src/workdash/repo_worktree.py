@@ -195,10 +195,19 @@ class PreparedWorktree:
         """Apply the action's tracking requirement, even after joining a creator."""
         if self._head is not None:
             if self._refresh:
+                if self._root_pr_head is not None:
+                    return self._git.refresh_pr_head(
+                        self.path, self._head, expected_branch=self._root_pr_head[0]
+                    )
                 return self._git.refresh_pr_head(self.path, self._head)
             verify_pr_checkout(self.path, self._head, git=self._git)
         elif self._refresh:
-            return _pull_existing(self.path, git=self._git, fork_parent=self._fork_parent)
+            return _pull_existing(
+                self.path,
+                git=self._git,
+                fork_parent=self._fork_parent,
+                expected_branch=self._root_pr_head[0] if self._root_pr_head is not None else None,
+            )
         return False
 
     def _matches_selected_root_branch(self) -> bool:
@@ -821,8 +830,18 @@ def _reuse_worktree(
     )
 
 
-def _pull_existing(existing: Path, *, git: GitHelper, fork_parent: str | None = None) -> bool:
+def _pull_existing(
+    existing: Path,
+    *,
+    git: GitHelper,
+    fork_parent: str | None = None,
+    expected_branch: str | None = None,
+) -> bool:
     with contextlib.suppress(subprocess.CalledProcessError, OSError):
+        if expected_branch is not None:
+            return git.pull_ff_only(
+                existing, fork_parent=fork_parent, expected_branch=expected_branch
+            )
         if fork_parent is not None:
             return git.pull_ff_only(existing, fork_parent=fork_parent)
         return git.pull_ff_only(existing)

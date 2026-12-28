@@ -6635,7 +6635,7 @@ def test_resumed_default_branch_uses_checkout_published_by_another_issue(
         launch.assert_not_called()
     else:
         assert result["status"] == "launched"
-        refresh.assert_called_once_with(main, ("main", "owner/repo"))
+        refresh.assert_called_once_with(main, ("main", "owner/repo"), expected_branch="main")
         launch.assert_called_once()
 
 
@@ -8506,6 +8506,7 @@ def test_pr_launch_does_not_use_root_after_branch_switch(
     git = local_checkout_git
     # Tracking alone does not distinguish the two local branches.
     git(main, "branch", "--track", "next", "origin/main")
+    original_tip = git(main, "rev-parse", "refs/heads/next")
     pr = replace(
         _work_item(number=1, title="PR", item_type=WorkItemType.PR),
         kind=WorkItemKind.AUTHORED_PR,
@@ -8532,6 +8533,9 @@ def test_pr_launch_does_not_use_root_after_branch_switch(
             git(main, "fetch", "origin")
             git(main, "remote", "set-head", "origin", "next")
             git(main, "switch", "next")
+            git(origin, "switch", "main")
+            git(origin, "commit", "--allow-empty", "-qm", "Published PR update")
+            git(origin, "switch", "next")
         if action == "code":
             with pytest.raises(RuntimeError, match="changed branches.*Retry"):
                 opening.result(5)
@@ -8541,6 +8545,9 @@ def test_pr_launch_does_not_use_root_after_branch_switch(
             assert git(checkout, "branch", "--show-current") == "main"
             launch_editor.assert_called_once_with(["code"], cwd=str(checkout))
     assert git(main, "branch", "--show-current") == "next"
+    assert git(main, "rev-parse", "refs/heads/next") == original_tip
+    if action == "code":
+        assert git(main, "rev-parse", "refs/remotes/origin/main") == original_tip
 
 
 def test_dispatch_checks_out_pull_request_head_branch(monkeypatch, tmp_path, local_checkout_git):

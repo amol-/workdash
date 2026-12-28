@@ -650,6 +650,7 @@ class GitHelper:
         expected_head: tuple[str, str] | None = None,
         wait_for_fetch: bool = True,
         fork_parent: str | None = None,
+        expected_branch: str | None = None,
     ) -> bool:
         """Fast-forward and report whether the configured origin fetch ran successfully."""
         pull_errors = (
@@ -658,6 +659,9 @@ class GitHelper:
             else nullcontext()
         )
         with self.checkout_refresh_lock(worktree), pull_errors:
+            # Two local branches can share an upstream; leave reselection to the caller.
+            if expected_branch is not None and self.get_current_branch(worktree) != expected_branch:
+                return False
             merge_head, fetched_origin = self._fetch_for_pull(
                 worktree,
                 expected_head=expected_head,
@@ -688,9 +692,16 @@ class GitHelper:
             return fetched_origin
         return False
 
-    def refresh_pr_head(self, worktree: Path, head: tuple[str, str]) -> bool:
+    def refresh_pr_head(
+        self, worktree: Path, head: tuple[str, str], *, expected_branch: str | None = None
+    ) -> bool:
         """Best-effort fast-forward while requiring the PR's tracking branch."""
-        fetched = self.pull_ff_only(worktree, expected_head=head)
+        if expected_branch is not None:
+            fetched = self.pull_ff_only(
+                worktree, expected_head=head, expected_branch=expected_branch
+            )
+        else:
+            fetched = self.pull_ff_only(worktree, expected_head=head)
         # A merge hook can change tracking even when the refresh is best effort.
         verify_pr_checkout(worktree, head, git=self)
         return fetched
