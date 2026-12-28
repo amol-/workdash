@@ -3623,6 +3623,60 @@ def test_unrelated_branch_include_does_not_block_fetch_during_root_switch(
     assert git(main, "config", "--get", key) == value
 
 
+def test_pr_terminal_reselects_checkout_when_root_leaves_head_branch(
+    tmp_path, monkeypatch, checkout_clone, pause_git_hook, observe_lock_contention
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, git = checkout_clone
+    git(main, "switch", "-c", "next")
+    (main / ".gitattributes").write_text("published.txt filter=pause-switch\n")
+    (main / "published.txt").write_text("next default\n")
+    git(main, "add", ".gitattributes", "published.txt")
+    git(main, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Next")
+    git(main, "switch", "main")
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", str(main), str(origin))
+    git(main, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git(main, "fetch", "origin")
+    git(main, "remote", "set-head", "origin", "main")
+    git(main, "branch", "--set-upstream-to=origin/main", "main")
+    github = MagicMock()
+    github.fetch_worktree_head.return_value = ("main", "owner/repo")
+    git(origin, "branch", "issue-44", "next")
+
+    def terminal_checkout():
+        return Path(
+            ensure_worktree(str(tmp_path), make_pr(), github_client=github, for_terminal=True)
+        )
+
+    assert terminal_checkout() == main
+    git(origin, "symbolic-ref", "HEAD", "refs/heads/next")
+    gate, wait_for_filter = pause_git_hook
+    git(
+        main,
+        "config",
+        "filter.pause-switch.smudge",
+        f'[ "${{PWD##*/}}" != owner_repo ] || {gate}; cat',
+    )
+    git(main, "config", "filter.pause-switch.required", "true")
+    wait_for_refresh = observe_lock_contention(git_module._repository_locks, (main, "FETCH_HEAD"))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        issue = pool.submit(prepare_worktree, str(tmp_path), make_issue(44), github_client=github)
+        with wait_for_filter("Git did not reach the root checkout filter", worker=issue):
+            assert git(main, "branch", "--show-current") == "main"
+            terminal = pool.submit(terminal_checkout)
+            assert wait_for_refresh(), "the PR terminal did not wait for the root refresh"
+        assert issue.result(5).path == tmp_path / "owner_repo_44"
+        checkout = terminal.result(5)
+
+    assert git(main, "branch", "--show-current") == "next"
+    assert git(checkout, "branch", "--show-current") == "main"
+    assert checkout == tmp_path / "owner_repo_42"
+    assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "main")
+
+
 @pytest.mark.parametrize("blocked", ["current", "behind", "root-merge"])
 def test_current_default_does_not_block_independent_issue_checkouts(
     tmp_path, monkeypatch, checkout_clone, pause_git_hook, blocked

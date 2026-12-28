@@ -134,12 +134,23 @@ def ensure_worktree(
         git = git if git is not None else GitHelper()
         github = github_client if github_client is not None else GitHubClient()
         existing, head = _terminal_target(workdir, item, git=git, github=github)
-        if head is None:
-            checkout = _reuse_worktree(existing, item, git)
-        else:
+        while head is not None:
             checkout = _prepare_item_worktree(
                 workdir, item, git=git, github=github, todo_repository=todo_repository, head=head
             )
+            checkout.refresh()
+            branch, repo = head
+            if (
+                repo.lower() != item.repo.lower()
+                or checkout.path.resolve() != main_repo_path(workdir, repo).resolve()
+            ):
+                return str(checkout.path)
+            # Refresh can wait for the root to switch. Revalidate after that wait,
+            # without holding the root lock during selection or creation.
+            with git.checkout_refresh_lock(checkout.path):
+                if git.get_current_branch(checkout.path) == branch:
+                    return str(checkout.path)
+        checkout = _reuse_worktree(existing, item, git)
     else:
         checkout = prepare_worktree(
             workdir,
