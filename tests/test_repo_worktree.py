@@ -6459,7 +6459,7 @@ def test_fork_diff_uses_configured_parent_fetch(tmp_path, monkeypatch, fork_comp
     assert helper.get_changed_files(base, checkout) == []
 
 
-def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
+def test_warm_fork_diff_uses_intermediate_base_with_multiple_tracked_branches(
     tmp_path, monkeypatch, fork_comparison
 ):
     main, _, git, github = fork_comparison
@@ -6470,7 +6470,8 @@ def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
     git(clone, "remote", "add", "upstream", "https://github.com/owner/repo.git")
     historical_base = git(main, "rev-parse", "main")
     git(main, "branch", "release", "main^")
-    release_tip = git(main, "rev-parse", "release")
+    git(main, "branch", "maintenance", "main^")
+    maintenance_tip = git(main, "rev-parse", "maintenance")
 
     def open_diff():
         return prepare_branch_diff(
@@ -6479,14 +6480,23 @@ def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
 
     checkout, comparison = open_diff()
     assert helper.get_changed_files(comparison, checkout) == ["proposal.txt"]
+    github.fetch_branchdiff_comparison.return_value = (
+        "maintenance",
+        ("issue-42", "fork/repo"),
+        None,
+    )
+    maintenance_checkout, maintenance_base = open_diff()
+    assert maintenance_checkout == checkout
+    assert git(maintenance_checkout, "rev-parse", maintenance_base) == maintenance_tip
     github.fetch_branchdiff_comparison.return_value = ("release", ("issue-42", "fork/repo"), None)
     release_checkout, release_base = open_diff()
     assert release_checkout == checkout
-    assert git(release_checkout, "rev-parse", release_base) == release_tip
+    assert git(release_checkout, "rev-parse", release_base) == git(main, "rev-parse", "release")
 
-    git(clone, "remote", "set-branches", "upstream", "main")
+    git(clone, "remote", "set-branches", "upstream", "main", "release")
     # A missing ref outside the narrow mapping is not proof the parent branch was deleted.
-    git(clone, "update-ref", "-d", "refs/remotes/upstream/release")
+    git(clone, "update-ref", "-d", "refs/remotes/upstream/maintenance")
+    git(main, "branch", "-f", "release", historical_base)
     git(main, "merge", "--no-edit", "issue-42")
     fetched_base = git(main, "rev-parse", "main")
     with monkeypatch.context() as patch:
@@ -6504,6 +6514,12 @@ def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
         main.rename(tmp_path / "offline-parent")
         path, base = open_diff()
         github.fetch_branchdiff_comparison.return_value = (
+            "maintenance",
+            ("issue-42", "fork/repo"),
+            None,
+        )
+        maintenance_checkout, maintenance_base = open_diff()
+        github.fetch_branchdiff_comparison.return_value = (
             "release",
             ("issue-42", "fork/repo"),
             None,
@@ -6520,8 +6536,10 @@ def test_warm_fork_diff_uses_intermediate_base_fetched_with_narrow_upstream(
     assert git(path, "rev-parse", "upstream/main") == fetched_base
     assert git(path, "rev-parse", base) == fetched_base
     assert helper.get_changed_files(base, path) == []
+    assert maintenance_checkout == checkout
+    assert git(maintenance_checkout, "rev-parse", maintenance_base) == maintenance_tip
     assert release_checkout == checkout
-    assert git(release_checkout, "rev-parse", release_base) == release_tip
+    assert git(release_checkout, "rev-parse", release_base) == historical_base
 
 
 def test_fork_terminal_prune_removes_a_warm_cli_comparison(tmp_path, fork_comparison):
@@ -6756,7 +6774,8 @@ def test_fork_diff_uses_the_same_comparison_policy_after_joining_creation(
         checkout, comparison = diff.result(5)
         assert checkout == Path(creator.result(5))
 
-    assert git(checkout, "rev-parse", comparison) == base_commit
+    cached_base = initial_parent if creator_is_pr and not dashboard else base_commit
+    assert git(checkout, "rev-parse", comparison) == cached_base
     if not dashboard:
         assert git(checkout, "rev-parse", "upstream/main") == (
             initial_parent if creator_is_pr else stale
@@ -6767,7 +6786,7 @@ def test_fork_diff_uses_the_same_comparison_policy_after_joining_creation(
     git(main, "commit", "--allow-empty", "-m", "Advance parent after the first comparison")
     assert open_diff() == (checkout, comparison)
     assert git(checkout, "rev-parse", comparison) == (
-        git(main, "rev-parse", "main") if dashboard else base_commit
+        git(main, "rev-parse", "main") if dashboard else cached_base
     )
     assert git(checkout, "rev-parse", "HEAD") == head
     assert (checkout / "proposal.txt").read_text() == "fork proposal\n"

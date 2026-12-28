@@ -718,7 +718,7 @@ class GitHelper:
             if source is None or self._native_upstream_fetch_source(checkout) != source:
                 return
 
-            parent, _, _, tracked_branch = source
+            parent, _, _, tracked_branches = source
             namespace = f"{self._fork_diff_namespace(parent)}/"
             try:
                 refs = self._comparison_ref_snapshot(checkout, _UPSTREAM_REFS, namespace)
@@ -729,7 +729,7 @@ class GitHelper:
             for ref in refs:
                 prefix = namespace if ref.startswith(namespace) else _UPSTREAM_REFS
                 branch = ref.removeprefix(prefix)
-                if tracked_branch == "*" or branch == tracked_branch:
+                if tracked_branches is None or branch in tracked_branches:
                     comparison = f"{namespace}{branch}"
                     tip = refs.get(f"{_UPSTREAM_REFS}{branch}")
                     if tip != refs.get(comparison):
@@ -1412,7 +1412,9 @@ class GitHelper:
                 return oid
         return None
 
-    def _native_upstream_fetch_source(self, checkout: Path) -> tuple[str, str, str, str] | None:
+    def _native_upstream_fetch_source(
+        self, checkout: Path
+    ) -> tuple[str, str, str, set[str] | None] | None:
         """Verify which parent branches a native fetch can mirror into the comparison cache."""
         with suppress(subprocess.CalledProcessError, OSError, UnicodeError):
             url, parent = self._upstream_source(checkout)
@@ -1426,19 +1428,20 @@ class GitHelper:
             )
             if specs.returncode != 0:
                 return None
-            # Trust only the standard mirror or a single branch from `git remote add -t`.
+            # Leave custom mappings to explicit Branch Diff refreshes.
             if specs.stdout == f"+refs/heads/*:{_UPSTREAM_REFS}*\0":
-                tracked_branch = "*"
-            elif match := re.fullmatch(
-                rf"\+refs/heads/([^:*\0]+):{_UPSTREAM_REFS}\1\0", specs.stdout
-            ):
-                tracked_branch = match[1]
+                tracked_branches = None
             else:
-                return None
+                tracked_branches = set()
+                for spec in specs.stdout.removesuffix("\0").split("\0"):
+                    match = re.fullmatch(rf"\+refs/heads/([^:*]+):{_UPSTREAM_REFS}\1", spec)
+                    if not match:
+                        return None
+                    tracked_branches.add(match[1])
             effective_url = self._fetch_url(checkout, "upstream")
             effective_parent = self._github_upstream_repo(effective_url)
             if effective_parent is None or effective_parent.lower() == parent:
-                return parent, url, effective_url, tracked_branch
+                return parent, url, effective_url, tracked_branches
         return None
 
     def _comparison_ref_snapshot(self, checkout: Path, *prefixes: str) -> dict[str, str]:
