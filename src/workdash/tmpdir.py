@@ -16,6 +16,8 @@ from contextlib import suppress
 from pathlib import Path
 
 from . import launcher
+from .launcher import is_live_zellij_pane
+from .log_diagnostics import safe_error
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +38,7 @@ def cleanup_orphaned_tmpdirs(session_name: str) -> None:
     if not root.is_dir():
         return
     panes = launcher.Zellij.load_zellij_panes(session_name)
-    active_ids = {
-        str(pane.get("id"))
-        for pane in panes
-        if pane.get("is_plugin") is not True and pane.get("exited") is not True
-    }
+    active_ids = {str(pane.get("id")) for pane in panes if is_live_zellij_pane(pane)}
     cutoff = time.time() - GRACE_PERIOD_SECONDS
     for entry in root.iterdir():
         if not entry.is_dir() or entry.name in active_ids:
@@ -74,5 +72,8 @@ class TmpdirCleaner:
 
     def _run(self) -> None:
         while not self._stopped.wait(CLEANUP_INTERVAL_SECONDS):
-            with suppress(Exception):
+            try:
                 cleanup_orphaned_tmpdirs(self._session_name)
+            except Exception as error:
+                # One failed cleanup must not end the thread; log and continue.
+                logger.warning("TMPDIR cleanup failed: %s", safe_error(error))
