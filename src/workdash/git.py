@@ -44,6 +44,10 @@ class CheckoutRollbackError(RuntimeError):
     """The owned checkout could not be fully discarded after preparation failed."""
 
 
+class WorktreeBranchMissingError(RuntimeError):
+    """The selected local branch no longer exists and no fallback was supplied."""
+
+
 class GitHelper:
     """Git operations for Workdash. All Git interactions must go through this object."""
 
@@ -1141,6 +1145,19 @@ class GitHelper:
                     checkout_guard.enter_context(
                         self._branch_ref_lock(common_dir, f"refs/heads/{branch}")
                     )
+                    if start_ref is None:
+                        local_ref = subprocess.run(
+                            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                            cwd=main_path,
+                            capture_output=True,
+                            text=True,
+                            errors="replace",
+                        )
+                        if local_ref.returncode == 1:
+                            raise WorktreeBranchMissingError(
+                                f"Local branch {branch} no longer exists in {main_path}."
+                            )
+                        local_ref.check_returncode()
                     if publication is not None:
                         checkout_guard.enter_context(publication)
                     if start_ref is not None:
@@ -2112,22 +2129,9 @@ class GitHelper:
     @contextmanager
     def _root_switch_config(self, checkout: Path, destination: str) -> Iterator[None]:
         """Coordinate branch-dependent fetch config without locking through native hooks."""
-        # A URL-conditional include may itself contain a branch-conditional include.
-        includes = subprocess.run(
-            [
-                "git",
-                "config",
-                "--includes",
-                "--get-regexp",
-                r"^includeif\.(onbranch:|hasconfig:).*\.path$",
-            ],
-            cwd=checkout,
-            capture_output=True,
-        )
-        if includes.returncode == 1:
+        if not self._conditional_fetch_config(checkout):
             yield
             return
-        includes.check_returncode()
         root = checkout.resolve()
         writer = self._repository_write_lock(checkout)
         with writer:
@@ -2137,6 +2141,52 @@ class GitHelper:
         finally:
             with writer:
                 del _root_switch_destinations[root]
+
+    def _conditional_fetch_config(self, checkout: Path) -> bool:
+        """Check whether conditional includes might change remote identity or fetch policy."""
+        includes = subprocess.run(
+            [
+                "git",
+                "config",
+                "--includes",
+                "--type=path",
+                "--null",
+                "--show-origin",
+                "--get-regexp",
+                r"^includeif\.(onbranch:|hasconfig:).*\.path$",
+            ],
+            cwd=checkout,
+            capture_output=True,
+        )
+        if includes.returncode:
+            return includes.returncode != 1 or bool(includes.stderr)
+        records = includes.stdout.removesuffix(b"\0").split(b"\0")
+        for origin, entry in zip(records[::2], records[1::2], strict=True):
+            _, _, value = entry.partition(b"\n")
+            if not origin.startswith(b"file:") or not value:
+                return True
+            source = Path(os.fsdecode(origin.removeprefix(b"file:")))
+            path = checkout / source.parent / os.fsdecode(value)
+            # Keep the guard for missing or uninspectable files and nested includes,
+            # rather than trying to evaluate Git's include graph ourselves.
+            if not os.path.isfile(path):
+                return True
+            relevant = subprocess.run(
+                [
+                    "git",
+                    "config",
+                    "--file",
+                    str(path),
+                    "--no-includes",
+                    "--get-regexp",
+                    r"^(remote\.|url\.|fetch\.|branch\..*\.remote$|include(if)?\.)",
+                ],
+                cwd=checkout,
+                capture_output=True,
+            )
+            if relevant.returncode != 1 or relevant.stderr:
+                return True
+        return False
 
     def _fetch_refspecs(self, checkout: Path, remote: str) -> list[str]:
         result = subprocess.run(

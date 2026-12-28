@@ -3421,7 +3421,7 @@ def test_review_and_issue_checkouts_can_finish_during_root_checkout_hook(
     git(main, "remote", "set-head", "origin", "main")
     git(main, "switch", "-c", "previous-default")
     conditional = tmp_path / "on-main.gitconfig"
-    git(tmp_path, "config", "--file", str(conditional), "user.email", "root@example.com")
+    git(tmp_path, "config", "--file", str(conditional), "remote.origin.tagOpt", "--no-tags")
     git(main, "config", "includeIf.onbranch:main.path", str(conditional))
     sha = git(main, "rev-parse", "issue-42")
     fetch_head = main / ".git/FETCH_HEAD"
@@ -3464,7 +3464,7 @@ def test_review_and_issue_checkouts_can_finish_during_root_checkout_hook(
             resume.set()
         with wait_for_hook("the root checkout hook did not start", worker=refreshing):
             assert git(main, "branch", "--show-current") == "main"
-            assert git(main, "config", "user.email") == "root@example.com"
+            assert git(main, "config", "remote.origin.tagOpt") == "--no-tags"
             issue = opening.result(3)
             assert Path(issue) == tmp_path / "owner_repo_44"
             assert git(issue, "rev-parse", "HEAD") == git(origin, "rev-parse", "issue-44")
@@ -3478,6 +3478,69 @@ def test_review_and_issue_checkouts_can_finish_during_root_checkout_hook(
         "+refs/heads/issue-*:refs/remotes/origin/issue-*"
         in git(main, "config", "--get-all", "remote.origin.fetch").splitlines()
     )
+
+
+def test_identity_only_branch_include_does_not_block_analysis_during_root_switch(
+    tmp_path, checkout_clone, monkeypatch, pause_git_hook
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from workdash.repo_worktree import analysis_worktree
+
+    main, git = checkout_clone
+    git(main, "branch", "previous-default")
+    (main / ".gitattributes").write_text("published.txt filter=pause-switch\n")
+    (main / "published.txt").write_text("upstream change\n")
+    git(main, "add", ".gitattributes", "published.txt")
+    git(
+        main,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Publish file",
+    )
+    published = git(main, "rev-parse", "HEAD")
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", str(main), str(origin))
+    git(main, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git(main, "fetch", "origin")
+    git(main, "remote", "set-head", "origin", "main")
+    git(main, "switch", "previous-default")
+    conditional = main / ".git/on-main.gitconfig"
+    git(main, "config", "--file", str(conditional), "user.email", "root@example.com")
+    git(main, "config", "includeIf.onbranch:main.path", conditional.name)
+    gate, wait_for_hook = pause_git_hook
+    git(
+        main,
+        "config",
+        "filter.pause-switch.smudge",
+        f'[ "${{PWD##*/}}" != owner_repo ] || {gate}; cat',
+    )
+    git(main, "config", "filter.pause-switch.required", "true")
+    helper = GitHelper()
+
+    def analyze():
+        with analysis_worktree(
+            str(tmp_path), make_issue(43), git=helper, github_client=MagicMock()
+        ) as path:
+            assert git(path, "branch", "--show-current") == ""
+            assert git(path, "rev-parse", "HEAD") == published
+            assert (Path(path) / "published.txt").read_text() == "upstream change\n"
+        assert not Path(path).exists()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        switching = pool.submit(helper.fast_forward_default_branch, main)
+        with wait_for_hook("Git switch did not reach the checkout filter", worker=switching):
+            pool.submit(analyze).result(3)
+            assert git(main, "branch", "--show-current") == "previous-default"
+        switching.result(5)
+
+    assert git(main, "branch", "--show-current") == "main"
+    assert git(main, "config", "user.email") == "root@example.com"
 
 
 @pytest.mark.parametrize("blocked", ["current", "behind", "root-merge"])
@@ -4731,6 +4794,67 @@ def test_fetch_prune_waits_until_named_worktree_is_published(
             resume.set()
         fetching.result(5)
     assert not git(main, "branch", "--list", "issue-43")
+
+
+def test_issue_checkout_reselects_start_point_after_waiting_for_prune(
+    tmp_path, prune_checkout_clone, observe_lock_contention, pause_git_hook
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, git = prune_checkout_clone
+    remote = tmp_path / "remote.git"
+    ref = "refs/heads/issue-43"
+    old = git(main, "rev-parse", ref)
+    remote_tip = git(
+        remote,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        f"{old}^{{tree}}",
+        "-p",
+        old,
+        "-m",
+        "advance remote issue 43",
+    )
+    git(remote, "update-ref", ref, remote_tip)
+    # The pruning fetch must not also give native worktree add a tracking ref to guess.
+    git(
+        main,
+        "config",
+        "--fixed-value",
+        "--replace-all",
+        "remote.origin.fetch",
+        "+refs/heads/main:refs/remotes/origin/main",
+        "+refs/heads/*:refs/remotes/origin/*",
+    )
+    git(main, "update-ref", "-d", "refs/remotes/origin/issue-43")
+    gate, wait_for_hook = pause_git_hook
+    hook = main / ".git/hooks/reference-transaction"
+    hook.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = prepared ] && grep -q " {"0" * len(old)} {ref}$"; then\n'
+        f"  exec {gate}\n"
+        "fi\n"
+    )
+    hook.chmod(0o755)
+    wait_for_branch = observe_lock_contention(
+        git_module._repository_locks, (main / ".git", f"branch-ref:{ref}")
+    )
+    checkout = tmp_path / "owner_repo_43"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fetching = pool.submit(GitHelper().fetch_origin, main)
+        with wait_for_hook("fetch did not begin pruning the local issue branch", worker=fetching):
+            creating = pool.submit(ensure_worktree, str(tmp_path), make_issue(43))
+            assert wait_for_branch(), "issue checkout did not wait for the pruning fetch"
+            assert git(main, "rev-parse", ref) == old
+        fetching.result(5)
+        assert creating.result(5) == str(checkout)
+    assert git(checkout, "branch", "--show-current") == "issue-43"
+    assert git(checkout, "rev-parse", "HEAD") == remote_tip
+    assert git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/issue-43"
 
 
 def test_creation_refresh_pruning_its_own_branch_rolls_back(tmp_path, prune_checkout_clone):

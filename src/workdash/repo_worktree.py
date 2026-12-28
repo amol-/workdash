@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal
 
-from .git import CheckoutRollbackError, GitHelper, verify_pr_checkout
+from .git import CheckoutRollbackError, GitHelper, WorktreeBranchMissingError, verify_pr_checkout
 from .github_client import GitHubClient
 from .log_diagnostics import safe_error
 from .models import (
@@ -717,15 +717,19 @@ def _prepare_worktree(
                     )
             else:
                 start_ref = f"origin/{branch}" if is_pr else "origin/HEAD"
-            diverged = git.create_worktree(
-                main,
-                path,
-                branch,
-                start_ref,
-                pr_head_repo=repo if is_pr else None,
-                pull_existing=ordinary_issue,
-                publication=_unpublished_path(path, _destination_key(path.resolve())),
-            )
+            try:
+                diverged = git.create_worktree(
+                    main,
+                    path,
+                    branch,
+                    start_ref,
+                    pr_head_repo=repo if is_pr else None,
+                    pull_existing=ordinary_issue,
+                    publication=_unpublished_path(path, _destination_key(path.resolve())),
+                )
+            except WorktreeBranchMissingError:
+                # Reselect after releasing the branch guards so fallback discovery can fetch.
+                continue
             creation.published = path.resolve()
         if diverged:
             raise RuntimeError(
