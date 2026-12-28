@@ -3384,7 +3384,7 @@ def test_uncontended_local_issue_worktree_refreshes_before_returning(
     assert (Path(path) / "remote.txt").read_text() == "upstream change\n"
 
 
-def test_review_checkout_can_finish_during_root_checkout_hook(
+def test_review_and_issue_checkouts_can_finish_during_root_checkout_hook(
     tmp_path, checkout_clone, pause_git_hook
 ):
     from concurrent.futures import ThreadPoolExecutor
@@ -3397,6 +3397,9 @@ def test_review_checkout_can_finish_during_root_checkout_hook(
     git(main, "fetch", "origin")
     git(main, "remote", "set-head", "origin", "main")
     git(main, "switch", "-c", "previous-default")
+    conditional = tmp_path / "on-main.gitconfig"
+    git(tmp_path, "config", "--file", str(conditional), "user.email", "root@example.com")
+    git(main, "config", "includeIf.onbranch:main.path", str(conditional))
     sha = git(main, "rev-parse", "issue-42")
     fetch_head = main / ".git/FETCH_HEAD"
     previous_fetch = fetch_head.read_bytes()
@@ -3418,10 +3421,13 @@ def test_review_checkout_can_finish_during_root_checkout_hook(
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         refreshing = pool.submit(GitHelper().fast_forward_default_branch, main)
-        with wait_for_hook("the root checkout hook did not start"):
+        with wait_for_hook("the root checkout hook did not start", worker=refreshing):
+            assert git(main, "branch", "--show-current") == "main"
+            assert git(main, "config", "user.email") == "root@example.com"
+            issue = pool.submit(ensure_worktree, str(tmp_path), make_issue(44)).result(3)
+            assert Path(issue) == tmp_path / "owner_repo_44"
+            assert git(issue, "rev-parse", "HEAD") == git(origin, "rev-parse", "issue-44")
             pool.submit(review).result(3)
-            pool.submit(GitHelper().fetch_origin, main).result(3)
-            assert git(main, "rev-parse", "origin/issue-44") == git(origin, "rev-parse", "issue-44")
             assert fetch_head.read_bytes() == previous_fetch
             assert not refreshing.done()
         refreshing.result(5)
@@ -4603,8 +4609,9 @@ def test_fetch_waiting_for_checkout_does_not_block_unrelated_checkout(
     )
 
 
-def test_root_switch_waits_for_fetch_using_branch_conditional_config(
-    tmp_path, checkout_clone, monkeypatch, observe_lock_contention
+@pytest.mark.parametrize("first", ["fetch", "switch"])
+def test_root_fetch_uses_one_branch_conditional_config_during_switch(
+    tmp_path, checkout_clone, monkeypatch, observe_lock_contention, first
 ):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -4625,33 +4632,43 @@ def test_root_switch_waits_for_fetch_using_branch_conditional_config(
         "+refs/heads/main:refs/heads/only-on-main",
     )
     git(main, "config", "includeIf.onbranch:main.path", str(conditional))
-    fetching, resume = Event(), Event()
+    paused, resume = Event(), Event()
     run = subprocess.run
+    helper = GitHelper()
+    fetch, switch = helper.fetch_origin, helper.fast_forward_default_branch
+    if first == "fetch":
+        first_op, second_op = fetch, switch
+        paused_command = [*_FETCH, "--atomic", "--prune", "--no-write-fetch-head", "origin"]
+        wait_key = main.resolve() / ".git"
+    else:
+        first_op, second_op = switch, fetch
+        paused_command = ["git", "switch", "main"]
+        wait_key = (main.resolve(), "FETCH_HEAD")
 
-    def pause_fetch(command, **kwargs):
-        if command == [*_FETCH, "--atomic", "--prune", "--no-write-fetch-head", "origin"]:
-            fetching.set()
-            assert resume.wait(10)
+    def pause_git(command, **kwargs):
+        if command == paused_command:
+            paused.set()
+            assert resume.wait(15)
         return run(command, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", pause_fetch)
-    wait_for_switch = observe_lock_contention(
-        git_module._repository_locks, (main.resolve(), "branch-config")
-    )
-    helper = GitHelper()
+    monkeypatch.setattr(subprocess, "run", pause_git)
+    wait_for_second = observe_lock_contention(git_module._repository_locks, wait_key)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        fetch = pool.submit(helper.fetch_origin, main)
+        first_task = pool.submit(first_op, main)
         try:
-            assert fetching.wait(5)
-            switch = pool.submit(helper.fast_forward_default_branch, main)
-            assert wait_for_switch(), "root switch did not wait for the guarded fetch"
+            assert paused.wait(5)
+            second_task = pool.submit(second_op, main)
+            assert wait_for_second(), f"the second operation did not wait for the {first}"
             assert git(main, "branch", "--show-current") == "previous-default"
         finally:
             resume.set()
-        fetch.result(5)
-        switch.result(5)
+        first_task.result(5)
+        second_task.result(5)
     assert git(main, "branch", "--show-current") == "main"
-    assert not git(main, "branch", "--list", "only-on-main")
+    if first == "fetch":
+        assert not git(main, "branch", "--list", "only-on-main")
+    else:
+        assert git(main, "rev-parse", "only-on-main") == git(remote, "rev-parse", "main")
 
 
 def test_excluded_fetch_mapping_does_not_delay_unrelated_checkout(

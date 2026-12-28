@@ -23,6 +23,7 @@ from .models import WorkItem, WorkItemType, accepted_worktree_numbers
 
 _repository_locks_guard = Lock()
 _repository_locks: WeakValueDictionary[Path | tuple[Path, str], Lock] = WeakValueDictionary()
+_root_switch_destinations: dict[Path, str] = {}  # Protected by each repository's writer.
 
 
 # Linked worktree HEADs are private; fetch never updates them.
@@ -1106,7 +1107,7 @@ class GitHelper:
                     # just this branch without blocking other checkouts on the switch hook.
                     with (
                         self.branch_checkout_lock(main_path, default_branch),
-                        self._branch_config_lock(main_path) or nullcontext(),
+                        self._root_switch_config(main_path, f"refs/heads/{default_branch}"),
                     ):
                         subprocess.run(
                             ["git", "switch", default_branch],
@@ -2041,31 +2042,32 @@ class GitHelper:
         """Keep the writer only once no configured fetch destination is busy."""
         common_dir = self.get_git_path("config", checkout).parent.resolve()
         writer = _git_write_lock(common_dir)
-        # Workdash only switches branches in the root clone, not in item worktrees.
-        branch_config = (
-            self._branch_config_lock(checkout)
-            if common_dir == checkout.resolve() / ".git"
-            else None
-        )
+        resolved = checkout.resolve()
         while True:
             with ExitStack() as locks:
-                if branch_config is not None:
-                    if not branch_config.acquire(blocking=wait):
-                        break
-                    locks.callback(branch_config.release)
                 if not writer.acquire(blocking=wait):
                     break
                 locks.callback(writer.release)
-                remote = select_remote() if callable(select_remote) else select_remote
-                specs = self._fetch_refspecs(checkout, remote) if remote is not None else []
-                for ref in sorted(self._fetch_branch_refs(checkout, specs, source_ref)):
-                    busy = self._branch_ref_lock(common_dir, ref)
-                    if not busy.acquire(blocking=False):
-                        break
-                    locks.callback(busy.release)
+                destination = _root_switch_destinations.get(resolved)
+                if destination is not None and subprocess.run(
+                    ["git", "symbolic-ref", "--quiet", "HEAD"],
+                    cwd=checkout,
+                    capture_output=True,
+                ).stdout != os.fsencode(f"{destination}\n"):
+                    busy = self.checkout_refresh_lock(checkout)
                 else:
-                    yield remote, specs
-                    return
+                    # Once HEAD has moved, the hook can finish on its own; the writer
+                    # prevents a new switch from changing which config the fetch reads.
+                    remote = select_remote() if callable(select_remote) else select_remote
+                    specs = self._fetch_refspecs(checkout, remote) if remote is not None else []
+                    for ref in sorted(self._fetch_branch_refs(checkout, specs, source_ref)):
+                        busy = self._branch_ref_lock(common_dir, ref)
+                        if not busy.acquire(blocking=False):
+                            break
+                        locks.callback(busy.release)
+                    else:
+                        yield remote, specs
+                        return
             if not wait:
                 break
             # Other checkouts need the writer. Re-read remote selection and mappings after waiting.
@@ -2073,8 +2075,9 @@ class GitHelper:
                 pass
         yield None, []
 
-    def _branch_config_lock(self, checkout: Path) -> Lock | None:
-        """Keep a root switch from changing which fetch config Git reads."""
+    @contextmanager
+    def _root_switch_config(self, checkout: Path, destination: str) -> Iterator[None]:
+        """Coordinate branch-dependent fetch config without locking through native hooks."""
         # A URL-conditional include may itself contain a branch-conditional include.
         includes = subprocess.run(
             [
@@ -2088,9 +2091,18 @@ class GitHelper:
             capture_output=True,
         )
         if includes.returncode == 1:
-            return None
+            yield
+            return
         includes.check_returncode()
-        return _git_write_lock((checkout.resolve(), "branch-config"))
+        root = checkout.resolve()
+        writer = self._repository_write_lock(checkout)
+        with writer:
+            _root_switch_destinations[root] = destination
+        try:
+            yield
+        finally:
+            with writer:
+                del _root_switch_destinations[root]
 
     def _fetch_refspecs(self, checkout: Path, remote: str) -> list[str]:
         result = subprocess.run(
