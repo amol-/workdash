@@ -47,7 +47,7 @@ from .common import (
     run_app,
 )
 from .triage import type_column_label
-from .worktrees import _install_todo_git
+from .worktrees import _install_fake_git
 
 TODO_TEXT = "Fix the flaky test"
 
@@ -358,16 +358,14 @@ def _find_todo_id(scenario_state, monkeypatch, capsys):
     from workdash.control import session as control
 
     session = scenario_state["api_session"]
-    _install_todo_git(scenario_state, monkeypatch)
+    workdir = Path(session.config.workdir)
+    _install_fake_git(scenario_state, monkeypatch, workdir=workdir)
 
-    def launch(cwd, *, zellij_session, group=None, pane_title=None):
+    def launch(cwd, *, zellij_session, group=None):
         assert Path(cwd).is_dir()
         scenario_state["terminal_cwd"] = cwd
         return SimpleNamespace(
-            session=zellij_session,
-            cwd=cwd,
-            pane_id="terminal_23",
-            pane_title=pane_title or "Todo shell",
+            session=zellij_session, cwd=cwd, pane_id="terminal_23", pane_title="Todo shell"
         )
 
     class Client:
@@ -405,7 +403,16 @@ def _reports_target_shell(scenario_state):
     assert f"Item: {scenario_state['copied_id']}" in output
     assert f"Cwd: {cwd}" in output
     assert "Pane id: terminal_23" in output
-    assert Path(cwd) == Path(scenario_state["api_session"].config.workdir) / "owner_repo_todo_110"
+    add = next(
+        cmd
+        for cmd in scenario_state["_recorded_git_calls"]
+        if cmd[:3] == ["git", "worktree", "add"]
+    )
+    assert cwd in add
+    assert any(
+        cmd[:3] == ["git", "clone", "https://codeberg.org/owner/repo.git"]
+        for cmd in scenario_state["_recorded_git_calls"]
+    )
 
 
 @when('the user presses "v" then "o" on the todo')
@@ -440,7 +447,7 @@ def _choose_todo_coding_agent(scenario_state, monkeypatch):
     from workdash.control import session as control
 
     session = scenario_state["api_session"]
-    _install_todo_git(scenario_state, monkeypatch)
+    _install_fake_git(scenario_state, monkeypatch, workdir=Path(session.config.workdir))
     github = install_fake_github(monkeypatch)
     github.add_issue(f"{TODO_REPOSITORY}#110", body=todo_body("owner/repo"))
     monkeypatch.setattr(
@@ -488,7 +495,7 @@ def _choose_todo_analysis(scenario_state, monkeypatch, tmp_path):
     from .analysis import _install_github_discussion
 
     session = scenario_state["api_session"]
-    _install_todo_git(scenario_state, monkeypatch)
+    _install_fake_git(scenario_state, monkeypatch, workdir=Path(session.config.workdir))
     _install_github_discussion(scenario_state, monkeypatch, issue=scenario_state["todo_item"])
     install_pane(scenario_state, monkeypatch)
     agent = tmp_path / "todo-analysis-agent"

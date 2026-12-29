@@ -9,16 +9,12 @@ import re
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Lock
 from typing import TypedDict
-from weakref import WeakValueDictionary
 
 from .models import WorkItem, WorkItemType
 
 ANALYSIS_CACHE_SCHEMA_VERSION = 3
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
-_publication_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
-_publication_locks_guard = Lock()
 
 
 class AnalysisCacheWorkItemDocument(TypedDict):
@@ -142,68 +138,56 @@ class AnalysisCache:
     def is_valid(self, item: WorkItem) -> bool:
         """Check whether a valid cache entry exists for a work item."""
 
-        with analysis_publication_guard(self.build_cache_path(item)):
-            return self._load_cached_payload(item)
+        return self._load_cached_payload(item)
 
     def load_analysis_date(self, item: WorkItem) -> datetime | None:
         """Return the modification time of the analysis markdown file, if valid."""
 
-        with analysis_publication_guard(self.build_cache_path(item)):
-            if not self._load_cached_payload(item):
-                return None
-            try:
-                mtime = self.build_analysis_path(item).stat().st_mtime
-            except OSError:
-                return None
+        if not self._load_cached_payload(item):
+            return None
+        md_path = self.build_analysis_path(item)
+        if not md_path.exists():
+            return None
+        try:
+            mtime = md_path.stat().st_mtime
+        except OSError:
+            return None
         return datetime.fromtimestamp(mtime, tz=UTC)
 
     def load_analysis(self, item: WorkItem) -> str | None:
-        with analysis_publication_guard(self.build_cache_path(item)):
-            if not self._load_cached_payload(item):
-                return None
-            try:
-                content = self.build_analysis_path(item).read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                return None
+        if not self._load_cached_payload(item):
+            return None
+        md_path = self.build_analysis_path(item)
+        if not md_path.exists():
+            return None
+        try:
+            content = md_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
         return content if content.strip() else None
 
     def save(self, item: WorkItem, analysis: str | None = None) -> None:
-        metadata = self.build_cache_path(item)
-        metadata.parent.mkdir(parents=True, exist_ok=True)
-        files = [
-            (metadata, json.dumps(self.build_cache_document(item), ensure_ascii=True, indent=2))
-        ]
-        if analysis:
-            files.append((self.build_analysis_path(item), analysis))
+        path = self.build_cache_path(item)
+        path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Keep the previous pair readable while the new files are written.
-        staged = []
+        file_descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f"{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+        )
         try:
-            for path, content in files:
-                fd, temporary_path = tempfile.mkstemp(
-                    prefix=f"{path.name}.", suffix=".tmp", dir=path.parent
+            with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
+                json.dump(
+                    self.build_cache_document(item),
+                    handle,
+                    ensure_ascii=True,
+                    indent=2,
                 )
-                staged.append((temporary_path, path))
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(content)
-            with analysis_publication_guard(metadata):
-                os.replace(*staged[0])
-                if analysis:
-                    try:
-                        os.replace(*staged[1])
-                    except OSError:
-                        metadata.unlink()
-                        raise
-        finally:
-            for temporary_path, _ in staged:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(temporary_path)
+            os.replace(temporary_path, path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary_path)
+            raise
 
-
-def analysis_publication_guard(metadata: Path) -> Lock:
-    """Guard the JSON and Markdown pair, even when item names share the same filenames."""
-
-    # WebDAV discovers the metadata filename before it knows the item's identity.
-    destination = metadata.parent.resolve() / metadata.name
-    with _publication_locks_guard:
-        return _publication_locks.setdefault(destination, Lock())
+        if analysis:
+            self.build_analysis_path(item).write_text(analysis, encoding="utf-8")

@@ -9,124 +9,6 @@ from webob import Request
 from workdash.control.httpserver.app import make_control_app
 
 
-@pytest.fixture
-def colliding_analyses(tmp_path):
-    from dataclasses import replace
-    from datetime import UTC, datetime
-
-    from workdash.analysis_cache import AnalysisCache
-    from workdash.models import WorkItem, WorkItemKind, WorkItemType
-
-    cache = AnalysisCache(tmp_path / "cache")
-    timestamp = datetime(2026, 2, 20, tzinfo=UTC)
-    dotted = WorkItem(
-        kind=WorkItemKind.TRACKED_ISSUE,
-        item_type=WorkItemType.ISSUE,
-        repo="owner/.github",
-        number=42,
-        title="Title",
-        created_at=timestamp,
-        updated_at=timestamp,
-        url="https://example.com/item",
-    )
-    plain = replace(dotted, repo="owner/github")
-    app = make_control_app(SimpleNamespace(webdav_cache_root=cache.root))
-
-    def request(item=None):
-        path, method = "/webdav/", "PROPFIND"
-        if item is not None:
-            note_id = hashlib.md5(
-                f"analysis:{item.repo}:ISSUE:42".encode(), usedforsecurity=False
-            ).hexdigest()
-            path, method = f"/webdav/{note_id}.md", "GET"
-        return Request.blank(
-            path, method=method, environ={"REMOTE_ADDR": "127.0.0.1"}
-        ).get_response(app)
-
-    return cache, dotted, plain, request
-
-
-def test_joplin_get_never_projects_an_analysis_under_the_wrong_repo(
-    colliding_analyses, monkeypatch
-):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event, Lock
-
-    from workdash import analysis_cache
-
-    cache, dotted, plain, request = colliding_analyses
-    metadata_published, resume_save, reader_reached = Event(), Event(), Event()
-
-    class ObservedLock:
-        def __init__(self):
-            self.lock = Lock()
-
-        def __enter__(self):
-            if not self.lock.acquire(blocking=False):
-                reader_reached.set()
-                assert self.lock.acquire(timeout=5)
-
-        def __exit__(self, *_):
-            self.lock.release()
-
-    monkeypatch.setattr(analysis_cache, "Lock", ObservedLock)
-    cache.save(dotted, "Dotted repo analysis")
-    assert "Dotted repo analysis" in request(dotted).text
-    metadata = cache.build_cache_path(plain)
-    replace_file = analysis_cache.os.replace
-
-    def pause_publication(source, destination):
-        replace_file(source, destination)
-        if destination == metadata:
-            metadata_published.set()
-            assert resume_save.wait(5)
-
-    def download():
-        try:
-            return request(plain)
-        finally:
-            reader_reached.set()
-
-    monkeypatch.setattr(analysis_cache.os, "replace", pause_publication)
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        save = workers.submit(cache.save, plain, "Plain repo analysis")
-        try:
-            assert metadata_published.wait(5)
-            read = workers.submit(download)
-            # Release the writer only after the reader either waits or completes the GET.
-            assert reader_reached.wait(5)
-        finally:
-            resume_save.set()
-        save.result(timeout=5)
-        response = read.result(timeout=5)
-
-    assert response.status_int == 200
-    assert response.text.startswith("ISSUE-42\n\nPlain repo analysis\n\n")
-    parent_id = hashlib.md5(b"analyses:owner/github", usedforsecurity=False).hexdigest()
-    assert f"\nparent_id: {parent_id}\n" in response.text
-    assert request(dotted).status_int == 404
-
-
-def test_joplin_fingerprints_the_analysis_version_used_for_listing(colliding_analyses, monkeypatch):
-    cache, dotted, plain, request = colliding_analyses
-    cache.save(dotted, "Dotted repo analysis")
-    md5 = hashlib.md5
-    published = False
-
-    def publish_before_fingerprinting(data, **kwargs):
-        nonlocal published
-        if not published and data.startswith(b"ISSUE-42\n\nDotted repo analysis\n\n"):
-            cache.save(plain, "Plain repo analysis")
-            published = True
-        return md5(data, **kwargs)
-
-    monkeypatch.setattr(hashlib, "md5", publish_before_fingerprinting)
-    assert request().status_int == 207
-    assert published
-    assert request(dotted).status_int == 404
-    assert "Plain repo analysis" in request(plain).text
-
-
 def test_joplin_can_read_analyses_without_access_to_control_state(tmp_path):
     analyses = tmp_path / "analyses"
     analyses.mkdir()
@@ -1075,7 +957,9 @@ def test_joplin_downloads_listed_notes_and_analyses_without_rediscovery(tmp_path
     ids += [f"analysis:owner/repo:ISSUE:{number}" for number in (1, 2)]
     with (
         patch.object(webdav, "_discover_notes", wraps=webdav._discover_notes) as note_scan,
-        patch.object(webdav, "_project_analyses", wraps=webdav._project_analyses) as analysis_scan,
+        patch.object(
+            webdav, "_discover_analyses", wraps=webdav._discover_analyses
+        ) as analysis_scan,
     ):
         for item, body in zip(
             ids, ("Note one", "Note two", "Analysis 1", "Analysis 2"), strict=True

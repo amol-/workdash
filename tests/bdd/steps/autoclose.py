@@ -23,7 +23,6 @@ import workdash.workdash as workdash_module
 from gh_work_state_fake import AFTER_PUSH, HEAD_SHA, check_run, review
 from workdash.models import WorkItem
 from workdash.tui.app import WorkdashApp
-from worktree_fake import install_worktree_fake
 
 from .api import _call_api
 from .common import install_zellij_agent_fakes, wait_for_ui
@@ -43,10 +42,7 @@ def _install_supervision(
     install_zellij_agent_fakes(scenario_state, monkeypatch)
     worktree = tmp_path / "owner_repo_42"
     worktree.mkdir(parents=True, exist_ok=True)
-    install_worktree_fake(
-        monkeypatch,
-        lambda *a, **kw: str(worktree),
-    )
+    monkeypatch.setattr(control_module, "ensure_worktree", lambda *_, **_kwargs: str(worktree))
     monkeypatch.setattr(
         "workdash.github_client.GitHubClient.fetch_worktree_head",
         lambda self, item: ("pr-branch", item.repo),
@@ -58,15 +54,13 @@ def _install_supervision(
             branch_tracks_repository=lambda *_: True,
             find_worktree_for_branch=lambda *_: None,
             has_unpublished_work=lambda *_: scenario_state.get("unpublished", False),
-            pull_ff_only=lambda *_: None,
-            repository_matches=lambda *_: True,
         ),
     )
     if "api_session" in scenario_state:
         scenario_state["api_session"].git = control_module.GitHelper()
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *_, **_kwargs: None)
     monkeypatch.setattr(control_module, "get_merge_base", lambda _path, **kwargs: None)
-    monkeypatch.setattr(control_module, "build_launch_agent_prompt", lambda *a, **k: "PROMPT")
+    monkeypatch.setattr(control_module, "prepare_launch_agent_prompt", lambda *a, **k: "PROMPT")
 
     clock = scenario_state.setdefault("clock", {"now": 0.0})
     panes = scenario_state.setdefault("panes", [])

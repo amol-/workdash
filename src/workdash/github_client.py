@@ -141,6 +141,7 @@ _ANALYSIS_PR_CONTEXT_JSON_FIELDS = (
     "comments,reviews"
 )
 _HEAD_METADATA_JSON_FIELDS = "headRefName,headRepository,headRepositoryOwner"
+_BASE_METADATA_JSON_FIELDS = "baseRefName,headRepository,headRepositoryOwner"
 
 
 TODO_LABEL = "workdash-todo"
@@ -1925,28 +1926,25 @@ class GitHubClient:
             ],
             context_label="PR head info",
         )
-        return self._head_from_payload(payload, item)
+        head_ref = payload.get("headRefName")
+        if not isinstance(head_ref, str):
+            raise RuntimeError(
+                f"Missing or invalid headRefName in gh output for {item.repo}#{item.number}"
+            )
+        return head_ref, self._head_repo_from_payload(payload, item.repo)
 
-    def fetch_branchdiff_comparison(
-        self, item: WorkItem
-    ) -> tuple[str, tuple[str, str], tuple[str, ...] | None]:
-        """Return the base branch, head checkout, and known base commits if the branch exists."""
-        owner, _, name = item.repo.partition("/")
-        query = (
-            f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
-            f"{{ pullRequest(number: {item.number}) {{ baseRefName baseRefOid baseRef {{ target {{ oid }} }} "
-            "headRefName headRepository { name } headRepositoryOwner { login } } } }"
-        )
+    def fetch_branchdiff_base(self, item: WorkItem) -> tuple[str, str]:
         payload = self._run_json_command(
             item=item,
             command=[
                 "gh",
-                "api",
-                "graphql",
-                "-f",
-                f"query={query}",
-                "--jq",
-                ".data.repository.pullRequest",
+                "pr",
+                "view",
+                str(item.number),
+                "--repo",
+                item.repo,
+                "--json",
+                _BASE_METADATA_JSON_FIELDS,
             ],
             context_label="branchdiff base branch",
         )
@@ -1956,17 +1954,7 @@ class GitHubClient:
                 f"Invalid branchdiff base branch payload for {item.item_type.value} "
                 f"{item.repo}#{item.number}: expected a non-empty baseRefName."
             )
-        base_ref = payload.get("baseRef")
-        target = base_ref.get("target") if isinstance(base_ref, dict) else None
-        live_oid = target.get("oid") if isinstance(target, dict) else None
-        base_oids = None
-        # A historical snapshot is proof only while the selected base branch still exists.
-        if isinstance(live_oid, str) and live_oid:
-            historical_oid = payload.get("baseRefOid")
-            base_oids = (
-                (live_oid, historical_oid) if isinstance(historical_oid, str) else (live_oid,)
-            )
-        return base_ref_name.strip(), self._head_from_payload(payload, item), base_oids
+        return base_ref_name.strip(), self._head_repo_from_payload(payload, item.repo)
 
     def create_issue_branch(self, repo: str, number: int, branch: str) -> None:
         """Create a GitHub branch linked to an issue."""
@@ -3416,17 +3404,12 @@ class GitHubClient:
         return payload
 
     @staticmethod
-    def _head_from_payload(payload: dict[str, Any], item: WorkItem) -> tuple[str, str]:
-        head_ref = payload.get("headRefName")
-        if not isinstance(head_ref, str):
-            raise RuntimeError(
-                f"Missing or invalid headRefName in gh output for {item.repo}#{item.number}"
-            )
+    def _head_repo_from_payload(payload: dict[str, Any], fallback_repo: str) -> str:
         head_repo_owner = payload.get("headRepositoryOwner", {})
         head_repo_info = payload.get("headRepository", {})
         owner_login = head_repo_owner.get("login", "") if isinstance(head_repo_owner, dict) else ""
         repo_name = head_repo_info.get("name", "") if isinstance(head_repo_info, dict) else ""
-        return head_ref, f"{owner_login}/{repo_name}" if owner_login and repo_name else item.repo
+        return f"{owner_login}/{repo_name}" if owner_login and repo_name else fallback_repo
 
     def _fetch_review_status(
         self,

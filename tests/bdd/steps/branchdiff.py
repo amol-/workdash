@@ -13,7 +13,6 @@ import shlex
 import shutil
 import subprocess
 from contextlib import AsyncExitStack
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,15 +22,13 @@ from textual.widgets import TextArea
 
 import workdash.branchdiff as branchdiff_module
 import workdash.launcher as launcher
-from workdash.backend import WorkdashBackend
-from workdash.control.session import WorkdashSession
 from workdash.git import BinaryFileError
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItemKind, WorkItemType
 from workdash.workdash import main as workdash_main
 from zellij_pane_launch import mark_pane_started, pane_launch
 
-from .common import make_valid_config, make_work_item, run_app
+from .common import make_work_item, run_app
 
 
 @given("the default branch has the old renderer and my checkout has the new renderer")
@@ -839,105 +836,53 @@ def _git_repo_with_upstream(
 
 
 @given("the selected pull request updates the renderer on a release branch")
-def _renderer_pull_request(scenario_state, tmp_path, monkeypatch, repo="owner/repo"):
+def _renderer_pull_request(scenario_state, tmp_path, monkeypatch):
     # Give the default branch a different renderer so comparing against it cannot pass.
     with monkeypatch.context() as checkout:
         _renderer_branch(scenario_state, tmp_path, checkout)
         _release_renderer(scenario_state)
         subprocess.run(["git", "commit", "-qam", "Update the renderer"], check=True)
-        subprocess.run(["git", "branch", "-m", "release", "release/2026"], check=True)
-        base = tmp_path / "base.git"
-        subprocess.run(["git", "clone", "--bare", ".", str(base)], check=True)
         subprocess.run(
-            ["git", "remote", "add", "origin", f"https://github.com/{repo}.git"], check=True
+            ["git", "update-ref", "refs/remotes/origin/release/2026", "release"], check=True
         )
-        subprocess.run(
-            ["git", "config", f"url.{base}.insteadOf", f"https://github.com/{repo}.git"],
-            check=True,
-        )
-        subprocess.run(["git", "fetch", "origin"], check=True)
-    renderer = scenario_state["renderer"]
-    worktree = renderer.parent.with_name(f"{repo.replace('/', '_')}_9")
-    renderer.parent.rename(worktree)
-    scenario_state["renderer"] = worktree / renderer.name
-    scenario_state["diff_workdir"] = worktree.parent
     scenario_state["diff_item"] = make_work_item(
-        item_type=WorkItemType.PR,
-        kind=WorkItemKind.AUTHORED_PR,
-        number=9,
-        title="Update renderer",
-        repo=repo,
-        url=f"https://github.com/{repo}/pull/9",
+        item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=9, title="Update renderer"
     )
 
 
 @given("the selected pull request number 9 updates the renderer from a fork")
 def _fork_renderer_pull_request(scenario_state, tmp_path, monkeypatch):
-    fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
+    _renderer_pull_request(scenario_state, tmp_path, monkeypatch)
+    checkout = scenario_state["renderer"].parent
+    with monkeypatch.context() as repo_env:
+        repo_env.chdir(checkout)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/contributor/repo.git"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "update-ref", "refs/remotes/upstream/release/2026", "release"], check=True
+        )
     scenario_state["fork_pr"] = True
 
 
-@given(
-    "the selected pull request proposes changes from a fork into its parent "
-    "and its linked issue already has a checkout"
-)
-def _cross_repository_renderer_pull_request(scenario_state, tmp_path, monkeypatch):
-    fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
-    scenario_state["diff_item"] = replace(scenario_state["diff_item"], closing_issue_numbers=(42,))
-    subprocess.run(
-        [
-            "git",
-            "worktree",
-            "add",
-            "-qb",
-            "issue-42",
-            str(tmp_path / "work" / "owner_repo_42"),
-            "main",
-        ],
-        cwd=scenario_state["renderer"].parent,
-        check=True,
-    )
-
-
-def fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch):
-    _renderer_pull_request(scenario_state, tmp_path, monkeypatch)
-    scenario_state["head_owner"] = "contributor"
-    parent = scenario_state["renderer"].parent
-    fork = tmp_path / "fork.git"
-    # The fork release must not share the parent release's merge base with the proposal.
-    subprocess.run(["git", "switch", "-qC", "release/2026", "main"], cwd=parent, check=True)
-    scenario_state["renderer"].write_text("wrong fork renderer\n")
-    subprocess.run(["git", "commit", "-qam", "Change the fork release"], cwd=parent, check=True)
-    subprocess.run(["git", "switch", "-q", "main"], cwd=parent, check=True)
-    subprocess.run(["git", "clone", "--bare", str(parent), str(fork)], check=True)
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
-    for i, (owner, remote) in enumerate((("owner", tmp_path / "base.git"), ("contributor", fork))):
-        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", f"url.{remote}.insteadOf")
-        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", f"https://github.com/{owner}/repo.git")
-    scenario_state["diff_workdir"] = tmp_path / "work"
-
-
-def install_pull_request_diff_github(scenario_state, monkeypatch):
+@when('I press "e" and choose the branchdiff entry from the edit menu')
+def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request):
+    panes = []
     fork = scenario_state.get("fork_pr", False)
     item = scenario_state["diff_item"]
-    owner, name = item.repo.split("/")
     scenario_state["selected_pr_title"] = item.title
     scenario_state["selected_pr_status"] = ("SUCCESS", "APPROVED")
     real_run = subprocess.run
 
     def run(command, *args, **kwargs):
-        comparison = command[:3] == ["gh", "api", "graphql"] and command[-2:] == [
-            "--jq",
-            ".data.repository.pullRequest",
-        ]
-        if command[:3] == ["gh", "pr", "view"] or comparison:
+        if command[:3] == ["gh", "pr", "view"]:
             if command[-1] == "number,title,url,state,isDraft":
                 repo = command[command.index("--repo") + 1]
                 lookup = command[3]
-                prs = {(item.repo, "9"): (9, scenario_state["selected_pr_title"])}
+                prs = {("owner/repo", "9"): (9, scenario_state["selected_pr_title"])}
                 if fork:
-                    prs["contributor/repo", "feature"] = (10, "Another renderer")
+                    prs["contributor/repo", "feature"] = (10, "Fork renderer")
                 number, title = prs.get((repo, lookup), (None, None))
                 if title is None:
                     raise subprocess.CalledProcessError(1, command, stderr="no pull requests found")
@@ -954,28 +899,21 @@ def install_pull_request_diff_github(scenario_state, monkeypatch):
                     ),
                     stderr="",
                 )
-            metadata = {
-                "baseRefName": scenario_state.get("base_branch", "release/2026"),
-                "baseRef": {"target": {"oid": base_oid}}
-                if (base_oid := scenario_state.get("base_oid"))
-                else None,
-                "headRefName": "feature",
-                "headRepository": {"name": name},
-                "headRepositoryOwner": {"login": scenario_state.get("head_owner", owner)},
-            }
             return subprocess.CompletedProcess(
                 command,
                 0,
                 stdout=json.dumps(
-                    metadata
-                    if comparison
-                    else {field: metadata[field] for field in command[-1].split(",")}
+                    {
+                        "baseRefName": "release/2026",
+                        "headRepository": {"name": "repo"},
+                        "headRepositoryOwner": {"login": "contributor" if fork else "owner"},
+                    }
                 ),
             )
         if command[:3] == ["gh", "api", "graphql"]:
             query = command[-1]
             status = None
-            if f'repository(owner: "{owner}", name: "{name}") {{ pullRequest(number: 9)' in query:
+            if 'repository(owner: "owner", name: "repo") { pullRequest(number: 9)' in query:
                 status = scenario_state["selected_pr_status"]
             elif fork and (
                 'repository(owner: "contributor", name: "repo") { pullRequest(number: 10)' in query
@@ -996,86 +934,35 @@ def install_pull_request_diff_github(scenario_state, monkeypatch):
                 stdout=json.dumps({"data": {"repository": {"pullRequest": pull_request}}}),
                 stderr="",
             )
-        if command[:3] == ["gh", "repo", "clone"]:
-            assert command[3] == "contributor/repo"
-            return real_run(
-                ["git", "clone", f"https://github.com/{command[3]}.git", command[4]],
-                *args,
-                **kwargs,
-            )
+        if command[0] == "/test/zellij":
+            assert command[1:3] == ["action", "new-pane"], command
+            panes.append(pane_launch(command))
+            mark_pane_started(command)
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         return real_run(command, *args, **kwargs)
 
+    checkout = scenario_state["renderer"].parent
+    monkeypatch.setenv("ZELLIJ", "0")
+    monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/test/zellij")
     monkeypatch.setattr(subprocess, "run", run)
 
-
-@when('I press "e" and choose the branchdiff entry from the edit menu')
-def _open_pull_request_diff(scenario_state, monkeypatch, fake_branch_gh, request):
-    install_pull_request_diff_github(scenario_state, monkeypatch)
-    cwd, command = _launch_dashboard_diff(scenario_state, monkeypatch)
-    render_opened_pull_request_diff(cwd, command, scenario_state, monkeypatch, request)
-
-
-def _launch_dashboard_diff(scenario_state, monkeypatch):
-    panes = []
-
     async def interactions(app, pilot):
-        finished = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        real_run = subprocess.run
-        update_status = app.update_status
-
-        def run(command, *args, **kwargs):
-            if command[0] == "/test/zellij":
-                assert command[1:3] == ["action", "new-pane"], command
-                panes.append(pane_launch(command))
-                mark_pane_started(command)
-                loop.call_soon_threadsafe(finished.set)
-                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-            return real_run(command, *args, **kwargs)
-
-        def signal_failure(message):
-            update_status(message)
-            if message.startswith(("Failed to open diff:", "Worktree setup failed:")):
-                finished.set()
-
-        zellij.setattr(app, "update_status", signal_failure)
-        zellij.setattr(subprocess, "run", run)
         await pilot.press("e")
         branchdiff_key = next(
             choice.key for choice in app._edit_choices if choice.name == "branchdiff"
         )
         await pilot.press(branchdiff_key)
-        async with asyncio.timeout(3):
-            await finished.wait()
+        for _ in range(40):
+            if panes:
+                break
+            await pilot.pause(0.05)
         assert panes, app.query_one("#status-footer").render().plain
 
-    workdir = scenario_state["diff_workdir"]
-    config = replace(make_valid_config(), workdir=str(workdir))
-    session = WorkdashSession(
-        config=config,
-        backend=WorkdashBackend(config=config, cache_root=workdir.parent / "cache"),
-        work_items=[scenario_state["diff_item"]],
-        suggestion_markers={},
-        zellij_session=None,
-        primary_address=("127.0.0.1", 0),
-    )
+    run_app(work_items=[item], worktree_callback=lambda _: str(checkout), interactions=interactions)
 
-    with monkeypatch.context() as zellij:
-        zellij.setenv("ZELLIJ", "0")
-        zellij.setattr(launcher, "_resolve_zellij_binary", lambda: "/test/zellij")
-        run_app(
-            work_items=session.work_items,
-            session=session,
-            worktree_callback=session.prepare_branch_diff,
-            interactions=interactions,
-        )
-    [(options, command)] = panes
-    return options[options.index("--cwd") + 1], command
-
-
-def render_opened_pull_request_diff(cwd, command, scenario_state, monkeypatch, request):
     # Stand in for Zellij executing the captured command, not for the diff viewer.
-    monkeypatch.chdir(cwd)
+    [(options, command)] = panes
+    monkeypatch.chdir(options[options.index("--cwd") + 1])
     monkeypatch.delenv("ZELLIJ_PANE_ID", raising=False)
     monkeypatch.setenv("COLORTERM", "truecolor")
 
@@ -1087,7 +974,9 @@ def render_opened_pull_request_diff(cwd, command, scenario_state, monkeypatch, r
     def capture_viewer(app):
         async def capture():
             pilot = await viewer.enter_async_context(app.run_test(size=(100, 20)))
-            await _wait_for_diff_screen(pilot, lambda screen: "renderer.txt" in screen)
+            async with asyncio.timeout(3):
+                while "new renderer" not in _screen_text(app):
+                    await pilot.pause(0.05)
             scenario_state.update(runner=runner, pilot=pilot)
             scenario_state["pr_diff_screen"] = await _render_pull_request_diff(pilot)
 
@@ -1106,74 +995,6 @@ def render_opened_pull_request_diff(cwd, command, scenario_state, monkeypatch, r
 def _refresh_after_status_change(scenario_state):
     scenario_state["selected_pr_status"] = ("FAILURE", "CHANGES_REQUESTED")
     _refresh_pull_request_diff(scenario_state, "Refreshed title")
-
-
-@when(
-    'the release branch has incorporated the renderer changes locally and I press "r" in the diff pane'
-)
-def _refresh_after_base_update(scenario_state):
-    subprocess.run(["git", "update-ref", "refs/remotes/origin/release/2026", "HEAD"], check=True)
-    _refresh_pull_request_diff(scenario_state, scenario_state["selected_pr_title"])
-
-
-@then("the renderer is no longer listed as changed and the header still shows pull request #9")
-def _see_updated_base(scenario_state):
-    screen = scenario_state["pr_diff_screen"]
-    assert "renderer.txt" not in screen, screen
-    assert "PR #9 OPEN" in screen, screen
-
-
-@then(
-    "the new diff pane shows the parent release renderer and the contributor's proposed renderer side by side"
-)
-def _see_cross_repository_diff(scenario_state):
-    _see_pull_request_diff(scenario_state)
-    assert "PR #9 OPEN" in scenario_state["pr_diff_screen"]
-    assert "wrong fork renderer" not in scenario_state["pr_diff_screen"]
-
-
-@when(
-    "the parent release branch incorporates the renderer changes and I open another comparison with that branch"
-)
-def _open_updated_release_comparison(scenario_state, tmp_path, monkeypatch):
-    subprocess.run(
-        ["git", "update-ref", "refs/heads/release/2026", "refs/heads/feature"],
-        cwd=tmp_path / "base.git",
-        check=True,
-    )
-    _launch_dashboard_diff(scenario_state, monkeypatch)
-
-
-@when("I open another comparison after the pull request is retargeted to the parent default branch")
-def _open_default_comparison(scenario_state, monkeypatch, request):
-    scenario_state["base_branch"] = "main"
-    cwd, command = _launch_dashboard_diff(scenario_state, monkeypatch)
-    default_pane = {}
-    with monkeypatch.context() as pane:
-        render_opened_pull_request_diff(cwd, command, default_pane, pane, request)
-    scenario_state["default_diff_screen"] = default_pane["pr_diff_screen"]
-
-
-@when(
-    "the parent repository is unreachable and I reopen the comparison with its default branch from the dashboard"
-)
-def _reopen_default_comparison_offline(scenario_state, tmp_path, monkeypatch, request):
-    with monkeypatch.context() as offline:
-        offline.setenv("GIT_CONFIG_KEY_0", f"url.{tmp_path / 'offline-parent'}.insteadOf")
-        _open_default_comparison(scenario_state, offline, request)
-
-
-@then("that pane shows the default renderer and the contributor's proposed renderer side by side")
-def _see_default_comparison(scenario_state):
-    screen = scenario_state["default_diff_screen"]
-    assert any("old renderer" in row and "new renderer" in row for row in screen.splitlines()), (
-        screen
-    )
-
-
-@when('I press "r" in the original diff pane')
-def _refresh_original_diff(scenario_state):
-    _refresh_pull_request_diff(scenario_state, scenario_state["selected_pr_title"])
 
 
 @when('GitHub can no longer find the selected pull request and I press "r" in the diff pane')

@@ -19,13 +19,8 @@ from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.editors import EditorConfig
 from workdash.tui.app import EditDialog
 
-from .branchdiff import (
-    fork_and_parent_renderer,
-    install_pull_request_diff_github,
-    render_opened_pull_request_diff,
-)
 from .cli_orchestration import _run_workdash
-from .common import make_valid_config, modal_screen_names, run_app, set_session_items
+from .common import make_valid_config, modal_screen_names, run_app
 
 _VSCODE_EDITOR = EditorConfig(command="code --new-window {worktree}", needs_pane=False)
 _VIM_EDITOR = EditorConfig(command="vim {worktree}", needs_pane=True)
@@ -198,46 +193,13 @@ def _session_vscode_editor(scenario_state, monkeypatch):
     )
 
 
-@given("a fork pull request I authored targets the parent repository's release branch")
-def _fork_pull_request(scenario_state, tmp_path, monkeypatch):
-    monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1")
-    fork_and_parent_renderer(scenario_state, tmp_path, monkeypatch)
-    install_pull_request_diff_github(scenario_state, monkeypatch)
-    scenario_state["github_lookup_installed"] = True
-    session = scenario_state["api_session"]
-    session.config = replace(session.config, workdir=str(scenario_state["diff_workdir"]))
-    set_session_items(scenario_state, [scenario_state["diff_item"]])
-    _fake_pane_editor_launches(scenario_state, monkeypatch, action="diff")
-
-
-@given("I have uncommitted renderer edits and the author has since published a newer renderer")
-def _edit_renderer_before_newer_version(scenario_state, tmp_path):
-    session = scenario_state["api_session"]
-    checkout, _ = session.prepare_branch_diff(scenario_state["diff_item"])
-    scenario_state["diff_checkout"] = checkout
-    scenario_state["diff_checkout_head"] = subprocess_git(checkout, "rev-parse", "HEAD")
-    (Path(checkout) / "renderer.txt").write_text("locally edited renderer\n")
-    renderer = scenario_state["renderer"]
-    subprocess_git(renderer.parent, "switch", "feature")
-    renderer.write_text("newer renderer\n")
-    subprocess_git(renderer.parent, "commit", "-qam", "Publish newer renderer")
-    subprocess_git(renderer.parent, "push", str(tmp_path / "fork.git"), "feature")
-
-
-@given("the parent release branch has adopted the author's newer renderer")
-def _advance_parent_renderer(scenario_state, tmp_path):
-    parent = tmp_path / "base.git"
-    subprocess_git(scenario_state["renderer"].parent, "push", str(parent), "feature:release/2026")
-    scenario_state["base_oid"] = subprocess_git(parent, "rev-parse", "refs/heads/release/2026")
-
-
-def _fake_pane_editor_launches(scenario_state, monkeypatch, *, action="edit"):
+def _fake_pane_editor_launches(scenario_state, monkeypatch):
     launches = scenario_state.setdefault("pane_editor_launches", [])
 
     def fake_launch_pane(
         repo_path, command, *, context, work_action, zellij_session=None, group=None
     ):
-        assert work_action == action
+        assert work_action == "edit"
         launches.append((repo_path, command, zellij_session))
         pane_id = 30 + len(launches)
         return SimpleNamespace(
@@ -255,31 +217,10 @@ def _fake_pane_editor_launches(scenario_state, monkeypatch, *, action="edit"):
 
 @when(parsers.parse("the user runs `workdash edit {target} --editor {editor:w}`"))
 def _run_edit(target, editor, scenario_state, monkeypatch, capsys):
-    _run_workdash(
-        ["edit", target, "--editor", editor],
-        scenario_state,
-        monkeypatch,
-        capsys,
-        real_worktree=editor == "branchdiff",
-    )
+    _run_workdash(["edit", target, "--editor", editor], scenario_state, monkeypatch, capsys)
 
 
 # -- CLI thens ---------------------------------------------------------------
-
-
-@then("the diff pane shows the previous parent release renderer beside my uncommitted edits")
-def _diff_compares_existing_checkout(scenario_state, monkeypatch, request, fake_branch_gh):
-    assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
-    [(cwd, command, _)] = scenario_state["pane_editor_launches"]
-    assert cwd == scenario_state["diff_checkout"]
-    render_opened_pull_request_diff(cwd, command, scenario_state, monkeypatch, request)
-    screen = scenario_state["pr_diff_screen"]
-    assert any(
-        "release renderer" in row and "locally edited renderer" in row
-        for row in screen.splitlines()
-    ), screen
-    assert "new renderer" not in screen and "newer renderer" not in screen, screen
-    assert subprocess_git(cwd, "rev-parse", "HEAD") == scenario_state["diff_checkout_head"]
 
 
 @then(parsers.parse("the command reports that {editor:w} opened in a pane for `{item_id}`"))
