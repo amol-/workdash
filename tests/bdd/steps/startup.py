@@ -205,19 +205,11 @@ def _tracked_issue_at_startup(title, scenario_state, monkeypatch, tmp_path):
             action("write-chars", "--pane-id", pane_id, command)
             action("send-keys", "--pane-id", pane_id, "Enter")
 
-        def wait_for_text(text, *, dashboard=False):
+        def wait_for_text(text):
             deadline = time.monotonic() + 15
             screen = ""
             while time.monotonic() < deadline:
-                target = pane_id
-                if dashboard:
-                    panes = json.loads(action("list-panes", "--json", "--all"))
-                    tui = next((p for p in panes if p["title"] == "workdash tui"), None)
-                    if tui is None:
-                        time.sleep(0.1)
-                        continue
-                    target = f"terminal_{tui['id']}"
-                screen = action("dump-screen", "--pane-id", target)
+                screen = action("dump-screen", "--pane-id", pane_id)
                 if text in screen:
                     return screen
                 time.sleep(0.1)
@@ -249,7 +241,7 @@ def _sign_in_to_github(startup_pane):
 @then(parsers.parse('the dashboard opens and shows "{title}"'))
 def _dashboard_opens_showing_the_issue(title, startup_pane):
     _, wait_for_text = startup_pane
-    wait_for_text(title, dashboard=True)
+    wait_for_text(title)
 
 
 @given(
@@ -378,6 +370,34 @@ def _verify_dashboard_and_panes_survived(dashboard_lifecycle, original_panes):
 @when("the user launches `workdash` from the terminal", target_fixture="original_panes")
 def _launch_dashboard(dashboard_lifecycle):
     return dashboard_lifecycle["launch_dashboard"]()
+
+
+@when(
+    "presses `q` and runs `workdash` again in the dashboard pane's shell",
+    target_fixture="dashboard_shell_layout",
+)
+def _restart_in_dashboard_shell(dashboard_lifecycle, original_panes):
+    dashboard, _ = original_panes
+    dashboard_lifecycle["approve_plugin"]()
+    dashboard_lifecycle["filter_items"](dashboard)
+    dashboard_lifecycle["quit_in_pane"](dashboard)
+    layout = dashboard_lifecycle["terminal_layout"]()
+    dashboard_lifecycle["type_in"](dashboard, "draft=work-in-progress", enter=True)
+    dashboard_lifecycle["type_in"](dashboard, "workdash", enter=True)
+    return layout
+
+
+@then("the dashboard opens in that same pane without replacing any panes")
+def _dashboard_reopens_in_same_pane(dashboard_lifecycle, original_panes, dashboard_shell_layout):
+    dashboard_lifecycle["filter_items"](original_panes[0])
+    assert dashboard_lifecycle["terminal_layout"]() == dashboard_shell_layout
+
+
+@then("pressing `q` again returns to the same shell")
+def _quit_returns_to_same_shell(dashboard_lifecycle, original_panes):
+    dashboard = original_panes[0]
+    dashboard_lifecycle["quit_in_pane"](dashboard)
+    dashboard_lifecycle["verify_shell_draft"](dashboard)
 
 
 @when("approves Workdash's first Zellij permission prompt")
@@ -837,10 +857,14 @@ def _reopen_from_restored_work_tab(exited_dashboard, restored_shell, tmp_path):
     return _run_info_in_new_pane(session, tmp_path)
 
 
-@when(
-    "the user attaches to Zellij, selects the tab containing the reopened dashboard, and presses Space there"
-)
-def _select_dashboard_tab_after_restoring_session(exited_dashboard):
+@then("the dashboard is open in the invoking work pane")
+def _dashboard_open_in_restored_pane(exited_dashboard, restored_shell):
+    dashboard = exited_dashboard.client.request("info", {"panes": "none"})
+    assert f"terminal_{dashboard['pane_id']}" == restored_shell
+
+
+@when("the user attaches to Zellij, selects the work tab, and presses Space in the dashboard")
+def _select_dashboard_tab_after_restoring_session(exited_dashboard, restored_shell):
     session = exited_dashboard
     action = ("--session", session.name, "action")
     terminal = session.attach()
@@ -848,19 +872,18 @@ def _select_dashboard_tab_after_restoring_session(exited_dashboard):
     while not session.run(*action, "list-clients").stdout.splitlines()[1:]:
         assert time.monotonic() < deadline, "Zellij terminal did not attach"
         time.sleep(0.1)
-    result = session.run(*action, "go-to-tab-name", "dashboard")
+    result = session.run(*action, "go-to-tab-name", "work")
     assert result.returncode == 0, result.stderr
-    panes = session.run(*action, "list-panes", "--json", "--all")
-    dashboard = next(pane for pane in json.loads(panes.stdout) if pane["title"] == "workdash tui")
-    result = session.run(*action, "focus-pane-id", f"terminal_{dashboard['id']}")
+    result = session.run(*action, "focus-pane-id", restored_shell)
+    pane_number = restored_shell.removeprefix("terminal_")
     assert result.returncode == 0 or (
         result.returncode == 2
-        and result.stderr.strip() == f"Pane Terminal({dashboard['id']}) is already focused"
+        and result.stderr.strip() == f"Pane Terminal({pane_number}) is already focused"
     ), result.stderr
     os.write(terminal, b" ")
 
 
-@then("Zellij opens the Workdash permission pane in that tab")
+@then("Zellij opens the Workdash permission pane in the work tab")
 def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard):
     session = exited_dashboard
     action = ("--session", session.name, "action")
@@ -871,7 +894,7 @@ def _plugin_opens_in_reopened_dashboard_tab(exited_dashboard):
             plugins = _workdash_plugin_panes(json.loads(panes.stdout))
             if plugins:
                 [plugin] = plugins
-                assert plugin["tab_name"] == "dashboard"
+                assert plugin["tab_name"] == "work"
                 break
         assert time.monotonic() < deadline, "Workdash permission pane did not open"
         time.sleep(0.1)
