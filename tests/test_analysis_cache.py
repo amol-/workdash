@@ -1,4 +1,6 @@
+import io
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -116,6 +118,50 @@ def test_cache_save_and_load_roundtrip_with_analysis(tmp_path: Path) -> None:
     assert cache.build_cache_path(item).name == "owner_repo_ISSUE16.json"
     assert cache.build_analysis_path(item).name == "owner_repo_ISSUE-16.md"
     assert cache.build_analysis_path(item).read_text() == "## Summary\nDetailed analysis"
+
+
+def test_cache_read_during_report_write_sees_only_complete_markdown(tmp_path, monkeypatch):
+    cache = AnalysisCache(tmp_path)
+    item = make_work_item(item_type=WorkItemType.ISSUE, repo="owner/repo", number=16)
+    old_report, report = "Old complete report\n", "New complete report\n"
+    cache.save(item, old_report)
+    open_file = io.open
+    observed = []
+
+    @contextmanager
+    def pause_write(*args, **kwargs):
+        with open_file(*args, **kwargs) as handle:
+            write = handle.write
+
+            def write_in_parts(text):
+                if text != report:
+                    return write(text)
+                write(text[:5])
+                handle.flush()
+                observed.append(cache.load_analysis(item))
+                return 5 + write(text[5:])
+
+            handle.write = write_in_parts
+            yield handle
+
+    monkeypatch.setattr(io, "open", pause_write)
+    cache.save(item, report)
+
+    assert observed == [old_report]
+    assert cache.load_analysis(item) == report
+
+
+def test_cache_reads_existing_report_for_dotted_repository(tmp_path: Path) -> None:
+    cache = AnalysisCache(tmp_path)
+    legacy_report = tmp_path / "analyses/owner_github_ISSUE-42.md"
+    legacy_report.parent.mkdir()
+    legacy_report.write_text("Existing dotted repository report")
+    dotted = make_work_item(item_type=WorkItemType.ISSUE, repo="owner/.github", number=42)
+
+    legacy_metadata = tmp_path / "analyses/owner_github_ISSUE42.json"
+    legacy_metadata.write_text(json.dumps(cache.build_cache_document(dotted)))
+
+    assert cache.load_analysis(dotted) == "Existing dotted repository report"
 
 
 def test_cache_load_returns_none_when_item_updated_at_changed(tmp_path: Path) -> None:

@@ -416,9 +416,11 @@ def _verify_new_plugin_prompt(dashboard_lifecycle):
         "Workdash did not reopen its permission pane",
     )
     assert plugin["tab_name"] == "dashboard"
-    action("focus-pane-id", f"plugin_{plugin['id']}")
+    plugin_id = f"plugin_{plugin['id']}"
+    action("focus-pane-id", plugin_id)
+    # With two clients, an implicit dump can read the dashboard instead of the plugin.
     dashboard_lifecycle["wait_for"](
-        lambda: action("dump-screen", check=False),
+        lambda: action("dump-screen", "--ansi", "--pane-id", plugin_id, check=False),
         lambda text: "asks permission" in text and "workdash.wasm" in text,
         "Zellij did not ask for Workdash's permissions again",
     )

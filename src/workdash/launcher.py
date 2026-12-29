@@ -27,7 +27,6 @@ import nh3
 from .agent_context import render_github_context
 from .config import CONFIG_PATH, LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig
 from .dashboard_record import DashboardRecords
-from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
 from .work_instruction import work_prompt_fields
@@ -860,12 +859,6 @@ def find_zellij_pane(
     )
 
 
-def collect_launch_github_context(item: WorkItem) -> dict[str, Any]:
-    """Collect key GitHub context for launching an interactive Codex session."""
-
-    return GitHubClient().fetch_launch_context(item)
-
-
 # The TASK line and the sentence naming it, per work action. A launch without an
 # action is interactive, so the template states that it plans instead.
 _REPORT_STATUS = ("REPORT STATUS", "This pull request is waiting on others; report its state.")
@@ -978,52 +971,6 @@ def build_launch_agent_prompt(
     return render_prompt(template_name, **values)
 
 
-def prepare_launch_agent_prompt(
-    item: WorkItem,
-    repo_path: str,
-    analysis_path: str | None = None,
-    merge_base: str | None = None,
-    github_client=None,
-    *,
-    linked_pr_context: dict[str, Any] | None = None,
-    github_context: dict[str, Any] | None = None,
-    work_action: str | None = None,
-    work: WorkItem | PullRequestWorkState | None = None,
-    todo: bool = False,
-    decompose: bool = False,
-    item_id: str = "",
-    review_round: int = 0,
-) -> str:
-    """Collect GitHub context and return the launch prompt text for a coding agent."""
-
-    default_branch = None
-    if item.item_type == WorkItemType.ISSUE and linked_pr_context is None:
-        with suppress(RuntimeError):
-            default_branch = (github_client or GitHubClient()).default_branch(display_repo(item))
-
-    return build_launch_agent_prompt(
-        default_branch=default_branch,
-        item=item,
-        github_context=(
-            github_context
-            if github_context is not None
-            else github_client.fetch_launch_context(item)
-            if github_client is not None
-            else collect_launch_github_context(item)
-        ),
-        repo_path=repo_path,
-        analysis_path=analysis_path,
-        merge_base=merge_base,
-        linked_pr_context=linked_pr_context,
-        work_action=work_action,
-        work=work,
-        todo=todo,
-        decompose=decompose,
-        item_id=item_id,
-        review_round=review_round,
-    )
-
-
 def launch_terminal_context(
     repo_path: str, *, zellij_session: str | None = None, group: str | None = None
 ) -> ZellijPaneLaunch:
@@ -1044,22 +991,16 @@ def launch_terminal_context(
 
 
 def launch_branchdiff_context(
-    repo_path: str, item: WorkItem | None = None, *, github_client=None
+    repo_path: str, item: WorkItem | None = None, *, comparison_ref: str | None = None
 ) -> ZellijPaneLaunch:
-    """Open branchdiff TUI in zellij rooted at the given repository path.
-
-    This launches the `workdash branchdiff` command as a standalone subprocess
-    in a new zellij pane. The command will display a side-by-side diff viewer
-    for the git repository at repo_path.
-    """
+    """Open Branch Diff in Zellij with the prepared comparison ref, if any."""
     if not isinstance(repo_path, str) or not repo_path.strip():
         raise ValueError("Repository path must be a non-empty string.")
 
     branchdiff_command = ["workdash", "branchdiff"]
+    if comparison_ref is not None:
+        branchdiff_command.append(comparison_ref)
     if item is not None and item.item_type == WorkItemType.PR:
-        branchdiff_command.append(
-            _resolve_branchdiff_pr_base_ref(item, github_client=github_client)
-        )
         branchdiff_command.extend(["--pull-request", f"{item.repo}#{item.number}"])
 
     user_shell = os.environ.get("SHELL", "/bin/sh")
@@ -1070,14 +1011,6 @@ def launch_branchdiff_context(
         context="Failed to launch branchdiff in zellij",
         work_action="diff",
     )
-
-
-def _resolve_branchdiff_pr_base_ref(item: WorkItem, *, github_client=None) -> str:
-    base_ref_name, head_repo = (
-        github_client if github_client is not None else GitHubClient()
-    ).fetch_branchdiff_base(item)
-    remote = "origin" if head_repo == item.repo else "upstream"
-    return f"{remote}/{base_ref_name}"
 
 
 def _read_zellij_panes(

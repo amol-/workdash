@@ -19,6 +19,12 @@ Feature: Work in an item's terminal
     When the user presses "c" then "t" to open a terminal
     Then the existing terminal is focused without opening another
 
+  @id:F-TERMINAL-OPEN-S013
+  Scenario: Return to a fork pull request's shell after changing directories
+    Given the selected fork pull request has an open terminal whose shell has left the worktree
+    When the user presses "c" then "t" to open a terminal
+    Then the existing terminal is focused without opening another
+
   @id:F-TERMINAL-OPEN-S012
   Scenario: Close a Workdash terminal by exiting its shell
     Given a Workdash terminal is open in a worktree

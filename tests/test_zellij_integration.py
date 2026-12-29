@@ -17,6 +17,7 @@ import termios
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -342,13 +343,16 @@ def test_two_server_dashboards_use_their_own_real_zellij_sessions(tmp_path, zell
         "item = WorkItem(kind=WorkItemKind.ASSIGNED_ISSUE, item_type=WorkItemType.ISSUE, "
         "repo='owner/repo', number=1, title=os.environ['ZELLIJ_SESSION_NAME'], "
         "created_at=datetime.now(UTC), updated_at=datetime.now(UTC), url='https://example.com/1')\n"
+        "from workdash.repo_worktree import PreparedWorktree\n"
         f"control.ensure_worktree = lambda *_args, **_kwargs: {str(tmp_path)!r}\n"
+        f"control.prepare_worktree = lambda *_args, **kw: PreparedWorktree(Path({str(tmp_path)!r}), kw['git'])\n"
         "control.get_merge_base = lambda *_args, **_kwargs: None\n"
         f"app.SERVER_LOG_PATH = Path({str(tmp_path / 'workdash.log')!r})\n"
         "from workdash.github_client import GitHubClient\n"
         "GitHubClient.linked_authored_open_pull_request_context = lambda *_args, **_kwargs: None\n"
         "GitHubClient.fetch_launch_context = lambda *_args, **_kwargs: {}\n"
-        "control.prepare_launch_agent_prompt = lambda *_args, **_kwargs: 'test prompt'\n"
+        "GitHubClient.default_branch = lambda *_args, **_kwargs: 'main'\n"
+        "control.build_launch_agent_prompt = lambda *_args, **_kwargs: 'test prompt'\n"
         "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
@@ -666,27 +670,44 @@ def test_branchdiff_cleans_up_gh_on_quit_during_refresh(tmp_path, quit_branchdif
 @pytest.mark.parametrize("tab_name", ["epic", "-foo"])
 def test_grouped_agent_launches_in_new_and_existing_tabs(tmp_path, monkeypatch, tab_name):
     from workdash.agent_execution import executor
+    from workdash.launcher import find_zellij_pane, launch_terminal_context
     from workdash.launcher import zellij as zellij_client
 
+    for repo in ("first", "second", "third"):
+        (tmp_path / repo).mkdir()
+
     with live_zellij_session(monkeypatch) as name:
-        for repo, group in [("first", tab_name), ("second", tab_name), ("third", None)]:
-            path = tmp_path / repo
-            path.mkdir()
-            launch = executor.launch(
-                str(path), "hello", ["/bin/sh", "-c", "sleep 120"], zellij_session=name, group=group
-            )
-            panes = zellij_client.load_zellij_panes(name)
-            pane = next(
-                p
-                for p in panes
-                if p.get("id") == int(launch.pane_id.removeprefix("terminal_"))
-                and not p.get("is_plugin")
-            )
+        starting = threading.Barrier(2, timeout=5)
+
+        def code(repo, group):
             if group:
-                assert pane["tab_name"] == group
-            else:
-                assert pane["tab_name"] != tab_name
+                starting.wait()
+            return executor.launch(
+                str(tmp_path / repo),
+                "hello",
+                ["/bin/sh", "-c", "sleep 120"],
+                zellij_session=name,
+                group=group,
+            )
+
+        def terminal():
+            starting.wait()
+            return launch_terminal_context(
+                str(tmp_path / "second"), zellij_session=name, group=tab_name
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            agent = pool.submit(code, "first", tab_name)
+            shell = pool.submit(terminal)
+            grouped = (agent.result(10), shell.result(10))
+        ungrouped = code("third", None)
+        panes = zellij_client.load_zellij_panes(name)
+        for launch in grouped:
+            pane = find_zellij_pane(panes, launch.pane_id)
+            assert pane is not None and pane["tab_name"] == tab_name
         assert len({p["tab_id"] for p in panes if p.get("tab_name") == tab_name}) == 1
+        pane = find_zellij_pane(panes, ungrouped.pane_id)
+        assert pane is not None and pane["tab_name"] != tab_name
 
 
 def _workdash_plugin_panes(panes: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -2288,18 +2309,37 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
             "Workdash plugin did not start",
         )
         plugin_id = f"plugin_{plugins[0]['id']}"
-        client_rows = action("list-clients").splitlines()[1:]
-        if not any(row.split()[1:2] == [plugin_id] for row in client_rows):
-            action("focus-pane-id", plugin_id)
+        # Zellij routes CLI focus to the last client that sent a key, not the last to attach.
+        os.write(clients[-1][1], b"\x1b[24~")  # F12 is unbound.
+
+        def focus_prompt():
+            rows = action("list-clients").splitlines()[1:]
+            if any(row.split()[1:2] == [plugin_id] for row in rows):
+                return True
+            action("focus-pane-id", plugin_id, check=False)
+            return False
+
         try:
+            wait_for(focus_prompt, bool, "Workdash permission prompt was not focused")
+            # After reattach, an implicit dump can read the dashboard instead of the prompt.
             wait_for(
-                lambda: action("dump-screen", check=False),
+                lambda: action("dump-screen", "--ansi", "--pane-id", plugin_id, check=False),
                 lambda text: "asks permission" in text and "workdash.wasm" in text,
                 "Workdash permission prompt did not open",
             )
         except pytest.fail.Exception as error:
             pytest.fail(f"{error}\n{action('list-clients', check=False)}\n{pane_response()}")
-        os.write(clients[-1][1], answer.encode())
+
+        def prompt_answered():
+            plugins = _workdash_plugin_panes(json.loads(pane_response()))
+            if not any(not plugin["is_suppressed"] for plugin in plugins):
+                return True
+            # Reattach can restore dashboard focus while the prompt is being answered.
+            if focus_prompt():
+                os.write(clients[-1][1], answer.encode())
+            return False
+
+        wait_for(prompt_answered, bool, "Workdash permission prompt was not answered")
 
     def verify_plugin_prompt_closed():
         wait_for(
@@ -2759,6 +2799,12 @@ def test_reattach_allows_pending_plugin_permission_to_be_approved(tmp_path):
         for lifecycle in dashboard_restart(tmp_path, sockets):
             dashboard, assistant = lifecycle["launch_dashboard"]()
             lifecycle["close_first_terminal"]((dashboard, assistant))
+            # The one-client reattach check must not count the departing client.
+            lifecycle["wait_for"](
+                lambda: lifecycle["action"]("list-clients"),
+                lambda text: not text.splitlines()[1:],
+                "first client did not detach from Zellij",
+            )
             lifecycle["reattach"]((dashboard, assistant), clients_expected=1)
             lifecycle["approve_plugin"]()
             lifecycle["wait_for"](

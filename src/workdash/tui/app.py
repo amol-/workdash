@@ -633,7 +633,7 @@ class WorkdashApp(App[None]):
         analyze_callback: Callable[[WorkItem, str], AnalyzeCallbackResult] | None = None,
         launch_callback: Callable[[WorkItem, str, bool], dict[str, object]] | None = None,
         review_callback: Callable[[WorkItem, str], dict[str, object]] | None = None,
-        worktree_callback: Callable[[WorkItem], str] | None = None,
+        worktree_callback: Callable[[WorkItem], tuple[str, str | None]] | None = None,
         analyze_choices: Sequence[WorkdashAgentChoice] | None = None,
         code_choices: Sequence[WorkdashAgentChoice] | None = None,
         edit_choices: Sequence[EditorChoice] | None = None,
@@ -1218,7 +1218,7 @@ class WorkdashApp(App[None]):
             return
 
         try:
-            repo_path = await self.run_with_busy_screen(
+            repo_path, comparison_ref = await self.run_with_busy_screen(
                 message="Preparing worktree for diff...",
                 callback=lambda: self._worktree_callback(selected_item),
             )
@@ -1234,7 +1234,7 @@ class WorkdashApp(App[None]):
                 callback=lambda: launch_branchdiff_context(
                     repo_path,
                     selected_item,
-                    github_client=self._session.backend.github_client if self._session else None,
+                    comparison_ref=comparison_ref,
                 ),
             )
         except Exception as error:  # noqa: BLE001 - keep TUI alive on callback errors

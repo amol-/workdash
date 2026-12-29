@@ -14,9 +14,10 @@ from textual.widgets import Static
 
 from workdash.control.session import WorkdashSession, format_work_item_id
 from workdash.launcher import find_zellij_pane, is_live_zellij_pane, launch_terminal_context, zellij
+from workdash.models import WorkItemKind, WorkItemType
 from zellij_pane_launch import mark_pane_started, pane_launch
 
-from .common import make_valid_config, run_app
+from .common import make_valid_config, make_work_item, run_app
 
 
 @given("the selected item does not have a worktree yet")
@@ -39,12 +40,21 @@ def _existing_shell(tmp_path, scenario_state):
     }
 
 
+@given("the selected fork pull request has an open terminal whose shell has left the worktree")
+def _moved_fork_shell(scenario_state, work_items):
+    item = make_work_item(item_type=WorkItemType.PR, kind=WorkItemKind.TRACKED_PR, number=42)
+    work_items.append(item)
+    scenario_state["selected_item"] = item
+    scenario_state["fork_head"] = ("feature", "contributor/repo")
+
+
 @when('the user presses "c" then "t" to open a terminal')
 def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
     launches = []
     item = scenario_state["selected_item"]
-    worktree = scenario_state["terminal_worktree"]
+    worktree = scenario_state.get("terminal_worktree")
     existing_shell = scenario_state.get("existing_shell")
+    fork_head = scenario_state.get("fork_head")
     session = WorkdashSession(
         config=replace(make_valid_config(), workdir=str(tmp_path)),
         backend=MagicMock(),
@@ -54,11 +64,16 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
         primary_address=("127.0.0.1", 18765),
     )
     session.git = MagicMock()
-    session.git.worktree_proves_item.side_effect = lambda path, candidate: (
+    session.git.worktree_proves_item.side_effect = lambda path, candidate, **kwargs: (
         path == worktree and candidate == item
     )
     session.git.find_worktree_for_branch.return_value = None
-    session.git.create_worktree.side_effect = lambda _main, path, *_: path.mkdir()
+    session.git.create_worktree.side_effect = lambda _main, path, *_args, **_kwargs: path.mkdir()
+    session.git.local_branch_exists.return_value = False
+    if fork_head:
+        worktree = tmp_path / "contributor_repo_42"
+        session.backend.github_client.fetch_worktree_head.return_value = fork_head
+        session.git.branch_tracks_repository.return_value = True
 
     def launch_pane(command, **_kwargs):
         if "list-tabs" in command:
@@ -73,7 +88,7 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
         tab_id = args[args.index("--tab-id") + 1] if "--tab-id" in args else None
         scenario_state.setdefault("terminal_launch_tabs", []).append(tab_id)
         launches.append((cwd, program))
-        mark_pane_started(command, "22")
+        mark_pane_started(command, "5" if fork_head else "22")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setenv("SHELL", "/bin/sh")
@@ -84,6 +99,16 @@ def _choose_terminal(scenario_state, work_items, tmp_path, monkeypatch):
     monkeypatch.setattr(
         zellij, "load_zellij_panes", lambda _: [existing_shell] if existing_shell else []
     )
+    if fork_head:
+        launch = session.terminal(target=format_work_item_id(item))
+        existing_shell = {
+            "id": int(launch["pane_id"].removeprefix("terminal_")),
+            "title": launch["pane_title"],
+            "pane_command": "/bin/sh -i",
+            "pane_cwd": str(tmp_path.parent),
+        }
+        launches.clear()
+        session.git.create_worktree.reset_mock()
     focus = MagicMock()
     monkeypatch.setattr(zellij, "focus_zellij_pane", focus)
     agent_launch = MagicMock()

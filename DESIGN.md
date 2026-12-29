@@ -97,3 +97,31 @@ Workdash is designed for localhost, LAN, or Tailscale use only. Its control API
 is never called through an internet proxy: requests to a loopback address bypass
 any environment proxy, and a redirect is always an error because the dashboard
 API never redirects. Do not add proxy or internet-reachability handling.
+
+## Workdir ownership
+
+Workdash exclusively manages the clones, checkouts, and worktrees in its
+configured workdir. External creation or structural changes are unsupported; unexpected checkout
+state is an error, not something Workdash reconciles.
+
+Only one Workdash process may use a workdir at a time. Concurrent processes
+sharing one workdir are unsupported and unpredictable; Workdash does not detect
+or recover from them. Workdash respects valid global Git and gh configuration
+and reports invalid or unsupported configuration rather than working around it.
+
+The checkout helpers serialize creation of clones, checkouts, and worktrees
+within that process. A helper returns a location only once it is fully prepared;
+callers do not coordinate or retry creation races themselves. Refreshing a
+published checkout does not hold a creation reservation.
+
+Git registration commands are serialized within a clone. Hooks that Git runs
+as part of registration can delay other registration commands in that clone,
+but not in another clone. Checkout and merge hooks that run after registration
+or shared ref updates do not hold the registration guard.
+
+When the source and linked worktree resolve different checkout hooks, Workdash
+lets native `git worktree add` select and run them during registration. Shared
+checkout hooks run outside the registration guard.
+
+When a pre-existing PR branch has diverged from its head, Workdash keeps the
+verified checkout and reports that reconciliation is needed before retrying.

@@ -2,7 +2,6 @@
 
 import asyncio
 import re
-import subprocess
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,9 +15,12 @@ import workdash.agent_execution as agent_execution
 import workdash.control.client as client_module
 import workdash.control.session as control
 import workdash.workdash as cli
+from conftest import stub_review_git
+from gh_work_state_fake import HEAD_SHA
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.session import format_work_item_id
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.repo_worktree import ReviewCheckout
 from workdash.tui.app import BusyScreen, CodeDialog
 from workdash.tui.dialogs import ReviewDialog
 
@@ -27,26 +29,6 @@ from .common import run_app
 
 @pytest.fixture
 def review_state(monkeypatch, tmp_path):
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(tmp_path),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "initial",
-        ],
-        check=True,
-    )
-    head = subprocess.check_output(
-        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
-    ).strip()
     now = datetime.now(UTC)
     pr = WorkItem(
         WorkItemKind.TRACKED_PR,
@@ -60,7 +42,7 @@ def review_state(monkeypatch, tmp_path):
     )
     backend = MagicMock()
     backend.github_client.work_pull_request.return_value.state = "OPEN"
-    backend.github_client.work_pull_request.return_value.head_sha = head
+    backend.github_client.work_pull_request.return_value.head_sha = HEAD_SHA
     backend.github_client.work_pull_request.return_value.linked_issues = ()
     backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
     backend.github_client.fetch_launch_context.return_value = {
@@ -82,23 +64,18 @@ def review_state(monkeypatch, tmp_path):
         zellij_session="workdash-main",
         primary_address=("127.0.0.1", 18765),
     )
-    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *args: None)
-    state = {
-        "session": session,
-        "pane_ready": threading.Event(),
-        "worktree": tmp_path,
-        "head": head,
-    }
-    monkeypatch.setattr(control, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
+    stub_review_git(monkeypatch, session, tmp_path)
+    state = {"session": session, "pane_ready": threading.Event()}
+    monkeypatch.setattr(
+        control,
+        "prepare_review_checkout",
+        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
+    )
 
-    def run_in_pane(*, prompt, cwd=None, **kwargs):
+    def run_in_pane(*, prompt, **kwargs):
         path = re.search(r"completion document at (\S+)", prompt).group(1)
         Path(path).write_text("Review outcome: success\nOutcome: approved\nInline comments: none")
         state["document"] = path
-        state["review_cwd"] = cwd
-        state["review_head"] = subprocess.check_output(
-            ["git", "-C", str(cwd), "rev-parse", "HEAD"], text=True
-        ).strip()
         state["pane_ready"].set()
         return ""
 
@@ -123,10 +100,15 @@ def start_review(review_state, monkeypatch, capsys):
     assert review_state["pane_ready"].wait(5), "review pane did not open"
 
 
-@then("the command reports that the review started and where to find its document")
+@then(
+    "the command reports that the review started, which agent is reviewing, and where to find its document"
+)
 def review_started(review_state):
-    assert "Review started: owner/repo#PR-2" in review_state["output"]
-    assert f"Document (on server): {review_state['document']}" in review_state["output"]
+    assert {
+        "Review started: owner/repo#PR-2",
+        "Agent: claude",
+        f"Document (on server): {review_state['document']}",
+    } <= set(review_state["output"].splitlines())
 
 
 @when("the user presses `c`, `r`, then `2` to choose a review agent")
@@ -192,21 +174,3 @@ def review_shows_progress(review_state):
 @then("the dashboard reports the reviewed pull request with the agent that reviewed it")
 def review_reports_completion(review_state):
     assert review_state["review_status"] == "Reviewed pr owner/repo#2 with agent."
-
-
-@given("the pull request's worktree has uncommitted local changes")
-def worktree_has_local_changes(review_state):
-    (Path(review_state["worktree"]) / "local.txt").write_text("local work")
-
-
-@then("the review runs in a temporary worktree at the pull request head")
-def review_runs_in_temporary_worktree(review_state):
-    cwd = Path(review_state["review_cwd"])
-    assert cwd != Path(review_state["worktree"])
-    assert cwd.parent.name.startswith("workdash-review-")
-    assert review_state["review_head"] == review_state["head"]
-
-
-@then("the pull request's worktree keeps its local changes")
-def worktree_keeps_local_changes(review_state):
-    assert (Path(review_state["worktree"]) / "local.txt").read_text() == "local work"

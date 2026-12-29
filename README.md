@@ -187,6 +187,9 @@ values.
 | `listens` | Extra LAN listeners for the control API. | List of `"HOST@IP1,IP2"` entries (trusted clients only) |
 | `max_items` | How many dashboard rows are kept; the oldest discovered work beyond this is dropped. | Positive integer; default `100` |
 
+Use a dedicated `workdir` managed by only one Workdash process. Do not create or move its checkouts
+manually. Keep Git and `gh` configured for the repositories Workdash manages.
+
 Example with customized values:
 
 ```json

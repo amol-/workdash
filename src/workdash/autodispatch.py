@@ -629,12 +629,12 @@ class _AutodispatchSession:
             if self.stop_event.is_set():
                 return False
             self._diagnostic_stage = "review"
-            if (
-                not approved
-                and resumed
-                and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target))
-            ):
-                return True
+            if not approved and resumed:
+                claim = self.owner._resumed_work_claim(resumed.target)
+                if self.stop_event.is_set():
+                    return False
+                if self._wait_for_claim(claim):
+                    return True
             with self.lock:
                 require_fresh = self.automerge
 
@@ -661,6 +661,8 @@ class _AutodispatchSession:
                     require_fresh=require_fresh,
                     **review_options,
                 )
+                if resumed and review["status"] == "already_running":
+                    return not self.stop_event.is_set() and self._wait_for_claim(review)
                 if (
                     resumed is None
                     and "pr_id" in result
@@ -775,13 +777,15 @@ class _AutodispatchSession:
             guard = (
                 self.owner._protect_resumed_checkout(resumed.target, state.head_sha)
                 if resumed and state and state.state == "OPEN" and state.head_sha == head
-                else contextlib.nullcontext((None, False))
+                else contextlib.nullcontext(("authorized", None))
             )
             merged = False
-            with guard as (claim, unpublished):
-                if unpublished:
+            with guard as (authorization, claim):
+                if authorization == "defer" and not claim:
+                    return "waiting"
+                if authorization == "unpublished":
                     return "redispatch"
-                if not claim:
+                if authorization == "authorized":
                     if resumed:
                         readiness = self._merge_readiness(
                             state, head, require_approval=require_approval

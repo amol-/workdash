@@ -18,10 +18,10 @@ from pytest_bdd import given, parsers, then, when
 from textual.app import App
 from textual.widgets import DataTable, Markdown, OptionList, Static
 
-from view_fake import fake_gh_view_run
 from workdash import agent_execution, launcher, view, workdash
 from workdash.backend import WorkdashBackend
 from workdash.config import AgentConfig, WorkdashConfig, load_config, save_config
+from workdash.control import session as control
 from workdash.control.httpserver import app as control_app
 from workdash.control.session import (
     WorkdashSession,
@@ -52,28 +52,7 @@ def analysis_dashboard(tmp_path, monkeypatch):
     github.list_open_assigned_issues.side_effect = lambda *a, **kw: [issue.copy()]
     github.fetch_analysis_context.side_effect = lambda item: {"body": item.title}
 
-    # The clone comes from a local Git remote.
-    source = tmp_path / "source"
-    subprocess.run(["git", "init", "-b", "main", str(source)], check=True, capture_output=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "Initial",
-        ],
-        cwd=source,
-        check=True,
-        capture_output=True,
-    )
-    github.clone_repository.side_effect = lambda repo, path: subprocess.run(
-        ["git", "clone", str(source), str(path)], check=True, capture_output=True
-    )
+    monkeypatch.setattr(control, "analysis_worktree", lambda *a, **k: nullcontext(str(tmp_path)))
     displayed = tmp_path / "displayed"
     agent_started = Event()
     release = Event()
@@ -167,7 +146,7 @@ def _saved_issue_analysis(analysis_dashboard, tmp_path):
 
 @given("the viewer cannot reach GitHub", target_fixture="offline_github")
 def _offline_github():
-    return MagicMock(side_effect=fake_gh_view_run({}, fails=True))
+    return MagicMock(side_effect=RuntimeError("GitHub is offline"))
 
 
 @when(
@@ -251,7 +230,7 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
             return status.render().plain
 
     monkeypatch.setattr(view, "load_config", lambda: config)
-    monkeypatch.setattr(view.subprocess, "run", offline_github)
+    monkeypatch.setattr(view, "_gh_json", offline_github)
     monkeypatch.setattr(
         urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request)
     )

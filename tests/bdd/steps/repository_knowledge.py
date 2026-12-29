@@ -88,7 +88,9 @@ def notes_available(knowledge):
         updated_at=now,
         url="https://github.com/owner/repo/issues/1",
     )
-    prompt = build_launch_agent_prompt(item=item, github_context={}, repo_path="/checkout")
+    prompt = build_launch_agent_prompt(
+        item=item, repo_path="/checkout", github_context={}, default_branch="main"
+    )
     notes_line = next(
         line for line in prompt.splitlines() if line.startswith("- repository notes: ")
     )

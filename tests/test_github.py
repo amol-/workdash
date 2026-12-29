@@ -1,6 +1,7 @@
 import json
 import subprocess
 from datetime import UTC, datetime
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -105,13 +106,33 @@ def test_fetch_launch_context_for_pr_adds_linked_issues_and_unresolved_threads(
 def test_fetch_launch_context_for_issue_makes_no_graphql_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", fake_gh(calls, graphql_stdout=graphql_payload()))
+    context = {"state": "OPEN", "comments": [{"body": "Repro steps"}]}
+    run = MagicMock(return_value=subprocess.CompletedProcess([], 0, json.dumps(context), ""))
+    monkeypatch.setattr(subprocess, "run", run)
 
-    context = GitHubClient().fetch_launch_context(make_work_item(WorkItemType.ISSUE))
+    assert GitHubClient().fetch_launch_context(make_work_item(WorkItemType.ISSUE)) == context
 
-    assert context == {"state": "OPEN"}
-    assert [command[1] for command in calls] == ["issue"]
+    run.assert_called_once()
+    (command,) = run.call_args.args
+    assert command[:7] == ["gh", "issue", "view", "42", "--repo", "owner/repo", "--json"]
+    assert {"body", "comments"} <= set(command[7].split(","))
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (FileNotFoundError("gh"), "gh CLI is not installed or not on PATH"),
+        (
+            subprocess.CalledProcessError(1, ["gh"], stderr="permission denied"),
+            "Failed to gather launch context for pr owner/repo#42",
+        ),
+    ],
+)
+def test_fetch_launch_context_reports_gh_errors(monkeypatch, error, message):
+    monkeypatch.setattr(subprocess, "run", MagicMock(side_effect=error))
+
+    with pytest.raises(RuntimeError, match=message):
+        GitHubClient().fetch_launch_context(make_work_item(WorkItemType.PR))
 
 
 def test_fetch_analysis_context_for_issue_includes_discussion(
