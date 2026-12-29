@@ -21,11 +21,7 @@ def main_repo_path(workdir: str, repo: str) -> Path:
     :param str workdir: Base working directory (may use ~ for home).
     :param str repo: Repository in "owner/repo" format.
     """
-    name = GitHelper.repo_from_remote_url(repo) if ":" in repo else repo
-    parts = name.split("/")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise ValueError(f"Invalid repo format {repo!r}, expected 'owner/repo'")
-    return Path(workdir).expanduser() / f"{parts[0]}_{parts[1]}"
+    return Path(workdir).expanduser() / "base" / _repository_name(repo).replace("/", "_")
 
 
 def worktree_path(workdir: str, repo: str, number: int, *, todo: bool = False) -> Path:
@@ -37,8 +33,10 @@ def worktree_path(workdir: str, repo: str, number: int, *, todo: bool = False) -
     :param bool todo: Return the targeted todo worktree instead of the
         repository's own worktree for that number.
     """
-    main = main_repo_path(workdir, repo)
-    return main.parent / GitHelper().worktree_name(repo, number, todo=todo)
+    # Validate without passing a stripped URL that could be parsed again.
+    _repository_name(repo)
+    name = GitHelper().worktree_name(repo, number, todo=todo)
+    return _worktrees_dir(workdir) / name
 
 
 def existing_worktree_path(
@@ -49,7 +47,7 @@ def existing_worktree_path(
     git: GitHelper | None = None,
 ) -> Path | tuple[Path, int] | None:
     """Find a locally proven worktree without creating, fetching, or querying GitHub."""
-    base = Path(workdir).expanduser()
+    base = _worktrees_dir(workdir)
     if not base.is_dir():
         return None
     git = git if git is not None else GitHelper()
@@ -106,8 +104,10 @@ def existing_worktree_for_branch(
     """
     git = git if git is not None else GitHelper()
     worktree = git.find_worktree_for_branch(main_repo_path(workdir, repo), branch)
-    if worktree is not None:
-        _require_repository_paths(repo, worktree, git=git)
+    # Git also lists the maintenance clone; only item checkouts can be reused.
+    if worktree is None or worktree.resolve().parent != _worktrees_dir(workdir).resolve():
+        return None
+    _require_repository_paths(repo, worktree, git=git)
     return worktree
 
 
@@ -152,7 +152,8 @@ def ensure_worktree(
     if wt.exists():
         raise RuntimeError(f"Worktree path {wt} is already occupied.")
 
-    Path(workdir).expanduser().mkdir(parents=True, exist_ok=True)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    wt.parent.mkdir(parents=True, exist_ok=True)
     git.clone_repository_if_missing(
         repo, main, github_client=github, native=todo_target is not None and ":" in repo
     )
@@ -223,6 +224,7 @@ class PullRequestCheckout:
             if path.exists():
                 raise RuntimeError(f"Worktree path {path} is already occupied.")
             main.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             git.clone_repository_if_missing(repo, main, github_client=github_client)
             git.fetch_remote(main, "origin")
             git.fast_forward_default_branch(main)
@@ -441,6 +443,18 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
         capture_output=True,
         text=True,
     )
+
+
+def _worktrees_dir(workdir: str) -> Path:
+    return Path(workdir).expanduser() / "worktrees"
+
+
+def _repository_name(repo: str) -> str:
+    name = GitHelper.repo_from_remote_url(repo) if ":" in repo else repo
+    parts = name.split("/")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Invalid repo format {repo!r}, expected 'owner/repo'")
+    return name
 
 
 def _worktree_candidates(base: Path, item: WorkItem) -> list[Path]:

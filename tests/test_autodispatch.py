@@ -293,7 +293,7 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
     launches = []
 
     def worktree(_workdir, item, **_kwargs):
-        return str(tmp_path / f"owner_repo_{item.number}")
+        return str(tmp_path / "worktrees" / f"owner_repo_{item.number}")
 
     def launch(repo, prompt, **kwargs):
         repo = Path(repo)
@@ -430,7 +430,7 @@ def test_autodispatch_briefs_the_launched_agent_to_decompose_the_dispatched_issu
     launches = []
 
     def worktree(_workdir, work_item, **_kwargs):
-        return str(tmp_path / f"owner_repo_{work_item.number}")
+        return str(tmp_path / "worktrees" / f"owner_repo_{work_item.number}")
 
     def launch(repo, prompt, **kwargs):
         repo = Path(repo)
@@ -572,7 +572,7 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
 
     monkeypatch.setattr(client, "fetch_launch_context", lambda _: {})
     monkeypatch.setattr(client, "fetch_worktree_head", fetch_head)
-    worktree = str(tmp_path / "owner_repo_1")
+    worktree = str(tmp_path / "worktrees" / "owner_repo_1")
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
@@ -2349,7 +2349,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
     )
     zellij = FakeZellij()
     agent = FakeAgent()
-    worktree = tmp_path / "owner_repo_1"
+    worktree = tmp_path / "worktrees" / "owner_repo_1"
     (worktree / ".git/info").mkdir(parents=True)
     monkeypatch.setattr("workdash.launcher.zellij", zellij)
     monkeypatch.setattr("workdash.agent_execution.executor", agent)
@@ -2515,9 +2515,9 @@ def test_autodispatch_closes_pull_request_worktree_pane_before_dispatch(monkeypa
     )
     # Both the issue and the pull request have a worktree, and the agent works in the
     # pull request one.
-    issue_worktree = tmp_path / "owner_repo_1"
-    pull_request_worktree = tmp_path / "owner_repo_51"
-    issue_worktree.mkdir()
+    issue_worktree = tmp_path / "worktrees" / "owner_repo_1"
+    pull_request_worktree = tmp_path / "worktrees" / "owner_repo_51"
+    issue_worktree.mkdir(parents=True)
     pull_request_worktree.mkdir()
     monkeypatch.setattr(
         "workdash.control.session.existing_worktree_path",
@@ -3527,7 +3527,7 @@ def test_automerge_redispatches_real_ready_work(monkeypatch, tmp_path, problem):
     client = GitHubClient()
     monkeypatch.setattr(client, "fetch_launch_context", lambda _: {})
     monkeypatch.setattr(client, "fetch_worktree_head", lambda _: ("branch", "owner/repo"))
-    worktree = str(tmp_path / "owner_repo_1")
+    worktree = str(tmp_path / "worktrees" / "owner_repo_1")
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
@@ -3628,7 +3628,7 @@ def test_review_feedback_redispatches_real_ready_work(monkeypatch, tmp_path):
     client = GitHubClient()
     monkeypatch.setattr(client, "fetch_launch_context", lambda _: {})
     monkeypatch.setattr(client, "fetch_worktree_head", lambda _: ("branch", "owner/repo"))
-    worktree = str(tmp_path / "owner_repo_1")
+    worktree = str(tmp_path / "worktrees" / "owner_repo_1")
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
@@ -3905,7 +3905,7 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
     git(source, "remote", "add", "origin", str(origin))
     workdir = tmp_path / "work"
     workdir.mkdir()
-    clone = workdir / "owner_repo"
+    clone = workdir / "base" / "owner_repo"
     subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
     git(clone, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
     git(clone, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
@@ -3930,7 +3930,7 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
     def pull_request(*args, **kwargs):
         head = git(origin, "rev-parse", "refs/heads/feature")
         if force_push and head != old_head and not local_heads:
-            worktree = workdir / "owner_repo_2"
+            worktree = workdir / "worktrees" / "owner_repo_2"
             git(worktree, "config", "user.name", "Test")
             git(worktree, "config", "user.email", "test@example.com")
             (worktree / "commit.txt").write_text("local commit")
@@ -4015,7 +4015,7 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
     client.merge_pull_request.assert_called_once_with("owner/repo", 2, new_head)
     assert not artifact_checkout[0].parent.exists()
     if force_push:
-        worktree = workdir / "owner_repo_2"
+        worktree = workdir / "worktrees" / "owner_repo_2"
         assert git(worktree, "rev-parse", "HEAD") == local_heads[0]
         assert (worktree / "commit.txt").read_text() == "local commit"
         assert (worktree / "local.txt").read_text() == "unpublished"
@@ -5371,7 +5371,7 @@ def test_observed_ci_wait_reconciles_real_checkout_before_review(monkeypatch, tm
     fake.add_pull_request("owner/repo#51", closes=("owner/repo#1",), checks={HEAD_SHA: checks})
     fake.ruleset_checks[("owner/repo", "main")] = "unreadable"
     session = ensure_api_session({}, [_issue_item(1)], tmp_path)
-    checkout = Path(session.config.workdir) / "owner_repo_1"
+    checkout = Path(session.config.workdir) / "worktrees" / "owner_repo_1"
     checkout.mkdir(parents=True)
 
     def git(*args):

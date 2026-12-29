@@ -55,7 +55,7 @@ def _install_fake_git(
         parts: list[str] = []
         for directory, branch in existing.items():
             parts.append(
-                f"worktree {workdir / directory}\nHEAD abc123\nbranch refs/heads/{branch}\n\n"
+                f"worktree {workdir / 'worktrees' / directory}\nHEAD abc123\nbranch refs/heads/{branch}\n\n"
             )
         return "".join(parts)
 
@@ -443,6 +443,20 @@ def _agent_starts_with_default_code(scenario_state, worktree_remote):
     path = Path(cwd)
     assert (path / "source.py").read_text() == _DEFAULT_CODE
     assert _git(path, "rev-parse", "HEAD") == _git(worktree_remote, "rev-parse", "main")
+
+
+@then("the agent opens in a dedicated checkout for the issue")
+def _agent_has_issue_checkout(scenario_state):
+    [(cwd, _, _, _)] = scenario_state["agent_launches"]
+    checkout = f"worktree {Path(cwd).resolve()}"
+    # Git lists the main checkout first, independent of Workdash's directory layout.
+    base, *linked = [
+        entry
+        for entry in _git(cwd, "worktree", "list", "--porcelain", "-z").split("\0")
+        if entry.startswith("worktree ")
+    ]
+    assert checkout != base
+    assert checkout in linked
 
 
 @then("the agent is preloaded with the issue's GitHub context")

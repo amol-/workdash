@@ -946,7 +946,7 @@ def test_selected_agent_reviews_the_pr_head_in_a_temporary_worktree(
     subprocess.run(["git", "clone", "-q", "--bare", str(source), str(origin)], check=True)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    clone = workdir / "owner_repo"
+    clone = workdir / "base" / "owner_repo"
     subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
     subprocess.run(
         [
@@ -998,7 +998,7 @@ def test_selected_agent_reviews_the_pr_head_in_a_temporary_worktree(
     session.backend.github_client.fetch_worktree_head.return_value = ("feature", "owner/repo")
 
     result = session.review(target="owner/repo#PR-2", agent="selected")
-    worktree = workdir / "owner_repo_2"
+    worktree = workdir / "worktrees" / "owner_repo_2"
     assert Path(result["document_path"]).parent.parent.parent == worktree
     branch, head = result["content"].splitlines()[1:]
     assert branch == "branch="

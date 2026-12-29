@@ -17,6 +17,7 @@ from workdash.github_client import GitHubClient, todo_target_from_body
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, display_repo
 from workdash.repo_worktree import (
     ensure_worktree,
+    existing_worktree_for_branch,
     existing_worktree_path,
     main_repo_path,
     worktree_path,
@@ -101,7 +102,7 @@ def _git_show_toplevel(cmd: list[str], cwd: Path | str) -> subprocess.CompletedP
 
 def test_main_repo_path_uses_owner_underscore_repo() -> None:
     result = main_repo_path("~/wrk", "owner/repo")
-    assert result == Path("~/wrk").expanduser() / "owner_repo"
+    assert result == Path("~/wrk").expanduser() / "base" / "owner_repo"
 
 
 def test_main_repo_path_rejects_invalid_repo() -> None:
@@ -111,7 +112,7 @@ def test_main_repo_path_rejects_invalid_repo() -> None:
 
 def test_worktree_path_appends_number() -> None:
     result = worktree_path("~/wrk", "owner/repo", 42)
-    assert result == Path("~/wrk").expanduser() / "owner_repo_42"
+    assert result == Path("~/wrk").expanduser() / "worktrees" / "owner_repo_42"
 
 
 # --- ensure_worktree tests (mock subprocess.run) ---
@@ -123,7 +124,7 @@ def test_ensure_worktree_clones_fetches_and_creates_for_pr(
 ) -> None:
     """Main repo missing, worktree missing, same-repo PR: gh pr view, clone, fetch, worktree add."""
     calls: list[list[str]] = []
-    expected = tmp_path / ("owner_repo_41830" if linked else "owner_repo_42")
+    expected = tmp_path / "worktrees" / ("owner_repo_41830" if linked else "owner_repo_42")
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -131,7 +132,7 @@ def test_ensure_worktree_clones_fetches_and_creates_for_pr(
         if cmd[0] == "gh" and cmd[1] == "pr" and cmd[2] == "view":
             return subprocess.CompletedProcess(cmd, 0, stdout=_SAME_REPO_HEAD_INFO, stderr="")
         if cmd[0] == "gh" and cmd[1] == "repo" and cmd[2] == "clone":
-            (tmp_path / "owner_repo").mkdir(exist_ok=True)
+            (tmp_path / "base" / "owner_repo").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "fetch":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -185,8 +186,8 @@ def test_ensure_worktree_fork_pr_clones_from_fork_and_fetches_upstream(
 ) -> None:
     """Fork PR: clone from fork repo and fetch the base repo as upstream."""
     calls: list[list[str]] = []
-    clone = tmp_path / f"contributor_{fork_name}"
-    expected = clone.with_name(f"{clone.name}_42")
+    clone = tmp_path / "base" / f"contributor_{fork_name}"
+    expected = tmp_path / "worktrees" / f"{clone.name}_42"
     head_info = json.loads(_FORK_HEAD_INFO)
     head_info["headRepository"]["name"] = fork_name
 
@@ -295,9 +296,9 @@ def test_ensure_worktree_clones_and_creates_for_issue(
 
     result = ensure_worktree(str(tmp_path), make_issue())
 
-    assert result == str(tmp_path / "owner_repo_42")
+    assert result == str(tmp_path / "worktrees" / "owner_repo_42")
     assert Path(result).is_dir()
-    assert (tmp_path / "owner_repo").is_dir()
+    assert (tmp_path / "base" / "owner_repo").is_dir()
     assert ["gh", "issue", "develop", "42", "--repo", "owner/repo", "--name", "issue-42"] in calls
     assert not any(c[0] == "gh" and c[1] == "pr" for c in calls)
     wt_add = [c for c in calls if c[0] == "git" and c[1] == "worktree" and c[2] == "add"][0]
@@ -315,7 +316,7 @@ def test_ensure_worktree_fetches_existing_main_for_pr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Main repo exists, worktree missing, PR: skip clone, fetch then worktree add."""
-    (tmp_path / "owner_repo").mkdir()
+    (tmp_path / "base" / "owner_repo").mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -342,7 +343,7 @@ def test_ensure_worktree_fetches_existing_main_for_pr(
         if cmd[0] == "git" and cmd[1] == "show-ref":
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "add":
-            (tmp_path / "owner_repo_42").mkdir(exist_ok=True)
+            (tmp_path / "worktrees" / "owner_repo_42").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "config":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -354,7 +355,7 @@ def test_ensure_worktree_fetches_existing_main_for_pr(
 
     result = ensure_worktree(str(tmp_path), make_pr())
 
-    assert result == str(tmp_path / "owner_repo_42")
+    assert result == str(tmp_path / "worktrees" / "owner_repo_42")
     assert not any(c[0] == "gh" and c[1] == "repo" and c[2] == "clone" for c in calls)
     fetch_cmds = [c for c in calls if c[0] == "git" and c[1] == "fetch"]
     assert fetch_cmds == [["git", "fetch", "--prune", "origin"]]
@@ -366,7 +367,7 @@ def test_ensure_worktree_fetches_existing_main_for_issue(
     """Main repo exists, worktree missing, issue: skip clone, fetch then worktree add."""
     monkeypatch.setattr("workdash.repo_worktree._refresh_origin_head", lambda *args, **kwargs: None)
     monkeypatch.setattr(GitHelper, "fetch_origin_branch", lambda *args, **kwargs: True)
-    (tmp_path / "owner_repo").mkdir()
+    (tmp_path / "base" / "owner_repo").mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -393,7 +394,7 @@ def test_ensure_worktree_fetches_existing_main_for_issue(
         if cmd[0] == "git" and cmd[1] == "show-ref":
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "add":
-            (tmp_path / "owner_repo_42").mkdir(exist_ok=True)
+            (tmp_path / "worktrees" / "owner_repo_42").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "config":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -405,7 +406,7 @@ def test_ensure_worktree_fetches_existing_main_for_issue(
 
     result = ensure_worktree(str(tmp_path), make_issue())
 
-    assert result == str(tmp_path / "owner_repo_42")
+    assert result == str(tmp_path / "worktrees" / "owner_repo_42")
     assert not any(c[0] == "gh" and c[1] == "repo" for c in calls)
     wt_add = [c for c in calls if c[0] == "git" and c[1] == "worktree" and c[2] == "add"][0]
     assert "issue-42" in wt_add
@@ -417,9 +418,9 @@ def test_existing_worktree_path_finds_the_targeted_todo_worktree_of_the_target_c
 ) -> None:
     # The target repository's own issue-110 worktree must not be mistaken for
     # the todo's worktree even though both end with the same number.
-    todo_worktree = tmp_path / "owner_repo_todo_110"
-    todo_worktree.mkdir()
-    (tmp_path / "owner_repo_110").mkdir()
+    todo_worktree = tmp_path / "worktrees" / "owner_repo_todo_110"
+    todo_worktree.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "worktrees" / "owner_repo_110").mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -434,7 +435,10 @@ def test_existing_worktree_path_finds_the_targeted_todo_worktree_of_the_target_c
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     assert existing_worktree_path(str(tmp_path), make_targeted_todo()) == todo_worktree
-    assert existing_worktree_path(str(tmp_path), make_issue(110)) == tmp_path / "owner_repo_110"
+    assert (
+        existing_worktree_path(str(tmp_path), make_issue(110))
+        == tmp_path / "worktrees" / "owner_repo_110"
+    )
 
 
 @pytest.mark.parametrize(
@@ -472,8 +476,8 @@ def test_ensure_worktree_creates_a_target_clone_branch_for_a_targeted_todo(
 
     result = ensure_worktree(str(tmp_path), make_targeted_todo(target=target))
 
-    assert result == str(tmp_path / "owner_repo_todo_110")
-    assert [*clone_command, target, str(tmp_path / "owner_repo")] in calls
+    assert result == str(tmp_path / "worktrees" / "owner_repo_todo_110")
+    assert [*clone_command, target, str(tmp_path / "base" / "owner_repo")] in calls
     assert not any(cmd[:3] == ["gh", "issue", "view"] for cmd in calls)
     if clone_command[0] == "git":
         assert not any(cmd[0] == "gh" for cmd in calls)
@@ -486,8 +490,8 @@ def test_ensure_worktree_creates_a_target_clone_branch_for_a_targeted_todo(
 def test_existing_worktree_path_finds_direct_worktree_when_origin_matches_item_repo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    candidate = tmp_path / "owner_repo_42"
-    candidate.mkdir()
+    candidate = tmp_path / "worktrees" / "owner_repo_42"
+    candidate.mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -509,8 +513,8 @@ def test_existing_worktree_path_finds_the_linked_issue_worktree_for_an_authored_
 ) -> None:
     # The pane and terminal actions of an authored pull request must land in the
     # checkout the user already opened from the issue it closes.
-    issue_worktree = tmp_path / "owner_repo_41830"
-    issue_worktree.mkdir()
+    issue_worktree = tmp_path / "worktrees" / "owner_repo_41830"
+    issue_worktree.mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -548,8 +552,8 @@ def test_existing_worktree_path_finds_the_worktree_of_a_non_lowest_closing_issue
     # closing issue must be found too, not just the lowest-numbered one.
     item = make_pr()
     item.closing_issue_numbers = (41830, 41999)
-    non_lowest_worktree = tmp_path / "owner_repo_41999"
-    non_lowest_worktree.mkdir()
+    non_lowest_worktree = tmp_path / "worktrees" / "owner_repo_41999"
+    non_lowest_worktree.mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -574,8 +578,8 @@ def test_existing_worktree_path_still_finds_a_pr_numbered_worktree_for_a_linked_
 ) -> None:
     # Checkouts opened before the pull request linked to its issue keep their own
     # number, and their panes and terminals must stay mapped to the pull request.
-    pr_worktree = tmp_path / "owner_repo_42149"
-    pr_worktree.mkdir()
+    pr_worktree = tmp_path / "worktrees" / "owner_repo_42149"
+    pr_worktree.mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -597,9 +601,9 @@ def test_existing_worktree_path_prefers_the_pr_numbered_worktree_over_the_issue_
 ) -> None:
     # Both checkouts prove the pull request; the one named after the pull request
     # itself is the one its panes and terminals belong to.
-    (tmp_path / "owner_repo_41830").mkdir()
-    pr_worktree = tmp_path / "owner_repo_42149"
-    pr_worktree.mkdir()
+    (tmp_path / "worktrees" / "owner_repo_41830").mkdir(parents=True, exist_ok=True)
+    pr_worktree = tmp_path / "worktrees" / "owner_repo_42149"
+    pr_worktree.mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -623,9 +627,9 @@ def test_ensure_worktree_reuses_a_linked_issue_worktree_whatever_branch_it_holds
     # for it: the pull request's branch name is never looked up, and no second,
     # PR-numbered checkout of the same work is opened. The fake raises on any
     # branch inspection or gh call, so a regression to either fails here.
-    (tmp_path / "owner_repo").mkdir()
-    issue_worktree = tmp_path / "owner_repo_41830"
-    issue_worktree.mkdir()
+    (tmp_path / "base" / "owner_repo").mkdir(parents=True, exist_ok=True)
+    issue_worktree = tmp_path / "worktrees" / "owner_repo_41830"
+    issue_worktree.mkdir(parents=True, exist_ok=True)
     (issue_worktree / "work.txt").write_text("work in progress", encoding="utf-8")
     calls: list[list[str]] = []
 
@@ -647,7 +651,7 @@ def test_ensure_worktree_reuses_a_linked_issue_worktree_whatever_branch_it_holds
     result = ensure_worktree(str(tmp_path), make_linked_pr())
 
     assert result == str(issue_worktree)
-    assert not (tmp_path / "owner_repo_42149").exists()
+    assert not (tmp_path / "worktrees" / "owner_repo_42149").exists()
     assert ["git", "pull", "--ff-only"] in calls
     assert (issue_worktree / "work.txt").read_text() == "work in progress"
 
@@ -658,8 +662,8 @@ def test_ensure_worktree_adopts_a_linked_prs_own_pr_numbered_worktree_as_is(
     # A checkout named after the pull request itself is this pull request's own
     # work whatever it is checked out on, so it is used directly: no branch
     # lookup on GitHub and no upstream fetch in a checkout that has no fork.
-    (tmp_path / "owner_repo").mkdir()
-    (tmp_path / "owner_repo_42149").mkdir()
+    (tmp_path / "base" / "owner_repo").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "worktrees" / "owner_repo_42149").mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -679,7 +683,7 @@ def test_ensure_worktree_adopts_a_linked_prs_own_pr_numbered_worktree_as_is(
 
     result = ensure_worktree(str(tmp_path), make_linked_pr())
 
-    assert result == str(tmp_path / "owner_repo_42149")
+    assert result == str(tmp_path / "worktrees" / "owner_repo_42149")
     assert ["git", "pull", "--ff-only"] in calls
 
 
@@ -691,7 +695,7 @@ def test_ensure_worktree_names_a_fork_pr_worktree_after_the_fork_and_the_linked_
         if cmd[:3] == ["gh", "pr", "view"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=_FORK_HEAD_INFO, stderr="")
         if cmd[:3] == ["gh", "repo", "clone"]:
-            (tmp_path / "contributor_repo").mkdir(exist_ok=True)
+            (tmp_path / "base" / "contributor_repo").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="origin/main\n", stderr="")
@@ -707,7 +711,7 @@ def test_ensure_worktree_names_a_fork_pr_worktree_after_the_fork_and_the_linked_
 
     # The directory names the checkout's own repository (the fork) and the issue
     # the work implements, which lives in the upstream repository.
-    assert result == str(tmp_path / "contributor_repo_41830")
+    assert result == str(tmp_path / "worktrees" / "contributor_repo_41830")
 
 
 def test_existing_worktree_path_returns_none_when_workdir_is_file(
@@ -727,8 +731,8 @@ def test_existing_worktree_path_returns_none_when_workdir_is_file(
 def test_existing_worktree_path_ignores_global_remote_in_plain_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    candidate = tmp_path / "owner_repo_42"
-    candidate.mkdir()
+    candidate = tmp_path / "worktrees" / "owner_repo_42"
+    candidate.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init"], cwd=candidate, check=True, capture_output=True, text=True)
     global_config = tmp_path / "global-gitconfig"
     global_config.write_text(
@@ -774,7 +778,7 @@ def test_existing_worktree_path_ignores_plain_subdir_in_matching_parent_repo(
         capture_output=True,
         text=True,
     )
-    (parent / "owner_repo_42").mkdir()
+    (parent / "worktrees" / "owner_repo_42").mkdir(parents=True, exist_ok=True)
 
     assert existing_worktree_path(str(parent), make_pr()) is None
 
@@ -782,7 +786,7 @@ def test_existing_worktree_path_ignores_plain_subdir_in_matching_parent_repo(
 def test_existing_worktree_path_ignores_direct_worktree_without_matching_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "owner_repo_42").mkdir()
+    (tmp_path / "worktrees" / "owner_repo_42").mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -804,7 +808,7 @@ def test_existing_worktree_path_ignores_direct_worktree_without_matching_origin(
 def test_existing_worktree_path_ignores_manually_renamed_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "custom_name_42").mkdir()
+    (tmp_path / "worktrees" / "custom_name_42").mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -828,8 +832,8 @@ def test_existing_worktree_path_ignores_manually_renamed_worktree(
 def test_existing_worktree_path_finds_workdash_shaped_fork_pr_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    candidate = tmp_path / "contributor_repo-fork_42"
-    candidate.mkdir()
+    candidate = tmp_path / "worktrees" / "contributor_repo-fork_42"
+    candidate.mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -853,7 +857,7 @@ def test_existing_worktree_path_finds_workdash_shaped_fork_pr_worktree(
 def test_existing_worktree_path_ignores_unrelated_renamed_fork_like_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "other_repo-fork_42").mkdir()
+    (tmp_path / "worktrees" / "other_repo-fork_42").mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -875,7 +879,7 @@ def test_existing_worktree_path_ignores_unrelated_renamed_fork_like_worktree(
 def test_existing_worktree_path_ignores_unrelated_same_name_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "other_repo_42").mkdir()
+    (tmp_path / "worktrees" / "other_repo_42").mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -897,8 +901,8 @@ def test_existing_worktree_path_ignores_unrelated_same_name_origin(
 def test_existing_worktree_path_returns_none_for_ambiguous_number_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "contributor_repo-fork_42").mkdir()
-    (tmp_path / "other_repo-fork_42").mkdir()
+    (tmp_path / "worktrees" / "contributor_repo-fork_42").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "worktrees" / "other_repo-fork_42").mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -928,7 +932,7 @@ def test_existing_worktree_path_returns_none_for_ambiguous_number_matches(
 def test_existing_worktree_path_ignores_unrelated_number_suffix_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "scratch_42").mkdir()
+    (tmp_path / "worktrees" / "scratch_42").mkdir(parents=True, exist_ok=True)
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
@@ -950,7 +954,7 @@ def test_existing_worktree_path_ignores_unrelated_number_suffix_dir(
 def test_ensure_worktree_does_not_pull_unrelated_direct_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "owner_repo_42").mkdir()
+    (tmp_path / "worktrees" / "owner_repo_42").mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -965,7 +969,7 @@ def test_ensure_worktree_does_not_pull_unrelated_direct_worktree(
         if cmd[0] == "gh" and cmd[1] == "pr" and cmd[2] == "view":
             return subprocess.CompletedProcess(cmd, 0, stdout=_SAME_REPO_HEAD_INFO, stderr="")
         if cmd[0] == "gh" and cmd[1] == "repo" and cmd[2] == "clone":
-            (tmp_path / "owner_repo").mkdir(exist_ok=True)
+            (tmp_path / "base" / "owner_repo").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "fetch":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -997,7 +1001,7 @@ def test_ensure_worktree_does_not_pull_unrelated_direct_worktree(
 def test_ensure_worktree_does_not_pull_unrelated_number_suffix_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "scratch_42").mkdir()
+    (tmp_path / "worktrees" / "scratch_42").mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -1014,7 +1018,7 @@ def test_ensure_worktree_does_not_pull_unrelated_number_suffix_dir(
         if cmd[0] == "gh" and cmd[1] == "pr" and cmd[2] == "view":
             return subprocess.CompletedProcess(cmd, 0, stdout=_SAME_REPO_HEAD_INFO, stderr="")
         if cmd[0] == "gh" and cmd[1] == "repo" and cmd[2] == "clone":
-            (tmp_path / "owner_repo").mkdir(exist_ok=True)
+            (tmp_path / "base" / "owner_repo").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "fetch":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -1029,7 +1033,7 @@ def test_ensure_worktree_does_not_pull_unrelated_number_suffix_dir(
         if cmd[0] == "git" and cmd[1] == "show-ref":
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "add":
-            (tmp_path / "owner_repo_42").mkdir(exist_ok=True)
+            (tmp_path / "worktrees" / "owner_repo_42").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "config":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -1039,7 +1043,7 @@ def test_ensure_worktree_does_not_pull_unrelated_number_suffix_dir(
 
     result = ensure_worktree(str(tmp_path), make_pr())
 
-    assert result == str(tmp_path / "owner_repo_42")
+    assert result == str(tmp_path / "worktrees" / "owner_repo_42")
     assert ["git", "pull", "--ff-only"] not in calls
 
 
@@ -1047,8 +1051,8 @@ def test_ensure_worktree_pulls_existing_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Worktree exists: pull ff-only, no gh call, no clone/fetch/worktree add."""
-    (tmp_path / "owner_repo").mkdir()
-    (tmp_path / "owner_repo_42").mkdir()
+    (tmp_path / "base" / "owner_repo").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "worktrees" / "owner_repo_42").mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -1066,7 +1070,7 @@ def test_ensure_worktree_pulls_existing_worktree(
 
     result = ensure_worktree(str(tmp_path), make_pr())
 
-    assert result == str(tmp_path / "owner_repo_42")
+    assert result == str(tmp_path / "worktrees" / "owner_repo_42")
     assert calls == [
         ["git", "rev-parse", "--show-toplevel"],
         ["git", "config", "--local", "--get", "remote.origin.url"],
@@ -1080,7 +1084,7 @@ def test_ensure_worktree_finds_fork_worktree_with_upstream_without_gh_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Existing fork worktree is found only when upstream proves the base repo."""
-    (tmp_path / "contributor_repo_42").mkdir()
+    (tmp_path / "worktrees" / "contributor_repo_42").mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -1106,7 +1110,7 @@ def test_ensure_worktree_finds_fork_worktree_with_upstream_without_gh_call(
 
     result = ensure_worktree(str(tmp_path), make_pr())
 
-    assert result == str(tmp_path / "contributor_repo_42")
+    assert result == str(tmp_path / "worktrees" / "contributor_repo_42")
     assert calls == [
         ["git", "rev-parse", "--show-toplevel"],
         ["git", "config", "--local", "--get", "remote.origin.url"],
@@ -1122,9 +1126,9 @@ def test_ensure_worktree_pull_failure_is_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A divergent pull leaves the existing PR checkout and its local work intact."""
-    (tmp_path / "owner_repo").mkdir()
-    worktree = tmp_path / "owner_repo_42"
-    worktree.mkdir()
+    (tmp_path / "base" / "owner_repo").mkdir(parents=True, exist_ok=True)
+    worktree = tmp_path / "worktrees" / "owner_repo_42"
+    worktree.mkdir(parents=True, exist_ok=True)
     local_file = worktree / "notes.txt"
     local_file.write_text("local changes")
     pull_attempted = False
@@ -1157,7 +1161,7 @@ def test_ensure_worktree_pr_with_existing_local_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A PR's existing local branch is checked out without resetting it."""
-    (tmp_path / "owner_repo").mkdir()
+    (tmp_path / "base" / "owner_repo").mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     def fake_run(*args, **kwargs):
@@ -1189,7 +1193,7 @@ def test_ensure_worktree_pr_with_existing_local_branch(
         if cmd[0] == "git" and cmd[1] == "branch" and cmd[2] == "-f":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "add":
-            (tmp_path / "owner_repo_42").mkdir(exist_ok=True)
+            (tmp_path / "worktrees" / "owner_repo_42").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "config":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -1201,7 +1205,7 @@ def test_ensure_worktree_pr_with_existing_local_branch(
 
     result = ensure_worktree(str(tmp_path), make_pr())
 
-    assert result == str(tmp_path / "owner_repo_42")
+    assert result == str(tmp_path / "worktrees" / "owner_repo_42")
     branch_cmds = [c for c in calls if c[0] == "git" and c[1] == "branch" and c[2] == "-f"]
     assert not branch_cmds
     wt_add = [c for c in calls if c[0] == "git" and c[1] == "worktree" and c[2] == "add"][0]
@@ -1261,7 +1265,7 @@ def test_ensure_worktree_creates_workdir_if_missing(
         if cmd[:3] == ["gh", "issue", "develop"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "gh" and cmd[1] == "repo" and cmd[2] == "clone":
-            Path(nested_workdir, "owner_repo").mkdir(exist_ok=True)
+            Path(nested_workdir, "base", "owner_repo").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "fetch":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -1276,7 +1280,7 @@ def test_ensure_worktree_creates_workdir_if_missing(
         if cmd[0] == "git" and cmd[1] == "show-ref":
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "worktree" and cmd[2] == "add":
-            Path(nested_workdir, "owner_repo_42").mkdir(exist_ok=True)
+            Path(nested_workdir, "worktrees", "owner_repo_42").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and cmd[1] == "config":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -1288,7 +1292,7 @@ def test_ensure_worktree_creates_workdir_if_missing(
 
     result = ensure_worktree(nested_workdir, make_issue())
 
-    assert result == str(Path(nested_workdir) / "owner_repo_42")
+    assert result == str(Path(nested_workdir) / "worktrees" / "owner_repo_42")
     assert Path(nested_workdir).exists()
 
 
@@ -1296,17 +1300,17 @@ def test_ensure_worktree_found_by_git_worktree_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """TUI worktree preparation still reuses a git-tracked target branch."""
-    (tmp_path / "owner_repo").mkdir()
-    unexpected_wt = tmp_path / "custom_name"
-    unexpected_wt.mkdir()
+    (tmp_path / "base" / "owner_repo").mkdir(parents=True, exist_ok=True)
+    branch_checkout = tmp_path / "worktrees" / "owner_repo_17"
+    branch_checkout.mkdir(parents=True, exist_ok=True)
     calls: list[list[str]] = []
 
     porcelain_output = (
-        f"worktree {tmp_path / 'owner_repo'}\n"
+        f"worktree {tmp_path / 'base' / 'owner_repo'}\n"
         "HEAD abc123\n"
         "branch refs/heads/main\n"
         "\n"
-        f"worktree {unexpected_wt}\n"
+        f"worktree {branch_checkout}\n"
         "HEAD def456\n"
         "branch refs/heads/feature-branch\n"
         "\n"
@@ -1333,7 +1337,7 @@ def test_ensure_worktree_found_by_git_worktree_list(
 
     result = ensure_worktree(str(tmp_path), make_pr())
 
-    assert result == str(unexpected_wt)
+    assert result == str(branch_checkout)
     # Should not attempt to clone, fetch, or create a worktree
     assert not any(c[0] == "gh" and c[1] == "repo" for c in calls)
     assert not any(c[0] == "git" and c[1] == "fetch" for c in calls)
@@ -1373,7 +1377,7 @@ def test_ensure_new_issue_worktree_fast_forwards_parent_and_child_to_origin_defa
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
     workdir = tmp_path / "workdir"
-    main = workdir / "owner_repo"
+    main = workdir / "base" / "owner_repo"
 
     subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
     subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
@@ -1391,7 +1395,7 @@ def test_ensure_new_issue_worktree_fast_forwards_parent_and_child_to_origin_defa
         cwd=origin,
         check=True,
     )
-    workdir.mkdir()
+    (workdir / "base").mkdir(parents=True)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
@@ -1450,8 +1454,8 @@ def test_ensure_new_issue_worktree_fast_forwards_parent_and_child_to_origin_defa
 def test_targeted_todo_discovery_requires_host_and_full_path(
     tmp_path, monkeypatch, target, origin, matches
 ):
-    candidate = tmp_path / "owner_repo_todo_110"
-    candidate.mkdir()
+    candidate = tmp_path / "worktrees" / "owner_repo_todo_110"
+    candidate.mkdir(parents=True, exist_ok=True)
     item = make_targeted_todo()
     item.todo_target = target
 
@@ -1470,7 +1474,11 @@ def test_github_issue_reuses_repository_with_differently_cased_origin(
     tmp_path, monkeypatch, existing
 ):
     monkeypatch.setattr("workdash.repo_worktree._refresh_origin_head", lambda *args, **kwargs: None)
-    path = tmp_path / ("Owner_Repo" if existing == "main" else "Owner_Repo_42")
+    path = (
+        tmp_path / "base" / "Owner_Repo"
+        if existing == "main"
+        else tmp_path / "worktrees" / "Owner_Repo_42"
+    )
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(
         ["git", "remote", "add", "origin", "git@github.com:owner/repo.git"], cwd=path, check=True
@@ -1486,12 +1494,12 @@ def test_github_issue_reuses_repository_with_differently_cased_origin(
         monkeypatch.setattr(GitHelper, "fetch_origin_branch", lambda *args, **kwargs: True)
         monkeypatch.setattr(GitHelper, "create_worktree", lambda self, *args: None)
         assert ensure_worktree(str(tmp_path), item, github_client=MagicMock()) == str(
-            tmp_path / "Owner_Repo_42"
+            tmp_path / "worktrees" / "Owner_Repo_42"
         )
 
 
 def test_same_repo_pr_reused_with_differently_cased_directory(tmp_path, monkeypatch):
-    path = tmp_path / "owner_repo_42"
+    path = tmp_path / "worktrees" / "owner_repo_42"
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(
         ["git", "remote", "add", "origin", "git@github.com:owner/repo.git"], cwd=path, check=True
@@ -1513,7 +1521,7 @@ def test_same_repo_pr_reused_with_differently_cased_directory(tmp_path, monkeypa
 
 
 def test_fork_worktree_reused_with_differently_cased_upstream(tmp_path, monkeypatch):
-    path = tmp_path / "contributor_repo_42"
+    path = tmp_path / "worktrees" / "contributor_repo_42"
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(
         ["git", "remote", "add", "origin", "git@github.com:contributor/repo.git"],
@@ -1537,7 +1545,7 @@ def test_fork_worktree_reused_with_differently_cased_upstream(tmp_path, monkeypa
 
 
 def test_github_issue_reuses_worktree_with_mixed_casing(tmp_path, monkeypatch):
-    path = tmp_path / "Owner_Repo_42"
+    path = tmp_path / "worktrees" / "Owner_Repo_42"
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(
         ["git", "remote", "add", "origin", "git@github.com:owner/repo.git"], cwd=path, check=True
@@ -1563,7 +1571,7 @@ def test_github_issue_reuses_worktree_with_mixed_casing(tmp_path, monkeypatch):
 def test_targeted_todo_worktree_casing_depends_on_host(
     tmp_path, monkeypatch, target, origin, reused
 ):
-    path = tmp_path / "Owner_Repo_todo_110"
+    path = tmp_path / "worktrees" / "Owner_Repo_todo_110"
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(["git", "remote", "add", "origin", origin], cwd=path, check=True)
     (path / "work.txt").write_text("todo work")
@@ -1589,12 +1597,14 @@ def test_targeted_todo_worktree_casing_depends_on_host(
 
 @pytest.mark.parametrize("occupied", ["main", "worktree", "branch"])
 def test_targeted_todo_conflicts_never_mutate_another_repository(tmp_path, monkeypatch, occupied):
-    main = tmp_path / "owner_repo"
-    main.mkdir()
+    main = tmp_path / "base" / "owner_repo"
+    main.mkdir(parents=True, exist_ok=True)
     main_marker = main / "work.txt"
     main_marker.write_text("another repository's work")
-    candidate = tmp_path / ("owner_repo_todo_110" if occupied == "worktree" else "custom")
-    candidate.mkdir()
+    candidate = (
+        tmp_path / "worktrees" / ("owner_repo_todo_110" if occupied == "worktree" else "custom")
+    )
+    candidate.mkdir(parents=True, exist_ok=True)
     marker = candidate / "work.txt"
     marker.write_text("uncommitted work")
     item = make_targeted_todo()
@@ -1634,7 +1644,7 @@ def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monk
     (origin / "source.py").write_text("value = 42\n")
     subprocess.run(["git", "add", "."], cwd=origin, check=True)
     subprocess.run(["git", "commit", "-m", "initial"], cwd=origin, check=True, capture_output=True)
-    target = "https://gitlab.com/group/owner/repo.git"
+    target = "https://gitlab.com/group/owner/repo:alt.git"
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", target)
@@ -1657,22 +1667,22 @@ def test_url_target_clone_worktree_reuse_and_missing_default_head(tmp_path, monk
     )
     item.todo_target = todo_target_from_body(issue_bodies[0])
     assert item.todo_target == target
-    assert display_repo(item) == "owner/repo"
+    assert display_repo(item) == "owner/repo:alt"
     workdir = tmp_path / "workdir"
 
     worktree = Path(ensure_worktree(str(workdir), item))
 
-    assert worktree.name == "owner_repo_todo_110"
+    assert worktree.name == "owner_repo:alt_todo_110"
     assert (worktree / "source.py").read_text() == "value = 42\n"
     assert existing_worktree_path(str(workdir), item) == worktree
     assert ensure_worktree(str(workdir), item) == str(worktree)
-    item.todo_target = "https://github.com/group/owner/repo.git"
+    item.todo_target = "https://github.com/group/owner/repo:alt.git"
     assert existing_worktree_path(str(workdir), item) is None
     with pytest.raises(RuntimeError, match="belongs to a different repository"):
         ensure_worktree(str(workdir), item)
     assert (worktree / "source.py").read_text() == "value = 42\n"
     item.todo_target = target
-    main = workdir / "owner_repo"
+    main = workdir / "base" / "owner_repo:alt"
     subprocess.run(
         ["git", "symbolic-ref", "--delete", "refs/remotes/origin/HEAD"], cwd=main, check=True
     )
@@ -1701,7 +1711,7 @@ def test_url_clone_failures_have_context_and_preserve_cause(tmp_path, monkeypatc
     item.todo_target = "https://forge.example/owner/repo.git"
 
     def fake_run(command, **kwargs):
-        assert command == ["git", "clone", item.todo_target, str(tmp_path / "owner_repo")]
+        assert command == ["git", "clone", item.todo_target, str(tmp_path / "base" / "owner_repo")]
         raise failure
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -1718,7 +1728,7 @@ def test_github_issue_rejects_same_named_clone_or_worktree_on_another_host(
 ):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    candidate = tmp_path / occupied
+    candidate = tmp_path / ("base" if occupied == "owner_repo" else "worktrees") / occupied
     subprocess.run(["git", "init", str(candidate)], check=True, capture_output=True)
     subprocess.run(
         ["git", "remote", "add", "origin", "https://codeberg.org/owner/repo.git"],
@@ -1749,12 +1759,12 @@ def test_github_issue_rejects_same_named_clone_or_worktree_on_another_host(
 def test_same_repo_pr_head_casing_does_not_configure_fork_upstream(
     tmp_path, monkeypatch, existing_branch
 ):
-    main = tmp_path / "owner_repo"
+    main = tmp_path / "base" / "owner_repo"
     subprocess.run(["git", "init", str(main)], check=True, capture_output=True)
     subprocess.run(
         ["git", "remote", "add", "origin", "git@github.com:owner/repo.git"], cwd=main, check=True
     )
-    branch_worktree = tmp_path / "other-worktree"
+    branch_worktree = tmp_path / "worktrees" / "other-worktree"
     monkeypatch.setattr(
         GitHubClient, "fetch_worktree_head", lambda self, item: ("feature", "owner/repo")
     )
@@ -1782,9 +1792,11 @@ def test_same_repo_pr_head_casing_does_not_configure_fork_upstream(
         assert fetches == []
         assert created == []
     else:
-        assert result == str(tmp_path / "owner_repo_42")
+        assert result == str(tmp_path / "worktrees" / "owner_repo_42")
         assert fetches == ["origin"]
-        assert created == [(main, tmp_path / "owner_repo_42", "feature", "origin/feature")]
+        assert created == [
+            (main, tmp_path / "worktrees" / "owner_repo_42", "feature", "origin/feature")
+        ]
 
 
 def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatch, tmp_path):
@@ -1876,7 +1888,7 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
     result = session.edit(target="owner/repo#CHECK-42", editor="code")
     path = result["cwd"]
     assert result["status"] == "launched"
-    assert git.clones == [("fork/repo", tmp_path / "fork_repo")]
+    assert git.clones == [("fork/repo", tmp_path / "base" / "fork_repo")]
     assert launch.call_args.args[0] == ["code", "--new-window", str(path)]
     assert launch.call_args.kwargs["cwd"] == str(path)
     assert git.fetches == ["origin", "upstream"]
@@ -1902,6 +1914,79 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
     assert response.status_int == 200
     assert response.text == "Review findings"
     git_factory.assert_called_once_with()
+
+
+def test_new_checkout_ignores_legacy_local_work(tmp_path, monkeypatch):
+    def git(cwd, *args):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    legacy_clone = workdir / "owner_repo"
+    legacy_worktree = workdir / "owner_repo_42"
+    origin = tmp_path / "origin"
+    url = "https://github.com/owner/repo.git"
+    git(tmp_path, "init", "-b", "main", str(origin))
+    git(
+        origin,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "published",
+    )
+    published = git(origin, "rev-parse", "HEAD")
+    git(origin, "branch", "issue-42")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+    git(workdir, "clone", url, str(legacy_clone))
+    git(legacy_clone, "worktree", "add", str(legacy_worktree), "issue-42")
+    git(
+        legacy_worktree,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "unpublished",
+    )
+    unpublished = git(legacy_worktree, "rev-parse", "HEAD")
+    for path in (legacy_clone, legacy_worktree):
+        (path / "draft").write_text(f"draft from {path.name}")
+
+    item = make_issue()
+    with ExitStack() as stack:
+        assert existing_worktree_path(str(workdir), item, pinned=stack) is None
+    assert sorted(p.name for p in workdir.iterdir()) == [legacy_clone.name, legacy_worktree.name]
+    github = MagicMock()
+    github.clone_repository.side_effect = lambda repo, path: git(workdir, "clone", url, str(path))
+    checkout = Path(ensure_worktree(str(workdir), item, github_client=github))
+    base = workdir / "base" / "owner_repo"
+    assert checkout == workdir / "worktrees" / "owner_repo_42"
+    assert git(base, "branch", "--show-current") == "main"
+    assert git(checkout, "branch", "--show-current") == "issue-42"
+    assert git(checkout, "rev-parse", "HEAD") == published
+    assert existing_worktree_for_branch(str(workdir), item.repo, "main") is None
+    assert existing_worktree_for_branch(str(workdir), item.repo, "issue-42") == checkout
+    git(base, "worktree", "add", "-b", "outside", str(workdir / "owner_repo_43"))
+    assert existing_worktree_for_branch(str(workdir), item.repo, "outside") is None
+
+    github.fetch_worktree_head.return_value = ("main", item.repo)
+    with pytest.raises(RuntimeError, match="Failed to create worktree for branch main") as error:
+        ensure_worktree(str(workdir), make_pr(44), github_client=github)
+    assert str(base) in str(error.value)
+    assert not (workdir / "worktrees" / "owner_repo_44").exists()
+    assert git(legacy_worktree, "rev-parse", "HEAD") == unpublished
+    for path in (legacy_clone, legacy_worktree):
+        assert (path / "draft").read_text() == f"draft from {path.name}"
 
 
 def test_existing_local_branch_and_upstream_are_preserved(tmp_path: Path) -> None:
@@ -1949,7 +2034,7 @@ def test_issue_branch_selection_with_real_git(tmp_path, monkeypatch, case):
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
     workdir = tmp_path / "work"
-    main = workdir / "owner_repo"
+    main = workdir / "base" / "owner_repo"
 
     def git(cwd, *args):
         return subprocess.run(
@@ -1964,7 +2049,7 @@ def test_issue_branch_selection_with_real_git(tmp_path, monkeypatch, case):
     git(seed, "remote", "add", "origin", str(origin))
     git(seed, "push", "origin", "main")
     git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
-    workdir.mkdir()
+    (workdir / "base").mkdir(parents=True)
     git(
         workdir,
         "clone",
@@ -2127,7 +2212,7 @@ def test_existing_pr_branch_fast_forwards_without_losing_local_work(
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
     workdir = tmp_path / "work"
-    main = workdir / "owner_repo"
+    main = workdir / "base" / "owner_repo"
 
     def git(cwd, *args):
         return subprocess.run(
@@ -2144,7 +2229,7 @@ def test_existing_pr_branch_fast_forwards_without_losing_local_work(
     git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
     git(seed, "switch", "-c", "feature")
     git(seed, "push", "origin", "feature")
-    workdir.mkdir()
+    (workdir / "base").mkdir(parents=True)
     git(workdir, "clone", str(origin), str(main))
     git(main, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
@@ -2156,7 +2241,6 @@ def test_existing_pr_branch_fast_forwards_without_losing_local_work(
     if divergent:
         git(main, "commit", "--allow-empty", "-m", "local work")
     local = git(main, "rev-parse", "HEAD")
-    git(main, "switch", "main")
     git(main, "config", "branch.feature.remote", "custom")
     git(main, "config", "branch.feature.merge", "refs/heads/custom")
     git(seed, "commit", "--allow-empty", "-m", "remote work")
@@ -2170,11 +2254,12 @@ def test_existing_pr_branch_fast_forwards_without_losing_local_work(
             with pytest.raises(RuntimeError, match=r"feature.*origin/feature"):
                 ensure_worktree(str(workdir), make_pr(), github_client=github)
             assert git(main, "rev-parse", "feature") == local
-            assert not (workdir / "owner_repo_42").exists()
+            assert not (workdir / "worktrees" / "owner_repo_42").exists()
         return
 
     worktree = Path(ensure_worktree(str(workdir), make_pr(), github_client=github))
     assert git(worktree, "rev-parse", "HEAD") == remote
+    assert git(main, "branch", "--show-current") == "main"
     assert git(main, "config", "branch.feature.remote") == "origin"
     assert git(main, "config", "branch.feature.merge") == "refs/heads/feature"
 
@@ -2185,7 +2270,7 @@ def test_analysis_existing_clone_without_origin_head(tmp_path, monkeypatch):
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
     workdir = tmp_path / "work"
-    main = workdir / "owner_repo"
+    main = workdir / "base" / "owner_repo"
 
     def git(cwd, *args):
         return subprocess.run(
@@ -2202,7 +2287,7 @@ def test_analysis_existing_clone_without_origin_head(tmp_path, monkeypatch):
     git(seed, "remote", "add", "origin", str(origin))
     git(seed, "push", "origin", "main")
     git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
-    workdir.mkdir()
+    (workdir / "base").mkdir(parents=True)
     git(workdir, "clone", str(origin), str(main))
     git(main, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
     git(main, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
@@ -2247,8 +2332,8 @@ def test_analysis_refreshes_changed_remote_default(tmp_path, monkeypatch, single
     git(seed, "remote", "add", "origin", str(origin))
     git(seed, "push", "origin", "main")
     git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
-    workdir.mkdir()
-    main = workdir / "owner_repo"
+    (workdir / "base").mkdir(parents=True)
+    main = workdir / "base" / "owner_repo"
     git(workdir, "clone", *(["--single-branch"] if single_branch else []), str(origin), str(main))
     git(main, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
     fetch_config = git(main, "config", "--get-all", "remote.origin.fetch")
@@ -2301,8 +2386,8 @@ def test_local_issue_branch_updates_from_its_upstream(tmp_path, monkeypatch, cas
     git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
     git(seed, "switch", "-c", "shared")
     git(seed, "push", "origin", "shared")
-    workdir.mkdir()
-    main = workdir / "owner_repo"
+    (workdir / "base").mkdir(parents=True)
+    main = workdir / "base" / "owner_repo"
     git(workdir, "clone", str(origin), str(main))
     git(main, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
@@ -2345,7 +2430,7 @@ def test_todo_worktrees_never_create_github_issue_branches(tmp_path, target, mon
     github = MagicMock(spec=GitHubClient)
     repo = target or item.repo
     main = main_repo_path(str(tmp_path), repo)
-    main.mkdir()
+    main.mkdir(parents=True, exist_ok=True)
 
     result = ensure_worktree(
         str(tmp_path), item, git=git, github_client=github, todo_repository="TESTUSER/TODOS"
@@ -2374,9 +2459,9 @@ def test_new_issue_uses_remote_default_with_stale_or_missing_head(tmp_path, defa
     git(seed, "remote", "add", "origin", str(origin))
     git(seed, "push", "origin", "master")
     git(origin, "symbolic-ref", "HEAD", "refs/heads/master")
-    workdir.mkdir()
-    git(workdir, "clone", str(origin), "owner_repo")
-    main = workdir / "owner_repo"
+    (workdir / "base").mkdir(parents=True)
+    git(workdir, "clone", str(origin), "base/owner_repo")
+    main = workdir / "base" / "owner_repo"
     git(seed, "switch", "-c", default)
     git(seed, "commit", "--allow-empty", "-m", "new default")
     git(seed, "push", "origin", default)

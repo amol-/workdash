@@ -106,6 +106,11 @@ are unsupported. If an operation encounters an unexpected state, report a
 clear error. Do not add checks just to detect external changes or logic to
 repair them.
 
+Base clones are for repository maintenance only. Workdash runs all work on
+items in dedicated worktrees, including every pane it launches for an item.
+If a dedicated worktree cannot be prepared, report the error; never use the
+base clone as a fallback.
+
 Only one Workdash process may use a workdir at a time. Workdash does not
 detect or coordinate multiple processes sharing a workdir.
 

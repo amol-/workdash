@@ -26,7 +26,7 @@ def _ordered(scenario_state):
 
 @given("pull request #51 has an existing worktree")
 def _pr_worktree(scenario_state):
-    path = Path(scenario_state["api_session"].config.workdir) / "owner_repo_51"
+    path = Path(scenario_state["api_session"].config.workdir) / "worktrees" / "owner_repo_51"
     path.mkdir(parents=True)
     scenario_state["git_origins"] = {str(path): "owner/repo"}
     scenario_state["pr_worktree_paths"] = {51: str(path)}

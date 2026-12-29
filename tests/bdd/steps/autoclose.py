@@ -40,7 +40,7 @@ def _install_supervision(
     """Fake the boundaries of an autoclosed launch and of the supervisor's own checks."""
 
     install_zellij_agent_fakes(scenario_state, monkeypatch)
-    worktree = tmp_path / "owner_repo_42"
+    worktree = tmp_path / "worktrees" / "owner_repo_42"
     worktree.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(control_module, "ensure_worktree", lambda *_, **_kwargs: str(worktree))
     monkeypatch.setattr(

@@ -219,7 +219,7 @@ def _run_workdash(
         "ensure_worktree",
         lambda workdir, item, **_kwargs: (
             scenario_state.setdefault("ensure_calls", []).append((workdir, item))
-            or str(Path(workdir) / "owner_repo_1")
+            or str(Path(workdir) / "worktrees" / "owner_repo_1")
         ),
     )
     # Also mock repo_worktree.ensure_worktree for control.py which imports it directly
@@ -230,7 +230,7 @@ def _run_workdash(
         "ensure_worktree",
         lambda workdir, item, **_kwargs: (
             scenario_state.setdefault("ensure_calls", []).append((workdir, item))
-            or str(Path(workdir) / "owner_repo_1")
+            or str(Path(workdir) / "worktrees" / "owner_repo_1")
         ),
     )
     # Mock control_module.ensure_worktree since control.py imports it
@@ -263,7 +263,7 @@ def _run_workdash(
         else lambda workdir, item, **_kwargs: (
             scenario_state.setdefault("ensure_calls", []).append((workdir, item))
             or scenario_state.get("pr_worktree_paths", {}).get(
-                item.number, str(Path(workdir) / "owner_repo_1")
+                item.number, str(Path(workdir) / "worktrees" / "owner_repo_1")
             )
         ),
     )
@@ -307,7 +307,7 @@ def _a_workdash_session(scenario_state: dict[str, Any]) -> None:
 
 @given("that session has an agent and a terminal for `owner/repo#ISSUE-1`")
 def _session_has_work_panes(scenario_state: dict[str, Any], tmp_path: Path) -> None:
-    cwd = str(tmp_path / "wrk" / "owner_repo_1")
+    cwd = str(tmp_path / "wrk" / "worktrees" / "owner_repo_1")
     scenario_state["known_worktree_path"] = cwd
     scenario_state["panes"] = [
         {"id": 1, "title": "code_owner_repo_1", "pane_cwd": cwd, "pane_command": "pi"},
@@ -514,7 +514,7 @@ def _unlinked_authored_pr(scenario_state, monkeypatch, tmp_path):
         lambda item: (f"pr-{item.number}", item.repo),
     )
 
-    main = Path(session.config.workdir) / "owner_repo"
+    main = Path(session.config.workdir) / "base" / "owner_repo"
     remote = tmp_path / "remote.git"
     main.mkdir(parents=True)
 
@@ -557,7 +557,7 @@ def _code_named_pr(scenario_state, monkeypatch, capsys):
 def _code_opens_in_checkout(checkout, scenario_state):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
     assert "Status: launched" in scenario_state["stdout"]
-    path = Path(scenario_state["api_session"].config.workdir) / checkout
+    path = Path(scenario_state["api_session"].config.workdir) / "worktrees" / checkout
     assert f"Cwd: {path}\n" in scenario_state["stdout"]
 
 
@@ -640,7 +640,7 @@ def _launches_code_with_selected_agent(scenario_state: dict[str, Any]) -> None:
     assert scenario_state["ensure_calls"] == [(scenario_state["workdir"], item)]
     assert scenario_state["agent_launches"] == [
         (
-            str(Path(scenario_state["workdir"]) / "owner_repo_1"),
+            str(Path(scenario_state["workdir"]) / "worktrees" / "owner_repo_1"),
             "PROMPT",
             ["codex"],
             "workdash-main",
@@ -663,7 +663,7 @@ def _identifies_shell_and_checkout(scenario_state: dict[str, Any]) -> None:
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
     assert {
         "Item: owner/repo#ISSUE-1",
-        f"Cwd: {Path(scenario_state['workdir']) / 'owner_repo_1'}",
+        f"Cwd: {Path(scenario_state['workdir']) / 'worktrees' / 'owner_repo_1'}",
         "Pane id: terminal_23",
     } <= set(scenario_state["stdout"].splitlines())
 
@@ -701,7 +701,7 @@ def _pr_worktree(scenario_state, tmp_path):
         ],
         check=True,
     )
-    path = str(Path(scenario_state["api_session"].config.workdir) / "owner_repo_51")
+    path = str(Path(scenario_state["api_session"].config.workdir) / "worktrees" / "owner_repo_51")
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     run(["git", "-C", str(repo), "worktree", "add", "-qb", "pr-branch", path], check=True)
     scenario_state["pr_worktrees"] = {51: (path, "pr-branch", "owner/repo")}

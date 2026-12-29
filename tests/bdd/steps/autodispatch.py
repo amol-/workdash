@@ -384,7 +384,7 @@ def coding_agent_running(dashboard_dispatch, scenario_state, monkeypatch):
     monkeypatch.setattr(
         session.backend.github_client, "fetch_launch_context", lambda _: {"state": "OPEN"}
     )
-    worktree = session.config.workdir / "owner_repo_9"
+    worktree = session.config.workdir / "worktrees" / "owner_repo_9"
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **kw: str(worktree))
     panes = scenario_state["panes"]
     panes.extend(
@@ -420,7 +420,7 @@ def manual_coding_agent_running(dashboard_dispatch, scenario_state, monkeypatch)
     github = scenario_state["github"]
     github.add_issue("owner/repo#1")
     github.pull_requests.clear()
-    worktree = session.config.workdir / "owner_repo_9"
+    worktree = session.config.workdir / "worktrees" / "owner_repo_9"
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *a, **kw: str(worktree))
     panes = scenario_state["panes"]
     panes.append({"id": 9, "title": "code_other"})
@@ -582,8 +582,8 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
     session.git = MagicMock()
     session.git.find_worktree_for_branch.return_value = None
     install_zellij_agent_fakes(scenario_state, monkeypatch)
-    worktree = tmp_path / "owner_repo_9"
-    worktree.mkdir()
+    worktree = tmp_path / "worktrees" / "owner_repo_9"
+    worktree.mkdir(parents=True)
     monkeypatch.setattr(control_module, "existing_worktree_path", lambda *args, **kwargs: None)
     monkeypatch.setattr(control_module, "ensure_worktree", lambda *args, **kwargs: str(worktree))
     monkeypatch.setattr(control_module, "get_merge_base", lambda *args, **kwargs: None)
@@ -1106,7 +1106,7 @@ def blocked_session(scenario_state, work_items, tmp_path, monkeypatch):
     activity.stage = "developing"
     activity.current_item = "owner/repo#ISSUE-42"
     session._autodispatch[activity.id] = activity
-    scenario_state["work"] = tmp_path / "owner_repo_42" / "unpublished.txt"
+    scenario_state["work"] = tmp_path / "worktrees" / "owner_repo_42" / "unpublished.txt"
     scenario_state["work"].write_text("keep this")
     for _ in range(40):
         scenario_state["clock"]["now"] += 30
@@ -1445,7 +1445,7 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
         if condition.endswith("no checkout"):
             checkout = _real_pr_checkout(scenario_state, monkeypatch, pr)
             origin = session.config.workdir / "published"
-            main_clone = session.config.workdir / "owner_repo"
+            main_clone = session.config.workdir / "base" / "owner_repo"
             git = scenario_state["git"]
             branch = "pr-head" if "failing checks" in condition else "issue-1"
             git("branch", branch, "branch", cwd=origin)
@@ -1469,11 +1469,12 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
                     scenario_state, monkeypatch, pr
                 )
             elif not condition.endswith("no checkout"):
-                (session.config.workdir / "owner_repo_1").rmdir()
+                (session.config.workdir / "worktrees" / "owner_repo_1").rmdir()
             pr["checks"][pr["head"]] = [check_run("tests", None, "IN_PROGRESS")]
             return
         if condition == "approved pull request with passing checks":
-            (session.config.workdir / "owner_repo_1").rmdir()
+            (session.config.workdir / "worktrees" / "owner_repo_1").rmdir()
+            (session.config.workdir / "worktrees").rmdir()
             monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
             monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
             session.git = GitHelper()
@@ -1523,7 +1524,7 @@ def _enable_resume(scenario_state, monkeypatch, pr):
     session = scenario_state["dashboard_session"]
 
     workdir = session.config.workdir
-    (workdir / "owner_repo_9").rename(workdir / "owner_repo_1")
+    (workdir / "worktrees" / "owner_repo_9").rename(workdir / "worktrees" / "owner_repo_1")
 
     def merge(repo, number, head):
         assert (repo, number, head) == ("owner/repo", 9, pr["head"])
@@ -1581,8 +1582,10 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
     )
 
     session = scenario_state["dashboard_session"]
-    worktree = session.config.workdir / ("owner_repo_todo_7" if todo else "owner_repo_1")
-    worktree.mkdir(exist_ok=True)
+    worktree = (
+        session.config.workdir / "worktrees" / ("owner_repo_todo_7" if todo else "owner_repo_1")
+    )
+    worktree.mkdir(parents=True, exist_ok=True)
     origin = session.config.workdir / "published"
 
     def git(*args, cwd=worktree):
@@ -1600,7 +1603,7 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
     git("branch", "--set-upstream-to=origin/branch")
     pr["head"] = git("rev-parse", "HEAD")
     if todo:
-        main = session.config.workdir / "owner_repo"
+        main = session.config.workdir / "base" / "owner_repo"
         git("clone", "-q", str(origin), str(main))
         git("remote", "set-url", "origin", url, cwd=main)
         git("config", f"url.{origin}.insteadOf", url, cwd=main)
@@ -1609,7 +1612,7 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
         git("worktree", "add", "-q", str(worktree), "branch", cwd=main)
         git("config", "user.name", "Test")
         git("config", "user.email", "test@example.com")
-        (session.config.workdir / "owner_repo_1").rmdir()
+        (session.config.workdir / "worktrees" / "owner_repo_1").rmdir()
     if behind:
         publisher = session.config.workdir / "publisher"
         git("clone", "-q", str(origin), str(publisher))
@@ -1761,7 +1764,7 @@ def publish_unpublished_work(scenario_state):
 def add_subissue_during_reconciliation(scenario_state):
     scenario_state["github"].add_issue("owner/repo#11", parent="testuser/todos#7")
     worktree = scenario_state["cleanup_worktree"]
-    scenario_state["git"]("branch", "issue-11", cwd=worktree.parent / "owner_repo")
+    scenario_state["git"]("branch", "issue-11", cwd=worktree.parent.parent / "base" / "owner_repo")
     (worktree / "local.txt").unlink()
     scenario_state["panes"].clear()
 
@@ -2164,7 +2167,7 @@ def linked_issue_checkout(scenario_state, checkout):
     base = scenario_state["dashboard_session"].config.workdir
     if checkout == "not yet created":
         _prepare_main_clone(scenario_state)
-        shutil.rmtree(base / "owner_repo_1")
+        shutil.rmtree(base / "worktrees" / "owner_repo_1")
 
 
 @then("the review runs in a temporary worktree at the selected pull request's head")
@@ -2180,40 +2183,48 @@ def review_runs_in_temporary_worktree(scenario_state):
 @then("the linked issue's checkout is left untouched")
 def linked_issue_checkout_untouched(scenario_state):
     base = scenario_state["dashboard_session"].config.workdir
-    checkout = base / "owner_repo_1"
+    checkout = base / "worktrees" / "owner_repo_1"
     git = scenario_state["git"]
     pr = scenario_state["github"].pull_requests["owner/repo#9"]
     assert git("branch", "--show-current", cwd=checkout) == "branch"
     assert git("rev-parse", "HEAD", cwd=checkout) == pr["head"]
     assert not git("status", "--porcelain", cwd=checkout)
-    assert not (base / "owner_repo_9").exists()
+    assert not (base / "worktrees" / "owner_repo_9").exists()
 
 
 @given("the selected pull request already has a checkout from before the issue was linked")
 def existing_pr_checkout(scenario_state):
     main = _prepare_main_clone(scenario_state)
-    base = main.parent
+    base = scenario_state["dashboard_session"].config.workdir
     git = scenario_state["git"]
-    shutil.rmtree(base / "owner_repo_1")
-    git("worktree", "add", "-qb", "branch", str(base / "owner_repo_9"), "origin/branch", cwd=main)
+    shutil.rmtree(base / "worktrees" / "owner_repo_1")
+    git(
+        "worktree",
+        "add",
+        "-qb",
+        "branch",
+        str(base / "worktrees" / "owner_repo_9"),
+        "origin/branch",
+        cwd=main,
+    )
 
 
 @then("the pull request's checkout is left untouched")
 def pr_checkout_untouched(scenario_state):
     base = scenario_state["dashboard_session"].config.workdir
-    checkout = base / "owner_repo_9"
+    checkout = base / "worktrees" / "owner_repo_9"
     git = scenario_state["git"]
     pr = scenario_state["github"].pull_requests["owner/repo#9"]
     assert git("branch", "--show-current", cwd=checkout) == "branch"
     assert git("rev-parse", "HEAD", cwd=checkout) == pr["head"]
     assert not git("status", "--porcelain", cwd=checkout)
-    assert not (base / "owner_repo_1").exists()
+    assert not (base / "worktrees" / "owner_repo_1").exists()
 
 
 def _prepare_main_clone(scenario_state):
     base = scenario_state["dashboard_session"].config.workdir
     git = scenario_state["git"]
-    main_clone = base / "owner_repo"
+    main_clone = base / "base" / "owner_repo"
     origin = base / "published"
     url = "https://github.com/owner/repo.git"
     git("branch", "main", "branch", cwd=origin)
@@ -2227,11 +2238,11 @@ def _prepare_main_clone(scenario_state):
 @given("the only local checkout is the issue checkout on the other pull request's branch")
 def competing_issue_checkout(scenario_state):
     main_clone = _prepare_main_clone(scenario_state)
-    base = main_clone.parent
+    base = scenario_state["dashboard_session"].config.workdir
     github = scenario_state["github"]
     git = scenario_state["git"]
     git("push", "-q", "origin", "HEAD:refs/heads/issue-1", cwd=main_clone)
-    checkout = base / "owner_repo_1"
+    checkout = base / "worktrees" / "owner_repo_1"
     shutil.rmtree(checkout)
     git("worktree", "add", "-qb", "issue-1", str(checkout), "origin/issue-1", cwd=main_clone)
     git(
@@ -2260,7 +2271,7 @@ def competing_checkout_untouched(scenario_state):
     assert not git("status", "--porcelain", cwd=checkout)
     session = scenario_state["dashboard_session"]
     assert (
-        git("rev-parse", "HEAD", cwd=session.config.workdir / "owner_repo_9")
+        git("rev-parse", "HEAD", cwd=session.config.workdir / "worktrees" / "owner_repo_9")
         == (scenario_state["github"].pull_requests["owner/repo#9"]["head"])
     )
 
