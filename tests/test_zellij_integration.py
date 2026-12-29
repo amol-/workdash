@@ -2309,18 +2309,37 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
             "Workdash plugin did not start",
         )
         plugin_id = f"plugin_{plugins[0]['id']}"
-        client_rows = action("list-clients").splitlines()[1:]
-        if not any(row.split()[1:2] == [plugin_id] for row in client_rows):
-            action("focus-pane-id", plugin_id)
+        # Zellij routes CLI focus to the last client that sent a key, not the last to attach.
+        os.write(clients[-1][1], b"\x1b[24~")  # F12 is unbound.
+
+        def focus_prompt():
+            rows = action("list-clients").splitlines()[1:]
+            if any(row.split()[1:2] == [plugin_id] for row in rows):
+                return True
+            action("focus-pane-id", plugin_id, check=False)
+            return False
+
         try:
+            wait_for(focus_prompt, bool, "Workdash permission prompt was not focused")
+            # After reattach, an implicit dump can read the dashboard instead of the prompt.
             wait_for(
-                lambda: action("dump-screen", check=False),
+                lambda: action("dump-screen", "--ansi", "--pane-id", plugin_id, check=False),
                 lambda text: "asks permission" in text and "workdash.wasm" in text,
                 "Workdash permission prompt did not open",
             )
         except pytest.fail.Exception as error:
             pytest.fail(f"{error}\n{action('list-clients', check=False)}\n{pane_response()}")
-        os.write(clients[-1][1], answer.encode())
+
+        def prompt_answered():
+            plugins = _workdash_plugin_panes(json.loads(pane_response()))
+            if not any(not plugin["is_suppressed"] for plugin in plugins):
+                return True
+            # Reattach can restore dashboard focus while the prompt is being answered.
+            if focus_prompt():
+                os.write(clients[-1][1], answer.encode())
+            return False
+
+        wait_for(prompt_answered, bool, "Workdash permission prompt was not answered")
 
     def verify_plugin_prompt_closed():
         wait_for(
@@ -2780,6 +2799,12 @@ def test_reattach_allows_pending_plugin_permission_to_be_approved(tmp_path):
         for lifecycle in dashboard_restart(tmp_path, sockets):
             dashboard, assistant = lifecycle["launch_dashboard"]()
             lifecycle["close_first_terminal"]((dashboard, assistant))
+            # The one-client reattach check must not count the departing client.
+            lifecycle["wait_for"](
+                lambda: lifecycle["action"]("list-clients"),
+                lambda text: not text.splitlines()[1:],
+                "first client did not detach from Zellij",
+            )
             lifecycle["reattach"]((dashboard, assistant), clients_expected=1)
             lifecycle["approve_plugin"]()
             lifecycle["wait_for"](
