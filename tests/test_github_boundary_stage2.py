@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from workdash import repo_worktree
+from workdash.git import GitHelper
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 
@@ -16,9 +17,7 @@ def test_worktree_uses_supplied_client_for_github_clone(tmp_path, monkeypatch):
     client = MagicMock()
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
-    git.clone_github_repository.side_effect = lambda repo, path, *, github_client: (
-        github_client.clone_repository(repo, path)
-    )
+    git.clone_repository_if_missing.side_effect = GitHelper().clone_repository_if_missing
     monkeypatch.setattr(repo_worktree, "GitHelper", lambda: git)
     now = datetime.now(UTC)
     item = WorkItem(

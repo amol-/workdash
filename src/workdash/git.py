@@ -554,6 +554,17 @@ class GitHelper:
             return None
         return host.lower(), path
 
+    def clone_repository_if_missing(
+        self, repo: str, target: Path, *, github_client, native: bool = False
+    ) -> None:
+        """Clone the base repository using the transport chosen by the caller."""
+        if target.exists():
+            return
+        if native:
+            self.clone_repository(repo, target)
+        else:
+            self.clone_github_repository(repo, target, github_client=github_client)
+
     def clone_github_repository(self, repo: str, target: Path, *, github_client) -> None:
         github_client.clone_repository(repo, target)
 
@@ -735,8 +746,18 @@ class GitHelper:
             ) from exc
 
     def create_worktree(
-        self, main_path: Path, wt_path: Path, branch: str, start_point: str
+        self, main_path: Path, wt_path: Path, branch: str | None, start_point: str
     ) -> None:
+        if branch is None:
+            # Temporary callers handle raw Git errors and don't change branch setup.
+            subprocess.run(
+                ["git", "worktree", "add", "--detach", str(wt_path), start_point],
+                cwd=main_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return
         try:
             subprocess.run(
                 ["git", "worktree", "prune"],
@@ -768,6 +789,17 @@ class GitHelper:
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or "").strip()
             raise RuntimeError(f"Failed to create worktree for branch {branch}: {stderr}") from exc
+
+    def remove_worktree(self, main_path: Path, wt_path: Path, *, force: bool = False) -> None:
+        """Remove a worktree, leaving Git errors to the caller's cleanup policy."""
+        args = ["--force"] if force else []
+        subprocess.run(
+            ["git", "worktree", "remove", *args, str(wt_path)],
+            cwd=main_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
     def fast_forward_branch(self, worktree: Path, remote_branch: str) -> None:
         subprocess.run(

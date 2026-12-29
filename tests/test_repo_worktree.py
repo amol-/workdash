@@ -1794,7 +1794,7 @@ def test_fake_git_prepares_and_reuses_review_worktree_with_merge_base(monkeypatc
     from workdash.config import AgentConfig, WorkdashConfig
     from workdash.control import session as control
 
-    class FakeGit:
+    class FakeGit(GitHelper):
         def __init__(self):
             self.worktrees = {}
             self.fetches = []
@@ -2220,7 +2220,10 @@ def test_analysis_existing_clone_without_origin_head(tmp_path, monkeypatch):
         assert (Path(path) / "source.py").read_text() == "updated source\n"
         assert git(path, "rev-parse", "HEAD") == git(seed, "rev-parse", "HEAD")
         assert git(path, "branch", "--show-current") == ""
-    assert not Path(path).exists()
+        (Path(path) / "draft.txt").write_text("untracked analysis draft")
+        (Path(path).parent / "notes.txt").write_text("notes outside the checkout")
+    assert not Path(path).parent.exists()
+    assert path not in git(main, "worktree", "list", "--porcelain")
     github.create_issue_branch.assert_not_called()
 
 

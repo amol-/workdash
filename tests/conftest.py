@@ -11,7 +11,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from wsgiref.simple_server import WSGIServer
 
@@ -322,24 +321,12 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
 
 def stub_review_git(monkeypatch, session, worktree):
     """Use a distinct checkout directory when the test is not about Git worktrees."""
-    from workdash.control import session as control
-
-    def run(command, *, cwd, **kwargs):
-        assert cwd == str(worktree)
-        if command[:4] == ["git", "worktree", "add", "--detach"]:
-            Path(command[4]).mkdir()
-        else:
-            assert command[:4] == ["git", "worktree", "remove", "--force"]
-            shutil.rmtree(command[4])
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
     (worktree / "info").mkdir()
     monkeypatch.setattr(session.git, "get_git_path", lambda path, repo: repo / path)
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *_: None)
+    monkeypatch.setattr(session.git, "create_worktree", lambda _repo, path, *_: path.mkdir())
     monkeypatch.setattr(
-        control,
-        "subprocess",
-        SimpleNamespace(run=run, CalledProcessError=subprocess.CalledProcessError),
+        session.git, "remove_worktree", lambda _repo, path, **_: shutil.rmtree(path)
     )
 
 

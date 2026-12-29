@@ -31,6 +31,7 @@ from workdash.control.session import (
     WorkdashControlError,
     WorkdashSession,
 )
+from workdash.git import GitHelper
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 from workdash.tui.app import WorkdashApp
@@ -2250,7 +2251,7 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         def fetch_worktree_head(self, item):
             return "branch", "owner/repo"
 
-    class FakeGit:
+    class FakeGit(GitHelper):
         def worktree_proves_item(self, path, item):
             return True
 

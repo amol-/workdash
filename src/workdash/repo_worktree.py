@@ -153,11 +153,9 @@ def ensure_worktree(
         raise RuntimeError(f"Worktree path {wt} is already occupied.")
 
     Path(workdir).expanduser().mkdir(parents=True, exist_ok=True)
-    if not main.exists():
-        if todo_target is not None and ":" in repo:
-            git.clone_repository(repo, main)
-        else:
-            git.clone_github_repository(repo, main, github_client=github)
+    git.clone_repository_if_missing(
+        repo, main, github_client=github, native=todo_target is not None and ":" in repo
+    )
     if (
         item.item_type != WorkItemType.PR
         and todo_target is None
@@ -225,8 +223,7 @@ class PullRequestCheckout:
             if path.exists():
                 raise RuntimeError(f"Worktree path {path} is already occupied.")
             main.parent.mkdir(parents=True, exist_ok=True)
-            if not main.exists():
-                git.clone_github_repository(repo, main, github_client=github_client)
+            git.clone_repository_if_missing(repo, main, github_client=github_client)
             git.fetch_remote(main, "origin")
             git.fast_forward_default_branch(main)
             _create_pull_request_worktree(
@@ -310,31 +307,20 @@ def analysis_worktree(
     if wt.exists():
         raise RuntimeError(f"Worktree path {wt} is already occupied.")
     main.parent.mkdir(parents=True, exist_ok=True)
-    if not main.exists():
-        if item.todo_target is not None and ":" in repo:
-            git.clone_repository(repo, main)
-        else:
-            git.clone_github_repository(repo, main, github_client=github_client)
+    git.clone_repository_if_missing(
+        repo,
+        main,
+        github_client=github_client,
+        native=item.todo_target is not None and ":" in repo,
+    )
     _refresh_origin_head(main, configure_fetch=False)
     with tempfile.TemporaryDirectory(prefix="workdash-analysis-") as directory:
         path = Path(directory) / wt.name
-        subprocess.run(
-            ["git", "worktree", "add", "--detach", str(path), "origin/HEAD"],
-            cwd=main,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        git.create_worktree(main, path, None, "origin/HEAD")
         try:
             yield str(path)
         finally:
-            subprocess.run(
-                ["git", "worktree", "remove", "--force", str(path)],
-                cwd=main,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            git.remove_worktree(main, path, force=True)
 
 
 def get_merge_base(worktree: str, *, git: GitHelper | None = None) -> str | None:
@@ -388,13 +374,7 @@ def _create_pull_request_worktree(
                     "Reconcile the local branch with the pull request head before retrying."
                 ) from exc
             try:
-                subprocess.run(
-                    ["git", "worktree", "remove", str(wt)],
-                    cwd=main,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
+                git.remove_worktree(main, wt)
             except (subprocess.CalledProcessError, OSError) as cleanup_exc:
                 raise RuntimeError(
                     f"Failed to update {branch} from origin/{branch}; "

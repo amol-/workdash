@@ -895,42 +895,24 @@ class WorkdashSession:
                     )
                     fetch_head()
                     directory = tempfile.mkdtemp(prefix="workdash-review-")
-                    review_cwd = str(Path(directory) / "checkout")
+                    checkout = Path(directory) / "checkout"
+                    repo_path = Path(cwd)
                     try:
-                        subprocess.run(
-                            [
-                                "git",
-                                "worktree",
-                                "add",
-                                "--detach",
-                                review_cwd,
-                                state.head_sha,
-                            ],
-                            cwd=cwd,
-                            check=True,
-                            capture_output=True,
-                            text=True,
-                        )
+                        self.git.create_worktree(repo_path, checkout, None, state.head_sha)
                     except BaseException:
                         os.rmdir(directory)
                         raise
 
                     def cleanup_review_checkout():
                         try:
-                            subprocess.run(
-                                ["git", "worktree", "remove", "--force", review_cwd],
-                                cwd=cwd,
-                                check=True,
-                                capture_output=True,
-                                text=True,
-                            )
+                            self.git.remove_worktree(repo_path, checkout, force=True)
                             os.rmdir(directory)
                         except (subprocess.CalledProcessError, OSError) as error:
                             # A leftover temporary checkout must not fail an already
                             # delivered review or mask a review error.
                             logger.warning(
                                 "Could not clean up review checkout at %s: %s",
-                                review_cwd,
+                                checkout,
                                 safe_error(error),
                             )
 
@@ -938,7 +920,7 @@ class WorkdashSession:
                     result = review_pull_request(
                         item,
                         context=context,
-                        cwd=review_cwd,
+                        cwd=str(checkout),
                         tokens=tokens,
                         document=document,
                         git=self.git,
