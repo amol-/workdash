@@ -706,9 +706,7 @@ class WorkdashCommands:
         return config, backend
 
 
-def _launch_dashboard(
-    options: CLIOptions, control_address: tuple[str, int], config: WorkdashConfig | None = None
-) -> int:
+def _launch_dashboard(options: CLIOptions, control_address: tuple[str, int]) -> int:
     pane_args = [
         flag
         for flag, enabled in (
@@ -749,7 +747,7 @@ def _launch_dashboard(
         if config_access_error is not None:
             print(f"Error: {config_access_error}", file=sys.stderr, flush=True)
             return None
-        return config if config is not None else WorkdashCommands()._preflight_dashboard()
+        return WorkdashCommands()._preflight_dashboard()
 
     try:
         if launcher.zellij.exec_zellij_wrapped_workdash(
@@ -839,8 +837,7 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
         return 1
 
     commands = WorkdashCommands()
-    config = commands._preflight_dashboard()
-    if config is None:
+    if commands._preflight_dashboard() is None:
         return 1
 
     try:
@@ -852,12 +849,11 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
             launcher.restore_running_dashboard(session, address, session_id)
             print(f"Workdash is already running at {address}; use that dashboard.", flush=True)
             return 0
-        if not options.persistent_pane:
-            return _launch_dashboard(options, control_address, config)
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr, flush=True)
         return 1
 
+    # Run in place so quitting reveals the invoking shell without a layout repair.
     result = commands._run_dashboard(control_address, session, records=records, previous=previous)
     if result == 0:
         print(

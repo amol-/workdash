@@ -2248,7 +2248,14 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
             lambda: screen(pane), lambda text: "Loaded 0 item(s)." in text, "dashboard not ready"
         )
         # Interact only with a focused pane, like an attached client would.
-        action("focus-pane-id", pane)
+        try:
+            action("focus-pane-id", pane)
+        except subprocess.CalledProcessError as error:
+            if (
+                f"Pane Terminal({pane.removeprefix('terminal_')}) is already focused"
+                not in error.stderr
+            ):
+                raise
         # Retype until the search dialog is on screen: a keystroke can be lost while the
         # TUI is still starting under load.
         deadline = time.monotonic() + 15
@@ -2502,15 +2509,28 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
             "agent pane lost its draft",
         )
 
-    def verify_reopened_dashboard_and_shell(panes):
-        dashboard, shell = panes
-        filter_items(dashboard)
+    def verify_shell_draft(shell):
         type_in(shell, 'printf "DRAFT:%s\\n" "$draft"', enter=True)
         wait_for(
             lambda: screen(shell),
-            lambda text: "DRAFT:work-in-progress" in text.splitlines(),
-            "sibling shell lost its draft",
+            lambda text: any(line.endswith("DRAFT:work-in-progress") for line in text.splitlines()),
+            "shell lost its draft",
         )
+
+    def verify_reopened_dashboard_and_shell(panes):
+        dashboard, shell = panes
+        filter_items(dashboard)
+        verify_shell_draft(shell)
+
+    def quit_in_pane(pane):
+        type_in(pane, "q")
+        wait_for(lambda: screen(pane), lambda text: "Ctrl+Q" in text, "dashboard did not quit")
+
+    def terminal_layout():
+        return {
+            f"terminal_{pane['id']}": (pane["tab_name"], pane["title"])
+            for pane in terminal_panes(pane_response())
+        }
 
     def verify_agent_layout(panes):
         dashboard, agent = panes
@@ -2571,6 +2591,11 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
             "answer_plugin_prompt": answer_plugin_prompt,
             "press_key": lambda key: os.write(clients[-1][1], key),
             "action": action,
+            "type_in": type_in,
+            "filter_items": filter_items,
+            "quit_in_pane": quit_in_pane,
+            "terminal_layout": terminal_layout,
+            "verify_shell_draft": verify_shell_draft,
             "verify_plugin_prompt_closed": verify_plugin_prompt_closed,
             "close_first_terminal": close_first_terminal,
             "verify_dashboard_and_panes_survived": verify_dashboard_and_panes_survived,
@@ -4091,8 +4116,8 @@ def test_second_client_attaches_and_preserves_existing_work(tmp_path, monkeypatc
 
 @pytest.mark.private_zellij_server
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
-@pytest.mark.parametrize("quit_first", [False, True])
-def test_start_from_work_tab_restores_and_presents_dashboard(tmp_path, quit_first):
+@pytest.mark.parametrize("quit_first", [False, True], ids=["running", "stopped"])
+def test_start_from_work_tab(tmp_path, quit_first):
     with _private_socket_dir() as sockets:
         for lifecycle in dashboard_restart(tmp_path, sockets):
             dashboard, assistant = lifecycle["launch_dashboard"]()
@@ -4103,19 +4128,20 @@ def test_start_from_work_tab_restores_and_presents_dashboard(tmp_path, quit_firs
                 "work pane missing",
             )
             work_id = f"terminal_{next(p['id'] for p in work if p['tab_name'] == 'work' and not p['is_plugin'])}"
-            lifecycle["action"]("write-chars", "--pane-id", work_id, "draft=work-in-progress")
-            lifecycle["action"]("send-keys", "--pane-id", work_id, "Enter")
+            lifecycle["type_in"](work_id, "draft=work-in-progress", enter=True)
             lifecycle["action"]("close-pane", "-p", assistant)
             if quit_first:
-                lifecycle["action"]("write-chars", "--pane-id", dashboard, "q")
-                lifecycle["wait_for"](
-                    lambda: lifecycle["action"]("dump-screen", "--pane-id", dashboard),
-                    lambda text: "Ctrl+Q" in text,
-                    "dashboard did not quit",
-                )
+                lifecycle["filter_items"](dashboard)
+                lifecycle["quit_in_pane"](dashboard)
             lifecycle["action"]("focus-pane-id", work_id)
-            lifecycle["action"]("write-chars", "--pane-id", work_id, "workdash")
-            lifecycle["action"]("send-keys", "--pane-id", work_id, "Enter")
+            before = lifecycle["terminal_layout"]()
+            lifecycle["type_in"](work_id, "workdash", enter=True)
+            if quit_first:
+                lifecycle["filter_items"](work_id)
+                assert lifecycle["terminal_layout"]() == before
+                lifecycle["quit_in_pane"](work_id)
+                lifecycle["verify_shell_draft"](work_id)
+                return
             panes = lifecycle["wait_for"](
                 lambda: json.loads(lifecycle["action"]("list-panes", "--json", "--all")),
                 lambda panes: (
@@ -4124,7 +4150,6 @@ def test_start_from_work_tab_restores_and_presents_dashboard(tmp_path, quit_firs
                         p["title"] == "workdash tui"
                         and p["tab_name"] == "dashboard"
                         and not p["is_held"]
-                        and (not quit_first or f"terminal_{p['id']}" != dashboard)
                         for p in panes
                     )
                 ),
@@ -4147,14 +4172,4 @@ def test_start_from_work_tab_restores_and_presents_dashboard(tmp_path, quit_firs
                 ),
                 "dashboard was not presented",
             )
-            lifecycle["action"](
-                "write-chars", "--pane-id", work_id, 'printf "DRAFT:%s\\n" "$draft"'
-            )
-            lifecycle["action"]("send-keys", "--pane-id", work_id, "Enter")
-            lifecycle["wait_for"](
-                lambda: lifecycle["action"]("dump-screen", "--pane-id", work_id),
-                lambda text: any(
-                    line.endswith("DRAFT:work-in-progress") for line in text.splitlines()
-                ),
-                "work shell did not survive",
-            )
+            lifecycle["verify_shell_draft"](work_id)

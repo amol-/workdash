@@ -30,6 +30,14 @@ Feature: Open the dashboard in Zellij
     When the user runs `workdash`
     Then the dashboard opens and shows "Fix the issue"
 
+  @id:F-TUI-STARTUP-S009 @private_zellij_server
+  Scenario: Reopen the dashboard from the shell where it quit
+    Given the user is outside Zellij and has configured a conversational agent
+    When the user starts a new Workdash session
+    And presses `q` and runs `workdash` again in the dashboard pane's shell
+    Then the dashboard opens in that same pane without replacing any panes
+    And pressing `q` again returns to the same shell
+
   @id:F-TUI-STARTUP-S003
   Scenario Outline: Find out how to start a dashboard from a differently named Zellij session
     Given the user is in a Zellij session named "personal" with <address>
