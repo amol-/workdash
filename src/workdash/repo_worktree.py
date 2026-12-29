@@ -188,6 +188,10 @@ class PreparedWorktree:
             with contextlib.suppress(RuntimeError):
                 self._git.fetch_upstream(self.path)
             verify_pr_checkout(self.path, self._head, git=self._git)
+        self.verify_selected_root_branch()
+
+    def verify_selected_root_branch(self) -> None:
+        """Reject a shared clone that no longer holds the selected PR branch."""
         if not self._matches_selected_root_branch():
             raise _RootBranchChanged(f"Checkout {self.path} changed branches. Retry the action.")
 
@@ -213,8 +217,7 @@ class PreparedWorktree:
     def _matches_selected_root_branch(self) -> bool:
         if self._root_pr_head is None:
             return True
-        # Refresh can wait for the root to switch; check before using its files,
-        # without holding the lock during reselection or the action itself.
+        # Let any root switch finish, but don't hold its lock during the action.
         with self._git.checkout_refresh_lock(self.path):
             return self._git.get_current_branch(self.path) == self._root_pr_head[0]
 

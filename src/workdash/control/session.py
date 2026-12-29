@@ -1264,16 +1264,21 @@ class WorkdashSession:
                 default_branch=default_branch,
                 review_round=review_round,
             )
-            # Settle orphaned claims only after fallible preparation; an active
-            # pane that appeared meanwhile keeps its claim.
+            orphaned = []
             if take_over_orphans:
-                claimed, _ = self._close_orphaned_claims(
+                claimed, orphaned = self._orphaned_claims(
                     item_id, checked_paths, autoclose=autoclose
                 )
             else:
                 claimed = active_claim()
             if claimed:
                 return claimed
+            # Don't discard an orphaned pane if the replacement checkout is already stale.
+            prepared.verify_selected_root_branch()
+            if orphaned:
+                self._close_coding_panes(orphaned)
+                # Pane closure can wait; recheck before starting the replacement.
+                prepared.verify_selected_root_branch()
             launched = self._launch_coding_pane(
                 item,
                 item_id,
@@ -1806,9 +1811,18 @@ class WorkdashSession:
         return None
 
     def _close_orphaned_claims(
-        self, item_id: str, paths: Iterable[os.PathLike[str] | str], *, autoclose: bool
+        self, item_id: str, paths: Iterable[Path], *, autoclose: bool
     ) -> tuple[dict[str, object] | None, bool]:
         """Return any blocking claim and whether orphaned panes were closed."""
+        claim, orphaned = self._orphaned_claims(item_id, paths, autoclose=autoclose)
+        if orphaned:
+            self._close_coding_panes(orphaned)
+        return claim, bool(orphaned)
+
+    def _orphaned_claims(
+        self, item_id: str, paths: Iterable[Path], *, autoclose: bool
+    ) -> tuple[dict[str, object] | None, list[Path]]:
+        """Find orphaned claims without closing them, unless an active claim blocks takeover."""
         claim_paths = [(path, _normalized_path(path)) for path in paths]
         panes = self._live_panes()
         orphaned = []
@@ -1817,12 +1831,10 @@ class WorkdashSession:
                 if claim := self._active_claim(
                     item_id, path, key, panes, autoclose=autoclose, take_over=True
                 ):
-                    return claim, False
+                    return claim, []
                 if _agent_panes_in_worktree(panes, path):
                     orphaned.append(path)
-        if orphaned:
-            self._close_coding_panes(orphaned)
-        return None, bool(orphaned)
+        return None, orphaned
 
     def terminal(self, *, target: str, group: str | None = None) -> dict[str, object]:
         """Open a terminal for an explicit target."""

@@ -8550,6 +8550,66 @@ def test_pr_launch_does_not_use_root_after_branch_switch(
         assert git(main, "rev-parse", "refs/remotes/origin/main") == original_tip
 
 
+@pytest.mark.parametrize(
+    ("take_over", "switch_on_close"),
+    [(False, False), (True, False), (True, True)],
+    ids=["no-claim", "before-orphan-close", "during-orphan-close"],
+)
+def test_code_rechecks_shared_pr_branch_before_launch(
+    monkeypatch, tmp_path, local_checkout_git, take_over, switch_on_close
+):
+    panes = []
+    session, checkout, _, launch_agent = _coding_session(monkeypatch, tmp_path, panes)
+    checkout.rmdir()
+    main = tmp_path / "owner_repo"
+    git = local_checkout_git
+    git(main, "branch", "--track", "next", "origin/main")
+    pr = replace(
+        _work_item(number=1, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+    )
+    session.work_items = [pr]
+    github = session.backend.github_client = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("main", pr.repo)
+    github.fetch_linked_issues_for_pull_request.return_value = ()
+    monkeypatch.setattr(control_module, "prepare_worktree", repo_worktree.prepare_worktree)
+    prompt = control_module.build_launch_agent_prompt
+    checked_claims = False
+
+    def list_panes(_session):
+        nonlocal checked_claims
+        if prompt.called and not checked_claims:
+            assert prompt.call_args.kwargs["repo_path"] == str(main)
+            assert git(main, "branch", "--show-current") == "main"
+            checked_claims = True
+            if not switch_on_close:
+                git(main, "switch", "next")
+            if take_over:
+                panes.append({"id": 8, "title": "code_owner_repo", "pane_cwd": str(main)})
+        return list(panes)
+
+    def close_orphan(*_):
+        panes.clear()
+        if switch_on_close:
+            git(main, "switch", "next")
+
+    close_pane = MagicMock(side_effect=close_orphan)
+    monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close_pane)
+
+    monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", list_panes)
+
+    with pytest.raises(RuntimeError, match="changed branches.*Retry the action"):
+        session.code(target="owner/repo#PR-1", take_over=take_over)
+
+    assert git(main, "branch", "--show-current") == "next"
+    launch_agent.assert_not_called()
+    if switch_on_close:
+        close_pane.assert_called_once_with(session.zellij_session, "terminal_8")
+        assert not panes
+    else:
+        close_pane.assert_not_called()
+
+
 def test_dispatch_checks_out_pull_request_head_branch(monkeypatch, tmp_path, local_checkout_git):
     github = install_fake_github(monkeypatch)
     github.add_issue("owner/repo#1")
