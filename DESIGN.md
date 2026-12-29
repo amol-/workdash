@@ -97,3 +97,17 @@ Workdash is designed for localhost, LAN, or Tailscale use only. Its control API
 is never called through an internet proxy: requests to a loopback address bypass
 any environment proxy, and a redirect is always an error because the dashboard
 API never redirects. Do not add proxy or internet-reachability handling.
+
+## Workdir ownership
+
+Workdash exclusively manages its configured workdir, including the clones,
+checkouts, and worktrees inside it. External creation or structural changes
+are unsupported. If an operation encounters an unexpected state, report a
+clear error. Do not add checks just to detect external changes or logic to
+repair them.
+
+Only one Workdash process may use a workdir at a time. Workdash does not
+detect or coordinate multiple processes sharing a workdir.
+
+Use the user's Git and `gh` configuration. Report configuration errors rather
+than working around them.
