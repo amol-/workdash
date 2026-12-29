@@ -1927,14 +1927,14 @@ def no_review_briefing_names_loop(scenario_state):
 @then(
     parsers.parse(
         "the review briefing points out this is review loop {number} "
-        "and to focus only on important issues"
+        "and to report only CRITICAL findings"
     )
 )
 def review_briefing_points_out_loop(scenario_state, number):
     wait_for(lambda: len(scenario_state.get("review_prompts", [])) >= int(number))
     prompt = scenario_state["review_prompts"][int(number) - 1]
     assert f"This is already review loop {number} for this pull request." in prompt
-    assert "Focus only on important issues; skip nits and minor findings." in prompt
+    assert "From review loop 3 onward, report only CRITICAL findings." in prompt
 
 
 @then("the session waits without merging the pull request")

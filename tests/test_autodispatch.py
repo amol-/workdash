@@ -2393,7 +2393,8 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         assert entry["stage"] == "reviewing" and entry["launch_reason"] is None
         review_prompt = agent.review_prompts.get(timeout=3)
         assert (
-            "Report only major findings whose value outweighs the author's effort" in review_prompt
+            "Categorize every problem by severity as LOW, MEDIUM, HIGH, or CRITICAL"
+            in review_prompt
         )
         assert "Post findings as inline review comments on the pull request" in review_prompt
         assert github.work_pull_request(issue).linked_issues == (issue,)

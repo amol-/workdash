@@ -293,7 +293,7 @@ Feature: Run and monitor autodispatch from the command line
     And no review briefing names a review loop yet
     When the agent requests re-review and exits
     And a reviewer requests changes again
-    Then the review briefing points out this is review loop 3 and to focus only on important issues
+    Then the review briefing points out this is review loop 3 and to report only CRITICAL findings
     And the latest briefing says this is review round 4 and nothing more
     When the agent requests re-review and exits
     And a reviewer requests changes again

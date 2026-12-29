@@ -843,7 +843,7 @@ def test_review_prompt_instructs_agent_how_to_submit(review_without_git, monkeyp
         in prompt
     )
     assert (
-        "submit a changes-requested review for major findings, or an approved review if there are none"
+        "submit a changes-requested review for HIGH or CRITICAL findings, or an approved review if there are none"
         in prompt
     )
     assert "If the identity cannot be determined, do not submit a formal verdict" in prompt
