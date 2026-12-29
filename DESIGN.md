@@ -116,3 +116,11 @@ detect or coordinate multiple processes sharing a workdir.
 
 Use the user's Git and `gh` configuration. Report configuration errors rather
 than working around them.
+
+Actions that need a worktree share checkout lookup and creation. One
+process-wide lock keeps concurrent setup from writing to the same clone or
+worktree. Recheck under the lock and return only a ready checkout; roll back
+failed setup without removing local changes, including ignored files, from a
+persistent checkout. Contention fails fast, even for unrelated checkouts.
+Release the lock before refreshing an existing checkout or running the action.
+Passive file reads do not create or lock a checkout and may see incomplete files.

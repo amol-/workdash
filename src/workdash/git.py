@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -14,6 +15,14 @@ class BinaryFileError(ValueError):
 
     def __init__(self, filepath: str) -> None:
         super().__init__(f"{filepath} is a binary file")
+
+
+class WorktreeRemovalError(RuntimeError):
+    """A named checkout could not be removed after failed setup."""
+
+    def __init__(self, path: Path, detail: str) -> None:
+        super().__init__(f"Could not roll back failed worktree setup at {path}: {detail}")
+        self.path = path
 
 
 class GitHelper:
@@ -560,10 +569,20 @@ class GitHelper:
         """Clone the base repository using the transport chosen by the caller."""
         if target.exists():
             return
-        if native:
-            self.clone_repository(repo, target)
-        else:
-            self.clone_github_repository(repo, target, github_client=github_client)
+        try:
+            if native:
+                self.clone_repository(repo, target)
+            else:
+                self.clone_github_repository(repo, target, github_client=github_client)
+        except BaseException as exc:
+            if target.exists():
+                try:
+                    shutil.rmtree(target)
+                except OSError as cleanup_exc:
+                    raise RuntimeError(
+                        f"Failed to clone {repo} at {target}; cleanup failed: {cleanup_exc}"
+                    ) from exc
+            raise
 
     def clone_github_repository(self, repo: str, target: Path, *, github_client) -> None:
         github_client.clone_repository(repo, target)
@@ -748,47 +767,86 @@ class GitHelper:
     def create_worktree(
         self, main_path: Path, wt_path: Path, branch: str | None, start_point: str
     ) -> None:
-        if branch is None:
-            # Temporary callers handle raw Git errors and don't change branch setup.
+        # Rollback owns only artifacts created by this attempt at a fresh destination.
+        if os.path.lexists(wt_path):
+            raise RuntimeError(f"Worktree path {wt_path} is already occupied.")
+        new_branch = None
+        try:
+            if branch is None:
+                command = ["--detach", str(wt_path), start_point]
+            else:
+                subprocess.run(["git", "worktree", "prune"], cwd=main_path, capture_output=True)
+                if self.local_branch_exists(main_path, branch):
+                    command = [str(wt_path), branch]
+                else:
+                    new_branch = branch
+                    command = ["-b", branch, str(wt_path), start_point]
             subprocess.run(
-                ["git", "worktree", "add", "--detach", str(wt_path), start_point],
+                ["git", "worktree", "add", *command],
                 cwd=main_path,
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            return
+            if new_branch is not None:
+                self.set_branch_upstream(main_path, new_branch)
+        except BaseException as exc:
+            # Only disposable analysis and review checkouts are detached.
+            self.rollback_worktree(main_path, wt_path, new_branch=new_branch, force=branch is None)
+            if branch is not None and isinstance(exc, FileNotFoundError):
+                raise RuntimeError(
+                    f"Failed to create worktree for branch {branch}: "
+                    "git is not installed or not on PATH."
+                ) from exc
+            if branch is not None and isinstance(exc, subprocess.CalledProcessError):
+                stderr = (exc.stderr or "").strip()
+                raise RuntimeError(
+                    f"Failed to create worktree for branch {branch}: {stderr}"
+                ) from exc
+            raise
+
+    def rollback_worktree(
+        self, main_path: Path, wt_path: Path, *, new_branch: str | None, force: bool = False
+    ) -> None:
+        """Remove only the checkout and branch created by failed setup."""
+        removing = not force
         try:
-            subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=main_path,
-                capture_output=True,
+            if wt_path.exists():
+                # Git's non-forced removal still deletes ignored files.
+                if (
+                    not force
+                    and subprocess.run(
+                        ["git", "status", "--porcelain", "--untracked-files=normal", "--ignored"],
+                        cwd=wt_path,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout
+                ):
+                    raise WorktreeRemovalError(
+                        wt_path, "contains modified, untracked, or ignored files"
+                    )
+                self.remove_worktree(main_path, wt_path, force=force)
+            removing = False
+            if new_branch is not None and self.local_branch_exists(main_path, new_branch):
+                subprocess.run(
+                    ["git", "branch", "-D", "--", new_branch],
+                    cwd=main_path,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+        except (subprocess.CalledProcessError, OSError) as exc:
+            detail = (
+                (exc.stderr or "").strip()
+                if isinstance(exc, subprocess.CalledProcessError)
+                else str(exc)
             )
-            if self.local_branch_exists(main_path, branch):
-                subprocess.run(
-                    ["git", "worktree", "add", str(wt_path), branch],
-                    cwd=main_path,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-            else:
-                subprocess.run(
-                    ["git", "worktree", "add", "-b", branch, str(wt_path), start_point],
-                    cwd=main_path,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                self.set_branch_upstream(main_path, branch)
-        except FileNotFoundError as exc:
+            if removing:
+                raise WorktreeRemovalError(wt_path, detail) from exc
             raise RuntimeError(
-                f"Failed to create worktree for branch {branch}: "
-                "git is not installed or not on PATH."
+                f"Could not roll back failed worktree setup at {wt_path}: {detail}"
             ) from exc
-        except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or "").strip()
-            raise RuntimeError(f"Failed to create worktree for branch {branch}: {stderr}") from exc
 
     def remove_worktree(self, main_path: Path, wt_path: Path, *, force: bool = False) -> None:
         """Remove a worktree, leaving Git errors to the caller's cleanup policy."""
@@ -828,16 +886,19 @@ class GitHelper:
 
     def set_branch_upstream(self, main_path: Path, branch: str) -> None:
         """Configure the local branch to track origin/<branch> for push/pull."""
-        subprocess.run(
-            ["git", "config", f"branch.{branch}.remote", "origin"],
-            cwd=main_path,
-            capture_output=True,
-        )
-        subprocess.run(
-            ["git", "config", f"branch.{branch}.merge", f"refs/heads/{branch}"],
-            cwd=main_path,
-            capture_output=True,
-        )
+        try:
+            for key, value in (("remote", "origin"), ("merge", f"refs/heads/{branch}")):
+                subprocess.run(
+                    ["git", "config", f"branch.{branch}.{key}", value],
+                    cwd=main_path,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"Failed to configure upstream for {branch}: {exc.stderr.strip()}"
+            ) from exc
 
     def find_worktree_for_branch(self, main_path: Path, branch: str) -> Path | None:
         """Find an existing worktree checked out on the given branch via git."""

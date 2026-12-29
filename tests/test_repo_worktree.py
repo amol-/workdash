@@ -2,10 +2,14 @@
 
 import json
 import os
+import shlex
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,10 +20,12 @@ from workdash.git import GitHelper
 from workdash.github_client import GitHubClient, todo_target_from_body
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, display_repo
 from workdash.repo_worktree import (
+    analysis_worktree,
     ensure_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
     main_repo_path,
+    select_pull_request_checkout,
     worktree_path,
 )
 
@@ -113,6 +119,341 @@ def test_main_repo_path_rejects_invalid_repo() -> None:
 def test_worktree_path_appends_number() -> None:
     result = worktree_path("~/wrk", "owner/repo", 42)
     assert result == Path("~/wrk").expanduser() / "worktrees" / "owner_repo_42"
+
+
+@pytest.fixture
+def checkout_origin(tmp_path, monkeypatch):
+    origin = tmp_path / "origin"
+    url = "https://github.com/owner/repo.git"
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    git(tmp_path, "init", "-b", "main", str(origin))
+    (origin / "ready.txt").write_text("ready")
+    git(origin, "add", "ready.txt")
+    git(origin, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "base")
+    git(origin, "branch", "feature")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+    github = MagicMock()
+    github.clone_repository.side_effect = lambda _repo, path: git(tmp_path, "clone", url, str(path))
+    github.fetch_worktree_head.return_value = ("feature", "owner/repo")
+    return github, git
+
+
+def test_actions_cannot_use_an_incomplete_checkout(tmp_path, monkeypatch, checkout_origin):
+    from workdash.config import WorkdashConfig
+    from workdash.control import session as control
+
+    github, git = checkout_origin
+    item, alias = make_pr(), make_pr(number=43)
+    issue = make_issue(number=41)
+    workdir = str(tmp_path / "work")
+    wt = worktree_path(workdir, item.repo, item.number)
+    main = main_repo_path(workdir, item.repo)
+    ready_to_finish, finish = Event(), Event()
+    set_upstream = GitHelper.set_branch_upstream
+
+    def pause_setup(self, base, branch):
+        assert (wt / "ready.txt").read_text() == "ready"
+        ready_to_finish.set()
+        assert finish.wait(5)
+        set_upstream(self, base, branch)
+
+    monkeypatch.setattr(GitHelper, "set_branch_upstream", pause_setup)
+    terminal = MagicMock(return_value=MagicMock(cwd=str(wt)))
+    editor = MagicMock()
+    monkeypatch.setattr(control, "launch_terminal_context", terminal)
+    monkeypatch.setattr(control.agent_execution.executor, "launch_editor", editor)
+    github.fetch_linked_issues_for_pull_request.return_value = []
+    session = control.WorkdashSession(
+        config=WorkdashConfig(
+            workdir=workdir, editors={"code": EditorConfig(command="code {worktree}")}
+        ),
+        backend=MagicMock(github_client=github),
+        work_items=[item, alias],
+        suggestion_markers={},
+        zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
+    )
+    selection = select_pull_request_checkout(
+        workdir,
+        issue,
+        alias,
+        ("feature", alias.repo),
+        explicit=True,
+        git=GitHelper(),
+    )
+    # Keep analysis open to verify it no longer blocks checkout setup.
+    with (
+        analysis_worktree(workdir, issue, git=session.git, github_client=github) as analysis,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        assert (Path(analysis) / "ready.txt").read_text() == "ready"
+        creator = pool.submit(ensure_worktree, workdir, item, github_client=github)
+        try:
+            assert ready_to_finish.wait(5)
+            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
+                session.terminal(target="owner/repo#PR-42")
+            terminal.assert_not_called()
+            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
+                session.edit(target="owner/repo#PR-43", editor="code")
+            editor.assert_not_called()
+            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
+                selection.prepare(github_client=github)
+            with (
+                pytest.raises(RuntimeError, match="Worktree setup is in progress"),
+                analysis_worktree(
+                    workdir, make_issue(number=44), git=session.git, github_client=github
+                ),
+            ):
+                pytest.fail("Analysis entered a checkout while setup was in progress")
+        finally:
+            finish.set()
+        assert creator.result(timeout=5) == str(wt)
+
+    with pytest.raises(RuntimeError, match="Retry to check the new path for claims"):
+        selection.prepare(github_client=github)
+    assert session.terminal(target="owner/repo#PR-42")["cwd"] == str(wt)
+    with monkeypatch.context() as patch:
+        pull = MagicMock()
+        patch.setattr(GitHelper, "pull_ff_only", pull)
+        assert session.edit(target="owner/repo#PR-43", editor="code")["cwd"] == str(wt)
+        pull.assert_not_called()
+    editor.assert_called_once_with(["code", str(wt)], cwd=str(wt))
+    assert git(wt, "rev-parse", "@{upstream}") == git(wt, "rev-parse", "HEAD")
+    assert git(main, "worktree", "list", "--porcelain").count("worktree ") == 2
+
+
+def test_attached_issue_pull_does_not_block_unrelated_checkout_setup(
+    tmp_path, monkeypatch, checkout_origin
+):
+    github, git = checkout_origin
+    workdir = str(tmp_path / "work")
+    issue, pr = make_issue(), make_pr(number=43)
+    main = main_repo_path(workdir, issue.repo)
+    issue_path = worktree_path(workdir, issue.repo, issue.number)
+    main.parent.mkdir(parents=True)
+    github.clone_repository(issue.repo, main)
+    git(main, "branch", "--track", "issue-42", "origin/feature")
+    origin = tmp_path / "origin"
+    git(origin, "switch", "feature")
+    git(
+        origin,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "remote work",
+    )
+    pulling, finish = Event(), Event()
+    pull = GitHelper.pull_ff_only
+
+    def pause_pull(self, path):
+        assert path == issue_path
+        pulling.set()
+        assert finish.wait(5)
+        pull(self, path)
+
+    monkeypatch.setattr(GitHelper, "pull_ff_only", pause_pull)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        attaching = pool.submit(
+            ensure_worktree, workdir, issue, github_client=github, refresh=False
+        )
+        try:
+            assert pulling.wait(5)
+            pr_path = ensure_worktree(workdir, pr, github_client=github)
+            assert git(pr_path, "branch", "--show-current") == "feature"
+        finally:
+            finish.set()
+        assert attaching.result(timeout=5) == str(issue_path)
+    assert git(issue_path, "rev-parse", "HEAD") == git(origin, "rev-parse", "feature")
+
+
+def test_reused_pr_pull_does_not_block_unrelated_checkout_setup(
+    tmp_path, monkeypatch, checkout_origin
+):
+    github, git = checkout_origin
+    workdir = str(tmp_path / "work")
+    initial, alias, issue = make_pr(), make_pr(number=43), make_issue(number=44)
+    origin = tmp_path / "origin"
+    git(origin, "branch", "issue-44")
+    published = ensure_worktree(workdir, initial, github_client=github)
+    git(origin, "switch", "feature")
+    git(
+        origin,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "advance head",
+    )
+    git(origin, "switch", "main")
+    pull = GitHelper.pull_ff_only
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def pull_with_other_setup(self, path):
+            setup = pool.submit(ensure_worktree, workdir, issue, github_client=github)
+            assert git(setup.result(timeout=5), "branch", "--show-current") == "issue-44"
+            pull(self, path)
+
+        monkeypatch.setattr(GitHelper, "pull_ff_only", pull_with_other_setup)
+        assert ensure_worktree(workdir, alias, github_client=github) == published
+    assert git(published, "rev-parse", "HEAD") == git(origin, "rev-parse", "feature")
+
+
+def test_failed_add_keeps_a_checkout_already_at_the_destination(tmp_path, checkout_origin):
+    github, git = checkout_origin
+    main, path = tmp_path / "base-clone", tmp_path / "checkout"
+    github.clone_repository("owner/repo", main)
+    git(main, "worktree", "add", "--detach", str(path), "HEAD")
+    (path / "notes.txt").write_text("untracked work")
+
+    with pytest.raises(RuntimeError, match="already (exists|occupied)"):
+        GitHelper().create_worktree(main, path, "new-branch", "HEAD")
+
+    assert (path / "notes.txt").read_text() == "untracked work"
+    assert str(path) in git(main, "worktree", "list", "--porcelain")
+    assert git(main, "branch", "--list", "new-branch") == ""
+
+
+@pytest.mark.parametrize(
+    "dirty", [None, "untracked", "ignored"], ids=["clean", "untracked", "ignored"]
+)
+def test_failed_tracking_setup_rolls_back_only_a_clean_checkout(
+    tmp_path, monkeypatch, checkout_origin, dirty
+):
+    github, git = checkout_origin
+    workdir = str(tmp_path / "work")
+    item = make_pr()
+    main = main_repo_path(workdir, item.repo)
+    wt = worktree_path(workdir, item.repo, item.number)
+    if dirty:
+        main.parent.mkdir(parents=True)
+        github.clone_repository(item.repo, main)
+        if dirty == "ignored":
+            (main / ".git" / "info" / "exclude").write_text("notes.txt\n")
+        hook = main / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\nif [ -f .git ]; then printf 'checkout notes' > notes.txt; fi\n")
+        hook.chmod(0o755)
+    run = subprocess.run
+
+    def reject_tracking(command, **kwargs):
+        if command[:3] == ["git", "config", "branch.feature.merge"]:
+            command = [*command[:2], "--file", str(tmp_path / "missing" / "config"), *command[2:]]
+        return run(command, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", reject_tracking)
+        with pytest.raises(RuntimeError) as error:
+            ensure_worktree(workdir, item, github_client=github)
+
+    if dirty:
+        assert (wt / "notes.txt").read_text() == "checkout notes"
+        assert str(wt) in git(main, "worktree", "list", "--porcelain")
+        assert git(wt, "branch", "--show-current") == "feature"
+        assert f"Could not roll back failed worktree setup at {wt}" in str(error.value)
+        assert "contains modified, untracked, or ignored files" in str(error.value)
+        if dirty == "ignored":
+            assert git(wt, "check-ignore", "notes.txt") == "notes.txt"
+        for retry_item in (item, make_pr(number=43)):
+            with pytest.raises(RuntimeError, match="setup failed and Git could not remove it"):
+                ensure_worktree(workdir, retry_item, github_client=github)
+        assert (wt / "notes.txt").read_text() == "checkout notes"
+        return
+
+    assert "Failed to configure upstream for feature" in str(error.value)
+    assert not wt.exists()
+    assert str(wt) not in git(main, "worktree", "list", "--porcelain")
+    assert git(main, "branch", "--list", "feature") == ""
+    assert ensure_worktree(workdir, item, github_client=github) == str(wt)
+    assert git(wt, "rev-parse", "@{upstream}") == git(wt, "rev-parse", "HEAD")
+    github.clone_repository.assert_called_once()
+
+
+def test_edit_branchdiff_fetches_the_base_of_a_reused_fork_pr(
+    tmp_path, monkeypatch, checkout_origin
+):
+    from workdash.config import WorkdashConfig
+    from workdash.control import session as control
+
+    github, git = checkout_origin
+    origin, fork = tmp_path / "origin", tmp_path / "fork"
+    git(tmp_path, "clone", str(origin), str(fork))
+    git(fork, "branch", "feature", "origin/feature")
+    fork_url = "https://github.com/contributor/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{fork}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", fork_url)
+    github.clone_repository.side_effect = lambda _repo, path: git(
+        tmp_path, "clone", fork_url, str(path)
+    )
+    github.fetch_worktree_head.return_value = ("feature", "contributor/repo")
+    github.fetch_branchdiff_base.return_value = ("release", "contributor/repo")
+    initial, alias = make_pr(), make_pr(number=43)
+    initial.kind = alias.kind = WorkItemKind.TRACKED_PR
+    workdir = str(tmp_path / "work")
+    path = ensure_worktree(workdir, initial, github_client=github)
+    original_head = git(path, "rev-parse", "HEAD")
+    git(origin, "branch", "release")
+    git(fork, "switch", "feature")
+    git(
+        fork,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "advance head",
+    )
+    assert git(path, "for-each-ref", "refs/remotes/upstream/release") == ""
+
+    def launch(cwd, command, **_kwargs):
+        base_ref = shlex.split(command[-1])[2]
+        assert base_ref == "upstream/release"
+        assert git(cwd, "merge-base", "HEAD", base_ref) == original_head
+        return SimpleNamespace(session="test", pane_id="terminal_1", pane_title="diff", cwd=cwd)
+
+    monkeypatch.setattr(control.launcher.zellij, "launch_pane", launch)
+    session = control.WorkdashSession(
+        config=WorkdashConfig(workdir=workdir),
+        backend=MagicMock(github_client=github),
+        work_items=[initial, alias],
+        suggestion_markers={},
+        zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
+    )
+    result = session.edit(target="owner/repo#CHECK-43", editor="branchdiff")
+
+    assert result["cwd"] == path
+    assert git(path, "rev-parse", "HEAD") == original_head
+
+
+def test_failed_clone_leaves_no_partial_base(tmp_path):
+    item = make_pr()
+    workdir = str(tmp_path)
+    github = MagicMock()
+    github.fetch_worktree_head.return_value = ("feature", item.repo)
+
+    def fail_clone(_repo, path):
+        path.mkdir()
+        (path / "incomplete").write_text("partial clone")
+        raise RuntimeError("clone failed")
+
+    github.clone_repository.side_effect = fail_clone
+    with pytest.raises(RuntimeError, match="clone failed"):
+        ensure_worktree(workdir, item, github_client=github)
+    assert not main_repo_path(workdir, item.repo).exists()
 
 
 # --- ensure_worktree tests (mock subprocess.run) ---
@@ -2206,8 +2547,9 @@ def test_origin_branch_lookup_does_not_treat_remote_failure_as_missing(tmp_path,
 
 
 @pytest.mark.parametrize("divergent", [False, True])
+@pytest.mark.parametrize("exact", [False, True])
 def test_existing_pr_branch_fast_forwards_without_losing_local_work(
-    tmp_path, monkeypatch, divergent
+    tmp_path, monkeypatch, divergent, exact
 ):
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
@@ -2249,19 +2591,90 @@ def test_existing_pr_branch_fast_forwards_without_losing_local_work(
     github = MagicMock()
     github.fetch_worktree_head.return_value = ("feature", "owner/repo")
 
+    pr = make_pr()
+    checkout = select_pull_request_checkout(
+        str(workdir),
+        make_issue(number=41),
+        pr,
+        ("feature", pr.repo),
+        explicit=True,
+        git=GitHelper(),
+    )
+
+    def prepare():
+        if exact:
+            return checkout.prepare(github_client=github)
+        return ensure_worktree(str(workdir), pr, github_client=github)
+
     if divergent:
-        for _ in range(2):
-            with pytest.raises(RuntimeError, match=r"feature.*origin/feature"):
-                ensure_worktree(str(workdir), make_pr(), github_client=github)
-            assert git(main, "rev-parse", "feature") == local
-            assert not (workdir / "worktrees" / "owner_repo_42").exists()
+        if exact:
+            with pytest.raises(RuntimeError, match="Reconcile the local branch"):
+                prepare()
+            checkout.verify()
+            assert git(checkout.path, "rev-parse", "HEAD") == local
+        else:
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match=r"feature.*origin/feature"):
+                    prepare()
+                assert git(main, "rev-parse", "feature") == local
+                assert not worktree_path(str(workdir), pr.repo, pr.number).exists()
         return
 
-    worktree = Path(ensure_worktree(str(workdir), make_pr(), github_client=github))
+    worktree = Path(prepare())
     assert git(worktree, "rev-parse", "HEAD") == remote
     assert git(main, "branch", "--show-current") == "main"
     assert git(main, "config", "branch.feature.remote") == "origin"
     assert git(main, "config", "branch.feature.merge") == "refs/heads/feature"
+
+
+def test_divergent_pr_cleanup_preserves_worktree_with_untracked_files(tmp_path, checkout_origin):
+    github, git = checkout_origin
+    pr = make_pr()
+    workdir = str(tmp_path / "work")
+    main = main_repo_path(workdir, pr.repo)
+    wt = worktree_path(workdir, pr.repo, pr.number)
+    main.parent.mkdir(parents=True)
+    github.clone_repository(pr.repo, main)
+    git(main, "switch", "--track", "origin/feature")
+    git(
+        main,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "local work",
+    )
+    local = git(main, "rev-parse", "HEAD")
+    git(main, "switch", "main")
+    origin = tmp_path / "origin"
+    git(origin, "switch", "feature")
+    git(
+        origin,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "remote work",
+    )
+    hook = main / ".git" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\nif [ -f .git ]; then printf 'checkout notes' > notes.txt; fi\n")
+    hook.chmod(0o755)
+
+    with pytest.raises(RuntimeError) as error:
+        ensure_worktree(workdir, pr, github_client=github)
+
+    assert (wt / "notes.txt").read_text() == "checkout notes"
+    assert git(wt, "rev-parse", "HEAD") == local
+    assert str(wt) in str(error.value)
+    assert "contains modified, untracked, or ignored files" in str(error.value)
+    with pytest.raises(RuntimeError, match="setup failed and Git could not remove it"):
+        ensure_worktree(workdir, pr, github_client=github)
 
 
 def test_analysis_existing_clone_without_origin_head(tmp_path, monkeypatch):

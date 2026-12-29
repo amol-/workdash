@@ -1999,17 +1999,15 @@ def test_edit_branchdiff_requires_a_zellij_session(monkeypatch, tmp_path) -> Non
 def test_edit_branchdiff_resolves_the_base_ref_from_the_original_pull_request(
     monkeypatch, tmp_path
 ) -> None:
-    session, issue_worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
+    session, issue_worktree, ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
     pr = replace(
         _work_item(number=7, title="PR", item_type=WorkItemType.PR), kind=WorkItemKind.AUTHORED_PR
     )
     session.work_items = [session.work_items[0], pr]
     pr_worktree = tmp_path / "worktrees" / "owner_repo_pr_7"
-
-    def worktree_for(_workdir, item, **kwargs):
-        return pr_worktree if item.kind == WorkItemKind.AUTHORED_PR else issue_worktree
-
-    monkeypatch.setattr(control_module, "existing_worktree_path", worktree_for)
+    ensure.side_effect = lambda _workdir, item, **kwargs: str(
+        pr_worktree if item.kind == WorkItemKind.AUTHORED_PR else issue_worktree
+    )
     monkeypatch.setattr(
         session.backend.github_client,
         "fetch_linked_issues_for_pull_request",
@@ -2057,17 +2055,15 @@ def test_edit_branchdiff_resolves_the_base_ref_from_the_original_pull_request(
 def test_edit_on_an_authored_pr_with_a_linked_issue_opens_the_issue_worktree(
     monkeypatch, tmp_path
 ) -> None:
-    session, issue_worktree, _ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
+    session, issue_worktree, ensure, _launch = _coding_session(monkeypatch, tmp_path, [])
     pr = replace(
         _work_item(number=7, title="PR", item_type=WorkItemType.PR), kind=WorkItemKind.AUTHORED_PR
     )
     session.work_items = [session.work_items[0], pr]
     pr_worktree = tmp_path / "worktrees" / "owner_repo_pr_7"
-
-    def worktree_for(_workdir, item, **kwargs):
-        return pr_worktree if item.kind == WorkItemKind.AUTHORED_PR else issue_worktree
-
-    monkeypatch.setattr(control_module, "existing_worktree_path", worktree_for)
+    ensure.side_effect = lambda _workdir, item, **kwargs: str(
+        pr_worktree if item.kind == WorkItemKind.AUTHORED_PR else issue_worktree
+    )
     monkeypatch.setattr(
         session.backend.github_client,
         "fetch_linked_issues_for_pull_request",
@@ -2870,7 +2866,11 @@ def test_code_on_a_live_authored_pr_reports_its_pane_during_github_outage(
 
 def test_edit_reuses_the_existing_worktree_without_a_new_checkout(monkeypatch, tmp_path) -> None:
     install_fake_github(monkeypatch).add_issue("owner/repo#1")
-    session, worktree, ensure, _launch_agent = _coding_session(monkeypatch, tmp_path, [])
+    session, worktree, _ensure, _launch_agent = _coding_session(monkeypatch, tmp_path, [])
+    monkeypatch.setattr(control_module, "ensure_worktree", repo_worktree.ensure_worktree)
+    monkeypatch.setattr(repo_worktree, "existing_worktree_path", lambda *_args, **_kwargs: worktree)
+    pull = MagicMock()
+    monkeypatch.setattr(session.git, "pull_ff_only", pull)
     session.config = replace(
         session.config,
         editors={"code": EditorConfig(command="code --new-window {worktree}", needs_pane=False)},
@@ -2881,7 +2881,7 @@ def test_edit_reuses_the_existing_worktree_without_a_new_checkout(monkeypatch, t
     result = session.edit(target="owner/repo#ISSUE-1", editor="code")
 
     assert (result["status"], result["cwd"]) == ("launched", str(worktree))
-    ensure.assert_not_called()
+    pull.assert_not_called()
     launch_editor.assert_called_once_with(
         ["code", "--new-window", str(worktree)], cwd=str(worktree)
     )
@@ -5325,7 +5325,7 @@ def test_item_files_listing_rejects_directory_substitution(tmp_path, monkeypatch
     assert "alias" not in response.json["result"]["entries"]
 
 
-def test_item_files_list_and_read_from_issue_worktree(tmp_path):
+def test_item_files_list_and_read_during_unrelated_checkout_setup(tmp_path):
     checkout = tmp_path / "worktrees" / "owner_repo_1"
     subprocess.run(["git", "init", "-q", "-b", "issue-1", str(checkout)], check=True)
     subprocess.run(
@@ -5344,16 +5344,36 @@ def test_item_files_list_and_read_from_issue_worktree(tmp_path):
         zellij_session=None,
         primary_address=("127.0.0.1", 18765),
     )
+    session.git = MagicMock(spec=GitHelper, wraps=session.git)
+    setup_git = MagicMock(spec=GitHelper)
+    setup_git.find_worktree_for_branch.return_value = None
+    setup_git.local_branch_exists.return_value = True
     app = make_control_app(session)
     base = "/api/items/owner/repo%23ISSUE-1/files/"
-    listing = Request.blank(base, environ={"REMOTE_ADDR": "127.0.0.1"}).get_response(app)
-    assert listing.status_int == 200
-    assert listing.json["result"]["entries"] == ["review.md"]
-    artifact = Request.blank(
-        base + ".workdash/review.md", environ={"REMOTE_ADDR": "127.0.0.1"}
-    ).get_response(app)
-    assert artifact.status_int == 200
-    assert artifact.text == "Review contents"
+    other = _work_item(number=2, title="Other issue")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def create(_main, path, *_args):
+            path.mkdir()
+            listing = pool.submit(_local_control_request(base).get_response, app).result(timeout=5)
+            assert listing.status_int == 200
+            assert listing.json["result"]["entries"] == ["review.md"]
+            artifact = pool.submit(
+                _local_control_request(base + ".workdash/review.md").get_response, app
+            ).result(timeout=5)
+            assert artifact.status_int == 200
+            assert artifact.text == "Review contents"
+
+        setup_git.create_worktree.side_effect = create
+        assert repo_worktree.ensure_worktree(str(tmp_path), other, git=setup_git) == str(
+            checkout.with_name("owner_repo_2")
+        )
+
+    setup_git.create_worktree.assert_called_once()
+    session.git.clone_repository_if_missing.assert_not_called()
+    session.git.create_worktree.assert_not_called()
+    session.git.fetch_remote.assert_not_called()
+    session.git.pull_ff_only.assert_not_called()
 
 
 @pytest.mark.parametrize("symlinked_worktree", [False, True])
@@ -5976,6 +5996,69 @@ def test_launch_resumed_work_takes_over_an_orphaned_pane(
     assert result["status"] == "launched"
     assert closed == ["terminal_7"]
     assert [pane["id"] for pane in panes] == [30]
+    launch_agent.assert_called_once()
+
+
+def test_launch_resumed_work_does_not_use_a_checkout_still_being_prepared(monkeypatch, tmp_path):
+    from workdash.autodispatch import _ResumedPullRequestTarget
+    from workdash.work_state import PullRequestWorkState
+
+    session, worktree, _, _, launch_agent = _take_over_session(monkeypatch, tmp_path, [])
+    worktree.rmdir()
+    issue = session.work_items[0]
+    pr = _work_item(number=25, title="PR", item_type=WorkItemType.PR)
+    target = _ResumedPullRequestTarget(issue, pr, explicit=False)
+    pr_state = PullRequestWorkState(
+        item=pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha="head",
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision=None,
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    visible, finish = Event(), Event()
+
+    def create(_main, path, *_args):
+        path.mkdir()
+        visible.set()
+        assert finish.wait(5)
+
+    session.git.find_worktree_for_branch.return_value = None
+    session.git.local_branch_exists.return_value = True
+    session.git.has_unpublished_work.return_value = True
+    session.git.create_worktree.side_effect = create
+
+    def reconcile():
+        return session._launch_resumed_work(
+            target=target,
+            pr=pr_state,
+            agent="pi",
+            group="owner_repo",
+            before_launch=lambda: None,
+            allow_behind=False,
+            leave_if_clean=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        creator = pool.submit(repo_worktree.ensure_worktree, str(tmp_path), issue, git=session.git)
+        try:
+            assert visible.wait(5)
+            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
+                reconcile()
+            launch_agent.assert_not_called()
+        finally:
+            finish.set()
+        assert creator.result(timeout=5) == str(worktree)
+
+    result, reconciliation = reconcile()
+    assert (result["status"], reconciliation) == ("launched", worktree)
     launch_agent.assert_called_once()
 
 

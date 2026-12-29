@@ -58,6 +58,8 @@ from ..repo_worktree import (
     existing_worktree_for_branch,
     existing_worktree_path,
     get_merge_base,
+    prepare_detached_worktree,
+    select_existing_pull_request_checkout,
     select_pull_request_checkout,
     verify_pr_checkout,
     worktree_branch,
@@ -898,9 +900,11 @@ class WorkdashSession:
                     checkout = Path(directory) / "checkout"
                     repo_path = Path(cwd)
                     try:
-                        self.git.create_worktree(repo_path, checkout, None, state.head_sha)
+                        prepare_detached_worktree(repo_path, checkout, state.head_sha, git=self.git)
                     except BaseException:
-                        os.rmdir(directory)
+                        # Keep the setup error if rollback left the checkout behind.
+                        with suppress(OSError):
+                            os.rmdir(directory)
                         raise
 
                     def cleanup_review_checkout():
@@ -1326,21 +1330,14 @@ class WorkdashSession:
             elif item.closing_issue_numbers:
                 item = replace(item, closing_issue_numbers=())
         with self._lock:
-            repo_path = existing_worktree_path(self.config.workdir, item, git=self.git)
-            if repo_path is None and item.kind == WorkItemKind.AUTHORED_PR:
-                branch, repo = self.backend.github_client.fetch_worktree_head(item)
-                repo_path = existing_worktree_for_branch(
-                    self.config.workdir, repo, branch, git=self.git
-                )
-            if repo_path is None:
-                repo_path = ensure_worktree(
-                    self.config.workdir,
-                    item,
-                    git=self.git,
-                    github_client=self.backend.github_client,
-                    todo_repository=self.config.todo_repository,
-                )
-            repo_path = str(repo_path)
+            repo_path = ensure_worktree(
+                self.config.workdir,
+                item,
+                git=self.git,
+                github_client=self.backend.github_client,
+                todo_repository=self.config.todo_repository,
+                refresh=False,
+            )
         launch: ZellijPaneLaunch | None
         if selected_editor == BRANCHDIFF_EDITOR:
             launch = launcher.launch_branchdiff_context(
@@ -1387,14 +1384,27 @@ class WorkdashSession:
             "item_id": item_id,
             "session": self.zellij_session,
         }
+        reconcile = not pr.reasons
         with self._lock:
-            selection = self._select_resumed_checkout(target)
+            if reconcile:
+                head = self.backend.github_client.fetch_worktree_head(target.pr)
+                selection, existing = select_existing_pull_request_checkout(
+                    self.config.workdir,
+                    target.issue,
+                    target.pr,
+                    head,
+                    explicit=target.explicit,
+                    git=self.git,
+                )
+            else:
+                selection = self._select_resumed_checkout(target)
+                existing = False
             checkout = selection.path
             if (
                 leave_if_clean
-                and not pr.reasons
+                and reconcile
                 and (
-                    not checkout.exists()
+                    not existing
                     or not selection.has_unpublished_work(pr.head_sha, allow_behind=allow_behind)
                 )
             ):
@@ -1406,9 +1416,10 @@ class WorkdashSession:
                 item_id, selection.claim_paths, take_over=True
             ):
                 return claim, None
-            if not pr.reasons:
-                if not checkout.exists():
+            if reconcile:
+                if not existing:
                     return no_launch, None
+                # Setup never removes a published checkout, so verify after checking claims.
                 selection.verify()
                 if not allow_behind:
                     with suppress(subprocess.CalledProcessError, OSError):

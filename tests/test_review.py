@@ -21,6 +21,7 @@ from pane_launch_fake import install_pane_launch
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.httpserver.app import make_control_app
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
+from workdash.repo_worktree import ensure_worktree
 
 
 def install_agent(monkeypatch, run):
@@ -321,6 +322,74 @@ def test_review_ignores_unpublished_work_in_the_development_worktree(
         assert (path / "new.txt").read_text() == "local work"
     else:
         assert (path / ".workdash" / "artifact.txt").read_text() == "review artifact"
+
+
+@pytest.mark.parametrize("add_fails", [False, True])
+def test_review_only_blocks_other_setup_during_detached_add_and_rollback(
+    setup_review, monkeypatch, add_fails
+):
+    session, path = setup_review
+    issue = session.work_items[0]
+    other = path / "other-workdir"
+    git = MagicMock()
+    git.find_worktree_for_branch.return_value = None
+    git.local_branch_exists.return_value = True
+    git.create_worktree.side_effect = lambda _main, checkout, *_: checkout.mkdir()
+    expected = other / "worktrees" / "owner_repo_1"
+
+    def prepare_other_checkout():
+        return ensure_worktree(str(other), issue, git=git)
+
+    def fetch_head(*_):
+        assert prepare_other_checkout() == str(expected)
+
+    def review(*_, **kwargs):
+        assert prepare_other_checkout() == str(expected)
+        return {"status": "reviewed"}
+
+    run = subprocess.run
+    checkout = None
+
+    def run_git(args, **kwargs):
+        nonlocal checkout
+        if args[:4] == ["git", "worktree", "add", "--detach"]:
+            checkout = Path(args[4])
+            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
+                prepare_other_checkout()
+            result = run(args, **kwargs)
+            if add_fails:
+                raise subprocess.CalledProcessError(1, args, stderr="checkout hook failed")
+            return result
+        result = run(args, **kwargs)
+        if args[:3] == ["git", "worktree", "remove"]:
+            if add_fails:
+                with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
+                    prepare_other_checkout()
+            else:
+                assert prepare_other_checkout() == str(expected)
+        return result
+
+    monkeypatch.setattr(session.git, "fetch_origin_branch", fetch_head)
+    monkeypatch.setattr(control, "review_pull_request", review)
+    monkeypatch.setattr(subprocess, "run", run_git)
+    if add_fails:
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            session.review(target="owner/repo#PR-2")
+        assert error.value.stderr == "checkout hook failed"
+    else:
+        assert session.review(target="owner/repo#PR-2")["status"] == "reviewed"
+    assert checkout is not None
+    assert not checkout.parent.exists()
+    assert (
+        str(checkout)
+        not in run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
 
 
 @pytest.mark.parametrize("change", ["clean", "untracked", "commit", "ignored", "review_error"])
