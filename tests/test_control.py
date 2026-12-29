@@ -6423,6 +6423,7 @@ def _resumed_target(monkeypatch, session, worktree):
         resolve=lambda **kwargs: repo_worktree.PreparedWorktree(worktree, session.git),
         verify=lambda: None,
         refresh=lambda: None,
+        verify_selected_root_branch=lambda: None,
         has_unpublished_work=lambda *args, **kwargs: True,
     )
     monkeypatch.setattr(session, "_select_resumed_checkout", lambda _target, **kwargs: selection)
@@ -8608,6 +8609,85 @@ def test_code_rechecks_shared_pr_branch_before_launch(
         assert not panes
     else:
         close_pane.assert_not_called()
+
+
+@pytest.mark.parametrize("switch_on_close", [False, True], ids=["before-close", "during-close"])
+def test_autodispatch_reconciliation_rechecks_shared_pr_branch(
+    monkeypatch, tmp_path, local_checkout_git, switch_on_close
+):
+    from workdash.autodispatch import _ResumedPullRequestTarget
+    from workdash.work_state import PullRequestWorkState
+
+    root = tmp_path / "owner_repo"
+    panes = [{"id": 8, "title": "code_owner_repo", "pane_cwd": str(root)}]
+    session, checkout, _, launch_agent = _coding_session(monkeypatch, tmp_path, panes)
+    checkout.rmdir()
+    git = local_checkout_git
+    git(root, "branch", "--track", "next", "origin/main")
+    (root / "local.txt").write_text("Unpublished work")
+    pr = replace(
+        _work_item(number=9, title="PR", item_type=WorkItemType.PR),
+        kind=WorkItemKind.AUTHORED_PR,
+    )
+    target = _ResumedPullRequestTarget(session.work_items[0], pr, explicit=False)
+    github = session.backend.github_client = MagicMock(spec=GitHubClient)
+    github.fetch_worktree_head.return_value = ("main", pr.repo)
+    pr_state = PullRequestWorkState(
+        item=pr,
+        state="OPEN",
+        author="testuser",
+        linked_issues=(),
+        head_sha=git(root, "rev-parse", "HEAD"),
+        head_writable=True,
+        base_ref="main",
+        base_head_sha="base",
+        mergeability="mergeable",
+        review_decision="APPROVED",
+        ci_status="passing",
+        failing_checks=(),
+        feedback=(),
+    )
+    before_launch = MagicMock()
+    switched = False
+
+    def list_panes(_session):
+        nonlocal switched
+        if before_launch.called and not switch_on_close and not switched:
+            git(root, "switch", "next")
+            switched = True
+        return list(panes)
+
+    def close_orphan(*_):
+        panes.clear()
+        if switch_on_close:
+            assert git(root, "branch", "--show-current") == "main"
+            git(root, "switch", "next")
+
+    close_pane = MagicMock(side_effect=close_orphan)
+    monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", list_panes)
+    monkeypatch.setattr(control_module.launcher.zellij, "close_zellij_pane", close_pane)
+
+    with pytest.raises(RuntimeError, match="changed branches.*Retry the action"):
+        session._launch_resumed_work(
+            target=target,
+            pr=pr_state,
+            agent="pi",
+            group="owner_repo",
+            before_launch=before_launch,
+            allow_behind=True,
+            leave_if_clean=False,
+        )
+
+    before_launch.assert_called_once()
+    assert git(root, "branch", "--show-current") == "next"
+    assert (root / "local.txt").read_text() == "Unpublished work"
+    launch_agent.assert_not_called()
+    if switch_on_close:
+        close_pane.assert_called_once_with(session.zellij_session, "terminal_8")
+        assert not panes
+    else:
+        close_pane.assert_not_called()
+        assert [pane["id"] for pane in panes] == [8]
 
 
 def test_dispatch_checks_out_pull_request_head_branch(monkeypatch, tmp_path, local_checkout_git):

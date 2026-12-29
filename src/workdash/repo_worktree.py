@@ -491,16 +491,23 @@ class PullRequestCheckout:
         verify_pr_checkout(self.path, self._head, git=self._git)
 
     def refresh(self) -> None:
-        PreparedWorktree(
+        self._observed_worktree().refresh()
+
+    def verify_selected_root_branch(self) -> None:
+        """Reject a shared clone that no longer holds the selected PR branch."""
+        self._observed_worktree().verify_selected_root_branch()
+
+    def has_unpublished_work(self, head_sha: str, *, allow_behind: bool) -> bool:
+        return self._git.has_unpublished_work(self.path, head_sha, allow_behind=allow_behind)
+
+    def _observed_worktree(self) -> PreparedWorktree:
+        return PreparedWorktree(
             self.path,
             self._git,
             self._head,
             _refresh=True,
             _root_pr_head=self._head_if_root(self.path),
-        ).refresh()
-
-    def has_unpublished_work(self, head_sha: str, *, allow_behind: bool) -> bool:
-        return self._git.has_unpublished_work(self.path, head_sha, allow_behind=allow_behind)
+        )
 
     def _head_if_root(self, path: Path) -> tuple[str, str] | None:
         if path.resolve() == main_repo_path(self._workdir, self._head[1]).resolve():

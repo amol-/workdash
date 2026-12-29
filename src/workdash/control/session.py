@@ -1273,12 +1273,7 @@ class WorkdashSession:
                 claimed = active_claim()
             if claimed:
                 return claimed
-            # Don't discard an orphaned pane if the replacement checkout is already stale.
-            prepared.verify_selected_root_branch()
-            if orphaned:
-                self._close_coding_panes(orphaned)
-                # Pane closure can wait; recheck before starting the replacement.
-                prepared.verify_selected_root_branch()
+            self._close_orphans_for_launch(orphaned, prepared.verify_selected_root_branch)
             launched = self._launch_coding_pane(
                 item,
                 item_id,
@@ -1460,11 +1455,12 @@ class WorkdashSession:
                     "reconcile_unpublished_work.txt", url=pr.item.url, head_sha=pr.head_sha
                 )
                 before_launch()
-                claim, _ = self._close_orphaned_claims(
+                claim, orphaned = self._orphaned_claims(
                     item_id, selection.claim_paths, autoclose=True
                 )
                 if claim:
                     return claim, None
+                self._close_orphans_for_launch(orphaned, selection.verify_selected_root_branch)
                 result = self._launch_coding_pane(
                     pr.item,
                     item_id,
@@ -1809,6 +1805,15 @@ class WorkdashSession:
         if any(self._is_active_pane(pane) for pane in claiming):
             return claimed
         return None
+
+    def _close_orphans_for_launch(
+        self, orphaned: list[Path], verify_branch: Callable[[], None]
+    ) -> None:
+        # Don't discard a pane for an already stale checkout or launch after a switch during closure.
+        verify_branch()
+        if orphaned:
+            self._close_coding_panes(orphaned)
+            verify_branch()
 
     def _close_orphaned_claims(
         self, item_id: str, paths: Iterable[Path], *, autoclose: bool
