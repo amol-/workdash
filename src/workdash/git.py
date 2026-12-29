@@ -829,6 +829,8 @@ class GitHelper:
                 self.remove_worktree(main_path, wt_path, force=force)
             removing = False
             if new_branch is not None and self.local_branch_exists(main_path, new_branch):
+                # Preserving post-checkout hook changes is best-effort: deleting the new
+                # branch after setup fails may discard commits made by a hook.
                 subprocess.run(
                     ["git", "branch", "-D", "--", new_branch],
                     cwd=main_path,
