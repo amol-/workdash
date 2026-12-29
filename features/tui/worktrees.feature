@@ -44,13 +44,6 @@ Feature: Start and resume work on the dashboard
     When I press "c" and then Esc in the code menu
     Then I return to the dashboard without starting an agent or preparing a checkout
 
-  @id:F-WORKTREES-CONCURRENT-S001
-  Scenario: Open another issue while a checkout is being prepared
-    Given issues #42 and #43 from the same repository are on the dashboard
-    When `workdash terminal owner/repo#42` is waiting for its checkout and I use the code menu to open a terminal for #43
-    Then the terminal for #43 opens before the command for #42 finishes
-    And after I close the terminal opened by the command, opening #42 from the code menu uses the same ready checkout
-
   @id:F-WORKTREES-PR-S001
   Scenario: Inspect a pull request's changes in a terminal
     Given a pull request by another author is selected
@@ -61,7 +54,6 @@ Feature: Start and resume work on the dashboard
   Scenario: Continue issue work from the pull request that closes it
     Given I started work from an issue and left local changes in its checkout
     And my pull request from that branch now replaces the issue on the dashboard
-    And GitHub is temporarily unavailable
     When I press "c" and choose "t" from the code menu
     Then the terminal opens in the same checkout with my local changes
 

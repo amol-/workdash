@@ -25,10 +25,7 @@ def safe_error(error: BaseException) -> str:
             detail += f": {item.msg} (line {item.lineno}, column {item.colno})"
         elif isinstance(item, subprocess.CalledProcessError):
             detail += f" (exit {item.returncode})"
-            stderr = item.stderr
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode(errors="replace")
-            status = re.search(r"\bHTTP (\d{3})\b", stderr or "", re.IGNORECASE)
+            status = re.search(r"\bHTTP (\d{3})\b", item.stderr or "", re.IGNORECASE)
             if status:
                 detail += f" HTTP {status[1]}"
         elif not command_failed:

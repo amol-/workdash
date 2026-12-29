@@ -14,10 +14,10 @@ from .common import _configure_agents, install_pane
 
 
 def run_source_analysis(scenario_state, monkeypatch, tmp_path):
-    from .worktrees import _install_todo_git
+    from .worktrees import _install_fake_git
 
     session = scenario_state["api_session"]
-    _install_todo_git(scenario_state, monkeypatch)
+    _install_fake_git(scenario_state, monkeypatch, workdir=Path(session.config.workdir))
     _install_analysis_agent(scenario_state, monkeypatch, tmp_path)
     session.backend = WorkdashBackend(config=session.config, cache_root=tmp_path / "analysis-cache")
     session.analyze(target=format_work_item_id(scenario_state["todo_item"]), prefer_cache=False)

@@ -458,8 +458,6 @@ def install_github_item_lookup(
     previous_run = subprocess.run
 
     def fake_run(command, *args, **kwargs):
-        if command[:2] == ["gh", "api"] and re.fullmatch(r"repos/[^/]+/[^/]+", command[-1]):
-            return subprocess.CompletedProcess(command, 0, stdout='{"default_branch":"main"}')
         if command[:3] != ["gh", "api", "graphql"]:
             return previous_run(command, *args, **kwargs)
         match = re.search(

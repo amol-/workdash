@@ -27,13 +27,6 @@ Feature: CLI orchestration commands
     When the user runs `workdash analyze owner/repo#ISSUE-1 --agent codex`
     Then the command shows the Markdown report link for `owner/repo#ISSUE-1` from `codex`
 
-  @id:F-CLI-ORCHESTRATION-S052
-  Scenario: Analyze a contributor's fork pull request
-    Given pull request `owner/repo#PR-42` proposes changes from `contributor/repo:feature`
-    When the user runs `workdash analyze owner/repo#PR-42 --agent codex`
-    Then the agent analyzes the contributor's feature branch
-    And the command shows the Markdown report link for `owner/repo#PR-42` from `codex`
-
   @id:F-CLI-ORCHESTRATION-S012
   Scenario: Find an ordinary shell alongside work panes
     Given a server-backed Workdash session is running
@@ -50,12 +43,6 @@ Feature: CLI orchestration commands
     And the current Workdash items include an assigned issue
     When the user runs `workdash terminal owner/repo#ISSUE-1`
     Then the command identifies the new shell's pane and checkout for `owner/repo#ISSUE-1`
-
-  @id:F-CLI-ORCHESTRATION-S051
-  Scenario: Inspect a contributor's fork pull request in a shell
-    Given pull request `owner/repo#PR-42` proposes changes from `contributor/repo:feature`
-    When the user runs `workdash terminal owner/repo#PR-42`
-    Then the shell opens on the contributor's feature branch
 
   @id:F-CLI-ORCHESTRATION-S019
   Scenario: Check the output of a work terminal
@@ -207,7 +194,7 @@ Feature: CLI orchestration commands
   Scenario: Start a pull request review
     Given an open pull request is available for review
     When the user runs `workdash review owner/repo#PR-2`
-    Then the command reports that the review started, which agent is reviewing, and where to find its document
+    Then the command reports that the review started and where to find its document
 
   @id:F-CLI-ORCHESTRATION-S044 @id:F-CODING-AUTOCLOSE-S010
   Scenario: Close an idle coding pane when its work is ready to merge

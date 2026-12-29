@@ -18,7 +18,6 @@ from workdash.control.httpserver.app import make_control_app
 from workdash.control.session import format_work_item_id
 from workdash.models import WorkItem, WorkItemType, worktree_item_number
 from workdash.repo_worktree import worktree_path
-from worktree_fake import install_worktree_fake
 
 from .common import (
     ensure_api_session,
@@ -61,7 +60,7 @@ def _install_fake_ensure_worktree(
         todo = item.todo_target is not None
         return str(worktree_path(workdir, repo, worktree_item_number(item), todo=todo))
 
-    install_worktree_fake(monkeypatch, ensure_worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", ensure_worktree)
     monkeypatch.setattr(
         "workdash.control.session.analysis_worktree",
         lambda *args, **kwargs: nullcontext(ensure_worktree(*args, **kwargs)),
@@ -85,8 +84,7 @@ def _install_code_fakes(scenario_state: dict[str, Any], monkeypatch: pytest.Monk
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda _path, **kwargs: None)
 
     monkeypatch.setattr(
-        "workdash.control.session.build_launch_agent_prompt",
-        lambda *_a, **_kw: "PROMPT",
+        "workdash.control.session.prepare_launch_agent_prompt", lambda *_a, **_kw: "PROMPT"
     )
     install_zellij_agent_fakes(scenario_state, monkeypatch)
 
@@ -145,14 +143,14 @@ def _client_requests_terminal(
 ) -> None:
     _install_fake_ensure_worktree(scenario_state, monkeypatch)
 
-    def fake_launch_terminal(repo_path, *, zellij_session=None, group=None, pane_title=None):
+    def fake_launch_terminal(repo_path, *, zellij_session=None, group=None):
         scenario_state.setdefault("terminal_launch_calls", []).append(
             (repo_path, zellij_session, group)
         )
         return SimpleNamespace(
             session=zellij_session,
             pane_id="terminal_23",
-            pane_title=pane_title or "terminal_owner_repo_1",
+            pane_title="terminal_owner_repo_1",
             cwd=repo_path,
         )
 

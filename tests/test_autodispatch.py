@@ -31,14 +31,11 @@ from workdash.control.session import (
     WorkdashControlError,
     WorkdashSession,
 )
-from workdash.git import GitHelper
 from workdash.github_client import GitHubClient
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.repo_worktree import ReviewCheckout
 from workdash.tui.app import WorkdashApp
 from workdash.tui.autodispatch import _MAX_PROGRESS_ERROR_WIDTH
 from workdash.work_state import ReadyWork, ScopedReadyWork
-from worktree_fake import install_worktree_fake
 
 
 def _issue_item(number: int) -> WorkItem:
@@ -310,7 +307,7 @@ def test_api_dispatches_real_ready_work_until_no_issues_remain(monkeypatch, tmp_
         )
 
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", worktree)
-    install_worktree_fake(monkeypatch, worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda _, **kwargs: None)
     from workdash.github_client import GitHubClient
 
@@ -447,7 +444,7 @@ def test_autodispatch_briefs_the_launched_agent_to_decompose_the_dispatched_issu
         )
 
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", worktree)
-    install_worktree_fake(monkeypatch, worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda _, **kwargs: None)
     monkeypatch.setattr(
         "workdash.control.session.launcher.zellij.load_zellij_panes", lambda _: list(panes)
@@ -574,18 +571,16 @@ def test_dashboard_refreshes_elapsed_time_and_shows_real_ci_dispatch(
 
     monkeypatch.setattr(client, "fetch_launch_context", lambda _: {})
     monkeypatch.setattr(client, "fetch_worktree_head", fetch_head)
-    checkout = tmp_path / ("owner_repo_todo_1" if targeted_todo else "owner_repo_1")
-    checkout.mkdir()
-    worktree = str(checkout)
+    worktree = str(tmp_path / "owner_repo_1")
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
-    install_worktree_fake(monkeypatch, lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
     panes = []
     prompts = []
 
     def launch(repo, prompt, **kwargs):
         prompts.append(prompt)
-        panes.append({"id": 1, "title": f"code_{checkout.name}", "pane_cwd": str(repo)})
+        panes.append({"id": 1, "title": "code_owner_repo_1", "pane_cwd": str(repo)})
         return SimpleNamespace(
             session="workdash", pane_id="terminal_1", pane_title=panes[0]["title"], cwd=str(repo)
         )
@@ -2021,8 +2016,7 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
     }
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        "workdash.control.session.prepare_review_checkout",
-        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
+        "workdash.control.session.ensure_worktree", lambda *args, **kwargs: str(tmp_path)
     )
     monkeypatch.setattr("workdash.agent_execution.executor", MagicMock(run_in_pane=reviewer))
     monkeypatch.setattr("workdash.launcher.zellij", MagicMock(load_zellij_panes=lambda _: []))
@@ -2089,8 +2083,7 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     )
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        "workdash.control.session.prepare_review_checkout",
-        lambda *a, **k: ReviewCheckout(tmp_path, "main", "origin", k["git"]),
+        "workdash.control.session.ensure_worktree", lambda *args, **kwargs: str(tmp_path)
     )
     stub_review_git(monkeypatch, session, tmp_path)
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
@@ -2257,11 +2250,11 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         def fetch_worktree_head(self, item):
             return "branch", "owner/repo"
 
-    class FakeGit(GitHelper):
-        def worktree_proves_item(self, path, item, **kwargs):
+    class FakeGit:
+        def worktree_proves_item(self, path, item):
             return True
 
-        def refresh_pr_head(self, path, head):
+        def pull_ff_only(self, path):
             pass
 
         def repository_matches(self, path, repo):
@@ -2347,12 +2340,10 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda cmd, **kwargs: subprocess.CompletedProcess(
-            cmd,
-            0,
+        lambda cmd, **kwargs: SimpleNamespace(
             stdout=("fixed-head" if github.resolved else "original-head")
             if cmd[1] == "rev-parse"
-            else "",
+            else ""
         ),
     )
     zellij = FakeZellij()
@@ -2379,7 +2370,6 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         primary_address=("127.0.0.1", 18765),
     )
     session.git = FakeGit()
-    stub_review_git(monkeypatch, session, worktree)
     try:
         assert session.ready(scope="owner/repo")["items"][0]["action"] == "implement"
         session.start_autodispatch(scope="owner/repo", agent="fake")
@@ -2608,7 +2598,7 @@ def test_rate_limited_launch_read_does_not_hold_the_session_lock(monkeypatch, tm
         zellij_session="workdash",
         primary_address=("127.0.0.1", 18765),
     )
-    install_worktree_fake(monkeypatch, lambda *a, **kw: str(tmp_path))
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **kw: str(tmp_path))
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **kw: None)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **kw: None)
     monkeypatch.setattr(
@@ -3538,7 +3528,7 @@ def test_automerge_redispatches_real_ready_work(monkeypatch, tmp_path, problem):
     monkeypatch.setattr(client, "fetch_worktree_head", lambda _: ("branch", "owner/repo"))
     worktree = str(tmp_path / "owner_repo_1")
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
-    install_worktree_fake(monkeypatch, lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
     panes, prompts = [], []
 
@@ -3639,7 +3629,7 @@ def test_review_feedback_redispatches_real_ready_work(monkeypatch, tmp_path):
     monkeypatch.setattr(client, "fetch_worktree_head", lambda _: ("branch", "owner/repo"))
     worktree = str(tmp_path / "owner_repo_1")
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: worktree)
-    install_worktree_fake(monkeypatch, lambda *a, **k: worktree)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", lambda *a, **k: worktree)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
     panes, prompts = [], []
 
@@ -4796,7 +4786,7 @@ def test_autodispatch_epic_scope_merges_approved_descendant_pr_with_automerge(
 
     @contextmanager
     def unprotected(target, head_sha):
-        yield "authorized", None
+        yield None, False
 
     monkeypatch.setattr(session, "_protect_resumed_checkout", unprotected)
     issues = [epic_state, child_state, grandchild_state]
@@ -5404,7 +5394,7 @@ def test_observed_ci_wait_reconciles_real_checkout_before_review(monkeypatch, tm
     )
     monkeypatch.setattr(github, "fetch_worktree_head", lambda item: ("feature", "owner/repo"))
     monkeypatch.setattr(session, "_live_panes", lambda: [])
-    monkeypatch.setattr(session.git, "pull_ff_only", lambda path, **kwargs: None)
+    monkeypatch.setattr(session.git, "pull_ff_only", lambda path: None)
     launch = MagicMock(
         return_value={
             "status": "launched",
@@ -5596,7 +5586,7 @@ def test_resume_pr_respects_automerge_for_all_scopes(
     monkeypatch.setattr(session, "_live_panes", lambda: [])
     monkeypatch.setattr(session, "_launch_resumed_work", launch)
     monkeypatch.setattr(session, "_launch_coding_pane", pane)
-    install_worktree_fake(monkeypatch, checkout)
+    monkeypatch.setattr("workdash.control.session.ensure_worktree", checkout)
     monkeypatch.setattr("workdash.control.session.existing_worktree_path", lambda *a, **k: None)
     monkeypatch.setattr("workdash.control.session.get_merge_base", lambda *a, **k: None)
     monkeypatch.setattr(
@@ -5948,7 +5938,7 @@ def test_post_merge_lookup_runs_outside_checkout_guard_with_deadline(monkeypatch
     @contextlib.contextmanager
     def guard(*args):
         guarded[0] = True
-        yield "authorized", None
+        yield None, False
         guarded[0] = False
 
     monkeypatch.setattr(merge_session, "_protect_resumed_checkout", guard)
