@@ -2412,6 +2412,9 @@ def test_reattach_replaces_assistant_after_its_command_exits(tmp_path):
 def test_assistant_uses_the_dashboard_path_on_start_and_reattach(tmp_path):
     with _private_socket_dir() as sockets:
         for lifecycle in dashboard_restart(tmp_path, sockets, agent_launch="agent"):
+            (tmp_path / "zellij").symlink_to(shutil.which("zellij"))
+            lifecycle["env"]["PATH"] = str(tmp_path)
+            assert shutil.which("env", path=lifecycle["env"]["PATH"]) is None
             dashboard, assistant = lifecycle["launch_dashboard"]()
             executable = tmp_path / "agent-executable"
             server_agent = tmp_path / "agent"

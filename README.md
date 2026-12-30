@@ -89,8 +89,9 @@ Inside Zellij, the dashboard requires the address inherited from its launcher.
 Workdash leaves existing panes in their tabs and reuses a running conversational agent it already tracks.
 When adding a tiled pane would rearrange other panes, Workdash opens a floating pane instead.
 
-Before floating the dashboard or moving it out of a tab with floating work, leave a non-assistant
-pane tiled in that tab so it stays open when the assistant exits.
+When manually floating the dashboard or moving it to another tab, leave a non-assistant tiled pane
+in the original tab if you keep or later add floating work there. This keeps the tab open when the
+assistant exits.
 
 When upgrading an existing Zellij session, close just the old Workdash plugin pane if it is still present;
 no session restart is needed. An old untracked assistant keeps its conversation and may stay open

@@ -263,7 +263,11 @@ def test_assistant_status_rejects_recycled_pane_id(monkeypatch):
         DashboardRecord(session, 1, "127.0.0.1:9432", "4"), previous=None
     ):
         records.save_assistant(session, "marker", "terminal_5")
-    pane = {"id": 5, "title": "renamed", "terminal_command": "env WORKDASH_ASSISTANT=marker chat"}
+    pane = {
+        "id": 5,
+        "title": "renamed",
+        "terminal_command": "/usr/bin/env WORKDASH_ASSISTANT=marker chat",
+    }
     monkeypatch.setattr(launcher, "_read_zellij_panes", lambda *a, **k: [pane])
     assert launcher.zellij.dashboard_assistant_id(session) == "terminal_5"
     pane.update(terminal_command="/bin/sh", title="workdash assistant")

@@ -56,6 +56,7 @@ _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS = 5.0
 _DASHBOARD_START_TIMEOUT_SECONDS = 20.0
 # An explicit floating option prevents Zellij from reapplying its swap layout.
 _FLOAT_WITHOUT_RELAYOUT = ("--floating", "--pinned", "false")
+_ASSISTANT_ENV_COMMAND = "/usr/bin/env"
 _PANE_WRAPPER_NAME = "workdash-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 # Terminal control sequences in text captured from a pane or an error message.
@@ -1339,7 +1340,7 @@ class Zellij:
                 "--no-focus",
                 *placement,
                 "--",
-                "env",
+                _ASSISTANT_ENV_COMMAND,
                 f"WORKDASH_ASSISTANT={tag}",
                 *assignments,
                 # Keep executable paths containing '=' out of env's assignments.
@@ -1749,7 +1750,9 @@ class Zellij:
             if (
                 pane is not None
                 and is_live_zellij_pane(pane)
-                and str(pane.get("terminal_command")).startswith(f"env WORKDASH_ASSISTANT={tag} ")
+                and str(pane.get("terminal_command")).startswith(
+                    f"{_ASSISTANT_ENV_COMMAND} WORKDASH_ASSISTANT={tag} "
+                )
             ):
                 return pane
         return None
