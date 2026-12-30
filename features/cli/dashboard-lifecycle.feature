@@ -10,7 +10,7 @@ Feature: Start and reopen a persistent dashboard
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S037 @private_zellij_server
   Scenario: Recover an exited session whose address Workdash does not know
-    Given an exited Workdash Zellij session has no known original address and the user has not granted Workdash plugin permissions
+    Given an exited Workdash Zellij session has no known original address
     When the user tries to reopen that session with `workdash --host`
     Then Workdash refuses, leaves the session exited, and explains how to restore it at its original address or delete it to start fresh
     When the user restores the session with Zellij using the original address
@@ -20,8 +20,6 @@ Feature: Start and reopen a persistent dashboard
     When the user starts Workdash from the restored work tab and runs `workdash info` in a new pane without specifying an address
     Then `workdash info` reports the reopened session
     And the dashboard is open in the invoking work pane
-    When the user attaches to Zellij, selects the work tab, and presses Space in the dashboard
-    Then Zellij opens the Workdash permission pane in the work tab
 
   @id:F-CLI-DASHBOARD-LIFECYCLE-S038 @private_zellij_server
   Scenario: Remove a reserved address setting before opening Workdash
@@ -63,9 +61,9 @@ Feature: Start and reopen a persistent dashboard
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
-    When the user presses `q` in the dashboard and runs `workdash --debug` from another terminal
+    When the user twice presses `q` in the dashboard and runs `workdash --debug` from another terminal
     Then the reopened dashboard is usable and the existing conversational agent pane remains open
-    And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
+    And no idle shells were added
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S017
   Scenario: Refresh from a sibling shell without replacing the running dashboard
@@ -76,15 +74,14 @@ Feature: Start and reopen a persistent dashboard
     Then Workdash reports that the new options are ignored and leaves the original dashboard running
     When the user presses `q` in the dashboard and runs `workdash --debug` from another terminal
     Then the reopened dashboard is usable and the sibling shell still holds the user's work
-    And the `dashboard` tab contains exactly one `workdash tui` pane: the reopened dashboard
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S027
-  Scenario: Restart the dashboard when its tab holds only the stale pane
+  Scenario: Restart the dashboard after closing the conversational agent
     Given the user is outside Zellij and has configured a conversational agent
     When the user launches `workdash` from the terminal
     Then the dashboard responds to `/` and the user types text in the conversational agent pane
     When the user opens another tab, closes the dashboard tab's agent pane, quits the dashboard, and runs `workdash --debug`
-    Then the `dashboard` tab is recreated with exactly one `workdash tui` pane: the reopened dashboard
+    Then the reopened dashboard and a new conversational agent are available
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S015
   Scenario: Start a second dashboard on a different port
@@ -134,5 +131,6 @@ Feature: Start and reopen a persistent dashboard
     Given the user has configured a conversational agent
     And a Workdash session has a running dashboard and a legacy shell pane with the user's work, but no conversational agent
     When the user opens Workdash again without detaching the first terminal
-    Then the `dashboard` tab contains the original running `workdash tui` pane above a `workdash assistant` pane running the configured conversational agent
-    And the legacy shell pane and the user's work remain available in the `user` tab
+    Then the original dashboard and a new conversational agent are available in the `dashboard` tab
+    And the legacy shell pane and the user's work remain in the `dashboard` tab
+    And Workdash warns that it skipped the 50/50 split because the tab contains other panes

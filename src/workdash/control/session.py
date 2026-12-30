@@ -299,7 +299,7 @@ class WorkdashSession:
     def info(self, *, panes: str = "work", include_shared_items: bool = False) -> dict[str, object]:
         """Return live pane state for the server-backed Workdash session."""
 
-        if panes not in ("work", "all", "none"):
+        if panes not in ("work", "all", "none", "assistant"):
             raise WorkdashControlError("bad_request", "Invalid panes value.", status=400)
         if not self.zellij_session:
             raise WorkdashControlError(
@@ -307,6 +307,10 @@ class WorkdashSession:
                 "The Workdash server is not attached to a known Workdash Zellij session.",
                 status=HTTPStatus.CONFLICT,
             )
+        if panes == "assistant":
+            return {
+                "assistant_pane_id": launcher.zellij.dashboard_assistant_id(self.zellij_session)
+            }
         if panes == "none":
             primary_host, port = self.primary_address
             return {

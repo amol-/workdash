@@ -2,27 +2,12 @@
 Feature: Open the dashboard in Zellij
 
   First launch works even when the Workdash installation path contains `#`.
-  If the Zellij session is saved before the first permission prompt is answered,
-  the restored dashboard shows a working permission prompt.
-  If a Workdash action times out while waiting for permission, the user can
-  approve the same prompt and retry without restarting the dashboard.
-  Approving permissions for one Workdash installation does not approve another.
 
   @id:F-TUI-STARTUP-S007
-  Scenario: Approve Workdash's Zellij permissions on first launch
+  Scenario: Use the dashboard without granting Zellij permissions
     Given the user is outside Zellij and has configured a conversational agent
     When the user starts a new Workdash session
-    And approves Workdash's first Zellij permission prompt
-    Then the permission prompt closes and the dashboard is ready to use
-
-  @private_zellij_server @id:F-TUI-STARTUP-S008
-  Scenario: Get another Zellij permission prompt after declining the first
-    Given the user is outside Zellij and has configured a conversational agent
-    When the user starts a new Workdash session
-    And declines Workdash's first Zellij permission prompt
-    And the user presses `q` in the dashboard and runs `workdash` from another terminal
-    And selects the reopened dashboard tab and presses Space there
-    Then the Workdash permission prompt is available again in that tab
+    Then the dashboard is ready to use without a Zellij permission prompt
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S002
   Scenario: Open a populated dashboard
@@ -31,10 +16,9 @@ Feature: Open the dashboard in Zellij
     Then the dashboard opens and shows "Fix the issue"
 
   @id:F-TUI-STARTUP-S009 @private_zellij_server
-  Scenario: Reopen the dashboard from the shell where it quit
-    Given the user is outside Zellij and has configured a conversational agent
-    When the user starts a new Workdash session
-    And presses `q` and runs `workdash` again in the dashboard pane's shell
+  Scenario: Reopen the dashboard from an existing shell
+    Given the user has configured a conversational agent and has a Workdash session with an open shell
+    When the user runs `workdash` in that shell, presses `q`, and runs `workdash` there again
     Then the dashboard opens in that same pane without replacing any panes
     And pressing `q` again returns to the same shell
 

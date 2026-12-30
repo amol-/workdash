@@ -69,8 +69,8 @@ that helper in the scenario.
   module: the real exception classes must still work.
 - **Keep real processes where the process is part of the regression.** Use real
   Git repositories for checkout, upstream, or dirty-worktree behavior; real
-  Zellij for shipped-plugin permissions, pane focus, shell exit, or session
-  recovery; and real children for signals, inherited environment, or cleanup.
+  Zellij for pane focus, command exit, or session recovery; and real children
+  for signals, inherited environment, or cleanup.
   Before converting a test, name the regression it catches and identify the
   live check that still covers the boundary. Add a focused live check first if
   none exists. Record the mapping in the PR, not in source comments.
@@ -111,7 +111,7 @@ sure the test environment has `pip` for building and installing the wheel.
 PYTHONPATH=src pytest -n 0 \
   tests/bdd/test_features.py::test_read_the_selected_item_without_leaving_the_dashboard_session \
   tests/bdd/test_features.py::test_read_the_github_page_with_a_terminal_browser \
-  tests/test_conversational_agent.py::test_installed_distribution_plugin_moves_live_pane_in_real_zellij \
+  tests/test_zellij_integration.py::test_reattach_replaces_assistant_after_its_command_exits \
   tests/test_zellij_integration.py::test_launch_pane_and_wait_blocks_until_the_pane_command_exits_in_its_group_tab \
   tests/test_github_client.py::test_branch_lookup_reaps_gh_when_cancelled_before_receiving_its_handle
 ```

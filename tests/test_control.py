@@ -4464,13 +4464,14 @@ def test_client_names_selected_host_when_unreachable(monkeypatch) -> None:
     assert error.value.__cause__ is failure
 
 
-def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None:
+def test_probe_does_not_wait_for_session_lock_or_assistant_lookup(monkeypatch) -> None:
     import socket
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    monkeypatch.setattr(control_module.launcher.zellij, "load_zellij_panes", lambda session: [])
+    assistant_lookup = MagicMock(side_effect=RuntimeError("Zellij pane list unavailable"))
+    monkeypatch.setattr(control_module.launcher.zellij, "dashboard_assistant_id", assistant_lookup)
     session = WorkdashSession(
         config=WorkdashConfig(),
         backend=MagicMock(),
@@ -4508,6 +4509,11 @@ def test_probe_answers_without_waiting_for_the_session_lock(monkeypatch) -> None
                 "pane_id": "3",
                 "primary_address": f"127.0.0.1:{port}",
             }
+        assistant_lookup.assert_not_called()
+        with pytest.raises(WorkdashControlError, match="Zellij pane list unavailable"):
+            client_module.WorkdashControlClient(f"127.0.0.1:{port}").request(
+                "info", {"panes": "assistant"}
+            )
         request = opened[0]
         assert request.get_method() == "POST"
         assert request.full_url == f"http://127.0.0.1:{port}/api/v0/info"

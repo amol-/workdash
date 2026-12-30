@@ -17,7 +17,7 @@ def test_wizard_requires_launch_agent_after_analysis_only_agent(setup_cli):  # n
     ]
     status, output = setup_cli["run"](["--configure"], answers)
     assert status == 0, output
-    assert "At least one agent with a launch command is required." in output
+    assert "The conversational agent needs an executable launch command" in output
     saved = config.load_config(setup_cli["path"]).require_valid()
     assert saved.agents["analyzer"].analyze == "aider --yes"
     assert not saved.agents["analyzer"].launch

@@ -15,7 +15,7 @@ import sys
 import tarfile
 import tempfile
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from io import BytesIO
@@ -494,6 +494,40 @@ def _invalid_config_command_fields(config: WorkdashConfig) -> list[str]:
     return invalid
 
 
+def split_agent_assignments(command_tokens: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Separate leading environment assignments from an agent's executable and arguments."""
+    rest = list(command_tokens)
+    assignments = []
+    while rest and re.match(r"[A-Za-z_]\w*=", rest[0]):
+        assignments.append(rest.pop(0))
+    return assignments, rest
+
+
+def is_assistant_executable(
+    command: Sequence[str], workdir: str, which_fn: Callable[[str], str | None]
+) -> bool:
+    """Check a direct command in the assistant's launch directory and declared PATH."""
+    assignments, agent = split_agent_assignments(command)
+    if not agent:
+        return False
+    executable = agent[0]
+    cwd = Path(workdir).expanduser().absolute()
+    if os.path.dirname(executable):
+        # First setup asks for the work directory after choosing the agent.
+        return (not workdir and not os.path.isabs(executable)) or bool(
+            which_fn(str(cwd / executable))
+        )
+    path = dict(assignment.split("=", 1) for assignment in assignments).get("PATH")
+    if path is None:
+        return bool(which_fn(executable))
+    entries = path.split(os.pathsep)
+    if not workdir and any(not os.path.isabs(entry) for entry in entries):
+        return True
+    return bool(
+        shutil.which(executable, path=os.pathsep.join(str(cwd / entry) for entry in entries))
+    )
+
+
 def _is_configured_command(command: object) -> bool:
     return isinstance(command, str) and command.strip() and _config_command_problem(command) is None
 
@@ -823,18 +857,28 @@ def configure(
                 break
             print("At least one agent is required.")
     print(f"To add or edit agents later, edit 'agents' in {path}.")
-    launch_agents = [name for name, agent in agents.items() if _is_configured_command(agent.launch)]
+
+    def conversational_candidates():
+        names = []
+        for name, agent in agents.items():
+            if _is_configured_command(agent.launch) and is_assistant_executable(
+                shlex.split(agent.launch), config.workdir, which_fn
+            ):
+                names.append(name)
+        return names
+
+    launch_agents = conversational_candidates()
     conversational_agent = config.conversational_agent
     if conversational_agent not in launch_agents:
         if not launch_agents:
-            print("At least one agent with a launch command is required.")
+            print(
+                "The conversational agent needs an executable launch command, not a shell alias or function."
+            )
             _prompt_agents(input_fn, agents, "Agents for code", "launch", _MAX_AGENTS)
-            launch_agents = [
-                name for name, agent in agents.items() if _is_configured_command(agent.launch)
-            ]
+            launch_agents = conversational_candidates()
             if not launch_agents:
                 raise RuntimeError(
-                    f"No agent with a launch command was added. Add one to 'agents' in {path} "
+                    f"No executable launch command was added. Add one to 'agents' in {path} "
                     "and rerun 'workdash --configure'."
                 )
         print("Conversational agents:")

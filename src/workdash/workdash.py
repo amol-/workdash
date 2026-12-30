@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -22,6 +23,7 @@ from .config import (
     WorkdashConfigValidationError,
     configure,
     install_dependencies,
+    is_assistant_executable,
     load_config,
 )
 from .control.client import WorkdashControlClient
@@ -566,6 +568,8 @@ class WorkdashCommands:
         if loaded is None:
             return 1
         config, backend = loaded
+        pane_id = os.getenv("ZELLIJ_PANE_ID")
+        session_id = os.getenv("ZELLIJ_SESSION_ID")
         print("Loading work items from GitHub...", flush=True)
         work_items, suggestion_markers = backend.load_items(
             progress_callback=lambda message: print(message, flush=True)
@@ -577,8 +581,8 @@ class WorkdashCommands:
             suggestion_markers=suggestion_markers,
             zellij_session=zellij_session,
             primary_address=control_address,
-            zellij_session_id=os.getenv("ZELLIJ_SESSION_ID"),
-            dashboard_pane_id=os.getenv("ZELLIJ_PANE_ID"),
+            zellij_session_id=session_id,
+            dashboard_pane_id=pane_id,
             zellij_socket_namespace=records.socket_namespace,
         )
         app = WorkdashApp(
@@ -660,8 +664,7 @@ class WorkdashCommands:
         from .control.httpserver.app import WorkdashControlServer
 
         control_server = WorkdashControlServer(session)
-        # Stop serving and clear the registration before waiting for plugin recovery.
-        with ExitStack() as recovery, ExitStack() as lifetime:
+        with ExitStack() as lifetime:
             try:
                 control_server.start()
                 lifetime.callback(control_server.stop)
@@ -672,15 +675,34 @@ class WorkdashCommands:
                             zellij_session,
                             os.getpid(),
                             f"{host}:{port}",
-                            os.getenv("ZELLIJ_PANE_ID"),
+                            pane_id,
                         ),
                         previous=previous,
                     )
                 )
-                recovery.enter_context(launcher.zellij.prepare_dashboard_session(zellij_session))
             except RuntimeError as error:
                 print(f"Error: {error}", file=sys.stderr, flush=True)
                 return 1
+
+            def warn(message: str) -> None:
+                app.call_after_refresh(app.notify, message, severity="warning", markup=False)
+
+            if pane_id and config.conversational_agent:
+                try:
+                    if launcher.zellij.dashboard_assistant_id(zellij_session) is None:
+                        command = config.code_agent_launch_command_tokens(
+                            config.conversational_agent
+                        )
+                        if not is_assistant_executable(command, config.workdir, shutil.which):
+                            raise RuntimeError(
+                                "The conversational agent needs an executable, not a shell alias or function. "
+                                "Set an executable launch command in 'agents' and run 'workdash --configure'."
+                            )
+                        launcher.zellij.start_dashboard_assistant(
+                            zellij_session, pane_id, command, config.workdir, warn=warn
+                        )
+                except (OSError, RuntimeError) as error:
+                    warn(f"Assistant could not start: {error}")
             # Keyboard-only dashboard: preserve native terminal mouse behavior.
             app.run(mouse=False)
         return 0
@@ -855,14 +877,11 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
 
     # Run in place so quitting reveals the invoking shell without a layout repair.
     result = commands._run_dashboard(control_address, session, records=records, previous=previous)
-    if result == 0:
+    if result == 0 and not options.persistent_pane:
         print(
             "Dashboard exited. Ctrl+Q quits the entire Zellij session and all its panes.",
             flush=True,
         )
-        if options.persistent_pane:
-            shell = os.environ.get("SHELL") or "/bin/sh"
-            os.execvp(shell, [shell, "-i"])
     return result
 
 

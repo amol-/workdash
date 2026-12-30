@@ -86,9 +86,16 @@ From outside Zellij, this launches the dashboard in `workdash-8765` by default.
 To bind another non-wildcard IPv4 address, use `--host HOST[:PORT]` or `WORKDASH_HOST`, not both.
 Inside Zellij, the dashboard requires the address inherited from its launcher.
 
-When Zellij asks to grant permissions to the Workdash plugin, press `y` to let Workdash manage panes.
-If a reopened dashboard is missing the plugin, select the dashboard tab and press Space there.
-Show Zellij's floating panes if needed, then select and answer the prompt.
+Workdash leaves existing panes in their tabs and reuses a running conversational agent it already tracks.
+If other panes share the dashboard's tab, Workdash skips the 50/50 split rather than rearranging them.
+
+When upgrading an existing Zellij session, close just the old Workdash plugin pane if it is still present;
+no session restart is needed. An old untracked assistant keeps its conversation and may stay open
+alongside a new tracked assistant.
+
+The conversational agent needs an executable on `PATH` or a path to one, relative to the configured
+work directory if not absolute. If it uses a shell alias or function, choose an executable with
+`workdash --configure`; coding and analysis are unchanged.
 
 Do not set `WORKDASH_HOST` or `WORKDASH_SESSION_ADDRESS` in the Zellij config or default layout.
 If you customize Zellij's socket directory, export the setting in the launching terminal, not in the pane configuration.
@@ -106,7 +113,7 @@ Each row is an issue or pull request; one row is marked `*` as the suggested nex
 | `e` | Edit menu: open a configured editor (or a branch diff) on the item's worktree. |
 | `d` | Start an autodispatch session on the selected issue: the agent implements it, reviews the resulting PR, and loops until done. On a todo (TD) row, close the todo instead. While a session is selected in the progress section, `m` toggles its automerge and `r` retries a failed one, resuming its scope with the same settings. |
 | `t` | Track menu for the selected item: include work by URL, capture a todo (created as an issue in your todo repository), or pin/unpin the item to keep it at the top of the list. |
-| `q` | Quit the dashboard; the session and its panes keep running. |
+| `q` | Quit the dashboard; other panes keep running. |
 
 ## Workdash CLI
 

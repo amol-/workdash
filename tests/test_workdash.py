@@ -47,9 +47,6 @@ from zellij_pane_launch import mark_pane_started, pane_launch
 @pytest.fixture(autouse=True)
 def _fake_dashboard_services(monkeypatch):
     monkeypatch.setattr(app_module, "WorkdashControlServer", MagicMock())
-    monkeypatch.setattr(
-        workdash_module.launcher.zellij, "prepare_dashboard_session", lambda session: nullcontext()
-    )
 
 
 @pytest.fixture(autouse=True)
@@ -330,13 +327,10 @@ def test_main_server_refresh_before_tui_run_updates_session_and_repaints_when_ru
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
 
     if argv:
-        shell = MagicMock(side_effect=SystemExit(0))
-        monkeypatch.setenv("SHELL", "/bin/sh")
+        shell = MagicMock()
         monkeypatch.setattr(workdash_module.os, "execvp", shell)
-        with pytest.raises(SystemExit) as stopped:
-            workdash_module.main(argv)
-        assert stopped.value.code == 0
-        shell.assert_called_once_with("/bin/sh", ["/bin/sh", "-i"])
+        assert workdash_module.main(argv) == 0
+        shell.assert_not_called()
     else:
         assert _run_tui_pane(monkeypatch) == 0
     assert captured["app_session"].listeners == listeners
@@ -1189,6 +1183,7 @@ def test_relaunch_hands_repaired_setup_to_the_new_local_zellij(tmp_path, monkeyp
     gh = tmp_path / "gh"
     gh.write_text('#!/bin/sh\n[ "$*" = "auth status" ]\n')
     gh.chmod(0o755)
+    (tmp_path / "codex").symlink_to("/bin/true")
 
     def install_zellij():
         local_zellij.parent.mkdir()
@@ -2845,30 +2840,6 @@ def test_main_outside_zellij_reports_invalid_config_json(monkeypatch, capsys, st
     execvp.assert_not_called()
 
 
-def test_main_outside_zellij_reports_layout_build_failure(monkeypatch, capsys, startup_zellij):
-    sessions, execvp = startup_zellij
-    sessions.return_value = ""
-    monkeypatch.setattr(
-        workdash_module.WorkdashCommands,
-        "_preflight_dashboard",
-        lambda self: WorkdashConfig(
-            agents={"test": AgentConfig(launch="test")}, conversational_agent="test"
-        ),
-    )
-    monkeypatch.setattr(
-        workdash_module.launcher,
-        "render_prompt",
-        MagicMock(side_effect=OSError(errno.EACCES, "Permission denied")),
-    )
-
-    assert workdash_module.main([]) == 1
-    assert (
-        "Error: Failed to start Workdash for 'workdash-9999': [Errno 13] Permission denied"
-        in capsys.readouterr().err
-    )
-    execvp.assert_not_called()
-
-
 @pytest.mark.parametrize("zellij_available", [True, False], ids=["no-dashboard", "no-zellij"])
 def test_main_outside_zellij_reports_denied_config_access(
     monkeypatch, capsys, startup_zellij, deny_startup_config_access, zellij_available
@@ -3689,6 +3660,7 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize("failing", [False, True])
 def test_tui_records_the_serving_dashboard_for_its_session(monkeypatch, failing) -> None:
+    monkeypatch.setattr(workdash_module.launcher.Zellij, "start_dashboard_assistant", MagicMock())
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
@@ -4346,7 +4318,10 @@ def test_main_block_requires_both_issue_references(monkeypatch, args):
     client.assert_not_called()
 
 
-def test_in_session_start_restores_running_dashboard(monkeypatch, capsys):
+@pytest.mark.parametrize("assistant_status_available", [True, False])
+def test_in_session_start_restores_running_dashboard(
+    monkeypatch, capsys, assistant_status_available
+):
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-9999")
     monkeypatch.setenv("ZELLIJ_SESSION_ID", "test-instance")
     monkeypatch.setattr(workdash_module.launcher, "dashboard_is_running", lambda *a, **k: True)
@@ -4356,9 +4331,24 @@ def test_in_session_start_restores_running_dashboard(monkeypatch, capsys):
         lambda *a: ("test-instance", "127.0.0.1:9999", "4"),
     )
     restore = MagicMock()
-    monkeypatch.setattr(workdash_module.launcher.Zellij, "_restore_dashboard_assistant", restore)
+    monkeypatch.setattr(workdash_module.launcher.Zellij, "start_dashboard_assistant", restore)
+    request = MagicMock(
+        side_effect=(
+            [
+                {"assistant_pane_id": None},
+                {"workdir": "/work", "conversational_agent_command": ["chat"]},
+            ]
+            if assistant_status_available
+            else RuntimeError("Zellij pane list unavailable")
+        )
+    )
+    monkeypatch.setattr(workdash_module.WorkdashControlClient, "request", request)
     assert workdash_module._run_dashboard_tui(MagicMock(), ("127.0.0.1", 9999)) == 0
-    restore.assert_called_once_with("workdash-9999", "127.0.0.1:9999", "4")
+    if assistant_status_available:
+        assert restore.call_args.args == ("workdash-9999", "4", ["chat"], "/work")
+    else:
+        restore.assert_not_called()
+        assert "already running" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -4371,11 +4361,11 @@ def test_in_session_start_does_not_restore_unverified_dashboard(monkeypatch, cap
     monkeypatch.setattr(workdash_module.launcher, "dashboard_is_running", lambda *a, **k: True)
     monkeypatch.setattr(workdash_module.launcher, "_dashboard_session_at", lambda *a: dashboard)
     restore = MagicMock()
-    monkeypatch.setattr(workdash_module.launcher.Zellij, "_restore_dashboard_assistant", restore)
+    monkeypatch.setattr(workdash_module.launcher.Zellij, "start_dashboard_assistant", restore)
 
     assert workdash_module._run_dashboard_tui(MagicMock(), ("127.0.0.1", 9999)) == 0
     restore.assert_not_called()
     assert (
-        "Warning: dashboard restoration failed: Cannot verify the running dashboard pane."
+        "Warning: assistant could not start: Cannot verify the running dashboard pane."
         in capsys.readouterr().out
     )

@@ -65,13 +65,6 @@ where = ["src"]
 workdash = [
     "prompts/*.txt",
     "skills/workdash-control/*",
-    "plugins/*.wasm",
-    "plugins/README.md",
-    "plugins/workdash/Cargo.toml",
-    "plugins/workdash/Cargo.lock",
-    "plugins/workdash/rust-toolchain.toml",
-    "plugins/workdash/README.md",
-    "plugins/workdash/src/*.rs",
 ]
 
 [tool.pytest.ini_options]
