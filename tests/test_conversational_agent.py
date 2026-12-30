@@ -200,6 +200,20 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(
     assert "workdash" in recorded["skill"].lower()
 
 
+def test_assistant_executable_resolves_inherited_relative_path_from_workdir(monkeypatch, tmp_path):
+    import shutil
+
+    from workdash.config import is_assistant_executable
+
+    workdir = tmp_path / "work"
+    agent = workdir / "assistant-bin" / "workdash-chat-test"
+    agent.parent.mkdir(parents=True)
+    agent.touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "assistant-bin")
+    assert is_assistant_executable([agent.name], str(workdir), shutil.which)
+
+
 def test_starting_legacy_assistant_command_suggests_reconfiguration(monkeypatch, tmp_path):
     from unittest.mock import Mock
 

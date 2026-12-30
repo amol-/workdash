@@ -1304,14 +1304,15 @@ class Zellij:
             return
         cluttered = any(
             pane is not dashboard
+            and not pane.get("is_suppressed")
             and pane.get("plugin_url") not in ("zellij:tab-bar", "zellij:status-bar")
             for pane in tab_panes
         )
-        direction = []
         if cluttered:
             warn("Other panes: skipped the 50/50 split.")
-        elif not dashboard.get("is_floating"):
-            direction = ["--direction", "down"]
+        placement = (
+            ["--floating"] if cluttered or dashboard.get("is_floating") else ["--direction", "down"]
+        )
         cwd = Path(workdir).expanduser()
         assignments, agent = split_agent_assignments(command)
         if not agent:
@@ -1335,7 +1336,7 @@ class Zellij:
                 "workdash assistant",
                 "--close-on-exit",
                 "--no-focus",
-                *direction,
+                *placement,
                 "--",
                 "env",
                 f"WORKDASH_ASSISTANT={tag}",
@@ -1695,6 +1696,10 @@ class Zellij:
             raise RuntimeError(
                 "Cannot reopen Workdash in a fullscreen tab; exit fullscreen and retry."
             )
+        placement = []
+        if tab.get("selectable_tiled_panes_count") or tab.get("selectable_floating_panes_count"):
+            placement = ["--floating"]
+            print("Existing panes: opening Workdash in a floating pane.", flush=True)
         _run_launch_command(
             [
                 *prefix,
@@ -1704,6 +1709,7 @@ class Zellij:
                 "--name",
                 "workdash tui",
                 "--close-on-exit",
+                *placement,
                 "--",
                 "env",
                 f"WORKDASH_HOST={address}",

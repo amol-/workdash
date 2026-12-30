@@ -45,8 +45,9 @@ Workdash identifies the assistant by its recorded pane ID and launch tag so a
 recycled ID cannot select another pane. Leave a matching pane in place, even if
 renamed or in another tab. Otherwise, open the assistant in the TUI's tab and
 close it when its command exits. Aim for a vertical 50/50 split in a clear tab.
-Warn instead of rearranging a cluttered tab or adding a pane in fullscreen.
-Never move or close other panes as part of layout restoration.
+Use a floating pane and warn when tiling would rearrange other panes. Warn
+and skip insertion in fullscreen. Never move or close other panes as part of
+layout restoration.
 
 ## Session and host rules
 

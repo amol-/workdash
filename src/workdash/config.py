@@ -518,10 +518,11 @@ def is_assistant_executable(
             which_fn(str(cwd / executable))
         )
     path = dict(assignment.split("=", 1) for assignment in assignments).get("PATH")
-    if path is None:
+    entries = (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep)
+    relative = any(not os.path.isabs(entry) for entry in entries)
+    if path is None and not relative:
         return bool(which_fn(executable))
-    entries = path.split(os.pathsep)
-    if not workdir and any(not os.path.isabs(entry) for entry in entries):
+    if not workdir and relative:
         return True
     return bool(
         shutil.which(executable, path=os.pathsep.join(str(cwd / entry) for entry in entries))

@@ -2386,6 +2386,49 @@ def test_reattach_does_not_cancel_fullscreen_to_start_an_assistant(tmp_path):
             assert lifecycle["assistant_id"]() is None
 
 
+@pytest.mark.parametrize("in_place", [False, True], ids=["dashboard", "assistant"])
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_workdash_insertion_preserves_existing_swap_layout(tmp_path, in_place):
+    layout = """layout {
+        pane split_direction="vertical" { pane name="first"; pane name="second"; }
+        swap_tiled_layout name="autoswap" {
+            tab exact_panes=3 { pane split_direction="horizontal" { pane; pane; pane; }; }
+        }
+    }"""
+    with _private_socket_dir() as sockets:
+        for lifecycle in dashboard_restart(tmp_path, sockets):
+            dashboard, assistant = lifecycle["launch_dashboard"]()
+            action = lifecycle["action"]
+            tab_id = int(action("new-tab", "--name", "work", "--layout-string", layout).strip())
+
+            def work_panes():
+                return {
+                    f"terminal_{pane['id']}": pane
+                    for pane in json.loads(action("list-panes", "--json", "--all"))
+                    if not pane["is_plugin"] and pane["tab_id"] == tab_id
+                }
+
+            existing = lifecycle["wait_for"](
+                work_panes, lambda panes: len(panes) == 2, "work panes missing"
+            )
+            first, second = existing.values()
+            assert first["pane_y"] == second["pane_y"] and first["pane_x"] != second["pane_x"]
+            if in_place:
+                action("close-pane", "-p", assistant)
+                lifecycle["quit_in_pane"](dashboard)
+                lifecycle["type_in"](next(iter(existing)), "workdash", enter=True)
+                inserted = lifecycle["wait_for"](
+                    lifecycle["assistant_id"], bool, "assistant missing"
+                )
+            else:
+                inserted, _ = lifecycle["reopen_dashboard"]((dashboard, assistant))
+            after = work_panes()
+            for pane_id, pane in existing.items():
+                for field in ("pane_x", "pane_y", "pane_columns", "pane_rows"):
+                    assert after[pane_id][field] == pane[field]
+            assert after[inserted]["is_floating"]
+
+
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
 def test_external_restart_leaves_fullscreen_work_tab_untouched(tmp_path):
     with _private_socket_dir() as sockets:

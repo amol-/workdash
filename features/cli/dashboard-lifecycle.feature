@@ -131,6 +131,6 @@ Feature: Start and reopen a persistent dashboard
     Given the user has configured a conversational agent
     And a Workdash session has a running dashboard and a legacy shell pane with the user's work, but no conversational agent
     When the user opens Workdash again without detaching the first terminal
-    Then the original dashboard and a new conversational agent are available in the `dashboard` tab
+    Then the original dashboard and a floating conversational agent are available in the `dashboard` tab
     And the legacy shell pane and the user's work remain in the `dashboard` tab
     And Workdash warns that it skipped the 50/50 split because the tab contains other panes

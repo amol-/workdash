@@ -902,10 +902,16 @@ def _reattach(existing_session):
     lifecycle["reattach"](panes)
 
 
-@then("the original dashboard and a new conversational agent are available in the `dashboard` tab")
+@then(
+    "the original dashboard and a floating conversational agent are available in the `dashboard` tab"
+)
 def _restored_assistant(existing_session):
     lifecycle, (dashboard, _), old_assistant = existing_session
-    lifecycle["verify_restored_assistant"]((dashboard, old_assistant))
+    assistant = lifecycle["verify_restored_assistant"]((dashboard, old_assistant))
+    panes = json.loads(lifecycle["action"]("list-panes", "--json", "--all"))
+    assert next(p for p in panes if f"terminal_{p['id']}" == assistant and not p["is_plugin"])[
+        "is_floating"
+    ]
     lifecycle["filter_items"](dashboard)
 
 

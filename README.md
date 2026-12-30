@@ -87,7 +87,7 @@ To bind another non-wildcard IPv4 address, use `--host HOST[:PORT]` or `WORKDASH
 Inside Zellij, the dashboard requires the address inherited from its launcher.
 
 Workdash leaves existing panes in their tabs and reuses a running conversational agent it already tracks.
-If other panes share the dashboard's tab, Workdash skips the 50/50 split rather than rearranging them.
+When adding a tiled pane would rearrange other panes, Workdash opens a floating pane instead.
 
 When upgrading an existing Zellij session, close just the old Workdash plugin pane if it is still present;
 no session restart is needed. An old untracked assistant keeps its conversation and may stay open
