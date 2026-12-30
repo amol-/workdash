@@ -19,7 +19,7 @@ from workdash.control.httpserver.app import make_control_app
     ],
 )
 def test_unsupported_sync_settings_are_rejected_without_persistence(tmp_path, field, value):
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path)
     app = make_control_app(session, server_version="test")
 
     def request(method, body=None):
@@ -38,13 +38,13 @@ def test_unsupported_sync_settings_are_rejected_without_persistence(tmp_path, fi
 
 
 def test_path_derived_note_id_survives_content_edit_and_restart(tmp_path):
-    notes = tmp_path / "notes/owner/repo"
+    notes = tmp_path / "owner" / "repo" / "notes"
     notes.mkdir(parents=True)
     first = notes / "first.md"
     second = notes / "second.md"
     first.write_text("# Same\n\nOriginal")
     second.write_text("# Same\n\nOriginal")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path)
 
     def projected_notes(app):
         def request(path, method="GET"):
@@ -77,9 +77,9 @@ def test_client_note_identity_stays_with_original_when_copied(tmp_path):
     import hashlib
     import shutil
 
-    original_dir = tmp_path / "notes/owner/zrepo"
+    original_dir = tmp_path / "owner" / "zrepo" / "notes"
     original_dir.mkdir(parents=True)
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path)
     app = make_control_app(session, server_version="test")
 
     def request(path, method="GET", body=None):
@@ -92,7 +92,7 @@ def test_client_note_identity_stays_with_original_when_copied(tmp_path):
     body = f"Title\n\nOriginal\n\nid: {note_id}\nparent_id: {parent}\ntype_: 1".encode()
     assert request(f"/webdav/{note_id}.md", "PUT", body).status_int == 201
     original = next(original_dir.glob("*.md"))
-    copy = tmp_path / "notes/owner/arepo" / original.name
+    copy = tmp_path / "owner" / "arepo" / "notes" / original.name
     copy.parent.mkdir(parents=True)
     shutil.copyfile(original, copy)
     listing = request("/webdav/", "PROPFIND")
@@ -124,10 +124,10 @@ def test_legacy_note_copies_keep_path_identities(tmp_path):
     import hashlib
     import shutil
 
-    original = tmp_path / "notes/owner/zrepo" / ("b" * 32 + ".md")
+    original = tmp_path / "owner" / "zrepo" / "notes" / ("b" * 32 + ".md")
     original.parent.mkdir(parents=True)
     original.write_text("original")
-    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path / "cache"))
+    app = make_control_app(SimpleNamespace(webdav_cache_root=tmp_path))
     original_id = hashlib.md5(
         f"notes:owner/zrepo:{original.name}".encode(), usedforsecurity=False
     ).hexdigest()
@@ -142,7 +142,7 @@ def test_legacy_note_copies_keep_path_identities(tmp_path):
         .status_int
         == 200
     )
-    copy = tmp_path / "notes/owner/arepo" / original.name
+    copy = tmp_path / "owner" / "arepo" / "notes" / original.name
     copy.parent.mkdir(parents=True)
     shutil.copyfile(original, copy)
     assert (
@@ -174,12 +174,12 @@ def test_legacy_note_copies_keep_path_identities(tmp_path):
 def test_client_note_copy_to_another_category_can_be_edited_independently(tmp_path):
     import shutil
 
-    notes = tmp_path / "notes/owner/repo"
-    memory = tmp_path / "memory/owner/repo"
+    notes = tmp_path / "owner" / "repo" / "notes"
+    memory = tmp_path / "owner" / "repo" / "memory"
     notes.mkdir(parents=True)
     memory.mkdir(parents=True)
     app = make_control_app(
-        SimpleNamespace(webdav_cache_root=tmp_path / "cache"),
+        SimpleNamespace(webdav_cache_root=tmp_path),
         server_version="test",
     )
 

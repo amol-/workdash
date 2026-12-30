@@ -32,7 +32,6 @@ import workdash.control.session as control_module
 import workdash.github_client as github_client_module
 import workdash.workdash as workdash_module
 from view_fake import ISSUE_URL, fake_gh_view_run
-from workdash import dashboard_record
 from workdash.backend import compute_suggestion_markers
 from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig, load_config, save_config
 from workdash.control.client import probe_dashboard_session
@@ -3715,7 +3714,9 @@ def test_tui_records_the_serving_dashboard_for_its_session(monkeypatch, failing)
 
 
 @pytest.mark.parametrize("during_preflight", [True, False], ids=["during-preflight", "after-bind"])
-def test_tui_refuses_a_record_changed_during_startup(monkeypatch, capsys, during_preflight):
+def test_tui_refuses_a_record_changed_during_startup(
+    monkeypatch, capsys, tmp_path, during_preflight
+):
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
@@ -3731,7 +3732,7 @@ def test_tui_refuses_a_record_changed_during_startup(monkeypatch, capsys, during
         DashboardRecord(session, os.getpid(), address), previous=None
     ):
         pass
-    path = next(dashboard_record.SESSIONS_DIR.rglob(f"{session}.json"))
+    path = next((tmp_path / "data" / "sessions").rglob(f"{session}.json"))
     updated = DashboardRecord(session, os.getpid(), address, pane_id="7")
 
     def replace_record():
@@ -3787,7 +3788,10 @@ def test_a_failed_record_write_stops_the_dashboard_server(monkeypatch, tmp_path)
     monkeypatch.setattr(app_module, "WorkdashControlServer", WorkdashControlServer)
     unwritable = tmp_path / "record-file"
     unwritable.write_text("")
-    monkeypatch.setattr("workdash.dashboard_record.SESSIONS_DIR", unwritable / "sessions")
+    monkeypatch.setattr(
+        "workdash.dashboard_record._sessions_directory",
+        lambda: unwritable / "sessions",
+    )
     monkeypatch.setattr(workdash_module.GitHubClient, "check_authentication", lambda self: None)
     monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
     backend = MagicMock()

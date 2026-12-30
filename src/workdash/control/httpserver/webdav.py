@@ -12,15 +12,15 @@ from pathlib import Path
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
-from ...analysis_cache import sanitize_cache_filename_component
+from ...data_tree import analysis_kind, repo_data_dir
 
 
-def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):
+def serve_webdav(environ, start_response, data_root: Path, sync_state: dict):
     method = environ["REQUEST_METHOD"]
     path = environ.get("PATH_INFO", "").removeprefix("/webdav").strip("/")
     try:
         entries, writable, note_paths = _sync_projection(
-            cache_root, sync_state, method, path, environ.get("HTTP_DEPTH", "infinity")
+            data_root, sync_state, method, path, environ.get("HTTP_DEPTH", "infinity")
         )
     except (OSError, UnicodeError):
         content = b"Unable to read repository knowledge; retry sync."
@@ -104,9 +104,7 @@ def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):
     elif (method == "PUT" and re.fullmatch(r"[0-9a-f]{32}\.md", path)) or (
         method == "DELETE" and path in note_paths
     ):
-        status = _write_joplin_item(
-            environ, method, path, cache_root, entries, writable, note_paths
-        )
+        status = _write_joplin_item(environ, method, path, entries, writable, note_paths)
     elif method in ("PUT", "MKCOL", "DELETE"):
         status = "403 Forbidden"
     else:
@@ -118,7 +116,7 @@ def serve_webdav(environ, start_response, cache_root: Path, sync_state: dict):
     return [b"" if method == "HEAD" else content]
 
 
-def _sync_projection(cache_root, sync_state, method, path, depth):
+def _sync_projection(data_root, sync_state, method, path, depth):
     cached = sync_state.get("items", {}).get(path)
     if method in ("GET", "HEAD") and cached:
         data, modified, source, metadata, signature = cached
@@ -136,7 +134,7 @@ def _sync_projection(cache_root, sync_state, method, path, depth):
     if method not in ("GET", "HEAD") or not cached:
         root_listing = method == "PROPFIND" and not path and depth != "0"
         entries, writable, note_paths, sources = _project_knowledge(
-            cache_root,
+            data_root,
             path if method in ("GET", "HEAD", "PROPFIND") else None,
             method == "PROPFIND" and depth != "0",
         )
@@ -208,11 +206,11 @@ def _write_direct(environ, method, path, writable):
     if len(parts) >= 3 and parts[1] in ("notes", "memory"):
         repo = next(
             (
-                repo
-                for repo in writable.values()
-                if repo.name == parts[0].partition("__")[2]
-                and repo.parent.name == parts[0].partition("__")[0]
-                and repo.parent.parent.name == parts[1]
+                directory
+                for directory, _origin_prefix in writable.values()
+                if directory.name == parts[1]
+                and directory.parent.name == parts[0].partition("__")[2]
+                and directory.parent.parent.name == parts[0].partition("__")[0]
             ),
             None,
         )
@@ -252,7 +250,7 @@ def _write_direct(environ, method, path, writable):
     return status
 
 
-def _write_joplin_item(environ, method, path, cache_root, entries, writable, note_paths):
+def _write_joplin_item(environ, method, path, entries, writable, note_paths):
     try:
         if method == "DELETE":
             note_paths[path].unlink()
@@ -261,7 +259,7 @@ def _write_joplin_item(environ, method, path, cache_root, entries, writable, not
         text, metadata = data.rsplit("\n\n", 1)
         title, _, body = text.partition("\n\n")
         fields = dict(line.split(": ", 1) for line in metadata.splitlines() if ": " in line)
-        root = writable[fields["parent_id"]]
+        root, origin_prefix = writable[fields["parent_id"]]
         if (
             fields.get("type_") != "1"
             or fields.get("id") != path[:-3]
@@ -274,8 +272,9 @@ def _write_joplin_item(environ, method, path, cache_root, entries, writable, not
             raise ValueError("Read-only item")
         if path in note_paths and not note_paths[path].is_relative_to(root):
             raise ValueError("Cannot move note")
+        # The origin hash keys the note logically, never by its filesystem path.
         origin = hashlib.md5(
-            f"{root.relative_to(cache_root.parent).as_posix()}:{path}".encode(),
+            f"{origin_prefix}:{path}".encode(),
             usedforsecurity=False,
         ).hexdigest()
         destination = note_paths.get(path, root / f"{path[:-3]}--{origin}.md")
@@ -295,7 +294,7 @@ def _write_joplin_item(environ, method, path, cache_root, entries, writable, not
     return status
 
 
-def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
+def _project_knowledge(data_root: Path, requested: str | None, listing: bool):
     entries = {
         "": (None, 0),
         ".sync": (None, 0),
@@ -336,7 +335,7 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
     note_paths = {}
     sources = {}
     for repo, owner, name, kind, number, analysis, metadata, modified in _discover_analyses(
-        cache_root
+        data_root
     ):
         notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
         notebooks[notebook_id] = repo
@@ -377,37 +376,40 @@ def _project_knowledge(cache_root: Path, requested: str | None, listing: bool):
                 modified,
             )
 
-    for owner_dir, repo_dir in _discover_note_repositories(cache_root):
+    for owner_dir, repo_dir in _discover_note_repositories(data_root):
         repo = f"{owner_dir.name}/{repo_dir.name}"
         notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
         notebooks[notebook_id] = repo
         folder_name = f"{notebook_id}.md"
-        modified = max(repo_dir.stat().st_mtime, entries.get(folder_name, (None, 0))[1])
+        modified = max((repo_dir / "notes").stat().st_mtime, entries.get(folder_name, (None, 0))[1])
         entries[folder_name] = (
             _serialize_item(f"{owner_dir.name}__{repo_dir.name}", notebook_id, root_id, modified),
             modified,
         )
 
-    writable = _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sources)
+    writable = _project_notebooks(data_root, notebooks, entries, note_paths, needed, sources)
 
     return entries, writable, note_paths, sources
 
 
-def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sources):
+def _project_notebooks(data_root, notebooks, entries, note_paths, needed, sources):
     writable = {}
     for notebook_id, repo in notebooks.items():
         virtual_repo = repo.replace("/", "__")
         entries[virtual_repo] = (None, entries[f"{notebook_id}.md"][1])
+        repo_dir = repo_data_dir(data_root, repo)
         for category in ("analyses", "notes", "memory"):
-            repo_dir = cache_root.parent / category / repo
+            category_dir = repo_dir / category
             if category == "memory" and (
-                repo_dir.parent.is_symlink() or repo_dir.is_symlink() or not repo_dir.is_dir()
+                category_dir.parent.is_symlink()
+                or category_dir.is_symlink()
+                or not category_dir.is_dir()
             ):
                 continue
             child_id = hashlib.md5(f"{category}:{repo}".encode(), usedforsecurity=False).hexdigest()
             modified = entries[f"{notebook_id}.md"][1]
-            if repo_dir.is_dir() and not repo_dir.is_symlink():
-                modified = max(modified, repo_dir.stat().st_mtime)
+            if category_dir.is_dir() and not category_dir.is_symlink():
+                modified = max(modified, category_dir.stat().st_mtime)
             entries[f"{child_id}.md"] = (
                 _serialize_item(category, child_id, notebook_id, modified),
                 modified,
@@ -415,19 +417,19 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sourc
             entries[f"{virtual_repo}/{category}"] = (None, modified)
             if category == "analyses":
                 continue
-            if repo_dir.parent.is_symlink() or repo_dir.is_symlink():
+            if category_dir.parent.is_symlink() or category_dir.is_symlink():
                 continue
-            writable[child_id] = repo_dir
-            if not repo_dir.is_dir():
+            writable[child_id] = (category_dir, f"{category}/{repo}")
+            if not category_dir.is_dir():
                 continue
-            for note_path, modified, is_directory in _discover_notes(repo_dir):
+            for note_path, modified, is_directory in _discover_notes(category_dir):
                 if is_directory:
                     entries[
-                        f"{virtual_repo}/{category}/{note_path.relative_to(repo_dir).as_posix()}"
+                        f"{virtual_repo}/{category}/{note_path.relative_to(category_dir).as_posix()}"
                     ] = (None, modified)
                     continue
                 virtual_name = (
-                    f"{virtual_repo}/{category}/{note_path.relative_to(repo_dir).as_posix()}"
+                    f"{virtual_repo}/{category}/{note_path.relative_to(category_dir).as_posix()}"
                 )
                 with suppress(OSError):
                     entries[virtual_name] = (
@@ -436,7 +438,7 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sourc
                     )
                 if note_path.suffix != ".md":
                     continue
-                relative = note_path.relative_to(repo_dir)
+                relative = note_path.relative_to(category_dir)
                 encoded = re.fullmatch(r"([0-9a-f]{32})--([0-9a-f]{32})\.md", relative.as_posix())
                 origin = hashlib.md5(
                     f"{category}/{repo}:{encoded[1]}.md".encode() if encoded else b"",
@@ -482,41 +484,53 @@ def _project_notebooks(cache_root, notebooks, entries, note_paths, needed, sourc
     return writable
 
 
-def _discover_analyses(cache_root: Path):
-    analyses = cache_root / "analyses"
-    for metadata in sorted(analyses.glob("*.json")):
-        try:
-            if metadata.is_symlink():
-                continue
-            item = json.loads(metadata.read_text(encoding="utf-8"))["work_item"]
-            repo = item["repo"]
-            if not isinstance(repo, str) or not isinstance(item["item_type"], str):
-                continue
-            owner, name = repo.split("/")
-            number = item["number"]
-            kind = {"issue": "ISSUE", "pr": "PR"}[item["item_type"].lower()]
-            if not owner or not name or type(number) is not int or number < 1:
-                continue
-            prefix = f"{sanitize_cache_filename_component(owner)}_{sanitize_cache_filename_component(name)}_{kind}"
-            if metadata.name != f"{prefix}{number}.json":
-                continue
-            analysis = analyses / f"{prefix}-{number}.md"
-            if analysis.is_symlink() or not analysis.is_file():
-                continue
-            modified = analysis.stat().st_mtime
-        except (ValueError, KeyError, TypeError, UnicodeError):
-            continue
-        yield repo, owner, name, kind, number, analysis, metadata, modified
-
-
-def _discover_note_repositories(cache_root: Path):
-    notes_root = cache_root.parent / "notes"
-    for owner_dir in sorted(notes_root.iterdir()) if notes_root.is_dir() else ():
+def _discover_analyses(data_root: Path):
+    for owner_dir in sorted(data_root.iterdir()) if data_root.is_dir() else ():
         if owner_dir.is_symlink() or not owner_dir.is_dir():
             continue
         for repo_dir in sorted(owner_dir.iterdir()):
-            if not repo_dir.is_symlink() and repo_dir.is_dir():
-                yield owner_dir, repo_dir
+            if repo_dir.is_symlink() or not repo_dir.is_dir():
+                continue
+            analyses = repo_dir / "analyses"
+            if analyses.is_symlink() or not analyses.is_dir():
+                continue
+            for metadata in sorted(analyses.glob("*.json")):
+                try:
+                    if metadata.is_symlink():
+                        continue
+                    item = json.loads(metadata.read_text(encoding="utf-8"))["work_item"]
+                    repo = item["repo"]
+                    if not isinstance(repo, str) or not isinstance(item["item_type"], str):
+                        continue
+                    owner, name = repo.split("/")
+                    number = item["number"]
+                    kind = analysis_kind(item["item_type"])
+                    if not owner or not name or type(number) is not int or number < 1:
+                        continue
+                    if metadata.name != f"{kind}-{number}.json":
+                        continue
+                    analysis = analyses / f"{kind}-{number}.md"
+                    if analysis.is_symlink() or not analysis.is_file():
+                        continue
+                    modified = analysis.stat().st_mtime
+                except (ValueError, KeyError, TypeError, UnicodeError):
+                    continue
+                yield repo, owner, name, kind, number, analysis, metadata, modified
+
+
+def _discover_note_repositories(data_root: Path):
+    """Yield the ``(owner_dir, repo_dir)`` pairs that hold a notes directory."""
+
+    for owner_dir in sorted(data_root.iterdir()) if data_root.is_dir() else ():
+        if owner_dir.is_symlink() or not owner_dir.is_dir():
+            continue
+        for repo_dir in sorted(owner_dir.iterdir()):
+            if repo_dir.is_symlink() or not repo_dir.is_dir():
+                continue
+            notes = repo_dir / "notes"
+            if notes.is_symlink() or not notes.is_dir():
+                continue
+            yield owner_dir, repo_dir
 
 
 def _discover_notes(repo_dir: Path):

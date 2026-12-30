@@ -4,11 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from workdash.analysis_cache import (
-    ANALYSIS_CACHE_SCHEMA_VERSION,
-    AnalysisCache,
-    sanitize_cache_filename_component,
-)
+from workdash.analysis_cache import ANALYSIS_CACHE_SCHEMA_VERSION, AnalysisCache
+from workdash.data_tree import sanitize_cache_filename_component
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 
@@ -45,8 +42,8 @@ def test_sanitize_cache_filename_component_handles_unsafe_values_predictably(
 @pytest.mark.parametrize(
     ("item_type", "expected_name"),
     [
-        (WorkItemType.ISSUE, "owner_repo_ISSUE15.json"),
-        (WorkItemType.PR, "owner_repo_PR15.json"),
+        (WorkItemType.ISSUE, "ISSUE-15.json"),
+        (WorkItemType.PR, "PR-15.json"),
     ],
 )
 def test_build_cache_path_matches_plan_format(
@@ -55,10 +52,10 @@ def test_build_cache_path_matches_plan_format(
     cache = AnalysisCache(tmp_path)
     item = make_work_item(item_type=item_type, repo="owner/repo", number=15)
 
-    assert cache.build_cache_path(item) == tmp_path / "analyses" / expected_name
+    assert cache.build_cache_path(item) == tmp_path / "owner" / "repo" / "analyses" / expected_name
 
 
-def test_build_cache_path_sanitizes_owner_and_repo_components(tmp_path: Path) -> None:
+def test_build_cache_path_preserves_raw_components_unless_path_dangerous(tmp_path: Path) -> None:
     cache = AnalysisCache(tmp_path)
     item = make_work_item(
         item_type=WorkItemType.PR,
@@ -66,9 +63,11 @@ def test_build_cache_path_sanitizes_owner_and_repo_components(tmp_path: Path) ->
         number=42,
     )
 
+    # The owner stays raw; the repository contains "/" and falls back to the
+    # sanitized token so it cannot nest directories.
     assert (
         cache.build_cache_path(item)
-        == tmp_path / "analyses" / "Owner_Name_repo_unsafe_value_PR42.json"
+        == tmp_path / "Owner Name" / "repo_unsafe_value" / "analyses" / "PR-42.json"
     )
 
 
@@ -113,8 +112,8 @@ def test_cache_save_and_load_roundtrip_with_analysis(tmp_path: Path) -> None:
 
     assert cache.is_valid(item)
     assert cache.load_analysis(item) == "## Summary\nDetailed analysis"
-    assert cache.build_cache_path(item).name == "owner_repo_ISSUE16.json"
-    assert cache.build_analysis_path(item).name == "owner_repo_ISSUE-16.md"
+    assert cache.build_cache_path(item).name == "ISSUE-16.json"
+    assert cache.build_analysis_path(item).name == "ISSUE-16.md"
     assert cache.build_analysis_path(item).read_text() == "## Summary\nDetailed analysis"
 
 

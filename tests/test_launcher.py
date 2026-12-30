@@ -1589,6 +1589,7 @@ def test_build_launch_agent_prompt_includes_required_metadata_and_non_start_inst
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.PR),
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={
             "state": "OPEN",
             "author": {"login": "testuser"},
@@ -1610,7 +1611,7 @@ def test_build_launch_agent_prompt_includes_required_metadata_and_non_start_inst
     assert "- title: Implement launch prompt" in prompt
     assert "- url: https://github.com/owner/repo/pull/42" in prompt
     assert "- expected local checkout path: /tmp/repo" in prompt
-    assert str(Path.home() / ".config/workdash/notes/owner/repo") in prompt
+    assert "/tmp/wrk/data/owner/repo/notes" in prompt
     assert "<state>OPEN</state>" in prompt
     assert "PREVIOUS ANALYSIS" not in prompt
 
@@ -1622,6 +1623,7 @@ def test_build_launch_agent_prompt_for_somebody_elses_pr_is_review_focused(
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.PR, kind=kind),
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={
             "state": "OPEN",
             "linkedIssues": [
@@ -1650,6 +1652,7 @@ def test_build_launch_agent_prompt_tells_an_authored_pr_to_build_on_its_partial_
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR),
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={"state": "OPEN"},
     )
 
@@ -1719,6 +1722,7 @@ def test_build_launch_agent_prompt_states_the_work_action_as_the_task(
     prompt = build_launch_agent_prompt(
         item=item,
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={"state": "OPEN"},
         work_action=work_action,
         work=item if work_action == "implement" else make_work_state(item),
@@ -1734,6 +1738,7 @@ def test_build_launch_agent_prompt_includes_analysis_path_when_provided() -> Non
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.PR),
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={"state": "OPEN"},
         analysis_path="/tmp/cache/analyses/owner_repo_PR42.md",
     )
@@ -1745,10 +1750,14 @@ def test_build_launch_agent_prompt_includes_analysis_path_when_provided() -> Non
 def test_build_launch_agent_prompt_omits_the_merge_base_section_without_one() -> None:
     item = make_work_item(WorkItemType.ISSUE)
     prompt = build_launch_agent_prompt(
-        item=item, repo_path="/tmp/repo", github_context={"state": "OPEN"}
+        item=item, repo_path="/tmp/repo", workdir="/tmp/wrk", github_context={"state": "OPEN"}
     )
     with_merge_base = build_launch_agent_prompt(
-        item=item, repo_path="/tmp/repo", github_context={"state": "OPEN"}, merge_base="4b8f0d1"
+        item=item,
+        repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
+        github_context={"state": "OPEN"},
+        merge_base="4b8f0d1",
     )
 
     assert "- git merge-base: 4b8f0d1" in with_merge_base
@@ -1767,6 +1776,7 @@ def test_build_launch_agent_prompt_uses_issue_template_for_issues() -> None:
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.ISSUE),
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={"state": "OPEN"},
     )
     assert "session to implement this GitHub work item" in prompt
@@ -1779,6 +1789,7 @@ def test_build_launch_agent_prompt_flags_the_issue_authors_own_comments() -> Non
     prompt = build_launch_agent_prompt(
         item=make_work_item(WorkItemType.ISSUE),
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={
             "author": {"login": "alice"},
             "comments": [
@@ -1807,6 +1818,7 @@ def test_build_launch_agent_prompt_names_the_target_as_the_checkout_of_a_targete
     prompt = build_launch_agent_prompt(
         item=item,
         repo_path="/tmp/owner_repo_todo_110",
+        workdir="/tmp/wrk",
         github_context={"state": "OPEN"},
     )
 
@@ -1822,6 +1834,7 @@ def test_build_launch_agent_prompt_decompose_briefing_prefills_the_create_comman
     prompt = build_launch_agent_prompt(
         item=item,
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={"state": "OPEN"},
         work_action="implement",
         work=item,
@@ -1844,6 +1857,7 @@ def test_build_launch_agent_prompt_decompose_briefing_never_closes_the_parent() 
     prompt = build_launch_agent_prompt(
         item=item,
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={"state": "OPEN"},
         work_action="implement",
         work=item,
@@ -1872,6 +1886,7 @@ def test_build_launch_agent_prompt_omits_the_decompose_briefing_unless_asked() -
     prompt = build_launch_agent_prompt(
         item=item,
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         github_context={"state": "OPEN"},
         work_action="implement",
         work=item,
@@ -1974,7 +1989,9 @@ def test_prepare_launch_agent_prompt_collects_gh_context_and_builds_prompt(
     launch_pane = MagicMock()
     monkeypatch.setattr(launcher_module.zellij, "launch_pane", launch_pane)
     repo_path = "/tmp/repo"
-    briefing = prepare_launch_agent_prompt(make_work_item(WorkItemType.PR), repo_path)
+    briefing = prepare_launch_agent_prompt(
+        make_work_item(WorkItemType.PR), repo_path, workdir="/tmp/wrk"
+    )
     executor.launch(repo_path, briefing, agent_command_tokens=["pi"])
 
     launch_pane.assert_called_once()
@@ -2029,7 +2046,9 @@ def test_prepare_launch_agent_prompt_collects_issue_gh_context(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    prompt = prepare_launch_agent_prompt(make_work_item(WorkItemType.ISSUE), "/tmp/repo")
+    prompt = prepare_launch_agent_prompt(
+        make_work_item(WorkItemType.ISSUE), "/tmp/repo", workdir="/tmp/wrk"
+    )
 
     assert calls == [
         ["gh", "api", "repos/owner/repo"],
@@ -2057,7 +2076,9 @@ def test_prepare_launch_agent_prompt_raises_clear_error_when_gh_missing(
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="gh CLI is not installed or not on PATH"):
-        prepare_launch_agent_prompt(make_work_item(WorkItemType.PR), "/tmp/repo")
+        prepare_launch_agent_prompt(
+            make_work_item(WorkItemType.PR), "/tmp/repo", workdir="/tmp/wrk"
+        )
 
 
 def test_prepare_launch_agent_prompt_raises_clear_error_when_gh_fails(
@@ -2073,7 +2094,9 @@ def test_prepare_launch_agent_prompt_raises_clear_error_when_gh_fails(
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="Failed to gather launch context for pr owner/repo#42"):
-        prepare_launch_agent_prompt(make_work_item(WorkItemType.PR), "/tmp/repo")
+        prepare_launch_agent_prompt(
+            make_work_item(WorkItemType.PR), "/tmp/repo", workdir="/tmp/wrk"
+        )
 
 
 def test_launch_editor_context_spawns_the_command_detached(
@@ -2939,7 +2962,7 @@ def test_new_issue_prompt_names_github_default_branch():
     github.fetch_launch_context.return_value = {}
     github.default_branch.return_value = "development"
     prompt = prepare_launch_agent_prompt(
-        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github
+        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github, workdir="/tmp/wrk"
     )
     assert "development" in prompt
     assert "base" in prompt
@@ -2950,6 +2973,7 @@ def test_existing_pr_prompt_preserves_its_base():
         item=make_work_item(WorkItemType.ISSUE),
         github_context={},
         repo_path="/tmp/repo",
+        workdir="/tmp/wrk",
         linked_pr_context={"baseRefName": "release"},
     )
     assert "preserve" in prompt.lower()
@@ -2961,7 +2985,7 @@ def test_new_issue_prompt_requests_github_default_when_lookup_fails():
     github.fetch_launch_context.return_value = {}
     github.default_branch.side_effect = RuntimeError("unavailable")
     prompt = prepare_launch_agent_prompt(
-        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github
+        make_work_item(WorkItemType.ISSUE), "/tmp/repo", github_client=github, workdir="/tmp/wrk"
     )
     assert "GitHub's default branch" in prompt
     assert "base" in prompt

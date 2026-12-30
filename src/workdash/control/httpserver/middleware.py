@@ -40,7 +40,7 @@ class WebDAVRoute:
         return request.get_response(
             partial(
                 serve_webdav,
-                cache_root=self._session.webdav_cache_root,
+                data_root=self._session.webdav_cache_root,
                 sync_state=self._sync_state,
             )
         )

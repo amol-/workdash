@@ -471,6 +471,13 @@ def _dashboard_at_selected_address(tmp_path, secondary):
         yield dashboard
 
 
+def _session_records_dir(env):
+    """The session record directory the dashboard harness configured."""
+
+    config = json.loads((Path(env["HOME"]) / ".config/workdash/config.json").read_text())
+    return Path(config["workdir"]).expanduser() / "data" / "sessions"
+
+
 def _same_port_address(address_recovery):
     return f"127.0.0.2:{address_recovery['env']['WORKDASH_HOST'].rsplit(':', 1)[1]}"
 
@@ -579,7 +586,7 @@ def _dashboard_no_longer_reachable(address_recovery):
 def _quit_unrecorded_dashboard(address_recovery):
     env = address_recovery["env"]
     dashboard = address_recovery["quit_dashboard"]()
-    records = Path(env["HOME"]) / ".config/workdash/sessions"
+    records = _session_records_dir(env)
     next(records.rglob(f"{_session_name_for_address(env['WORKDASH_HOST'])}.json")).unlink()
     return dashboard
 
@@ -631,7 +638,7 @@ def _exited_dashboard_with_known_address(exited_dashboard, tmp_path):
 @given("an exited Workdash Zellij session has no known original address")
 def _exited_dashboard_with_unknown_address(exited_dashboard, tmp_path):
     _configure_conflicting_default_layout(exited_dashboard, tmp_path)
-    records = Path(exited_dashboard.env["HOME"]) / ".config/workdash/sessions"
+    records = _session_records_dir(exited_dashboard.env)
     next(records.rglob(f"{exited_dashboard.name}.json")).unlink()
 
 

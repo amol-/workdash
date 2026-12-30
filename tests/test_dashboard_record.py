@@ -8,7 +8,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from workdash import dashboard_record
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
 
@@ -18,6 +17,13 @@ def _default_socket_namespace(monkeypatch):
     monkeypatch.delenv("TMPDIR", raising=False)
     if sys.platform == "linux":
         monkeypatch.setenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+
+
+@pytest.fixture
+def sessions_dir(tmp_path):
+    """The unscoped record directory the shared config-read seam derives."""
+
+    return tmp_path / "data" / "sessions"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux runtime socket selection")
@@ -41,8 +47,8 @@ def test_tmp_socket_keeps_its_address_when_user_runtime_directory_appears() -> N
 
 
 def test_the_store_publishes_the_approved_address_without_consulting_the_environment(
-    monkeypatch,
-) -> None:
+    monkeypatch, sessions_dir
+):
     monkeypatch.setenv("WORKDASH_SESSION_ADDRESS", "other:1")
     records = DashboardRecords()
     with records.dashboard_registration(
@@ -54,17 +60,17 @@ def test_the_store_publishes_the_approved_address_without_consulting_the_environ
         session="work/dash", pid=None, address="a:1"
     )
     assert records.load("work_dash") is None
-    assert (dashboard_record.SESSIONS_DIR / "work%2Fdash.json").exists()
+    assert (sessions_dir / "work%2Fdash.json").exists()
 
 
-def test_changed_record_cannot_be_overwritten_or_cleared() -> None:
+def test_changed_record_cannot_be_overwritten_or_cleared(sessions_dir) -> None:
     records = DashboardRecords()
     with records.dashboard_registration(
         DashboardRecord("project", os.getpid(), "127.0.0.1:9432", "3"), previous=None
     ):
         original = records.load("project")
         registration = records.dashboard_registration(original, previous=original)
-        path = dashboard_record.SESSIONS_DIR / "project.json"
+        path = sessions_dir / "project.json"
         raw = json.loads(path.read_text())
         raw["dashboard"]["pane_id"] = "4"
         path.write_text(json.dumps(raw))
@@ -131,9 +137,9 @@ def test_discarding_an_unchanged_record_preserves_unlink_errors(monkeypatch, unl
         ),
     ],
 )
-def test_a_malformed_record_loads_as_no_record(document) -> None:
-    dashboard_record.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-    (dashboard_record.SESSIONS_DIR / "project.json").write_text(document, encoding="utf-8")
+def test_a_malformed_record_loads_as_no_record(document, sessions_dir) -> None:
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    (sessions_dir / "project.json").write_text(document, encoding="utf-8")
 
     assert DashboardRecords().load("project") is None
 
@@ -150,14 +156,87 @@ def test_session_names_that_differ_only_in_separators_keep_their_own_records() -
         )
 
 
-def test_pane_id_round_trips_and_old_records_remain_usable():
+def test_pane_id_round_trips_and_old_records_remain_usable(sessions_dir):
     records = DashboardRecords()
     with records.dashboard_registration(
         DashboardRecord("project", os.getpid(), "a:1", "3"), previous=None
     ):
         assert records.load("project").pane_id == "3"
-        path = dashboard_record.SESSIONS_DIR / "project.json"
+        path = sessions_dir / "project.json"
         raw = json.loads(path.read_text())
         del raw["dashboard"]["pane_id"]
         path.write_text(json.dumps(raw))
         assert records.load("project").pane_id is None
+
+
+def test_dashboard_records_without_a_workdir_have_no_directory(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}")
+    monkeypatch.setattr("workdash.dashboard_record.CONFIG_PATH", config_path)
+
+    records = DashboardRecords()
+
+    assert records.load("workdash-8765") is None
+    with pytest.raises(RuntimeError, match="no workdir is configured"):
+        with records.dashboard_registration(
+            DashboardRecord("workdash-8765", None, "127.0.0.1:8765"), previous=None
+        ):
+            pass
+
+
+def test_dashboard_records_tolerate_a_corrupt_config(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{not json")
+    monkeypatch.setattr("workdash.dashboard_record.CONFIG_PATH", config_path)
+
+    records = DashboardRecords()
+
+    assert records.load("workdash-8765") is None
+
+
+def test_dashboard_records_tolerate_an_unresolvable_workdir(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"workdir": "~nonexistent-user-xyz/wrk"}))
+    monkeypatch.setattr("workdash.dashboard_record.CONFIG_PATH", config_path)
+
+    records = DashboardRecords()
+
+    assert records.load("workdash-8765") is None
+    with pytest.raises(RuntimeError, match="no workdir is configured"):
+        with records.dashboard_registration(
+            DashboardRecord("workdash-8765", None, "127.0.0.1:8765"), previous=None
+        ):
+            pass
+
+
+def test_assistant_records_tolerate_an_unresolvable_workdir(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"workdir": "~nonexistent-user-xyz/wrk"}))
+    monkeypatch.setattr("workdash.dashboard_record.CONFIG_PATH", config_path)
+
+    records = DashboardRecords()
+
+    assert records.load("workdash-8765") is None
+    assert records.load_assistant("workdash-8765") is None
+    with pytest.raises(RuntimeError, match="no workdir is configured"):
+        records.save_assistant("workdash-8765", "tag", "terminal_1")
+
+
+def test_a_record_in_the_legacy_config_dir_is_neither_read_nor_moved(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"workdir": str(tmp_path / "wrk")}))
+    monkeypatch.setattr("workdash.dashboard_record.CONFIG_PATH", config_path)
+    document = {
+        "schema_version": 1,
+        "session": "workdash-8765",
+        "dashboard": {"pid": 4242, "address": "127.0.0.1:8765", "pane_id": "3"},
+    }
+    content = json.dumps(document)
+    legacy_record = tmp_path / "sessions" / "workdash-8765.json"
+    legacy_record.parent.mkdir(parents=True)
+    legacy_record.write_text(content)
+
+    records = DashboardRecords()
+
+    assert records.load("workdash-8765") is None
+    assert legacy_record.read_text() == content
