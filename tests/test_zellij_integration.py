@@ -2391,8 +2391,15 @@ def test_reattach_does_not_cancel_fullscreen_to_start_an_assistant(tmp_path):
 def test_workdash_insertion_preserves_existing_swap_layout(tmp_path, in_place):
     layout = """layout {
         pane split_direction="vertical" { pane name="first"; pane name="second"; }
+        floating_panes { pane name="float" x="65%" y="60%" width="25%" height="20%"; }
         swap_tiled_layout name="autoswap" {
             tab exact_panes=3 { pane split_direction="horizontal" { pane; pane; pane; }; }
+        }
+        swap_floating_layout name="autoswap-floats" {
+            floating_panes exact_panes=2 {
+                pane x=0 y=0 width="25%" height="20%"
+                pane x="35%" y=0 width="25%" height="20%"
+            }
         }
     }"""
     with _private_socket_dir() as sockets:
@@ -2409,14 +2416,16 @@ def test_workdash_insertion_preserves_existing_swap_layout(tmp_path, in_place):
                 }
 
             existing = lifecycle["wait_for"](
-                work_panes, lambda panes: len(panes) == 2, "work panes missing"
+                work_panes, lambda panes: len(panes) == 3, "work panes missing"
             )
-            first, second = existing.values()
+            first, second = (pane for pane in existing.values() if not pane["is_floating"])
             assert first["pane_y"] == second["pane_y"] and first["pane_x"] != second["pane_x"]
+            float_pane = next(pane for pane in existing.values() if pane["is_floating"])
+            assert float_pane["pane_x"] > 0 and float_pane["pane_y"] > 0
             if in_place:
                 action("close-pane", "-p", assistant)
                 lifecycle["quit_in_pane"](dashboard)
-                lifecycle["type_in"](next(iter(existing)), "workdash", enter=True)
+                lifecycle["type_in"](f"terminal_{first['id']}", "workdash", enter=True)
                 inserted = lifecycle["wait_for"](
                     lifecycle["assistant_id"], bool, "assistant missing"
                 )

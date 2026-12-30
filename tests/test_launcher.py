@@ -1529,8 +1529,8 @@ def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
         launcher_module.zellij.exec_zellij_wrapped_workdash([], control_address=("127.0.0.1", 8765))
 
 
-@pytest.mark.parametrize("active", [True, False])
-def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(monkeypatch, active):
+@pytest.mark.parametrize("active_count", [0, 1, 2])
+def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(monkeypatch, active_count):
     zellij = "zellij"
     session = "workdash-9999"
     address = "127.0.0.1:9999"
@@ -1541,13 +1541,15 @@ def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(monkeypatc
         output = (
             json.dumps(
                 [
-                    {"tab_id": 7, "name": "first", "active": False},
-                    {"tab_id": 12, "name": "project", "active": active},
+                    {"tab_id": 7, "name": "first", "active": active_count == 2},
+                    {"tab_id": 12, "name": "project", "active": active_count > 0},
                 ]
             )
             if command[4] == "list-tabs"
             else "terminal_9"
         )
+        if command[4] == "current-tab-info":
+            output = json.dumps({"tab_id": 12, "name": "project", "active": True})
         return subprocess.CompletedProcess(command, 0, output, "")
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -1556,10 +1558,11 @@ def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(monkeypatc
     )
     assert commands == [
         ["list-tabs", "--json"],
+        *([["current-tab-info", "--json"]] if active_count == 2 else []),
         [
             "new-pane",
             "--tab-id",
-            "12" if active else "7",
+            "12" if active_count else "7",
             "--name",
             "workdash tui",
             "--close-on-exit",

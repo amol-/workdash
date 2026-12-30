@@ -54,6 +54,8 @@ _ZELLIJ_PANE_POLL_SECONDS = 0.2
 _ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS = 5.0
 _ZELLIJ_LAYOUT_READY_TIMEOUT_SECONDS = 5.0
 _DASHBOARD_START_TIMEOUT_SECONDS = 20.0
+# An explicit floating option prevents Zellij from reapplying its swap layout.
+_FLOAT_WITHOUT_RELAYOUT = ("--floating", "--pinned", "false")
 _PANE_WRAPPER_NAME = "workdash-pane"
 _ITEM_VIEW_WRAPPER_NAME = "workdash-view"
 # Terminal control sequences in text captured from a pane or an error message.
@@ -1311,7 +1313,9 @@ class Zellij:
         if cluttered:
             warn("Other panes: skipped the 50/50 split.")
         placement = (
-            ["--floating"] if cluttered or dashboard.get("is_floating") else ["--direction", "down"]
+            _FLOAT_WITHOUT_RELAYOUT
+            if cluttered or dashboard.get("is_floating")
+            else ("--direction", "down")
         )
         cwd = Path(workdir).expanduser()
         assignments, agent = split_agent_assignments(command)
@@ -1691,14 +1695,23 @@ class Zellij:
         if not tabs:
             raise RuntimeError(f"{context}: no tab is available in {session_name!r}")
         # Detached sessions have no active tab. Use the existing first tab rather than moving panes.
-        tab = next((tab for tab in tabs if tab.get("active")), tabs[0])
+        active = [tab for tab in tabs if tab.get("active")]
+        if len(active) > 1:
+            current = _run_launch_command(
+                [*prefix, "current-tab-info", "--json"],
+                context=context,
+                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+            )
+            tab = json.loads(current.stdout)
+        else:
+            tab = (active or tabs)[0]
         if tab.get("is_fullscreen_active"):
             raise RuntimeError(
                 "Cannot reopen Workdash in a fullscreen tab; exit fullscreen and retry."
             )
-        placement = []
+        placement = ()
         if tab.get("selectable_tiled_panes_count") or tab.get("selectable_floating_panes_count"):
-            placement = ["--floating"]
+            placement = _FLOAT_WITHOUT_RELAYOUT
             print("Existing panes: opening Workdash in a floating pane.", flush=True)
         _run_launch_command(
             [
