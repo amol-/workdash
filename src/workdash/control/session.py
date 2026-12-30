@@ -2271,6 +2271,7 @@ class WorkdashSession:
         automerge: bool | None = None,
         resume_pull_request: Callable[[ReadyWork], dict[str, object] | None] | None = None,
         take_over: bool = False,
+        before_dispatch: Callable[[], object] | None = None,
     ) -> dict[str, object]:
         if group is not None and (not isinstance(group, str) or not group.strip()):
             raise WorkdashControlError(
@@ -2295,6 +2296,8 @@ class WorkdashSession:
         ):
             on_ready()
         for candidate in candidates:
+            if before_dispatch is not None:
+                before_dispatch()
             candidate_id = format_work_item_id(candidate.item)
             had_pull_request = candidate.pull_request is not None
             current = self._ready(candidate_id, True, automerge=automerge, take_over=take_over)
@@ -2304,6 +2307,9 @@ class WorkdashSession:
             )
             if candidate is None or (had_pull_request and candidate.pull_request is None):
                 continue
+            # Revalidation must finish in time, but checkout belongs to the started dispatch.
+            if before_dispatch is not None:
+                before_dispatch()
             if resume_pull_request and candidate.pull_request and not candidate.pull_request.ready:
                 result = resume_pull_request(candidate)
                 if result is not None:
