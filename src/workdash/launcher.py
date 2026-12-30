@@ -1269,43 +1269,21 @@ class Zellij:
         raise AssertionError("os.execvp returned unexpectedly")
 
     @staticmethod
-    def dashboard_assistant_id(
-        session: str, *, panes: list[dict[str, object]] | None = None
-    ) -> str | None:
+    def dashboard_assistant_id(session: str) -> str | None:
         """Return the recorded assistant only while its own terminal pane still exists."""
-        if record := DashboardRecords().load_assistant(session):
-            tag, pane_id = record
-            if panes is None:
-                panes = _read_zellij_panes(session, timeout=1)
-            pane = find_zellij_pane(panes, pane_id)
-            # Zellij can reassign terminal IDs when restoring a saved session.
-            if (
-                pane is not None
-                and is_live_zellij_pane(pane)
-                and str(pane.get("terminal_command")).startswith(f"env WORKDASH_ASSISTANT={tag} ")
-            ):
-                return pane_id
-        return None
+        pane = Zellij._dashboard_assistant_pane(session)
+        return _format_zellij_pane_id(pane["id"]) if pane is not None else None
 
     @staticmethod
     def dashboard_needs_tiled_anchor(session: str, pane_id: str) -> bool:
-        """A tab with floating work needs a tile that outlives the assistant."""
+        """Keep the tiled dashboard pane if floating panes would still depend on a tile."""
         panes = _read_zellij_panes(session)
         dashboard = find_zellij_pane(panes, pane_id)
         if dashboard is None or dashboard.get("is_floating"):
             return False
-        assistant = find_zellij_pane(panes, Zellij.dashboard_assistant_id(session, panes=panes))
-        others = [
-            pane
+        return any(
+            pane.get("is_floating") and pane.get("tab_id") == dashboard.get("tab_id")
             for pane in panes
-            if pane is not dashboard and pane.get("tab_id") == dashboard.get("tab_id")
-        ]
-        return any(pane.get("is_floating") for pane in others) and not any(
-            pane is not assistant
-            and not pane.get("is_plugin")
-            and not pane.get("is_floating")
-            and not pane.get("is_suppressed")
-            for pane in others
         )
 
     @staticmethod
@@ -1736,8 +1714,17 @@ class Zellij:
                 "Cannot reopen Workdash in a fullscreen tab; exit fullscreen and retry."
             )
         placement = ()
-        # The assistant must not be the last tile when it exits on its own.
-        if tab.get("selectable_tiled_panes_count", 0) > 1:
+        tiles = tab.get("selectable_tiled_panes_count", 0)
+        if tiles == 1:
+            assistant = Zellij._dashboard_assistant_pane(session_name)
+            # A sole tiled assistant needs another tile to keep the tab open when it exits.
+            if (
+                assistant is not None
+                and assistant.get("tab_id") == tab["tab_id"]
+                and not (assistant.get("is_floating") or assistant.get("is_suppressed"))
+            ):
+                tiles = 0
+        if tiles:
             placement = _FLOAT_WITHOUT_RELAYOUT
             print("Existing panes: opening Workdash in a floating pane.", flush=True)
         _run_launch_command(
@@ -1758,6 +1745,20 @@ class Zellij:
             context=context,
             timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
         )
+
+    @staticmethod
+    def _dashboard_assistant_pane(session: str) -> dict[str, object] | None:
+        if record := DashboardRecords().load_assistant(session):
+            tag, pane_id = record
+            pane = find_zellij_pane(_read_zellij_panes(session, timeout=1), pane_id)
+            # Zellij can reassign terminal IDs when restoring a saved session.
+            if (
+                pane is not None
+                and is_live_zellij_pane(pane)
+                and str(pane.get("terminal_command")).startswith(f"env WORKDASH_ASSISTANT={tag} ")
+            ):
+                return pane
+        return None
 
     @staticmethod
     def _start_detached_dashboard(

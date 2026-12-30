@@ -2464,9 +2464,13 @@ def test_reopened_dashboard_keeps_scratch_shell_alive_after_assistant_exit(tmp_p
             assert lifecycle["scratch_snapshot"](scratch, "AFTER") == original
 
 
-@pytest.mark.parametrize("in_place", [False, True], ids=["dashboard", "assistant"])
+@pytest.mark.parametrize(
+    ("in_place", "single_tile"),
+    [(False, False), (True, False), (False, True)],
+    ids=["dashboard", "assistant", "unrelated-sole-tile"],
+)
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
-def test_workdash_insertion_preserves_existing_swap_layout(tmp_path, in_place):
+def test_workdash_insertion_preserves_existing_swap_layout(tmp_path, in_place, single_tile):
     layout = """layout {
         pane split_direction="vertical" { pane name="first"; pane name="second"; }
         floating_panes { pane name="float" x="65%" y="60%" width="25%" height="20%"; }
@@ -2484,7 +2488,8 @@ def test_workdash_insertion_preserves_existing_swap_layout(tmp_path, in_place):
         for lifecycle in dashboard_restart(tmp_path, sockets):
             dashboard, assistant = lifecycle["launch_dashboard"]()
             action = lifecycle["action"]
-            tab_id = int(action("new-tab", "--name", "work", "--layout-string", layout).strip())
+            tab_layout = 'layout { pane name="first"; }' if single_tile else layout
+            tab_id = int(action("new-tab", "--name", "work", "--layout-string", tab_layout).strip())
 
             def work_panes():
                 return {
@@ -2494,12 +2499,15 @@ def test_workdash_insertion_preserves_existing_swap_layout(tmp_path, in_place):
                 }
 
             existing = lifecycle["wait_for"](
-                work_panes, lambda panes: len(panes) == 3, "work panes missing"
+                work_panes,
+                lambda panes: len(panes) == (1 if single_tile else 3),
+                "work panes missing",
             )
-            first, second = (pane for pane in existing.values() if not pane["is_floating"])
-            assert first["pane_y"] == second["pane_y"] and first["pane_x"] != second["pane_x"]
-            float_pane = next(pane for pane in existing.values() if pane["is_floating"])
-            assert float_pane["pane_x"] > 0 and float_pane["pane_y"] > 0
+            if not single_tile:
+                first, second = (pane for pane in existing.values() if not pane["is_floating"])
+                assert first["pane_y"] == second["pane_y"] and first["pane_x"] != second["pane_x"]
+                float_pane = next(pane for pane in existing.values() if pane["is_floating"])
+                assert float_pane["pane_x"] > 0 and float_pane["pane_y"] > 0
             if in_place:
                 action("close-pane", "-p", assistant)
                 lifecycle["quit_in_pane"](dashboard)

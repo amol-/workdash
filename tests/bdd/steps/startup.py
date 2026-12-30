@@ -378,7 +378,7 @@ def _launch_dashboard(dashboard_lifecycle):
     target_fixture="invoking_shell",
 )
 def _restart_in_dashboard_shell(dashboard_lifecycle):
-    dashboard, shell = dashboard_lifecycle["launch_legacy_dashboard"]()
+    dashboard, shell = _dashboard_with_sibling_shell(dashboard_lifecycle)
     dashboard_lifecycle["quit_in_pane"](dashboard)
     layout = dashboard_lifecycle["terminal_layout"]()
     dashboard_lifecycle["type_in"](shell, "draft=work-in-progress", enter=True)
@@ -871,25 +871,36 @@ def _existing_session(dashboard_lifecycle):
     return dashboard_lifecycle, panes, assistant_id
 
 
+@when("starts a temporary command in a tiled pane", target_fixture="temporary_pane")
+def _start_temporary_command(dashboard_lifecycle):
+    return dashboard_lifecycle["action"](
+        "new-pane", "--close-on-exit", "--", "/bin/sh", "-c", "read -r _"
+    ).strip()
+
+
 @when("leaves work in a floating scratch shell", target_fixture="scratch_work")
 def _leave_work_in_floating_shell(dashboard_lifecycle):
     return dashboard_lifecycle["open_scratch"]()
 
 
-@when("quits the dashboard before exiting the conversational agent")
-def _quit_before_exiting_agent(dashboard_lifecycle, original_panes):
+@when("quits the dashboard before the agent and the temporary command exit")
+def _quit_before_exiting_agent(dashboard_lifecycle, original_panes, temporary_pane):
     dashboard, assistant = original_panes
     dashboard_lifecycle["type_in"](dashboard, "q")
     dashboard_lifecycle["wait_for"](
-        lambda: dashboard_lifecycle["screen"](dashboard),
-        lambda text: "preserve floating panes" in text,
-        "no shell kept to preserve floating work",
+        lambda: (
+            dashboard_lifecycle["terminal_layout"](),
+            dashboard_lifecycle["screen"](dashboard),
+        ),
+        lambda state: dashboard not in state[0] or "preserve floating panes" in state[1],
+        "dashboard did not quit",
     )
     dashboard_lifecycle["type_in"](assistant, "exit", enter=True)
+    dashboard_lifecycle["type_in"](temporary_pane, "done", enter=True)
     dashboard_lifecycle["wait_for"](
         dashboard_lifecycle["terminal_layout"],
-        lambda layout: assistant not in layout,
-        "assistant pane did not exit",
+        lambda layout: not ({assistant, temporary_pane} & layout.keys()),
+        "assistant and temporary panes did not exit",
     )
 
 
@@ -901,7 +912,10 @@ def _scratch_work_survives(dashboard_lifecycle, scratch_work):
 
 @given("a dashboard is running alongside a sibling shell", target_fixture="original_panes")
 def _dashboard_with_sibling_shell(dashboard_lifecycle):
-    return dashboard_lifecycle["launch_legacy_dashboard"]()
+    dashboard, _ = dashboard_lifecycle["launch_dashboard"]()
+    dashboard_lifecycle["filter_items"](dashboard)
+    shell = dashboard_lifecycle["action"]("new-pane", "--name", "existing shell").strip()
+    return dashboard, shell
 
 
 @then("the dashboard responds to `/` and its sibling shell accepts work")

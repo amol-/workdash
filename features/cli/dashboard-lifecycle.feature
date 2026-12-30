@@ -69,8 +69,9 @@ Feature: Start and reopen a persistent dashboard
   Scenario: Quit the dashboard without losing floating work
     Given the user is outside Zellij and has configured a conversational agent
     When the user starts a new Workdash session
+    And starts a temporary command in a tiled pane
     And leaves work in a floating scratch shell
-    And quits the dashboard before exiting the conversational agent
+    And quits the dashboard before the agent and the temporary command exit
     Then the scratch shell and its work are still available in the same tab
 
   @id:F-STARTUP-ZELLIJ-WRAPPER-S017
