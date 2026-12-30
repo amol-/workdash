@@ -1269,11 +1269,15 @@ class Zellij:
         raise AssertionError("os.execvp returned unexpectedly")
 
     @staticmethod
-    def dashboard_assistant_id(session: str) -> str | None:
+    def dashboard_assistant_id(
+        session: str, *, panes: list[dict[str, object]] | None = None
+    ) -> str | None:
         """Return the recorded assistant only while its own terminal pane still exists."""
         if record := DashboardRecords().load_assistant(session):
             tag, pane_id = record
-            pane = find_zellij_pane(_read_zellij_panes(session, timeout=1), pane_id)
+            if panes is None:
+                panes = _read_zellij_panes(session, timeout=1)
+            pane = find_zellij_pane(panes, pane_id)
             # Zellij can reassign terminal IDs when restoring a saved session.
             if (
                 pane is not None
@@ -1282,6 +1286,27 @@ class Zellij:
             ):
                 return pane_id
         return None
+
+    @staticmethod
+    def dashboard_needs_tiled_anchor(session: str, pane_id: str) -> bool:
+        """A tab with floating work needs a tile that outlives the assistant."""
+        panes = _read_zellij_panes(session)
+        dashboard = find_zellij_pane(panes, pane_id)
+        if dashboard is None or dashboard.get("is_floating"):
+            return False
+        assistant = find_zellij_pane(panes, Zellij.dashboard_assistant_id(session, panes=panes))
+        others = [
+            pane
+            for pane in panes
+            if pane is not dashboard and pane.get("tab_id") == dashboard.get("tab_id")
+        ]
+        return any(pane.get("is_floating") for pane in others) and not any(
+            pane is not assistant
+            and not pane.get("is_plugin")
+            and not pane.get("is_floating")
+            and not pane.get("is_suppressed")
+            for pane in others
+        )
 
     @staticmethod
     def start_dashboard_assistant(
@@ -1711,7 +1736,8 @@ class Zellij:
                 "Cannot reopen Workdash in a fullscreen tab; exit fullscreen and retry."
             )
         placement = ()
-        if tab.get("selectable_tiled_panes_count") or tab.get("selectable_floating_panes_count"):
+        # The assistant must not be the last tile when it exits on its own.
+        if tab.get("selectable_tiled_panes_count", 0) > 1:
             placement = _FLOAT_WITHOUT_RELAYOUT
             print("Existing panes: opening Workdash in a floating pane.", flush=True)
         _run_launch_command(
@@ -1813,6 +1839,14 @@ class Zellij:
                 capture_output=True,
                 timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
             )
+            if any(
+                other is not pane
+                and other.get("tab_id") == pane["tab_id"]
+                and other.get("is_fullscreen")
+                for other in panes
+            ):
+                print("Warning: dashboard focus deferred; exit fullscreen to focus it.", flush=True)
+                return False
             focus = subprocess.run(
                 [
                     zellij,

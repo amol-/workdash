@@ -65,6 +65,14 @@ Feature: Start and reopen a persistent dashboard
     Then the reopened dashboard is usable and the existing conversational agent pane remains open
     And no idle shells were added
 
+  @id:F-CLI-DASHBOARD-LIFECYCLE-S043 @private_zellij_server
+  Scenario: Quit the dashboard without losing floating work
+    Given the user is outside Zellij and has configured a conversational agent
+    When the user starts a new Workdash session
+    And leaves work in a floating scratch shell
+    And quits the dashboard before exiting the conversational agent
+    Then the scratch shell and its work are still available in the same tab
+
   @id:F-STARTUP-ZELLIJ-WRAPPER-S017
   Scenario: Refresh from a sibling shell without replacing the running dashboard
     Given the user is outside Zellij and has configured a conversational agent

@@ -1199,6 +1199,39 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
         filter_items(dashboard)
         verify_shell_draft(shell)
 
+    def scratch_snapshot(pane, marker):
+        type_in(pane, f'printf "{marker}:%s:%s\\n" "$$" "$draft"', enter=True)
+        text = wait_for(
+            lambda: screen(pane),
+            lambda output: any(line.startswith(f"{marker}:") for line in output.splitlines()),
+            "scratch shell did not respond",
+        )
+        _, pid, draft = next(
+            line for line in text.splitlines() if line.startswith(f"{marker}:")
+        ).split(":")
+        panes = json.loads(pane_response())
+        current = next(p for p in panes if not p["is_plugin"] and f"terminal_{p['id']}" == pane)
+        return (
+            pid,
+            draft,
+            tuple(
+                current[field]
+                for field in (
+                    "tab_id",
+                    "is_floating",
+                    "pane_x",
+                    "pane_y",
+                    "pane_columns",
+                    "pane_rows",
+                )
+            ),
+        )
+
+    def open_scratch():
+        pane = action("new-pane", "--floating", "--pinned", "false", "--name", "scratch").strip()
+        type_in(pane, "draft=work-in-progress", enter=True)
+        return pane, scratch_snapshot(pane, "BEFORE")
+
     def quit_in_pane(pane, *, invoking_shell=False):
         type_in(pane, "q")
         if invoking_shell:
@@ -1277,6 +1310,10 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
             "type_in": type_in,
             "filter_items": filter_items,
             "quit_in_pane": quit_in_pane,
+            "start": start,
+            "screen": screen,
+            "open_scratch": open_scratch,
+            "scratch_snapshot": scratch_snapshot,
             "terminal_layout": terminal_layout,
             "verify_shell_draft": verify_shell_draft,
             "close_first_terminal": close_first_terminal,
@@ -2368,22 +2405,63 @@ def test_reattach_does_not_cancel_fullscreen_to_start_an_assistant(tmp_path):
             dashboard, assistant = lifecycle["launch_dashboard"]()
             action = lifecycle["action"]
             action("close-pane", "-p", assistant)
-            action("new-pane", "--name", "work shell")
-            action("toggle-fullscreen", "--pane-id", dashboard)
+            shell = action("new-pane", "--name", "work shell").strip()
+            action("focus-pane-id", shell, check=False)
+            lifecycle["wait_for"](
+                lambda: action("list-clients"),
+                lambda clients: any(
+                    row.split()[1:2] == [shell] for row in clients.splitlines()[1:]
+                ),
+                "work shell did not receive focus",
+            )
+            action("toggle-fullscreen", "--pane-id", shell)
 
-            def fullscreen_pane():
-                panes = json.loads(action("list-panes", "--json", "--all"))
-                return next(
-                    (f"terminal_{pane['id']}" for pane in panes if pane.get("is_fullscreen")),
-                    None,
+            def shell_is_fullscreen():
+                tab = next(
+                    t for t in json.loads(action("list-tabs", "--json")) if t["name"] == "dashboard"
+                )
+                clients = action("list-clients").splitlines()[1:]
+                return (
+                    tab["is_fullscreen_active"]
+                    and clients
+                    and all(row.split()[1:2] == [shell] for row in clients)
                 )
 
-            assert fullscreen_pane() == dashboard
+            assert shell_is_fullscreen()
             layout = lifecycle["terminal_layout"]()
             lifecycle["reattach"]((dashboard, assistant))
-            assert fullscreen_pane() == dashboard
+            assert shell_is_fullscreen()
             assert lifecycle["terminal_layout"]() == layout
             assert lifecycle["assistant_id"]() is None
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_reopened_dashboard_keeps_scratch_shell_alive_after_assistant_exit(tmp_path):
+    with _private_socket_dir() as sockets:
+        for lifecycle in dashboard_restart(tmp_path, sockets):
+            dashboard, assistant = lifecycle["launch_dashboard"]()
+            lifecycle["filter_items"](dashboard)
+            lifecycle["quit_in_pane"](dashboard)
+            lifecycle["wait_for"](
+                lifecycle["terminal_layout"],
+                lambda layout: layout.keys() == {assistant},
+                "original TUI did not close",
+            )
+            scratch, original = lifecycle["open_scratch"]()
+            lifecycle["start"]("--debug")
+            layout = lifecycle["wait_for"](
+                lifecycle["terminal_layout"],
+                lambda layout: any(title == "workdash tui" for _, title in layout.values()),
+                "dashboard did not reopen",
+            )
+            reopened = next(pane for pane, (_, title) in layout.items() if title == "workdash tui")
+            lifecycle["filter_items"](reopened)
+            assert lifecycle["assistant_id"]() == assistant
+            lifecycle["type_in"](assistant, "exit", enter=True)
+            lifecycle["wait_for"](
+                lifecycle["assistant_id"], lambda pane: pane is None, "assistant did not exit"
+            )
+            assert lifecycle["scratch_snapshot"](scratch, "AFTER") == original
 
 
 @pytest.mark.parametrize("in_place", [False, True], ids=["dashboard", "assistant"])

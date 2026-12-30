@@ -877,11 +877,25 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
 
     # Run in place so quitting reveals the invoking shell without a layout repair.
     result = commands._run_dashboard(control_address, session, records=records, previous=previous)
-    if result == 0 and not options.persistent_pane:
-        print(
-            "Dashboard exited. Ctrl+Q quits the entire Zellij session and all its panes.",
-            flush=True,
-        )
+    if result == 0:
+        if not options.persistent_pane:
+            print(
+                "Dashboard exited. Ctrl+Q quits the entire Zellij session and all its panes.",
+                flush=True,
+            )
+        elif pane_id := os.getenv("ZELLIJ_PANE_ID"):
+            try:
+                keep_anchor = launcher.zellij.dashboard_needs_tiled_anchor(session, pane_id)
+            except RuntimeError as error:
+                print(f"Warning: cannot check the Zellij layout: {error}", flush=True)
+                keep_anchor = True
+            if keep_anchor:
+                print(
+                    "Dashboard exited. Keeping this shell open to preserve floating panes.",
+                    flush=True,
+                )
+                shell = os.environ.get("SHELL") or "/bin/sh"
+                os.execvp(shell, [shell, "-i"])
     return result
 
 

@@ -871,6 +871,34 @@ def _existing_session(dashboard_lifecycle):
     return dashboard_lifecycle, panes, assistant_id
 
 
+@when("leaves work in a floating scratch shell", target_fixture="scratch_work")
+def _leave_work_in_floating_shell(dashboard_lifecycle):
+    return dashboard_lifecycle["open_scratch"]()
+
+
+@when("quits the dashboard before exiting the conversational agent")
+def _quit_before_exiting_agent(dashboard_lifecycle, original_panes):
+    dashboard, assistant = original_panes
+    dashboard_lifecycle["type_in"](dashboard, "q")
+    dashboard_lifecycle["wait_for"](
+        lambda: dashboard_lifecycle["screen"](dashboard),
+        lambda text: "preserve floating panes" in text,
+        "no shell kept to preserve floating work",
+    )
+    dashboard_lifecycle["type_in"](assistant, "exit", enter=True)
+    dashboard_lifecycle["wait_for"](
+        dashboard_lifecycle["terminal_layout"],
+        lambda layout: assistant not in layout,
+        "assistant pane did not exit",
+    )
+
+
+@then("the scratch shell and its work are still available in the same tab")
+def _scratch_work_survives(dashboard_lifecycle, scratch_work):
+    pane, original = scratch_work
+    assert dashboard_lifecycle["scratch_snapshot"](pane, "AFTER") == original
+
+
 @given("a dashboard is running alongside a sibling shell", target_fixture="original_panes")
 def _dashboard_with_sibling_shell(dashboard_lifecycle):
     return dashboard_lifecycle["launch_legacy_dashboard"]()
