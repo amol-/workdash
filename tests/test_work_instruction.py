@@ -346,7 +346,7 @@ def test_review_instructions_require_fix_or_explanation_and_resolution() -> None
         "request re-review from each reviewer whose changes-requested review you addressed" in text
     )
     assert '422 "Review cannot be requested from pull request author"' in text
-    assert "do not retry it in a loop; report it once as the blocker and stop" in text
+    assert "skip that request and continue" in text
 
 
 def test_autonomous_implementation_distinguishes_todos_from_ordinary_issues() -> None:
