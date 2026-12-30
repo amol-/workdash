@@ -89,7 +89,8 @@ Inside Zellij, the dashboard requires the address inherited from its launcher.
 Workdash leaves existing panes in their tabs and reuses a running conversational agent it already tracks.
 When adding a tiled pane would rearrange other panes, Workdash opens a floating pane instead.
 
-Before moving the dashboard out of a Zellij tab with floating work, leave another tiled pane there that will stay open when the assistant exits.
+Before floating the dashboard or moving it out of a tab with floating work, leave a non-assistant
+pane tiled in that tab so it stays open when the assistant exits.
 
 When upgrading an existing Zellij session, close just the old Workdash plugin pane if it is still present;
 no session restart is needed. An old untracked assistant keeps its conversation and may stay open
@@ -115,7 +116,7 @@ Each row is an issue or pull request; one row is marked `*` as the suggested nex
 | `e` | Edit menu: open a configured editor (or a branch diff) on the item's worktree. |
 | `d` | Start an autodispatch session on the selected issue: the agent implements it, reviews the resulting PR, and loops until done. On a todo (TD) row, close the todo instead. While a session is selected in the progress section, `m` toggles its automerge and `r` retries a failed one, resuming its scope with the same settings. |
 | `t` | Track menu for the selected item: include work by URL, capture a todo (created as an issue in your todo repository), or pin/unpin the item to keep it at the top of the list. |
-| `q` | Quit the dashboard; other panes keep running. Workdash leaves a shell if it is needed to keep floating panes open. |
+| `q` | Quit the dashboard. A Workdash-created tiled pane becomes a shell; a Workdash-created floating pane closes. An existing invoking shell stays open. |
 
 ## Workdash CLI
 

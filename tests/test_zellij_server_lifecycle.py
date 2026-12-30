@@ -1009,12 +1009,20 @@ def test_resurrected_work_panes_and_later_tabs_survive_another_exit(
     )
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        panes = json.loads(run("--session", name, "action", "list-panes", "--json", "--all").stdout)
-        if not any(p["id"] == dashboard["id"] and not p["is_plugin"] for p in panes):
+        if dashboard["is_floating"]:
+            panes = json.loads(
+                run("--session", name, "action", "list-panes", "--json", "--all").stdout
+            )
+            if not any(p["id"] == dashboard["id"] and not p["is_plugin"] for p in panes):
+                break
+        elif (
+            "Returning to a shell"
+            in run("--session", name, "action", "dump-screen", "--pane-id", dashboard_id).stdout
+        ):
             break
         time.sleep(0.1)
     else:
-        pytest.fail("dashboard pane did not close")
+        pytest.fail("dashboard did not quit")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux controller-death cleanup")

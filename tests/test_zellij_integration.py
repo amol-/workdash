@@ -780,20 +780,12 @@ def dashboard_address_recovery(tmp_path, sockets, *, listens=(), implicit_socket
                 pytest.fail("Dashboard did not quit after pressing q")
             time.sleep(0.1)
 
-        expected = panes.keys() - {dashboard}
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                remaining = terminal_panes()
-            except json.JSONDecodeError:
-                pass
-            else:
-                if dashboard not in remaining and expected <= remaining.keys():
-                    break
+        while _SHELL_READY.rstrip() not in action("dump-screen", "--pane-id", pane):
+            assert time.monotonic() < deadline, "dashboard did not return to its tiled shell"
             time.sleep(0.1)
-        else:
-            pytest.fail("dashboard pane did not close with the other panes intact")
-        assert remaining.keys() == expected
+        remaining = terminal_panes()
+        assert remaining.keys() == panes.keys()
         return dashboard, remaining
 
     original_clients = []
@@ -1164,7 +1156,12 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
 
     def reopen_dashboard(panes):
         dashboard, shell = panes
-        quit_in_pane(dashboard)
+        dashboard_pane_state = next(
+            pane
+            for pane in terminal_panes(pane_response())
+            if f"terminal_{pane['id']}" == dashboard
+        )
+        quit_in_pane(dashboard, floating=dashboard_pane_state["is_floating"])
         start("--debug")
         reopened, _ = dashboard_pane("--debug")
         return f"terminal_{reopened['id']}", shell
@@ -1232,13 +1229,19 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
         type_in(pane, "draft=work-in-progress", enter=True)
         return pane, scratch_snapshot(pane, "BEFORE")
 
-    def quit_in_pane(pane, *, invoking_shell=False):
+    def quit_in_pane(pane, *, floating=False):
         type_in(pane, "q")
-        if invoking_shell:
-            wait_for(lambda: screen(pane), lambda text: "Ctrl+Q" in text, "dashboard did not quit")
+        if floating:
+            wait_for(
+                terminal_layout,
+                lambda layout: pane not in layout,
+                "floating dashboard pane did not close",
+            )
         else:
             wait_for(
-                terminal_layout, lambda layout: pane not in layout, "dashboard pane did not close"
+                lambda: screen(pane),
+                lambda text: _SHELL_READY.rstrip() in text,
+                "dashboard did not return to its shell",
             )
 
     def terminal_layout():
@@ -2442,6 +2445,7 @@ def test_reopened_dashboard_keeps_scratch_shell_alive_after_assistant_exit(tmp_p
             dashboard, assistant = lifecycle["launch_dashboard"]()
             lifecycle["filter_items"](dashboard)
             lifecycle["quit_in_pane"](dashboard)
+            lifecycle["action"]("close-pane", "-p", dashboard)
             lifecycle["wait_for"](
                 lifecycle["terminal_layout"],
                 lambda layout: layout.keys() == {assistant},
@@ -2535,7 +2539,6 @@ def test_external_restart_leaves_fullscreen_work_tab_untouched(tmp_path):
             work = action("new-pane", "--tab-id", tab, "--name", "work shell").strip()
             action("toggle-fullscreen", "--pane-id", work)
             layout = lifecycle["terminal_layout"]()
-            del layout[dashboard]
             lifecycle["quit_in_pane"](dashboard)
             lifecycle["wait_for"](
                 lifecycle["terminal_layout"],
@@ -2600,7 +2603,7 @@ def test_start_from_work_tab(tmp_path, quit_first):
                     **before,
                     replacement: ("work", "workdash assistant"),
                 }
-                lifecycle["quit_in_pane"](work_id, invoking_shell=True)
+                lifecycle["quit_in_pane"](work_id)
                 lifecycle["verify_shell_draft"](work_id)
                 return
             panes = lifecycle["wait_for"](

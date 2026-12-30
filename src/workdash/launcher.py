@@ -1275,16 +1275,10 @@ class Zellij:
         return _format_zellij_pane_id(pane["id"]) if pane is not None else None
 
     @staticmethod
-    def dashboard_needs_tiled_anchor(session: str, pane_id: str) -> bool:
-        """Keep the tiled dashboard pane if floating panes would still depend on a tile."""
-        panes = _read_zellij_panes(session)
-        dashboard = find_zellij_pane(panes, pane_id)
-        if dashboard is None or dashboard.get("is_floating"):
-            return False
-        return any(
-            pane.get("is_floating") and pane.get("tab_id") == dashboard.get("tab_id")
-            for pane in panes
-        )
+    def dashboard_is_floating(session: str, pane_id: str) -> bool:
+        """Check whether the exiting dashboard is in a floating pane."""
+        pane = find_zellij_pane(_read_zellij_panes(session), pane_id)
+        return pane is not None and pane.get("is_floating") is True
 
     @staticmethod
     def start_dashboard_assistant(

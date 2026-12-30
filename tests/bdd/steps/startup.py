@@ -384,7 +384,7 @@ def _restart_in_dashboard_shell(dashboard_lifecycle):
     dashboard_lifecycle["type_in"](shell, "draft=work-in-progress", enter=True)
     dashboard_lifecycle["type_in"](shell, "workdash", enter=True)
     dashboard_lifecycle["filter_items"](shell)
-    dashboard_lifecycle["quit_in_pane"](shell, invoking_shell=True)
+    dashboard_lifecycle["quit_in_pane"](shell)
     dashboard_lifecycle["type_in"](shell, "workdash", enter=True)
     return shell, layout
 
@@ -399,7 +399,7 @@ def _dashboard_reopens_in_same_pane(dashboard_lifecycle, invoking_shell):
 @then("pressing `q` again returns to the same shell")
 def _quit_returns_to_same_shell(dashboard_lifecycle, invoking_shell):
     shell, _ = invoking_shell
-    dashboard_lifecycle["quit_in_pane"](shell, invoking_shell=True)
+    dashboard_lifecycle["quit_in_pane"](shell)
     dashboard_lifecycle["verify_shell_draft"](shell)
 
 
@@ -431,9 +431,10 @@ def _repeatedly_quit_and_reopen_dashboard(dashboard_lifecycle, original_panes):
     return dashboard_lifecycle["reopen_dashboard"](panes)
 
 
-@then("no idle shells were added")
-def _no_idle_shells(dashboard_lifecycle, reopened_panes):
-    assert dashboard_lifecycle["terminal_layout"]().keys() == set(reopened_panes)
+@then("the original dashboard pane is a shell, with no additional shells from reopening")
+def _one_dashboard_shell(dashboard_lifecycle, original_panes, reopened_panes):
+    original_dashboard, _ = original_panes
+    assert dashboard_lifecycle["terminal_layout"]().keys() == {*reopened_panes, original_dashboard}
 
 
 @then("the reopened dashboard is usable and the existing conversational agent pane remains open")
@@ -871,6 +872,36 @@ def _existing_session(dashboard_lifecycle):
     return dashboard_lifecycle, panes, assistant_id
 
 
+@when(
+    "quits the dashboard and leaves work in a new floating scratch shell",
+    target_fixture="scratch_work",
+)
+def _quit_before_opening_scratch_shell(dashboard_lifecycle, original_panes):
+    dashboard, _ = original_panes
+    dashboard_lifecycle["filter_items"](dashboard)
+    dashboard_lifecycle["type_in"](dashboard, "q")
+    dashboard_lifecycle["wait_for"](
+        lambda: (
+            dashboard_lifecycle["terminal_layout"](),
+            dashboard_lifecycle["screen"](dashboard),
+        ),
+        lambda state: dashboard not in state[0] or "Returning to a shell" in state[1],
+        "dashboard did not quit",
+    )
+    return dashboard_lifecycle["open_scratch"]()
+
+
+@when("exits the conversational agent without reopening Workdash")
+def _exit_agent_without_reopening(dashboard_lifecycle, original_panes):
+    _, assistant = original_panes
+    dashboard_lifecycle["type_in"](assistant, "exit", enter=True)
+    dashboard_lifecycle["wait_for"](
+        dashboard_lifecycle["terminal_layout"],
+        lambda layout: assistant not in layout,
+        "assistant pane did not exit",
+    )
+
+
 @when("starts a temporary command in a tiled pane", target_fixture="temporary_pane")
 def _start_temporary_command(dashboard_lifecycle):
     return dashboard_lifecycle["action"](
@@ -886,15 +917,7 @@ def _leave_work_in_floating_shell(dashboard_lifecycle):
 @when("quits the dashboard before the agent and the temporary command exit")
 def _quit_before_exiting_agent(dashboard_lifecycle, original_panes, temporary_pane):
     dashboard, assistant = original_panes
-    dashboard_lifecycle["type_in"](dashboard, "q")
-    dashboard_lifecycle["wait_for"](
-        lambda: (
-            dashboard_lifecycle["terminal_layout"](),
-            dashboard_lifecycle["screen"](dashboard),
-        ),
-        lambda state: dashboard not in state[0] or "preserve floating panes" in state[1],
-        "dashboard did not quit",
-    )
+    dashboard_lifecycle["quit_in_pane"](dashboard)
     dashboard_lifecycle["type_in"](assistant, "exit", enter=True)
     dashboard_lifecycle["type_in"](temporary_pane, "done", enter=True)
     dashboard_lifecycle["wait_for"](

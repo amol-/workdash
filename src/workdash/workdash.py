@@ -885,15 +885,12 @@ def _run_dashboard_tui(options: CLIOptions, control_address: tuple[str, int]) ->
             )
         elif pane_id := os.getenv("ZELLIJ_PANE_ID"):
             try:
-                keep_anchor = launcher.zellij.dashboard_needs_tiled_anchor(session, pane_id)
+                floating = launcher.zellij.dashboard_is_floating(session, pane_id)
             except RuntimeError as error:
                 print(f"Warning: cannot check the Zellij layout: {error}", flush=True)
-                keep_anchor = True
-            if keep_anchor:
-                print(
-                    "Dashboard exited. Keeping this shell open to preserve floating panes.",
-                    flush=True,
-                )
+                floating = False
+            if not floating:
+                print("Dashboard exited. Returning to a shell in the tiled pane.", flush=True)
                 shell = os.environ.get("SHELL") or "/bin/sh"
                 os.execvp(shell, [shell, "-i"])
     return result
