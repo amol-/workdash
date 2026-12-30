@@ -592,6 +592,131 @@ def private_live_zellij_session(monkeypatch, *, config=None, width=120):
 
 
 @pytest.mark.private_zellij_server
+def test_chat_cli_reuses_a_real_zellij_pane_and_reopens_after_it_exits(
+    tmp_path, monkeypatch, capsys
+):
+    import socket
+    from unittest.mock import MagicMock
+
+    from workdash.config import AgentConfig, WorkdashConfig
+    from workdash.control.httpserver.app import WorkdashControlServer
+    from workdash.control.session import WorkdashSession
+    from workdash.launcher import is_live_zellij_pane, zellij
+    from workdash.workdash import main
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    host = f"127.0.0.1:{port}"
+    monkeypatch.setenv("WORKDASH_HOST", host)
+    origin = tmp_path / "origin"
+    subprocess.run(["git", "init", "-b", "main", str(origin)], check=True, capture_output=True)
+
+    def head(path):
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+    def commit_upstream(message):
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+            cwd=origin,
+            check=True,
+            capture_output=True,
+        )
+        return head(origin)
+
+    initial_commit = commit_upstream("seed")
+    project = "https://git.example.com/team/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", project)
+    with private_live_zellij_session(monkeypatch) as name:
+        config = WorkdashConfig(
+            workdir=str(tmp_path / "work"),
+            agents={"stub": AgentConfig(launch="sh -c 'read -r line'")},
+        )
+        session = WorkdashSession(
+            config=config,
+            backend=MagicMock(),
+            work_items=[],
+            suggestion_markers={},
+            zellij_session=name,
+            primary_address=("127.0.0.1", port),
+        )
+        server = WorkdashControlServer(session)
+        server.start()
+        try:
+            monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:1")
+
+            def chat(group):
+                return main(["chat", project, "--group", group, "--host", host, "--json"])
+
+            def wait_for_pane(pane_id, *, live):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    panes = zellij.list_workdash_panes(name)
+                    pane = next((p for p in panes if f"terminal_{p['id']}" == pane_id), None)
+                    if (pane is not None and is_live_zellij_pane(pane)) == live:
+                        return pane
+                    time.sleep(0.05)
+                pytest.fail(f"{pane_id} did not reach live={live}: {panes}")
+
+            assert chat("discussion") == 0
+            first = json.loads(capsys.readouterr().out)
+            assert first["status"] == "launched"
+            pane = wait_for_pane(first["pane_id"], live=True)
+            assert pane["title"].startswith("chat_")
+            assert pane["pane_cwd"] == first["worktree"]
+            assert pane["tab_name"] == "discussion"
+            assert head(first["worktree"]) == initial_commit
+            new_commit = commit_upstream("advance default while chat is live")
+            assert new_commit != initial_commit
+            assert chat("different-tab") == 0
+            assert json.loads(capsys.readouterr().out) == {**first, "status": "already_running"}
+            subprocess.run(
+                [
+                    shutil.which("zellij"),
+                    "--session",
+                    name,
+                    "action",
+                    "rename-pane",
+                    "-p",
+                    first["pane_id"],
+                    "my conversation",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=5,
+            )
+            assert wait_for_pane(first["pane_id"], live=True)["title"] == "my conversation"
+            assert chat("different-tab") == 1
+            assert "restore" in capsys.readouterr().err
+            assert head(first["worktree"]) == initial_commit
+            assert wait_for_pane(first["pane_id"], live=True)["tab_name"] == "discussion"
+            zellij.send_zellij_pane_input(name, first["pane_id"], "done")
+            wait_for_pane(first["pane_id"], live=False)
+            assert chat("different-tab") == 0
+            reopened = json.loads(capsys.readouterr().out)
+            assert reopened["status"] == "launched"
+            assert reopened["worktree"] == first["worktree"]
+            assert head(reopened["worktree"]) == new_commit
+            assert wait_for_pane(reopened["pane_id"], live=True)["tab_name"] == "different-tab"
+            zellij.send_zellij_pane_input(name, reopened["pane_id"], "done")
+            wait_for_pane(reopened["pane_id"], live=False)
+        finally:
+            server.stop()
+
+
+@pytest.mark.private_zellij_server
 def test_group_tab_reuses_empty_tab_in_detached_session(monkeypatch):
     from workdash.launcher import zellij as client
 

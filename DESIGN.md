@@ -127,5 +127,23 @@ persistent checkout. Concurrent setup waits for the lock even across repositorie
 Release the lock before refreshing an existing checkout or running the action.
 Passive file reads do not create or lock a checkout and may see incomplete files.
 
+Project chat uses a dedicated detached checkout under `workdir/chats/` and an
+independent backing clone under `workdir/chats/base/`, both keyed by normalized
+GitHub shorthand or the exact Git locator. This can duplicate cloning and storage
+rather than inferring URL equivalence or sharing refs with item work.
+
+Chat's read-only instruction is a prompt, not a sandbox. A live pane is reused
+in place by its exact launch title, without Git activity. If another live pane
+occupies the checkout, close it or restore the original chat title before retrying.
+A new pane fetches remote `HEAD` before replacing the old snapshot. Modified,
+untracked, or ignored files block replacement; commits made in chat are not preserved.
+`launched` means the pane opened, not that the configured agent started or is still running.
+
+Chat requests serialize pane lookup through launch in this dashboard, not
+across processes or against pane changes in Zellij. A pane that exits during
+lookup or is not visible yet can defeat reuse; do not add launch tracking to
+close that race. A first clone can delay other control requests on that
+listener and checkout setup elsewhere; chat does not start a background job.
+
 Git checkout hooks are supported on a best-effort basis. Hooks must not wait
 for a response from the Workdash dashboard while checkout setup is in progress.

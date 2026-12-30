@@ -765,7 +765,13 @@ class GitHelper:
             ) from exc
 
     def create_worktree(
-        self, main_path: Path, wt_path: Path, branch: str | None, start_point: str
+        self,
+        main_path: Path,
+        wt_path: Path,
+        branch: str | None,
+        start_point: str,
+        *,
+        preserve_local_files: bool = False,
     ) -> None:
         # Rollback owns only artifacts created by this attempt at a fresh destination.
         if os.path.lexists(wt_path):
@@ -791,8 +797,12 @@ class GitHelper:
             if new_branch is not None:
                 self.set_branch_upstream(main_path, new_branch)
         except BaseException as exc:
-            # Only disposable analysis and review checkouts are detached.
-            self.rollback_worktree(main_path, wt_path, new_branch=new_branch, force=branch is None)
+            self.rollback_worktree(
+                main_path,
+                wt_path,
+                new_branch=new_branch,
+                force=branch is None and not preserve_local_files,
+            )
             if branch is not None and isinstance(exc, FileNotFoundError):
                 raise RuntimeError(
                     f"Failed to create worktree for branch {branch}: "
@@ -812,20 +822,6 @@ class GitHelper:
         removing = not force
         try:
             if wt_path.exists():
-                # Git's non-forced removal still deletes ignored files.
-                if (
-                    not force
-                    and subprocess.run(
-                        ["git", "status", "--porcelain", "--untracked-files=normal", "--ignored"],
-                        cwd=wt_path,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    ).stdout
-                ):
-                    raise WorktreeRemovalError(
-                        wt_path, "contains modified, untracked, or ignored files"
-                    )
                 self.remove_worktree(main_path, wt_path, force=force)
             removing = False
             if new_branch is not None and self.local_branch_exists(main_path, new_branch):
@@ -838,7 +834,7 @@ class GitHelper:
                     capture_output=True,
                     text=True,
                 )
-        except (subprocess.CalledProcessError, OSError) as exc:
+        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
             detail = (
                 (exc.stderr or "").strip()
                 if isinstance(exc, subprocess.CalledProcessError)
@@ -851,7 +847,22 @@ class GitHelper:
             ) from exc
 
     def remove_worktree(self, main_path: Path, wt_path: Path, *, force: bool = False) -> None:
-        """Remove a worktree, leaving Git errors to the caller's cleanup policy."""
+        """Remove a worktree only if clean, unless explicitly forced."""
+        # Git's non-forced removal still deletes ignored files.
+        if (
+            not force
+            and subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=normal", "--ignored"],
+                cwd=wt_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        ):
+            raise RuntimeError(
+                f"Cannot remove worktree {wt_path}: it contains modified, untracked, "
+                "or ignored files. Save and remove the local changes before retrying."
+            )
         args = ["--force"] if force else []
         subprocess.run(
             ["git", "worktree", "remove", *args, str(wt_path)],

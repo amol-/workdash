@@ -6,6 +6,7 @@ import base64
 import logging
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from importlib.metadata import version
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .. import agent_execution, launcher
@@ -54,10 +56,12 @@ from ..repo_resolver import dashboard_items, validate_repository_selectors
 from ..repo_worktree import (
     PullRequestCheckout,
     analysis_worktree,
+    chat_worktree_path,
     ensure_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
     get_merge_base,
+    prepare_chat_worktree,
     prepare_detached_worktree,
     select_existing_pull_request_checkout,
     select_pull_request_checkout,
@@ -229,6 +233,7 @@ class WorkdashSession:
         self.autodispatch_completed_callback: Callable[[AutodispatchCompletion], None] | None = None
         self._lock = threading.RLock()
         self._todo_lock = threading.Lock()
+        self._chat_lock = threading.Lock()
         # Normalized worktree path -> monotonic deadline of an unconfirmed agent launch.
         self._unconfirmed_launches: dict[str, float] = {}
         # Pane IDs this server launched without autoclose (TUI, CLI, or API manual
@@ -980,6 +985,101 @@ class WorkdashSession:
                 future.set_exception(error)
             raise
         return started.copy()
+
+    def chat(
+        self, *, project: str, agent: str | None = None, group: str | None = None
+    ) -> dict[str, object]:
+        """Reuse a project's chat pane or launch one in a fresh read-only snapshot."""
+        _validate_group(group)
+        project = project.strip()
+        if parse_item_target(project) is not None:
+            raise WorkdashControlError(
+                "invalid_target",
+                "Chat needs a project repository, not an issue or pull request.",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        identity = self.git.repository_identity(project)
+        if not is_todo_target(project) or identity is None or project.startswith("-"):
+            raise WorkdashControlError(
+                "invalid_target",
+                "Chat needs a GitHub owner/repo or a supported Git URL (HTTPS, SSH, or git).",
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        if "://" in project:
+            url = urlsplit(project)
+            if url.password is not None or (
+                url.username is not None and url.scheme not in {"https", "ssh"}
+            ):
+                raise WorkdashControlError(
+                    "invalid_target",
+                    "Do not include credentials in a chat URL; configure authentication in Git.",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+        backend, repository = identity
+        github_project = backend == "github.com" or (
+            backend == "github.com:443" and project.lower().startswith("https://")
+        )
+        if github_project:
+            if not is_repository_name(repository):
+                raise WorkdashControlError(
+                    "invalid_target",
+                    "Chat needs a GitHub repository, not a page within it.",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+            repository = repository.lower()
+        path = chat_worktree_path(self.config.workdir, project)
+        result = {"project": project, "backend": backend, "worktree": str(path)}
+        title = _zellij_pane_name_for_work_action("chat", str(path))
+        # Prefer reusing a visible pane over adding launch confirmation or recovery state.
+        with self._chat_lock:
+            live = [pane for pane in self._live_panes("Chat agents") if is_live_zellij_pane(pane)]
+            pane = next((p for p in live if p.get("title") == title), None)
+            if pane is not None:
+                pane_id = launcher._format_zellij_pane_id(pane.get("id"))
+                if pane_id is None:
+                    raise WorkdashControlError(
+                        "zellij_unavailable",
+                        f"Zellij reported a live chat for {project} without a pane ID.",
+                        status=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                return {**result, "status": "already_running", "pane_id": pane_id}
+            checkout = Path(_normalized_path(path))
+            if any(
+                isinstance(cwd := p.get("pane_cwd"), str)
+                and Path(_normalized_path(cwd)).is_relative_to(checkout)
+                for p in live
+            ):
+                raise WorkdashControlError(
+                    "chat_checkout_occupied",
+                    f"The chat checkout at {path} is occupied. Close the pane or restore its "
+                    f"original chat title ({title}) before retrying.",
+                    status=HTTPStatus.CONFLICT,
+                )
+            commands = self.config.code_agent_launch_command_tokens(
+                self._select_coding_agent(agent)
+            )
+            prepare_chat_worktree(project, path, git=self.git, github=self.backend.github_client)
+            prompt = render_prompt(
+                "project_chat.txt",
+                assistant_prompt=render_prompt(
+                    "conversational_agent.txt",
+                    skill_path=Path(__file__).resolve().parents[1]
+                    / "skills/workdash-control/SKILL.md",
+                ).strip(),
+                repository_url=f"https://github.com/{project}" if ":" not in project else project,
+                backend=backend,
+                github_project=github_project,
+                todo_target=shlex.quote(project),
+            ).strip()
+            launch = agent_execution.executor.launch(
+                str(path),
+                prompt,
+                agent_command_tokens=commands,
+                zellij_session=self.zellij_session,
+                group=group or repository.rsplit("/", 1)[-1],
+                work_action="chat",
+            )
+        return {**result, "status": "launched", "pane_id": launch.pane_id}
 
     def code(
         self,
@@ -2512,13 +2612,13 @@ class WorkdashSession:
             status=HTTPStatus.BAD_REQUEST,
         )
 
-    def _live_panes(self) -> list[dict[str, object]]:
+    def _live_panes(self, action: str = "Coding agents") -> list[dict[str, object]]:
         """Return the Zellij panes, failing closed when they cannot be read."""
 
         if not self.zellij_session:
             raise WorkdashControlError(
                 "zellij_session_required",
-                "Coding agents need a known Workdash Zellij session to check for running agents.",
+                f"{action} need a known Workdash Zellij session to check for running agents.",
                 status=HTTPStatus.CONFLICT,
             )
         try:
@@ -2526,7 +2626,7 @@ class WorkdashSession:
         except RuntimeError as error:
             raise WorkdashControlError(
                 "zellij_unavailable",
-                f"Cannot check for running coding agents: {error}",
+                f"Cannot check for running {action.lower()}: {error}",
                 status=HTTPStatus.SERVICE_UNAVAILABLE,
             ) from error
 
