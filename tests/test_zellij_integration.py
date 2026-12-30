@@ -952,6 +952,8 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, agent_launch=No
     name = _session_name_for_address(address)
     clients = []
     pty_output = {}
+    clutter_warning = b"Other panes: skipped the 50/50 split."
+    clients_warned = set()
 
     def start(*args):
         clients.append(_start_dashboard_terminal(script, env, *args))
@@ -989,8 +991,11 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, agent_launch=No
             for _, fd in clients:
                 if select.select([fd], [], [], 0)[0]:
                     try:
-                        chunk = os.read(fd, 65536)
-                        pty_output[fd] = (pty_output.get(fd, b"") + chunk)[-4000:]
+                        output = pty_output.get(fd, b"") + os.read(fd, 65536)
+                        # Redraws can evict the warning before the scenario checks it.
+                        if clutter_warning in output:
+                            clients_warned.add(fd)
+                        pty_output[fd] = output[-4000:]
                     except OSError as error:
                         if error.errno != errno.EIO:
                             raise
@@ -1079,8 +1084,8 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, agent_launch=No
 
     def verify_clutter_warning():
         wait_for(
-            lambda: pty_output.get(clients[-1][1], b""),
-            lambda text: b"Other panes: skipped the 50/50 split." in text,
+            lambda: clients[-1][1] in clients_warned,
+            bool,
             "no clutter warning when reattaching",
         )
 
@@ -2413,7 +2418,11 @@ def test_assistant_uses_the_dashboard_path_on_start_and_reattach(tmp_path):
             assert executable.read_text() == str(server_agent)
             tui_agent = tmp_path / "active" / "agent"
             tui_agent.parent.mkdir()
-            shutil.copy2(server_agent, tui_agent)
+            (tui_agent.parent / "workdash-test-python").symlink_to(sys.executable)
+            tui_agent.write_text(
+                "#!/usr/bin/env workdash-test-python\n" + server_agent.read_text().split("\n", 1)[1]
+            )
+            tui_agent.chmod(0o755)
 
             lifecycle["filter_items"](dashboard)
             lifecycle["quit_in_pane"](dashboard)

@@ -262,7 +262,7 @@ class WorkdashConfig:
         return _config_command_tokens(f"agents.{agent}.launch", command)
 
     def resolve_conversational_agent_command(self) -> list[str]:
-        """Resolve in the dashboard environment so Zellij need not search its own PATH."""
+        """Use the dashboard's executable and PATH, including for agent interpreters."""
         if not self.conversational_agent:
             return []
         return _resolve_assistant_command(
@@ -521,16 +521,17 @@ def _resolve_assistant_command(
     if not agent:
         return []
     executable, *args = agent
+    configured_path = dict(assignment.split("=", 1) for assignment in assignments).get("PATH")
+    path = os.environ.get("PATH", os.defpath) if configured_path is None else configured_path
     cwd = Path(workdir).expanduser().absolute()
     if os.path.dirname(executable):
         if not workdir and not os.path.isabs(executable):
             return list(command)
         resolved = which_fn(str(cwd / executable))
     else:
-        path = dict(assignment.split("=", 1) for assignment in assignments).get("PATH")
-        entries = (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep)
+        entries = path.split(os.pathsep)
         relative = any(not os.path.isabs(entry) for entry in entries)
-        if path is None and not relative:
+        if configured_path is None and not relative:
             resolved = which_fn(executable)
         elif not workdir and relative:
             return list(command)
@@ -538,6 +539,8 @@ def _resolve_assistant_command(
             resolved = shutil.which(
                 executable, path=os.pathsep.join(str(cwd / entry) for entry in entries)
             )
+    if configured_path is None:
+        assignments.append(f"PATH={path}")
     return [*assignments, resolved, *args] if resolved else []
 
 

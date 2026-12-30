@@ -125,8 +125,9 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(
     output = tmp_path / "record.json"
     agent = workdir / "bin" / executable
     agent.parent.mkdir()
+    (agent.parent / "workdash-test-python").symlink_to(sys.executable)
     agent.write_text(
-        f"#!{sys.executable}\n"
+        "#!/usr/bin/env workdash-test-python\n"
         "import json, os, sys\n"
         "from pathlib import Path\n"
         f"Path({str(output)!r}).write_text(json.dumps({{"
@@ -214,7 +215,7 @@ def test_assistant_executable_resolves_inherited_relative_path_from_workdir(monk
         conversational_agent="chat",
         workdir=str(workdir),
     )
-    assert config.resolve_conversational_agent_command() == [str(agent)]
+    assert config.resolve_conversational_agent_command() == ["PATH=assistant-bin", str(agent)]
 
 
 def test_starting_legacy_assistant_command_suggests_reconfiguration(monkeypatch, tmp_path):

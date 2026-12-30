@@ -4584,7 +4584,7 @@ def test_show_config_api_reports_session_agents_and_primary_address(monkeypatch,
     assert payload["ok"] is True
     assert payload["result"] == {
         "agents": {"analyze": ["codex", "claude"], "code": ["codex", "claude", "pi"]},
-        "conversational_agent_command": [str(agent), "--model", "custom model"],
+        "conversational_agent_command": [f"PATH={tmp_path}", str(agent), "--model", "custom model"],
         "editors": [],
         "server": {"host": "127.0.0.1", "port": 18765},
         "workdir": "~/configured-workdir",
