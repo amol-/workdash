@@ -99,3 +99,33 @@ Workdash is designed for localhost, LAN, or Tailscale use only. Its control API
 is never called through an internet proxy: requests to a loopback address bypass
 any environment proxy, and a redirect is always an error because the dashboard
 API never redirects. Do not add proxy or internet-reachability handling.
+
+## Workdir ownership
+
+Workdash exclusively manages its configured workdir, including the clones,
+checkouts, and worktrees inside it. External creation or structural changes
+are unsupported. If an operation encounters an unexpected state, report a
+clear error. Do not add checks just to detect external changes or logic to
+repair them.
+
+Base clones are for repository maintenance only. Workdash runs all work on
+items in dedicated worktrees, including every pane it launches for an item.
+If a dedicated worktree cannot be prepared, report the error; never use the
+base clone as a fallback.
+
+Only one Workdash process may use a workdir at a time. Workdash does not
+detect or coordinate multiple processes sharing a workdir.
+
+Use the user's Git and `gh` configuration. Report configuration errors rather
+than working around them.
+
+Actions that need a worktree share checkout lookup and creation. One
+process-wide lock keeps concurrent setup from writing to the same clone or
+worktree. Recheck under the lock and return only a ready checkout; roll back
+failed setup without removing local changes, including ignored files, from a
+persistent checkout. Concurrent setup waits for the lock even across repositories.
+Release the lock before refreshing an existing checkout or running the action.
+Passive file reads do not create or lock a checkout and may see incomplete files.
+
+Git checkout hooks are supported on a best-effort basis. Hooks must not wait
+for a response from the Workdash dashboard while checkout setup is in progress.

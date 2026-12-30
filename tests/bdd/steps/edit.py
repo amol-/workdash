@@ -226,7 +226,7 @@ def _run_edit(target, editor, scenario_state, monkeypatch, capsys):
 @then(parsers.parse("the command reports that {editor:w} opened in a pane for `{item_id}`"))
 def _reports_pane_editor(editor, item_id, scenario_state):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
-    worktree = Path(scenario_state["api_session"].config.workdir) / "owner_repo_1"
+    worktree = Path(scenario_state["api_session"].config.workdir) / "worktrees" / "owner_repo_1"
     [(repo_path, command, session)] = scenario_state["pane_editor_launches"]
     assert command == [editor, str(worktree)]
     assert session == "workdash-main"
@@ -241,7 +241,7 @@ def _reports_pane_editor(editor, item_id, scenario_state):
 @then("the command reports that the code editor opened on the issue's checkout")
 def _reports_direct_editor(scenario_state):
     assert scenario_state["exit_code"] == 0, scenario_state["stderr"]
-    worktree = Path(scenario_state["api_session"].config.workdir) / "owner_repo_1"
+    worktree = Path(scenario_state["api_session"].config.workdir) / "worktrees" / "owner_repo_1"
     [(tokens, cwd)] = scenario_state["direct_editor_launches"]
     assert tokens[:2] == ["code", "--new-window"]
     assert tokens[2] == cwd == str(worktree)

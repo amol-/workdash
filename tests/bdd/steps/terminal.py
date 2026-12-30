@@ -21,15 +21,15 @@ from .common import make_valid_config, run_app
 
 @given("the selected item does not have a worktree yet")
 def _no_worktree(tmp_path, scenario_state):
-    worktree = tmp_path / "owner_repo_42"
+    worktree = tmp_path / "worktrees" / "owner_repo_42"
     assert not worktree.exists()
     scenario_state["terminal_worktree"] = worktree
 
 
 @given("a plain shell is already open in that item's worktree")
 def _existing_shell(tmp_path, scenario_state):
-    worktree = tmp_path / "owner_repo_42"
-    worktree.mkdir()
+    worktree = tmp_path / "worktrees" / "owner_repo_42"
+    worktree.mkdir(parents=True)
     scenario_state["terminal_worktree"] = worktree
     scenario_state["existing_shell"] = {
         "id": 5,

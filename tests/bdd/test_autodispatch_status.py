@@ -197,8 +197,8 @@ def test_running_ready_descendant_is_not_reported_as_missing(scenario_state, mon
     github = scenario_state["github"]
     github.pull_requests.clear()
     github.add_issue("other/repo#4", parent="other/repo#3")
-    worktree = tmp_path / "other_repo_4"
-    worktree.mkdir()
+    worktree = tmp_path / "worktrees" / "other_repo_4"
+    worktree.mkdir(parents=True)
     monkeypatch.setattr(
         "workdash.control.session.existing_worktree_path",
         lambda workdir, item, **kwargs: str(worktree) if item.number == 4 else None,
@@ -962,7 +962,7 @@ def test_resume_can_merge_after_reconciliation_removes_obstructing_file(
     worktree = scenario_state["cleanup_worktree"]
     git = scenario_state["git"]
     old_head = git("rev-parse", "HEAD")
-    origin = worktree.parent / "published"
+    origin = session.config.workdir / "published"
     other = worktree.parent / "owner_repo_9"
     git("clone", "-q", str(origin), str(other))
     (other / "local.txt").write_text("Published work")
@@ -1017,7 +1017,7 @@ def test_resume_refuses_to_merge_dirty_checkout_with_unverifiable_upstream(
             "approved pull request with an existing coding pane",
         )
         scope = "owner/repo#ISSUE-1"
-        checkout = session.config.workdir / "owner_repo_1"
+        checkout = session.config.workdir / "worktrees" / "owner_repo_1"
         git = scenario_state["git"]
     if upstream == "unset":
         git("branch", "--unset-upstream")
@@ -1057,7 +1057,7 @@ def test_resumed_repair_rechecks_pr_after_skipped_launch(
     pr = github.pull_requests["owner/repo#9"]
     pr["checks"][pr["head"]] = [check_run("tests", "FAILURE")]
     panes = scenario_state["panes"]
-    worktree = session.config.workdir / "owner_repo_1"
+    worktree = session.config.workdir / "worktrees" / "owner_repo_1"
 
     def complete_checks():
         pr["checks"][pr["head"]] = [check_run("tests")]
@@ -1189,7 +1189,9 @@ def test_pinned_pr_stops_before_tenth_launch(scenario_state, monkeypatch, reques
             cleanup_next = False
             pr["checks"][pr["head"]] = [check_run("tests")]
             pr["review_decision"] = "APPROVED"
-            (session.config.workdir / "owner_repo_1" / "local.txt").write_text("Unpublished work")
+            (session.config.workdir / "worktrees" / "owner_repo_1" / "local.txt").write_text(
+                "Unpublished work"
+            )
         return state
 
     monkeypatch.setattr(session, "_review", review_completed)
@@ -1355,8 +1357,8 @@ def test_automerge_waits_for_pane_opened_during_merge_checks(
     assert in_lookup.wait(2)
     assert main(["code", "owner/repo#PR-9"]) == 0
     [(cwd, _, _, _)] = scenario_state["agent_launches"]
-    assert Path(cwd) == session.config.workdir / "owner_repo_1"
-    assert not (session.config.workdir / "owner_repo_2").exists()
+    assert Path(cwd) == session.config.workdir / "worktrees" / "owner_repo_1"
+    assert not (session.config.workdir / "worktrees" / "owner_repo_2").exists()
     if change == "push":
         git = scenario_state["git"]
         git(
@@ -1461,7 +1463,7 @@ def test_exact_pr_repair_leaves_the_other_prs_issue_checkout_untouched(
     [(cwd, prompt, _, _)] = scenario_state["agent_launches"]
     assert "https://github.com/owner/repo/pull/9" in prompt
     assert "has failing checks: tests" in prompt
-    assert Path(cwd) == session.config.workdir / "owner_repo_9"
+    assert Path(cwd) == session.config.workdir / "worktrees" / "owner_repo_9"
     assert scenario_state["git"]("branch", "--show-current", cwd=cwd) == "branch"
     competing_checkout_untouched(scenario_state)
 

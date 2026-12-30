@@ -2276,8 +2276,8 @@ def test_terminal_failure_reports_details_and_clears_progress(
 
 def test_terminal_opens_when_zellij_cannot_list_existing_panes(monkeypatch, tmp_path):
     item = _search_work_items()[0]
-    worktree = tmp_path / "owner_repo_11"
-    worktree.mkdir()
+    worktree = tmp_path / "worktrees" / "owner_repo_11"
+    worktree.mkdir(parents=True)
     session = _dashboard_session()
     session.work_items = [item]
     session.config = replace(session.config, workdir=str(tmp_path))
@@ -5772,7 +5772,9 @@ def test_external_autodispatch_start_is_acknowledged_before_background_work(tmp_
 
     session.backend.github_client.find_ready_work.side_effect = first_lookup
     monkeypatch.setattr(
-        launcher_module.zellij, "list_workdash_panes", lambda _: [{"id": 1, "title": "code_wt"}]
+        launcher_module.zellij,
+        "list_workdash_panes",
+        lambda _: [{"id": 1, "title": "code_wt"}],
     )
     monkeypatch.setattr(
         session,

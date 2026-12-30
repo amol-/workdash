@@ -8,6 +8,7 @@ Feature: Start and resume work on the dashboard
     Given an issue is selected for a repository I have not cloned
     When I press "c", choose "1" from the code menu, and decline autostart
     Then the chosen coding agent opens with the repository's current default-branch code
+    And the agent opens in a dedicated checkout for the issue
     And the agent is preloaded with the issue's GitHub context
     And the TUI reports that the session was launched for that issue
     And the agent is asked to propose a plan rather than start implementation

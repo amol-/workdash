@@ -27,8 +27,8 @@ Canonical product vocabulary used by the feature files.
 - Suggested item: The single work item the system highlights as the recommended next thing to pick up.
 - Search filter: Text the user typed in the TUI to narrow the listed work items to those whose Type, Repo, or Title column contains it. Lives only in the TUI and lasts until it is cleared or the loaded list changes.
 - Work directory: The local directory where the system keeps per-repository clones and per-item worktrees.
-- Main clone: The local clone of a tracked repository that lives directly under the work directory.
-- Worktree: A per-work-item git worktree used for analysis and coding sessions, rooted under the work directory.
+- Main clone: A per-repository clone under `workdir/base/`, used only for repository maintenance.
+- Worktree: A dedicated Git checkout for a work item. Persistent checkouts live under `workdir/worktrees/`.
 - Item document: One Markdown rendering of a GitHub issue or pull request, with its metadata, description, sub-issues, referenced items, comments and, for a pull request, its CI, reviews and review threads. Shown by `workdash view` and by activating a GitHub link in the built-in Markdown viewer.
 - View menu: The TUI menu opened with `v` for the selected work item, offering `view` (read it as an item document) and `open` (open its GitHub URL with the configured viewer).
 - Track menu: The TUI menu opened with `t` for the selected work item, grouping the list-management actions: `include` (add work by GitHub URL), `todo` (capture a todo), and `pin`/`unpin`.

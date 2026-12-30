@@ -10,9 +10,10 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import Future
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from threading import Event, Thread
+from unittest.mock import AsyncMock, MagicMock, Mock
 from wsgiref.simple_server import WSGIServer
 
 import pytest
@@ -133,6 +134,52 @@ def _no_answering_dashboard(monkeypatch):
     monkeypatch.setattr(
         "workdash.control.client.probe_dashboard_session", lambda address, **_kwargs: None
     )
+
+
+@pytest.fixture
+def checkout_setup_threads(monkeypatch):
+    """Observe contention on the real setup lock and bound worker shutdown."""
+    from workdash import repo_worktree
+
+    lock = repo_worktree._SETUP_LOCK
+    waiting = Event()
+
+    def acquire(*, blocking=True):
+        if lock.acquire(blocking=False):
+            return True
+        waiting.set()
+        return blocking and lock.acquire()
+
+    monkeypatch.setattr(
+        repo_worktree,
+        "_SETUP_LOCK",
+        MagicMock(
+            acquire=acquire,
+            release=lock.release,
+            __enter__=Mock(side_effect=acquire),
+            __exit__=Mock(side_effect=lambda *_: lock.release()),
+        ),
+    )
+    workers = []
+
+    def start(action, *args, **kwargs):
+        result = Future()
+
+        def run():
+            try:
+                result.set_result(action(*args, **kwargs))
+            except BaseException as error:
+                result.set_exception(error)
+
+        worker = Thread(target=run, daemon=True)
+        worker.start()
+        workers.append(worker)
+        return result
+
+    yield start, waiting
+    for worker in workers:
+        worker.join(timeout=5)
+    assert not any(worker.is_alive() for worker in workers)
 
 
 @pytest.fixture
@@ -322,24 +369,12 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
 
 def stub_review_git(monkeypatch, session, worktree):
     """Use a distinct checkout directory when the test is not about Git worktrees."""
-    from workdash.control import session as control
-
-    def run(command, *, cwd, **kwargs):
-        assert cwd == str(worktree)
-        if command[:4] == ["git", "worktree", "add", "--detach"]:
-            Path(command[4]).mkdir()
-        else:
-            assert command[:4] == ["git", "worktree", "remove", "--force"]
-            shutil.rmtree(command[4])
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
     (worktree / "info").mkdir()
     monkeypatch.setattr(session.git, "get_git_path", lambda path, repo: repo / path)
     monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *_: None)
+    monkeypatch.setattr(session.git, "create_worktree", lambda _repo, path, *_: path.mkdir())
     monkeypatch.setattr(
-        control,
-        "subprocess",
-        SimpleNamespace(run=run, CalledProcessError=subprocess.CalledProcessError),
+        session.git, "remove_worktree", lambda _repo, path, **_: shutil.rmtree(path)
     )
 
 

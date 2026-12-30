@@ -850,9 +850,9 @@ def test_project_reports_launch_work_in_the_viewers_session(
     config = WorkdashConfig(workdir=str(tmp_path), github_username="testuser")
     monkeypatch.setattr(view, "load_config", lambda: config)
     monkeypatch.setattr(view.subprocess, "run", fake_gh_view_run(routes, project=project))
-    worktrees = {n: tmp_path / f"owner_repo_{n}" for n in (13, 14)}
+    worktrees = {n: tmp_path / "worktrees" / f"owner_repo_{n}" for n in (13, 14)}
     for worktree in worktrees.values():
-        worktree.mkdir()
+        worktree.mkdir(parents=True)
     session = WorkdashSession(
         config=config,
         backend=SimpleNamespace(github_client=client),

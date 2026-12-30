@@ -3678,12 +3678,12 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("real subprocess"))
 
     assert _run_tui_pane(monkeypatch) == 0
-    worktree = tmp_path / "owner_repo_1"
+    worktree = tmp_path / "worktrees" / "owner_repo_1"
     cwd, command = launch_pane.call_args.args
     assert cwd == str(worktree)
     assert shlex.split(command[2]) == ["workdash", "branchdiff"]
     git.create_worktree.assert_called_once_with(
-        tmp_path / "owner_repo", worktree, "issue-1", "origin/HEAD"
+        tmp_path / "base" / "owner_repo", worktree, "issue-1", "origin/HEAD"
     )
 
 

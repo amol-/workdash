@@ -51,8 +51,8 @@ class Supervision:
             closes=("owner/repo#42",),
             checks={HEAD_SHA: [check_run("tests", "FAILURE")]},
         )
-        self.worktree = tmp_path / "owner_repo_42"
-        self.worktree.mkdir()
+        self.worktree = tmp_path / "worktrees" / "owner_repo_42"
+        self.worktree.mkdir(parents=True)
         self.now = 0.0
         self.screen = "idle\n"
         self.sequence: list[str] = []

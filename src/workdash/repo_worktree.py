@@ -1,5 +1,7 @@
 """Git worktree management for work items."""
 
+from __future__ import annotations
+
 import contextlib
 import os
 import re
@@ -7,12 +9,22 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 
-from .git import GitHelper
+from .git import GitHelper, WorktreeRemovalError
 from .github_client import GitHubClient
-from .models import WorkItem, WorkItemType, accepted_worktree_numbers, worktree_item_number
+from .models import (
+    WorkItem,
+    WorkItemKind,
+    WorkItemType,
+    accepted_worktree_numbers,
+    worktree_item_number,
+)
 
 _ISSUE_BRANCH_RE = re.compile(r"^issue-(\d+)$")
+_SETUP_LOCK = Lock()
+# Keep refused cleanups blocked for this process without managing recovery.
+_FAILED_WORKTREE_CLEANUPS: set[Path] = set()
 
 
 def main_repo_path(workdir: str, repo: str) -> Path:
@@ -21,11 +33,7 @@ def main_repo_path(workdir: str, repo: str) -> Path:
     :param str workdir: Base working directory (may use ~ for home).
     :param str repo: Repository in "owner/repo" format.
     """
-    name = GitHelper.repo_from_remote_url(repo) if ":" in repo else repo
-    parts = name.split("/")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise ValueError(f"Invalid repo format {repo!r}, expected 'owner/repo'")
-    return Path(workdir).expanduser() / f"{parts[0]}_{parts[1]}"
+    return Path(workdir).expanduser() / "base" / _repository_name(repo).replace("/", "_")
 
 
 def worktree_path(workdir: str, repo: str, number: int, *, todo: bool = False) -> Path:
@@ -37,8 +45,10 @@ def worktree_path(workdir: str, repo: str, number: int, *, todo: bool = False) -
     :param bool todo: Return the targeted todo worktree instead of the
         repository's own worktree for that number.
     """
-    main = main_repo_path(workdir, repo)
-    return main.parent / GitHelper().worktree_name(repo, number, todo=todo)
+    # Validate without passing a stripped URL that could be parsed again.
+    _repository_name(repo)
+    name = GitHelper().worktree_name(repo, number, todo=todo)
+    return _worktrees_dir(workdir) / name
 
 
 def existing_worktree_path(
@@ -49,7 +59,7 @@ def existing_worktree_path(
     git: GitHelper | None = None,
 ) -> Path | tuple[Path, int] | None:
     """Find a locally proven worktree without creating, fetching, or querying GitHub."""
-    base = Path(workdir).expanduser()
+    base = _worktrees_dir(workdir)
     if not base.is_dir():
         return None
     git = git if git is not None else GitHelper()
@@ -106,8 +116,10 @@ def existing_worktree_for_branch(
     """
     git = git if git is not None else GitHelper()
     worktree = git.find_worktree_for_branch(main_repo_path(workdir, repo), branch)
-    if worktree is not None:
-        _require_repository_paths(repo, worktree, git=git)
+    # Git also lists the maintenance clone; only item checkouts can be reused.
+    if worktree is None or worktree.resolve().parent != _worktrees_dir(workdir).resolve():
+        return None
+    _require_repository_paths(repo, worktree, git=git)
     return worktree
 
 
@@ -118,87 +130,54 @@ def ensure_worktree(
     git: GitHelper | None = None,
     github_client=None,
     todo_repository: str = "",
+    refresh: bool = True,
 ) -> str:
-    """Ensure a worktree exists for the given work item and return its path.
+    """Get or create a ready checkout, with any refresh outside the setup gate.
 
-    Clones the repository if it does not exist locally, fetches the latest
-    changes, and creates a worktree checked out to the appropriate branch.
-
-    :param str workdir: Base working directory (may use ~ for home).
-    :param WorkItem item: The work item to prepare a worktree for.
+    :param bool refresh: Refresh reused checkouts. Freshly attached local issue
+        branches always get a best-effort pull.
     """
     git = git if git is not None else GitHelper()
     github = github_client if github_client is not None else GitHubClient()
-    existing = existing_worktree_path(workdir, item, git=git)
-    if existing is not None:
-        return _update_existing_worktree(existing, item, git=git)
-
-    todo_target = item.todo_target
-    repo, branch = worktree_branch(item, github_client=github)
-    wt = worktree_path(workdir, repo, worktree_item_number(item), todo=todo_target is not None)
-    main = main_repo_path(workdir, repo)
-    _require_repository_paths(repo, main, wt, git=git)
-
-    # Check if git already tracks a worktree for this branch before creating another one.
-    git_existing = existing_worktree_for_branch(workdir, repo, branch, git=git)
-    if git_existing is not None:
-        with contextlib.suppress(subprocess.CalledProcessError, OSError):
-            git.pull_ff_only(git_existing)
-        if item.item_type == WorkItemType.PR and repo.lower() != item.repo.lower():
-            git.ensure_upstream_remote(main, item.repo)
-            git.fetch_remote(main, "upstream")
-        return str(git_existing)
-
-    if wt.exists():
-        raise RuntimeError(f"Worktree path {wt} is already occupied.")
-
-    Path(workdir).expanduser().mkdir(parents=True, exist_ok=True)
-    if not main.exists():
-        if todo_target is not None and ":" in repo:
-            git.clone_repository(repo, main)
-        else:
-            git.clone_github_repository(repo, main, github_client=github)
-    if (
-        item.item_type != WorkItemType.PR
-        and todo_target is None
-        and git.local_branch_exists(main, branch)
-    ):
-        git.create_worktree(main, wt, branch, "origin/HEAD")
-        with contextlib.suppress(subprocess.CalledProcessError, OSError):
-            git.pull_ff_only(wt)
-        return str(wt)
-    if item.item_type != WorkItemType.PR:
-        try:
-            _refresh_origin_head(main)
-        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
-            raise RuntimeError(
-                f"Cannot determine the remote default branch for {repo} in {main}; "
-                "check origin and retry."
-            ) from exc
-    git.fetch_remote(main, "origin")
-    git.fast_forward_default_branch(main)
-    if item.item_type == WorkItemType.PR:
-        _create_pull_request_worktree(main, wt, item, (branch, repo), git=git)
-    elif todo_target is not None:
-        git.create_worktree(main, wt, branch, "origin/HEAD")
-    else:
-        if not git.fetch_origin_branch(main, branch, missing_ok=True):
-            if item.repo.lower() == todo_repository.lower():
-                git.create_worktree(main, wt, branch, "origin/HEAD")
+    with _worktree_readiness():
+        checkout = _reuse_or_clone_for_item(workdir, item, git=git, github=github)
+        if isinstance(checkout, _ItemBranch) and checkout.alias is None:
+            main, wt, repo, branch = checkout.main, checkout.path, checkout.repo, checkout.branch
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            if item.item_type == WorkItemType.PR:
+                _create_pull_request_worktree(main, wt, item, (branch, repo), git=git)
                 return str(wt)
-            try:
-                github.create_issue_branch(repo, item.number, branch)
-            except RuntimeError:
-                found = False
-                with contextlib.suppress(OSError, RuntimeError):
-                    found = git.fetch_origin_branch(main, branch, missing_ok=True)
-                if not found:
-                    git.create_worktree(main, wt, branch, "origin/HEAD")
-                    return str(wt)
-            else:
-                git.fetch_origin_branch(main, branch)
-        git.create_worktree(main, wt, branch, f"origin/{branch}")
-    return str(wt)
+            if item.todo_target is not None or not git.local_branch_exists(main, branch):
+                _create_issue_worktree(
+                    main,
+                    wt,
+                    item,
+                    repo,
+                    branch,
+                    git=git,
+                    github=github,
+                    todo_repository=todo_repository,
+                )
+                return str(wt)
+            git.create_worktree(main, wt, branch, "origin/HEAD")
+            refresh = True
+
+    if isinstance(checkout, Path):
+        if refresh:
+            _refresh_item_worktree(checkout, item, git=git)
+        return str(checkout)
+    path = checkout.alias or checkout.path
+    if refresh:
+        _pull_worktree(path, git=git)
+    # Edit skips the pull, but a reused tracked fork branch still needs its PR base refs.
+    if (
+        item.item_type == WorkItemType.PR
+        and checkout.repo.lower() != item.repo.lower()
+        and (refresh or item.kind != WorkItemKind.AUTHORED_PR)
+    ):
+        git.ensure_upstream_remote(checkout.main, item.repo)
+        git.fetch_remote(checkout.main, "upstream")
+    return str(path)
 
 
 @dataclass(frozen=True)
@@ -211,27 +190,33 @@ class PullRequestCheckout:
     _head: tuple[str, str]
     _workdir: str
     _git: GitHelper
+    _issue: WorkItem
+    _explicit: bool
 
     def prepare(self, *, github_client: GitHubClient) -> str:
-        """Prepare only this checkout, keeping local work on divergence."""
-        git, path = self._git, self.path
-        if path.exists():
-            self.verify()
-            _update_existing_worktree(path, self._pr, git=git)
-        else:
-            _, repo = self._head
-            main = main_repo_path(self._workdir, repo)
-            _require_repository_paths(repo, main, path, git=git)
-            if path.exists():
-                raise RuntimeError(f"Worktree path {path} is already occupied.")
-            main.parent.mkdir(parents=True, exist_ok=True)
-            if not main.exists():
-                git.clone_github_repository(repo, main, github_client=github_client)
-            git.fetch_remote(main, "origin")
-            git.fast_forward_default_branch(main)
-            _create_pull_request_worktree(
-                main, path, self._pr, self._head, git=git, keep_on_divergence=True
+        """Prepare only this checkout, keeping verified local work on divergence."""
+        path, git = self.path, self._git
+        with _worktree_readiness():
+            selection = select_pull_request_checkout(
+                self._workdir, self._issue, self._pr, self._head, explicit=self._explicit, git=git
             )
+            _require_ready_worktree(selection.path)
+            if selection.path != path:
+                raise RuntimeError(
+                    f"The checkout for {self._pr.repo}#PR-{self._pr.number} changed from "
+                    f"{path} to {selection.path}. Retry to check the new path for claims."
+                )
+            if not path.exists():
+                _, repo = self._head
+                main = main_repo_path(self._workdir, repo)
+                _require_repository_paths(repo, main, git=git)
+                _clone_item_base(main, repo, self._pr, git=git, github=github_client)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _create_pull_request_worktree(main, path, self._pr, self._head, git=git, exact=True)
+                return str(path)
+            self.verify()
+
+        _refresh_item_worktree(path, self._pr, git=git)
         self.verify()
         return str(path)
 
@@ -269,7 +254,31 @@ def select_pull_request_checkout(
     if not selected.exists():
         selected = existing_worktree_for_branch(workdir, head_repo, branch, git=git) or selected
     paths = (canonical,) if selected == canonical else (canonical, selected)
-    return PullRequestCheckout(selected, paths, pr, head, workdir, git)
+    return PullRequestCheckout(selected, paths, pr, head, workdir, git, issue, explicit)
+
+
+def select_existing_pull_request_checkout(
+    workdir: str,
+    issue: WorkItem,
+    pr: WorkItem,
+    head: tuple[str, str],
+    *,
+    explicit: bool,
+    git: GitHelper,
+) -> tuple[PullRequestCheckout, bool]:
+    """Select coding claim paths and report whether the selected checkout is published."""
+    with _worktree_readiness():
+        selection = select_pull_request_checkout(
+            workdir, issue, pr, head, explicit=explicit, git=git
+        )
+        _require_ready_worktree(selection.path)
+        return selection, selection.path.exists()
+
+
+def prepare_detached_worktree(main: Path, path: Path, commit: str, *, git: GitHelper) -> None:
+    """Prepare a fresh detached checkout, rolling back a failed add before releasing setup."""
+    with _worktree_readiness():
+        git.create_worktree(main, path, None, commit)
 
 
 def verify_pr_checkout(path: str | Path, head: tuple[str, str] | None, *, git: GitHelper) -> None:
@@ -292,49 +301,26 @@ def analysis_worktree(
             workdir, item, git=git, github_client=github_client, todo_repository=todo_repository
         )
         return
-    if existing_worktree_path(workdir, item, git=git) is not None:
-        yield ensure_worktree(
-            workdir, item, git=git, github_client=github_client, todo_repository=todo_repository
-        )
-        return
-
-    repo, branch = worktree_branch(item, github_client=github_client)
-    main = main_repo_path(workdir, repo)
-    wt = worktree_path(workdir, repo, worktree_item_number(item), todo=item.todo_target is not None)
-    _require_repository_paths(repo, main, wt, git=git)
-    if existing_worktree_for_branch(workdir, repo, branch, git=git) is not None:
-        yield ensure_worktree(
-            workdir, item, git=git, github_client=github_client, todo_repository=todo_repository
-        )
-        return
-    if wt.exists():
-        raise RuntimeError(f"Worktree path {wt} is already occupied.")
-    main.parent.mkdir(parents=True, exist_ok=True)
-    if not main.exists():
-        if item.todo_target is not None and ":" in repo:
-            git.clone_repository(repo, main)
-        else:
-            git.clone_github_repository(repo, main, github_client=github_client)
-    _refresh_origin_head(main, configure_fetch=False)
-    with tempfile.TemporaryDirectory(prefix="workdash-analysis-") as directory:
-        path = Path(directory) / wt.name
-        subprocess.run(
-            ["git", "worktree", "add", "--detach", str(path), "origin/HEAD"],
-            cwd=main,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        try:
-            yield str(path)
-        finally:
-            subprocess.run(
-                ["git", "worktree", "remove", "--force", str(path)],
-                cwd=main,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+    with contextlib.ExitStack() as cleanup:
+        with _worktree_readiness():
+            checkout = _reuse_or_clone_for_item(workdir, item, git=git, github=github_client)
+            if isinstance(checkout, Path):
+                existing = checkout
+            else:
+                existing = checkout.alias
+                if existing is None:
+                    main = checkout.main
+                    _refresh_origin_head(main, configure_fetch=False)
+                    directory = cleanup.enter_context(
+                        tempfile.TemporaryDirectory(prefix="workdash-analysis-")
+                    )
+                    path = Path(directory) / checkout.path.name
+                    git.create_worktree(main, path, None, "origin/HEAD")
+                    cleanup.callback(git.remove_worktree, main, path, force=True)
+        if existing is not None:
+            _pull_worktree(existing, git=git)
+            path = existing
+        yield str(path)
 
 
 def get_merge_base(worktree: str, *, git: GitHelper | None = None) -> str | None:
@@ -351,15 +337,116 @@ def issue_branch_number(branch: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _update_existing_worktree(existing: Path, item: WorkItem, *, git: GitHelper) -> str:
-    # Local divergence or missing upstream shouldn't block the user.
+@contextlib.contextmanager
+def _worktree_readiness():
+    """Serialize checkout readiness and setup, including failed-setup rollback."""
+    with _SETUP_LOCK:
+        try:
+            yield
+        except WorktreeRemovalError as exc:
+            _FAILED_WORKTREE_CLEANUPS.add(exc.path.resolve())
+            raise
+
+
+def _require_ready_worktree(path: Path) -> None:
+    if _FAILED_WORKTREE_CLEANUPS and path.resolve() in _FAILED_WORKTREE_CLEANUPS:
+        raise RuntimeError(
+            f"Cannot use worktree at {path}: setup failed and Git could not remove it. "
+            "Save any changes and remove the incomplete worktree before restarting Workdash."
+        )
+
+
+@dataclass(frozen=True)
+class _ItemBranch:
+    main: Path
+    path: Path
+    repo: str
+    branch: str
+    alias: Path | None
+
+
+def _reuse_or_clone_for_item(
+    workdir: str, item: WorkItem, *, git: GitHelper, github: GitHubClient
+) -> Path | _ItemBranch:
+    """Prefer locally proven work, then a branch alias, before cloning for new work."""
+    existing = existing_worktree_path(workdir, item, git=git)
+    if existing is not None:
+        _require_ready_worktree(existing)
+        return existing
+    repo, branch = worktree_branch(item, github_client=github)
+    main = main_repo_path(workdir, repo)
+    wt = worktree_path(workdir, repo, worktree_item_number(item), todo=item.todo_target is not None)
+    _require_repository_paths(repo, main, wt, git=git)
+    alias = existing_worktree_for_branch(workdir, repo, branch, git=git)
+    _require_ready_worktree(wt if alias is None else alias)
+    if alias is None:
+        if wt.exists():
+            raise RuntimeError(f"Worktree path {wt} is already occupied.")
+        _clone_item_base(main, repo, item, git=git, github=github)
+    return _ItemBranch(main, wt, repo, branch, alias)
+
+
+def _clone_item_base(
+    main: Path, repo: str, item: WorkItem, *, git: GitHelper, github: GitHubClient
+) -> None:
+    main.parent.mkdir(parents=True, exist_ok=True)
+    git.clone_repository_if_missing(
+        repo, main, github_client=github, native=item.todo_target is not None and ":" in repo
+    )
+
+
+def _pull_worktree(path: Path, *, git: GitHelper) -> None:
+    # Local divergence or a missing upstream shouldn't block reuse.
     with contextlib.suppress(subprocess.CalledProcessError, OSError):
-        git.pull_ff_only(existing)
-    # A fork's base branches are only reachable through the upstream remote.
-    if item.item_type == WorkItemType.PR and not git.repository_matches(existing, item.repo):
+        git.pull_ff_only(path)
+
+
+def _refresh_item_worktree(path: Path, item: WorkItem, *, git: GitHelper) -> None:
+    _pull_worktree(path, git=git)
+    if item.item_type == WorkItemType.PR and not git.repository_matches(path, item.repo):
         with contextlib.suppress(RuntimeError):
-            git.fetch_remote(existing, "upstream")
-    return str(existing)
+            git.fetch_remote(path, "upstream")
+
+
+def _create_issue_worktree(
+    main: Path,
+    wt: Path,
+    item: WorkItem,
+    repo: str,
+    branch: str,
+    *,
+    git: GitHelper,
+    github: GitHubClient,
+    todo_repository: str,
+) -> None:
+    try:
+        _refresh_origin_head(main)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"Cannot determine the remote default branch for {repo} in {main}; "
+            "check origin and retry."
+        ) from exc
+    git.fetch_remote(main, "origin")
+    git.fast_forward_default_branch(main)
+    if item.todo_target is not None:
+        git.create_worktree(main, wt, branch, "origin/HEAD")
+    else:
+        if not git.fetch_origin_branch(main, branch, missing_ok=True):
+            if item.repo.lower() == todo_repository.lower():
+                git.create_worktree(main, wt, branch, "origin/HEAD")
+                return
+            try:
+                github.create_issue_branch(repo, item.number, branch)
+            except RuntimeError:
+                found = False
+                with contextlib.suppress(OSError, RuntimeError):
+                    found = git.fetch_origin_branch(main, branch, missing_ok=True)
+                if not found:
+                    git.create_worktree(main, wt, branch, "origin/HEAD")
+                    return
+            else:
+                git.fetch_origin_branch(main, branch)
+        git.create_worktree(main, wt, branch, f"origin/{branch}")
 
 
 def _create_pull_request_worktree(
@@ -369,42 +456,38 @@ def _create_pull_request_worktree(
     head: tuple[str, str],
     *,
     git: GitHelper,
-    keep_on_divergence: bool = False,
+    exact: bool = False,
 ) -> None:
+    git.fetch_remote(main, "origin")
+    git.fast_forward_default_branch(main)
     branch, repo = head
     if repo.lower() != item.repo.lower():
         git.ensure_upstream_remote(main, item.repo)
         git.fetch_remote(main, "upstream")
     local_branch = git.local_branch_exists(main, branch)
     git.create_worktree(main, wt, branch, f"origin/{branch}")
-    if local_branch:
-        git.set_branch_upstream(main, branch)
-        try:
-            git.fast_forward_branch(wt, f"origin/{branch}")
-        except (subprocess.CalledProcessError, OSError) as exc:
-            if keep_on_divergence:
-                raise RuntimeError(
-                    f"Cannot update worktree {wt} to {repo}’s branch {branch}. "
-                    "Reconcile the local branch with the pull request head before retrying."
-                ) from exc
+    with contextlib.ExitStack() as setup:
+        setup.callback(git.rollback_worktree, main, wt, new_branch=None if local_branch else branch)
+        if local_branch:
+            git.set_branch_upstream(main, branch)
             try:
-                subprocess.run(
-                    ["git", "worktree", "remove", str(wt)],
-                    cwd=main,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-            except (subprocess.CalledProcessError, OSError) as cleanup_exc:
+                git.fast_forward_branch(wt, f"origin/{branch}")
+            except (subprocess.CalledProcessError, OSError) as exc:
+                if exact:
+                    verify_pr_checkout(wt, head, git=git)
+                    # A verified checkout is useful for reconciling local commits.
+                    setup.pop_all()
+                    raise RuntimeError(
+                        f"Cannot update worktree {wt} to {repo}’s branch {branch}. "
+                        "Reconcile the local branch with the pull request head before retrying."
+                    ) from exc
                 raise RuntimeError(
                     f"Failed to update {branch} from origin/{branch}; "
-                    f"remove or resolve the worktree at {wt} before retrying. "
-                    f"Cleanup failed: {cleanup_exc}"
+                    "reconcile the local branch with the pull request head before retrying."
                 ) from exc
-            raise RuntimeError(
-                f"Failed to update {branch} from origin/{branch}; "
-                "reconcile the local branch with the pull request head before retrying."
-            ) from exc
+        if exact:
+            verify_pr_checkout(wt, head, git=git)
+        setup.pop_all()
 
 
 def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
@@ -461,6 +544,18 @@ def _refresh_origin_head(main: Path, *, configure_fetch: bool = True) -> None:
         capture_output=True,
         text=True,
     )
+
+
+def _worktrees_dir(workdir: str) -> Path:
+    return Path(workdir).expanduser() / "worktrees"
+
+
+def _repository_name(repo: str) -> str:
+    name = GitHelper.repo_from_remote_url(repo) if ":" in repo else repo
+    parts = name.split("/")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Invalid repo format {repo!r}, expected 'owner/repo'")
+    return name
 
 
 def _worktree_candidates(base: Path, item: WorkItem) -> list[Path]:
