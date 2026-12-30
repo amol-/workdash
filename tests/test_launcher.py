@@ -9,7 +9,6 @@ import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -1371,43 +1370,11 @@ def test_exec_zellij_wrapped_workdash_creates_layout_then_attaches(
         < layout.index("children")
         < layout.index("zellij:status-bar")
     )
-    assert (
-        layout.index('pane split_direction="horizontal"')
-        < layout.index(
-            'pane name="workdash tui" command="/usr/local/bin/workdash" size="75%" close_on_exit=true'
-        )
-        < layout.index('pane name="workdash assistant" size="25%"')
-    )
+    assert 'pane name="workdash tui" command="/usr/local/bin/workdash" close_on_exit=true' in layout
     assert 'args "--persistent-pane" "--refresh"' in layout
     assert "kill-session" not in layout
     assert "trap " not in layout
     assert "compact-bar" not in layout
-
-
-def test_exec_zellij_wrapped_workdash_rejects_dollar_in_plugin_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, startup_config, detached_startup
-) -> None:
-    install = tmp_path / "install $HOME" / "workdash"
-    plugin = install / "plugins" / "workdash.wasm"
-    plugin.parent.mkdir(parents=True)
-    plugin.touch()
-    monkeypatch.setattr(launcher_module, "__file__", str(install / "launcher.py"))
-    monkeypatch.setattr(shutil, "which", lambda command: "/usr/bin/zellij")
-    run = MagicMock(wraps=subprocess.run)
-    monkeypatch.setattr(subprocess, "run", run)
-    attach = MagicMock(side_effect=SystemExit(0))
-    monkeypatch.setattr(launcher_module.os, "execvp", attach)
-
-    with pytest.raises(
-        RuntimeError, match=r"Reinstall Workdash in a directory without '\$'"
-    ) as error:
-        launcher_module.zellij.exec_zellij_wrapped_workdash(
-            [], lambda: startup_config, control_address=("127.0.0.1", 8765)
-        )
-
-    assert str(plugin) in str(error.value)
-    assert all(call.args[0][1] != "--layout-string" for call in run.call_args_list)
-    attach.assert_not_called()
 
 
 @pytest.mark.parametrize("source", ["home", "platform", "empty-directory"])
@@ -1562,209 +1529,60 @@ def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
         launcher_module.zellij.exec_zellij_wrapped_workdash([], control_address=("127.0.0.1", 8765))
 
 
-def _existing_session_start(
-    monkeypatch: pytest.MonkeyPatch, pane_snapshots: list[list[dict]]
-) -> tuple[list[list], list[dict]]:
-    """Run the wrapper against an existing session with no dashboard.
+@pytest.mark.parametrize(
+    ("active_count", "current_available", "expected_tab"),
+    [(0, False, "7"), (1, True, "12"), (2, True, "12"), (2, False, "8")],
+    ids=["detached", "one-active", "current-tab", "missing-current-tab"],
+)
+def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(
+    monkeypatch, active_count, current_available, expected_tab
+):
+    zellij = "zellij"
+    session = "workdash-9999"
+    address = "127.0.0.1:9999"
+    commands = []
 
-    Each entry of pane_snapshots is returned by one pane listing; the last entry
-    repeats. Returns the recorded commands and the _launch_zellij_pane kwargs.
-    """
-    from workdash.dashboard_record import DashboardRecord, DashboardRecords
-
-    with DashboardRecords().dashboard_registration(
-        DashboardRecord("workdash-8765", os.getpid(), "127.0.0.1:8765"), previous=None
-    ):
-        pass
-    commands: list[list] = []
-
-    def fake_run(command, **kwargs):
-        if command[1:] == ["--version"]:
-            return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
-        commands.append(command)
-        if command[1:3] == ["list-sessions", "--no-formatting"]:
-            return subprocess.CompletedProcess(command, 0, "workdash-8765 [Created 2m ago]\n", "")
-        if "new-tab" in command:
-            return subprocess.CompletedProcess(command, 0, "7\n", "")
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    reads = iter(pane_snapshots)
-
-    def fake_read(session):
-        try:
-            return next(reads)
-        except StopIteration:
-            return pane_snapshots[-1]
-
-    exec_calls: list[list[str]] = []
-    monkeypatch.setattr(
-        shutil, "which", lambda command: "/usr/bin/zellij" if command == "zellij" else None
-    )
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr("workdash.control.client.probe_dashboard_session", lambda address: None)
-    monkeypatch.setattr(launcher_module, "_read_zellij_panes", fake_read)
-    launched = []
-    attached = []
-
-    def fake_launch(command, **kwargs):
-        launched.append(kwargs)
-        monkeypatch.setattr(
-            launcher_module, "_dashboard_session_at", lambda *a: ("session", "127.0.0.1:8765", "9")
+    def run(command, **kwargs):
+        commands.append(command[4:])
+        output = (
+            json.dumps(
+                [
+                    {"tab_id": 7, "name": "first", "active": False},
+                    {"tab_id": 8, "name": "second", "active": active_count == 2},
+                    {"tab_id": 12, "name": "project", "active": active_count > 0},
+                ]
+            )
+            if command[4] == "list-tabs"
+            else "terminal_9"
         )
-        return "terminal_9"
+        if command[4] == "current-tab-info":
+            if not current_available:
+                raise subprocess.CalledProcessError(
+                    2, command, stderr="No active tab found for current client"
+                )
+            output = json.dumps({"tab_id": 12, "name": "project", "active": True})
+        return subprocess.CompletedProcess(command, 0, output, "")
 
-    monkeypatch.setattr(launcher_module, "_launch_zellij_pane", fake_launch)
-
-    def fake_attach(zellij, session, command, pane_id):
-        attached.append((session, pane_id))
-        raise SystemExit(0)
-
-    monkeypatch.setattr(launcher_module.Zellij, "_attach_and_focus_dashboard", fake_attach)
-    monkeypatch.setattr(launcher_module.Zellij, "_verify_session_instance", lambda *a: None)
-
-    def fake_execvp(file, args):
-        exec_calls.append(args)
-        raise SystemExit(0)
-
-    monkeypatch.setattr(launcher_module.os, "execvp", fake_execvp)
-    with pytest.raises(SystemExit):
-        launcher_module.zellij.exec_zellij_wrapped_workdash(
-            [], lambda: WorkdashConfig(), control_address=("127.0.0.1", 8765)
-        )
-    assert attached == [("workdash-8765", "9")]
-    assert len(launched) == 1 and launched[0]["name"] == "workdash tui"
-    return commands, launched
-
-
-def test_exec_zellij_wrapped_workdash_closes_stale_dashboard_pane_in_existing_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    commands, launched = _existing_session_start(
-        monkeypatch,
-        [
-            [
-                {
-                    "id": 3,
-                    "is_plugin": False,
-                    "tab_name": "dashboard",
-                    "tab_id": 0,
-                    "title": "workdash tui",
-                    "exited": True,
-                },
-                {
-                    "id": 4,
-                    "is_plugin": False,
-                    "tab_name": "dashboard",
-                    "tab_id": 0,
-                    "title": "workdash tui",
-                },
-                {
-                    "id": 5,
-                    "is_plugin": False,
-                    "tab_name": "dashboard",
-                    "tab_id": 0,
-                    "title": "shell",
-                },
-                {
-                    "id": 6,
-                    "is_plugin": False,
-                    "tab_name": "other",
-                    "tab_id": 1,
-                    "title": "workdash tui",
-                },
-                {
-                    "id": 7,
-                    "is_plugin": True,
-                    "tab_name": "dashboard",
-                    "tab_id": 0,
-                    "title": "workdash tui",
-                },
-            ],
-            # The dashboard tab survives the closes because the shell pane remains.
-            [
-                {
-                    "id": 5,
-                    "is_plugin": False,
-                    "tab_name": "dashboard",
-                    "tab_id": 0,
-                    "title": "shell",
-                },
-            ],
-        ],
+    monkeypatch.setattr(subprocess, "run", run)
+    launcher_module.Zellij._restart_dashboard_pane(
+        zellij, session, address, ["workdash"], exited=False
     )
-    closes = [c for c in commands if "close-pane" in c]
-    assert closes == [
+    assert commands == [
+        ["list-tabs", "--json"],
+        *([["current-tab-info", "--json"]] if active_count == 2 else []),
         [
-            "/usr/bin/zellij",
-            "--session",
-            "workdash-8765",
-            "action",
-            "close-pane",
-            "-p",
-            "terminal_3",
-        ],
-        [
-            "/usr/bin/zellij",
-            "--session",
-            "workdash-8765",
-            "action",
-            "close-pane",
-            "-p",
-            "terminal_4",
+            "new-pane",
+            "--tab-id",
+            expected_tab,
+            "--name",
+            "workdash tui",
+            "--close-on-exit",
+            "--",
+            "env",
+            f"WORKDASH_HOST={address}",
+            "workdash",
         ],
     ]
-    assert not any("new-tab" in c for c in commands)
-    assert launched[0]["tab_id"] == 0
-
-
-def test_exec_zellij_wrapped_workdash_recreates_dashboard_tab_closed_with_its_stale_pane(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    commands, launched = _existing_session_start(
-        monkeypatch,
-        [
-            [
-                {
-                    "id": 3,
-                    "is_plugin": False,
-                    "tab_name": "dashboard",
-                    "tab_id": 0,
-                    "title": "workdash tui",
-                    "exited": True,
-                },
-                {"id": 5, "is_plugin": False, "tab_name": "work", "tab_id": 1, "title": "shell"},
-            ],
-            # Closing the tab's last pane destroyed the dashboard tab.
-            [{"id": 5, "is_plugin": False, "tab_name": "work", "tab_id": 1, "title": "shell"}],
-        ],
-    )
-    closes = [c for c in commands if "close-pane" in c]
-    assert closes == [
-        [
-            "/usr/bin/zellij",
-            "--session",
-            "workdash-8765",
-            "action",
-            "close-pane",
-            "-p",
-            "terminal_3",
-        ],
-    ]
-    # The replacement starts as the new tab's first pane, without a shell.
-    assert launched[0]["tab_id"] is None
-    assert launched[0]["new_tab"] == "dashboard"
-
-
-def test_exec_zellij_wrapped_workdash_keeps_session_untouched_without_stale_pane(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    commands, launched = _existing_session_start(
-        monkeypatch,
-        [[{"id": 5, "is_plugin": False, "tab_name": "dashboard", "tab_id": 0, "title": "shell"}]],
-    )
-    assert not any("close-pane" in c for c in commands)
-    assert not any("new-tab" in c for c in commands)
-    assert launched[0]["tab_id"] == 0
 
 
 def test_build_launch_agent_prompt_includes_required_metadata_and_non_start_instruction() -> None:
@@ -2717,157 +2535,6 @@ def test_launch_pane_and_wait_reuses_an_existing_group_tab(
     assert commands[-1][4:9] == ["new-pane", "--tab-id", "2", "--name", "review_owner_repo_52"]
 
 
-def _pane(idx, tab_id):
-    return {"id": idx, "is_plugin": False, "tab_id": tab_id, "exited": False}
-
-
-def _workdash_plugin_pane():
-    return {
-        "id": 11,
-        "is_plugin": True,
-        "is_suppressed": True,
-        "plugin_url": f"file:{Path(launcher_module.__file__).with_name('plugins') / 'workdash.wasm'}",
-    }
-
-
-def _install_fake_zellij(monkeypatch, pipe_reply='{"ok": true}\n'):
-    """Fake subprocess.run for the workdash plugin RPC and pane listings."""
-    commands = []
-
-    def fake_run(command, **kwargs):
-        commands.append(list(command))
-        if "pipe" in command:
-            assert kwargs["stdin"] == subprocess.DEVNULL
-            if isinstance(pipe_reply, Exception):
-                raise pipe_reply
-            return subprocess.CompletedProcess(command, 0, stdout=pipe_reply, stderr="")
-        if "list-panes" in command:
-            return subprocess.CompletedProcess(
-                command, 0, stdout=json.dumps([_workdash_plugin_pane()]), stderr=""
-            )
-        if "focus-pane-id" in command or "close-pane" in command:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        raise AssertionError(command)
-
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    return commands
-
-
-def test_move_live_panes_to_group_tab_moves_existing_live_panes(monkeypatch: pytest.MonkeyPatch):
-    panes_before = [_pane(6, 1), _pane(9, 2), _workdash_plugin_pane()]
-    panes_after = [_pane(6, 2), _pane(9, 2)]
-    commands = _install_fake_zellij(monkeypatch)
-    instance = launcher_module.Zellij()
-    instance._group_tab_id = MagicMock(return_value="2")
-    instance.load_zellij_panes = MagicMock(side_effect=[panes_before, panes_after])
-
-    result = instance.move_live_panes_to_group_tab(
-        "workdash-main", ["terminal_6"], "project", context="Failed"
-    )
-
-    assert result == {"pane_ids": ["terminal_6"], "tab_name": "project", "tab_id": "2"}
-    pipe_commands = [c for c in commands if "pipe" in c]
-    assert len(pipe_commands) == 1
-    command = pipe_commands[0]
-    assert command[1:-1] == [
-        "--session",
-        "workdash-main",
-        "pipe",
-        "--name",
-        "workdash:plugin_11",
-        "--",
-    ]
-    assert command[-1].endswith("\n")
-    payload = json.loads(command[-1])
-    assert payload == {
-        "command": "move_panes",
-        "pane_ids": ["terminal_6"],
-        "target_tab_id": 2,
-    }
-
-
-def test_move_live_panes_to_group_tab_requires_plugin_loaded_in_session(monkeypatch):
-    commands = _install_fake_zellij(monkeypatch)
-    instance = launcher_module.Zellij()
-    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1)])
-    instance._group_tab_id = MagicMock(return_value="2")
-
-    with pytest.raises(
-        RuntimeError,
-        match=r"missing required Zellij workdash plugin in .*workdash-main.*press Space there",
-    ):
-        instance.move_live_panes_to_group_tab(
-            "workdash-main", ["terminal_6"], "project", context="Failed"
-        )
-
-    assert not commands
-    instance._group_tab_id.assert_not_called()
-
-
-def test_move_live_panes_to_group_tab_reports_failed_move_after_approval(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(launcher_module, "_MOVE_PANES_TIMEOUT_SECONDS", 0.3)
-    monkeypatch.setattr(launcher_module, "_MOVE_PANES_POLL_SECONDS", 0.05)
-    _install_fake_zellij(monkeypatch)
-    instance = launcher_module.Zellij()
-    instance._group_tab_id = MagicMock(return_value="2")
-    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
-
-    with pytest.raises(RuntimeError, match="panes were not moved"):
-        instance.move_live_panes_to_group_tab(
-            "workdash-main", ["terminal_6"], "project", context="Failed"
-        )
-
-
-def test_move_live_panes_to_group_tab_reports_missing_target(monkeypatch: pytest.MonkeyPatch):
-    _install_fake_zellij(monkeypatch, pipe_reply='{"ok": false, "error": "target_missing"}\n')
-    instance = launcher_module.Zellij()
-    instance._group_tab_id = MagicMock(return_value="2")
-    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
-
-    with pytest.raises(RuntimeError, match="target tab 'project' no longer exists"):
-        instance.move_live_panes_to_group_tab(
-            "workdash-main", ["terminal_6"], "project", context="Failed"
-        )
-
-
-def test_move_live_panes_to_group_tab_reports_missing_plugin(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "/usr/bin/zellij")
-    monkeypatch.setattr(launcher_module, "__file__", "/nonexistent/launcher.py")
-    instance = launcher_module.Zellij()
-    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1)])
-    instance._group_tab_id = MagicMock(return_value=2)
-
-    with pytest.raises(RuntimeError, match="missing required Zellij workdash plugin"):
-        instance.move_live_panes_to_group_tab(
-            "workdash-main", ["terminal_6"], "project", context="Failed"
-        )
-
-
-@pytest.mark.parametrize(
-    "reply,error",
-    [
-        ('{"ok": true}\n{"ok": true}\n', "invalid response"),
-        ('{"ok": 1}\n', "invalid response"),
-        (subprocess.TimeoutExpired("zellij pipe", 1), "timed out waiting"),
-    ],
-)
-def test_move_live_panes_does_not_retry_an_ambiguous_move(monkeypatch, reply, error):
-    commands = _install_fake_zellij(monkeypatch, pipe_reply=reply)
-    instance = launcher_module.Zellij()
-    instance._group_tab_id = MagicMock(return_value="2")
-    instance.load_zellij_panes = MagicMock(return_value=[_pane(6, 1), _workdash_plugin_pane()])
-
-    with pytest.raises(RuntimeError, match=error):
-        instance.move_live_panes_to_group_tab(
-            "workdash-main", ["terminal_6"], "project", context="Failed"
-        )
-    assert sum("pipe" in command for command in commands) == 1
-    assert not any("close-pane" in command for command in commands)
-
-
 def test_launch_pane_and_wait_reports_zellij_failures(
     monkeypatch: pytest.MonkeyPatch,
     fake_blocking_zellij,
@@ -3043,19 +2710,14 @@ def test_workdash_pane_listing_and_lookup_ignore_plugins(monkeypatch):
         "no_record",
         "other_namespace",
         "lookup_failure",
+        "assistant_unavailable",
         "failure",
         "ambiguous_failure",
-        "repair_failure",
     ],
 )
 def test_running_dashboard_attach_focuses_when_possible(monkeypatch, tmp_path, case, capsys):
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
-    def restore(*args):
-        if case == "repair_failure":
-            raise RuntimeError("repair failed")
-
-    monkeypatch.setattr(launcher_module.Zellij, "_restore_dashboard_assistant", restore)
     session = "workdash-9999"
     records = DashboardRecords()
     namespace = records.socket_namespace
@@ -3093,6 +2755,10 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, tmp_path, c
             else None
         ),
     )
+    request = MagicMock(return_value={"assistant_pane_id": "terminal_5"})
+    if case == "assistant_unavailable":
+        request.side_effect = RuntimeError("Zellij pane list unavailable")
+    monkeypatch.setattr("workdash.control.client.WorkdashControlClient.request", request)
     monkeypatch.setattr(launcher_module.time, "sleep", lambda _: None)
     client = MagicMock()
     client.wait.return_value = 0
@@ -3167,10 +2833,9 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, tmp_path, c
         client.terminate.assert_not_called()
         client.wait.assert_called_once()
         assert "Warning: dashboard presentation failed: lookup failed" in capsys.readouterr().out
-    if case == "repair_failure":
-        client.terminate.assert_not_called()
-        client.wait.assert_called_once()
-        assert "Warning: dashboard restoration failed: repair failed" in capsys.readouterr().out
+    if case == "assistant_unavailable":
+        request.assert_called_once_with("info", {"panes": "assistant"}, timeout=2)
+        assert "Zellij pane list unavailable" in capsys.readouterr().out
     if case in ("missing", "lookup_failure"):
         assert not actions
     else:
@@ -3183,7 +2848,6 @@ def test_running_dashboard_attach_focuses_when_possible(monkeypatch, tmp_path, c
 @pytest.mark.parametrize("attaches", [True, False])
 def test_attach_waits_for_delayed_client_before_focusing(monkeypatch, attaches, capsys):
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
-    monkeypatch.setattr(launcher_module.Zellij, "_restore_dashboard_assistant", lambda *args: None)
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
     monkeypatch.setattr(
@@ -3228,44 +2892,8 @@ def test_attach_waits_for_delayed_client_before_focusing(monkeypatch, attaches, 
         client.wait.assert_called_once()
 
 
-def test_plugin_recovery_retries_a_transient_initial_pane_listing(monkeypatch):
-    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
-    monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
-    dashboard = {"id": 3, "is_plugin": False, "tab_id": 0}
-    plugin = {"id": 10, "is_plugin": True, "tab_id": 0}
-    plugin_launched = Event()
-    listings = 0
-
-    def run(command, **kwargs):
-        nonlocal listings
-        assert kwargs["timeout"] > 0
-        match command[4]:
-            case "list-panes":
-                listings += 1
-                if listings == 1:
-                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-                output = json.dumps(
-                    [dashboard, plugin] if plugin_launched.is_set() else [dashboard]
-                )
-            case "current-tab-info":
-                assert listings >= 2, "Recovery checked the active tab without a successful listing"
-                output = json.dumps({"tab_id": 0})
-            case "launch-plugin":
-                assert command[5:7] == ["--floating", "--no-focus"]
-                plugin_launched.set()
-                output = "plugin_10\n"
-            case _:
-                pytest.fail(f"Unexpected command {command}")
-        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
-
-    monkeypatch.setattr(launcher_module.subprocess, "run", run)
-    with launcher_module.zellij.prepare_dashboard_session("workdash-9999"):
-        assert plugin_launched.wait(3), "Workdash did not restore the plugin after Zellij recovered"
-
-
 def test_attach_does_not_cycle_panes_when_another_client_joins(monkeypatch):
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:9999")
-    monkeypatch.setattr(launcher_module.Zellij, "_restore_dashboard_assistant", lambda *args: None)
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
     monkeypatch.setattr(
@@ -3345,8 +2973,11 @@ def test_attach_defers_focus_when_client_inspection_fails(monkeypatch, capsys):
     monkeypatch.setattr(launcher_module, "_require_zellij_version", lambda _: None)
     monkeypatch.setattr(launcher_module.Zellij, "_verify_session_instance", lambda *args: None)
     monkeypatch.setattr(
-        launcher_module, "_dashboard_session_at", lambda *args: ("id", "127.0.0.1:9999", "3")
+        launcher_module,
+        "_dashboard_session_at",
+        lambda *args: ("id", "127.0.0.1:9999", "3"),
     )
+    monkeypatch.setattr(launcher_module, "restore_running_dashboard", lambda *args: None)
     monkeypatch.setattr(launcher_module.time, "sleep", lambda _: None)
     commands = []
 
@@ -3365,21 +2996,4 @@ def test_attach_defers_focus_when_client_inspection_fails(monkeypatch, capsys):
     execvp.assert_called_once_with("zellij", ["zellij", "attach", session])
     launcher_module.subprocess.Popen.assert_not_called()
     assert len(commands) == 2
-    assert "dashboard focus and restoration deferred" in capsys.readouterr().out
-
-
-def test_move_waits_for_new_target_to_be_visible_to_plugin():
-    instance = launcher_module.Zellij()
-    instance.load_zellij_panes = MagicMock(
-        side_effect=[
-            [_pane(6, 1), _workdash_plugin_pane()],
-            [_pane(6, 2), _workdash_plugin_pane()],
-        ]
-    )
-    instance._group_tab_id = MagicMock(return_value="2")
-    instance._move_panes_with_workdash_plugin = MagicMock(side_effect=["target_missing", None])
-    result = instance.move_live_panes_to_group_tab(
-        "session", ["terminal_6"], "project", context="test"
-    )
-    assert result["tab_name"] == "project"
-    assert instance._move_panes_with_workdash_plugin.call_count == 2
+    assert "dashboard focus deferred" in capsys.readouterr().out

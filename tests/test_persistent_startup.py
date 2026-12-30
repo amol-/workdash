@@ -143,17 +143,16 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
     ):
         pass
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
-    monkeypatch.setattr(launcher, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
-    monkeypatch.setattr(
-        launcher.Zellij,
-        "load_zellij_panes",
-        lambda session: [{"id": 4, "is_plugin": True, "tab_name": "dashboard", "tab_id": 3}],
-    )
+    monkeypatch.setattr(launcher, "_DASHBOARD_START_TIMEOUT_SECONDS", 0)
 
     def run(command, **kwargs):
         if command[1:] == ["--version"]:
             return subprocess.CompletedProcess(command, 0, f"zellij {ZELLIJ_VERSION}\n", "")
         calls.append(command)
+        if command[4:5] == ["list-tabs"]:
+            return subprocess.CompletedProcess(command, 0, '[{"tab_id": 3}]', "")
+        if command[4:5] == ["new-pane"]:
+            return subprocess.CompletedProcess(command, 0, "terminal_9\n", "")
         return subprocess.CompletedProcess(command, 0, f"{SESSION} [Created now]\n", "")
 
     monkeypatch.setattr(launcher.subprocess, "run", run)
@@ -163,9 +162,7 @@ def test_a_dashboard_launch_that_never_starts_reports_the_failure(monkeypatch):
         lambda *args: pytest.fail("attached to a dashboard that never started"),
     )
 
-    with pytest.raises(
-        RuntimeError, match="Failed to start dashboard in Zellij: the pane never ran"
-    ):
+    with pytest.raises(RuntimeError, match="Timed out waiting for the restarted dashboard"):
         launcher.zellij.exec_zellij_wrapped_workdash(
             [], lambda: WorkdashConfig(), control_address=CONTROL_ADDRESS
         )
@@ -179,12 +176,12 @@ def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):
         pass
     running = False
 
-    def list_panes(session):
-        nonlocal running
-        running = True
-        return [{"id": 5, "tab_name": "dashboard", "title": "workdash tui"}]
-
     def run(command, **kwargs):
+        nonlocal running
+        if command[4:5] == ["list-tabs"]:
+            running = True
+            return subprocess.CompletedProcess(command, 0, '[{"tab_id": 3}]', "")
+        assert "new-pane" not in command, "launched a duplicate dashboard"
         output = (
             f"zellij {ZELLIJ_VERSION}\n"
             if command[1:] == ["--version"]
@@ -194,7 +191,6 @@ def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):
 
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")
     monkeypatch.setattr(launcher.subprocess, "run", run)
-    monkeypatch.setattr(launcher.Zellij, "load_zellij_panes", list_panes)
     monkeypatch.setattr(
         control_client,
         "probe_dashboard_session",
@@ -208,9 +204,6 @@ def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):
             if running
             else None
         ),
-    )
-    monkeypatch.setattr(
-        launcher.Zellij, "close_zellij_pane", lambda *args: pytest.fail("closed the new dashboard")
     )
     with pytest.raises(RuntimeError, match="dashboard.*started.*retry"):
         launcher.zellij.exec_zellij_wrapped_workdash(

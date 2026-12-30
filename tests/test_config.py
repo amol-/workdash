@@ -869,7 +869,11 @@ def test_configure_reprompts_for_an_invalid_open_command(tmp_path):
             prompts.append(prompt),
             "" if prompt.startswith("Conversational agent [") else next(inputs),
         )[1],
-        which_fn=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("zellij", "gh", "term-copy") else None,
+        which_fn=lambda cmd: (
+            f"/usr/bin/{cmd}"
+            if cmd in ("zellij", "gh", "term-copy", "claude", "codex", "pi")
+            else None
+        ),
     )
 
     assert config.open_command == "term-copy"
@@ -923,7 +927,7 @@ def test_configure_repairs_viewer_executable_and_preserves_other_settings(
     prompts = []
 
     def which(cmd):
-        if cmd in {"zellij", "gh"}:
+        if cmd in {"zellij", "gh", "claude", "codex", "pi"}:
             return f"/usr/bin/{cmd}"
         return shutil.which(cmd, path=str(tmp_path))
 
@@ -978,7 +982,7 @@ def test_configure_adds_custom_agents_that_the_users_shell_can_run(
     config = configure(
         config_path,
         input_fn=input_fn,
-        which_fn=_on_path("zellij", "gh", "term-copy"),
+        which_fn=_on_path("zellij", "gh", "term-copy", "my-agent", "other-agent"),
     )
 
     assert list(config.agents.items()) == [
@@ -1006,19 +1010,35 @@ def test_configure_accepts_commands_that_are_shell_aliases_or_functions(
     shell_startup.write_text("myagent() { :; }\nalias myalias=my-agent\n", encoding="utf-8")
     monkeypatch.setenv("ENV", str(shell_startup))
     input_fn, _ = _scripted_input(
-        "", "", "myagent -p", "fn", "myalias -p", "al", "", "myagent", "fn", "", "octocat", "", ""
+        "",
+        "",
+        "myagent -p",
+        "fn",
+        "myalias -p",
+        "al",
+        "",
+        "myagent",
+        "fn",
+        "my-agent",
+        "chat",
+        "",
+        "octocat",
+        "",
+        "",
     )
 
     config = configure(
         tmp_path / "config.json",
         input_fn=input_fn,
-        which_fn=_on_path("zellij", "gh", "xdg-open"),
+        which_fn=_on_path("zellij", "gh", "xdg-open", "my-agent"),
     )
 
     assert config.agents == {
         "fn": AgentConfig(analyze="myagent -p", launch="myagent"),
         "al": AgentConfig(analyze="myalias -p"),
+        "chat": AgentConfig(launch="my-agent"),
     }
+    assert config.conversational_agent == "chat"
     assert "was not found" not in capsys.readouterr().out
 
 
@@ -1061,7 +1081,7 @@ def test_configure_asks_again_for_names_that_are_empty_reserved_or_taken(
     )
 
     config = configure(
-        config_path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open")
+        config_path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open", "my-agent")
     )
 
     assert config.agents == {
@@ -1098,7 +1118,9 @@ def test_configure_requires_an_agent_before_saving(tmp_path, capsys, shell_with_
             assert not config_path.exists()
         return input_fn(prompt)
 
-    configure(config_path, input_fn=reply, which_fn=_on_path("zellij", "gh", "xdg-open"))
+    configure(
+        config_path, input_fn=reply, which_fn=_on_path("zellij", "gh", "xdg-open", "my-agent")
+    )
 
     output = capsys.readouterr().out
     assert output.index(
@@ -1131,7 +1153,7 @@ def test_configure_counts_detected_agents_toward_the_section_limits(
     config = configure(
         config_path,
         input_fn=input_fn,
-        which_fn=_on_path("zellij", "gh", "xdg-open", *detected),
+        which_fn=_on_path("zellij", "gh", "xdg-open", "my-agent", *detected),
     )
 
     assert sum(prompt.startswith("Agents for analyze") for prompt in prompts) == remaining
@@ -1246,7 +1268,17 @@ def test_configure_fills_only_missing_fields(tmp_path, stored_username, selector
             else next(inputs)
         ),
         which_fn=lambda cmd: (
-            f"/opt/homebrew/bin/{cmd}" if cmd in ("zellij", "gh", "existing-open") else None
+            f"/opt/homebrew/bin/{cmd}"
+            if cmd
+            in (
+                "zellij",
+                "gh",
+                "existing-open",
+                "existing-claude-launch",
+                "existing-codex-launch",
+                "existing-pi-launch",
+            )
+            else None
         ),
     )
     assert config.github_username == stored_username
@@ -1494,7 +1526,11 @@ def test_configure_reprompts_for_a_malformed_todo_repository(tmp_path):
     config = configure(
         config_path,
         input_fn=input_fn,
-        which_fn=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("zellij", "gh", "xdg-open") else None,
+        which_fn=lambda cmd: (
+            f"/usr/bin/{cmd}"
+            if cmd in ("zellij", "gh", "xdg-open", "claude", "codex", "pi")
+            else None
+        ),
     )
 
     assert prompts == [
@@ -1558,7 +1594,11 @@ def test_configure_preserves_existing_repositories(tmp_path):
             if prompt.startswith("Conversational agent [")
             else (_ for _ in ()).throw(AssertionError("should not prompt"))
         ),
-        which_fn=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("zellij", "gh", "xdg-open") else None,
+        which_fn=lambda cmd: (
+            f"/usr/bin/{cmd}"
+            if cmd in ("zellij", "gh", "xdg-open", "claude", "codex", "pi")
+            else None
+        ),
     )
 
     assert config.repositories == ("specific/repo",)
@@ -1608,11 +1648,37 @@ def test_configure_preserves_excluded_repositories(tmp_path, exclusions):
             if prompt.startswith("Conversational agent [")
             else pytest.fail(f"Unexpected prompt: {prompt}")
         ),
-        which_fn=_on_path("zellij", "gh", "xdg-open"),
+        which_fn=_on_path("zellij", "gh", "xdg-open", "claude"),
     )
 
     assert json.loads(path.read_text())["excluded_repositories"] == expected
     assert load_config(path).require_valid() == config
+
+
+def test_configure_excludes_non_executable_conversational_agent(tmp_path, capsys):
+    path = tmp_path / "config.json"
+    save_config(
+        WorkdashConfig(
+            github_username="octocat",
+            open_command="xdg-open",
+            analysis_viewer={"command": "workdash view", "format": "markdown", "needs_pane": True},
+            agents={
+                "alias": AgentConfig(launch="chat-alias"),
+                "chat": AgentConfig(launch="TOKEN=value chat"),
+            },
+            conversational_agent="alias",
+            repositories=("octocat/*",),
+            workdir=str(tmp_path),
+            todo_repository="octocat/todos",
+        ),
+        path,
+    )
+    config = configure(
+        path, input_fn=lambda _: "", which_fn=_on_path("zellij", "gh", "xdg-open", "chat")
+    )
+    assert config.conversational_agent == "chat"
+    assert config.agents["alias"].launch == "chat-alias"
+    assert "1. chat" in capsys.readouterr().out
 
 
 def test_configure_keeps_conversational_agent_without_prompting_when_valid(tmp_path):
@@ -1634,7 +1700,7 @@ def test_configure_keeps_conversational_agent_without_prompting_when_valid(tmp_p
     configure(
         path,
         input_fn=lambda prompt: pytest.fail(f"Unexpected prompt: {prompt}"),
-        which_fn=_on_path("zellij", "gh", "xdg-open"),
+        which_fn=_on_path("zellij", "gh", "xdg-open", "claude", "aider"),
     )
 
     assert load_config(path).require_valid().conversational_agent == "aider"
@@ -1662,7 +1728,9 @@ def test_configure_reprompts_for_invalid_conversational_agent_number(tmp_path, c
         assert prompt.startswith("Conversational agent [")
         return next(answers)
 
-    configure(path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open"))
+    configure(
+        path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open", "claude", "aider")
+    )
 
     assert prompts == ["Conversational agent [1]: "] * 2
     assert "Choose an agent by number." in capsys.readouterr().out
@@ -1691,7 +1759,9 @@ def test_configure_reprompts_for_non_ascii_conversational_agent_number(tmp_path,
         assert prompt.startswith("Conversational agent [")
         return next(answers)
 
-    configure(path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open"))
+    configure(
+        path, input_fn=input_fn, which_fn=_on_path("zellij", "gh", "xdg-open", "claude", "aider")
+    )
 
     assert prompts == ["Conversational agent [1]: "] * 2
     assert "Choose an agent by number." in capsys.readouterr().out
@@ -1719,7 +1789,7 @@ def test_configure_errors_when_no_launch_agent_is_added(tmp_path):
         encoding="utf-8",
     )
 
-    with pytest.raises(RuntimeError, match="No agent with a launch command"):
+    with pytest.raises(RuntimeError, match="No executable launch command"):
         configure(
             config_path,
             input_fn=lambda prompt: "",
@@ -1761,7 +1831,7 @@ def test_configure_tells_where_to_edit_agents_even_when_agents_are_configured(tm
             if prompt.startswith("Conversational agent [")
             else (_ for _ in ()).throw(AssertionError("should not prompt"))
         ),
-        which_fn=_on_path("zellij", "gh", "xdg-open", "codex"),
+        which_fn=_on_path("zellij", "gh", "xdg-open", "codex", "pi", "claude"),
     )
 
     output = capsys.readouterr().out
@@ -1851,7 +1921,9 @@ def test_configure_redownloads_zellij_when_no_global_binary_exists(tmp_path):
             if prompt.startswith("Conversational agent [")
             else (_ for _ in ()).throw(AssertionError(f"Unexpected prompt {prompt}"))
         ),
-        which_fn=lambda cmd: "/usr/bin/xdg-open" if cmd == "xdg-open" else None,
+        which_fn=lambda cmd: (
+            f"/usr/bin/{cmd}" if cmd in ("xdg-open", "claude", "codex", "pi") else None
+        ),
         install_zellij_fn=fake_install,
         install_gh_fn=lambda: "/new/local/gh",
     )
@@ -1934,7 +2006,9 @@ def test_configure_redownloads_gh_when_no_global_binary_exists(tmp_path):
             if prompt.startswith("Conversational agent [")
             else (_ for _ in ()).throw(AssertionError(f"Unexpected prompt {prompt}"))
         ),
-        which_fn=lambda cmd: "/usr/bin/xdg-open" if cmd == "xdg-open" else None,
+        which_fn=lambda cmd: (
+            f"/usr/bin/{cmd}" if cmd in ("xdg-open", "claude", "codex", "pi") else None
+        ),
         install_zellij_fn=lambda: "/new/local/zellij",
         install_gh_fn=fake_install,
     )

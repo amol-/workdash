@@ -6,7 +6,7 @@ import json
 import shlex
 import subprocess
 import urllib.request
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from threading import Event
@@ -210,7 +210,6 @@ def _code_from_saved_analysis(analysis_dashboard, tmp_path, monkeypatch, offline
         ),
     )
     monkeypatch.setattr(launcher.zellij, "open_viewer", open_viewer)
-    monkeypatch.setattr(launcher.zellij, "prepare_dashboard_session", lambda _: nullcontext())
     monkeypatch.setattr(control_app, "WorkdashControlServer", MagicMock())
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     monkeypatch.setenv("ZELLIJ", "1")

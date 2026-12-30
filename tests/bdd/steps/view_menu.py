@@ -18,7 +18,6 @@ from textual.widgets import DataTable, Static
 
 from test_zellij_integration import (
     ZELLIJ_TEST_CONFIG,
-    _approve_workdash_plugin,
     _shared_socket_dir,
     live_zellij_session,
 )
@@ -231,7 +230,6 @@ def _press_view_keys(scenario_state, key, tmp_path, request, monkeypatch):
     dashboard_id = f"terminal_{dashboard['id']}"
     action("write-chars", "--pane-id", dashboard_id, "workdash --persistent-pane")
     action("send-keys", "--pane-id", dashboard_id, "Enter")
-    _approve_workdash_plugin(run_action)
     screen = screen_containing(
         "(v)iew", "--pane-id", dashboard_id, timeout=15, phase="dashboard startup"
     )

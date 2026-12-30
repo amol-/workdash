@@ -205,7 +205,7 @@ Feature: Configure Workdash from the command line
 
   @id:F-SETUP-CONFIGURE-S039
   Scenario: Choose the conversational agent
-    Given the user has configured multiple agents with launch commands
+    Given the user has configured multiple agents with executable launch commands
     When the user runs `workdash --configure` and chooses a conversational agent by number
     Then the chosen agent is saved for conversation
     And the work directory provides the Workdash control skill

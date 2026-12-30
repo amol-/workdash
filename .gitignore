@@ -15,7 +15,6 @@ dist/
 *.egg-info/
 *.egg
 uv.lock
-src/workdash/plugins/workdash/target/
 
 # Test, coverage, and tool caches
 .pytest_cache/

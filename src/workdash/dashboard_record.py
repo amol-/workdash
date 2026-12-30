@@ -32,8 +32,8 @@ class DashboardRecord:
 class DashboardRecords:
     """Dashboard records keyed by Zellij session.
 
-    A missing, unreadable, or malformed record is not an error; it loads as no
-    record. Writes are atomic (temp file + ``os.replace``).
+    A missing, unreadable, or malformed record loads as no record.
+    Dashboard registrations are written atomically.
     """
 
     def __init__(self, *, environ: Mapping[str, str] | None = None) -> None:
@@ -101,6 +101,17 @@ class DashboardRecords:
             pane_id = None
         return DashboardRecord(session, pid, address, pane_id if pid is not None else None)
 
+    def load_assistant(self, session: str) -> tuple[str, str] | None:
+        """Read the assistant's launch tag and pane ID."""
+        try:
+            tag, pane_id = self._assistant_path(session).read_text().split()
+        except (OSError, UnicodeError, ValueError):
+            return None
+        return (tag, pane_id) if pane_id.startswith("terminal_") else None
+
+    def save_assistant(self, session: str, tag: str, pane_id: str) -> None:
+        self._assistant_path(session).write_text(f"{tag} {pane_id}\n")
+
     def require_unchanged(self, session: str, previous: DashboardRecord | None) -> None:
         if self.load(session) != previous:
             raise RuntimeError(f"Workdash address record for {session!r} changed under you; retry.")
@@ -152,6 +163,9 @@ class DashboardRecords:
         """Clear the exiting dashboard's identity but keep its address."""
         if self.load(record.session) == record:
             self._save(DashboardRecord(record.session, None, record.address), previous=record)
+
+    def _assistant_path(self, session: str) -> Path:
+        return self._path(session).with_suffix(".assistant")
 
     def _path(self, session: str) -> Path:
         return self._directory / f"{quote(session, safe='')}.json"

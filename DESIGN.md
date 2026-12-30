@@ -38,16 +38,16 @@ On start or attach, a responding dashboard identifies its own Zellij session and
 TUI pane. Use that identity directly; do not reconstruct it from pane titles or
 add a separate tab-ownership protocol. If no server responds, a launch inside a
 valid Workdash session runs the TUI in the invoking pane without rearranging the
-session. A launch from outside Zellij uses the `dashboard` tab of the
-`workdash-<port>` session.
+session. A newly created session starts in `dashboard`; a restart from outside
+Zellij uses the active tab or the first available tab when detached.
 
-For layout restoration, the `dashboard` tab and its panes titled `workdash ...`
-are reserved for Workdash. It may close or replace an exited reserved pane. Keep a
-running assistant pane titled exactly `workdash assistant` without inspecting
-its command; a renamed pane is user-managed state. Move unrelated panes to `user`
-without killing them. Restore the TUI above the assistant as a 50/50 vertical
-split, and leave work-group and item layouts intact. For ambiguous or
-exceptional states, prefer a clear error over complex recovery heuristics.
+Workdash identifies the assistant by its recorded pane ID and launch tag so a
+recycled ID cannot select another pane. Leave a matching pane in place, even if
+renamed or in another tab. Otherwise, open the assistant in the TUI's tab and
+close it when its command exits. Aim for a vertical 50/50 split in a clear tab.
+Use a floating pane and warn when tiling would rearrange other panes. Warn
+and skip insertion in fullscreen. Never move or close other panes as part of
+layout restoration.
 
 ## Session and host rules
 
