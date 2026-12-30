@@ -121,6 +121,9 @@ Actions that need a worktree share checkout lookup and creation. One
 process-wide lock keeps concurrent setup from writing to the same clone or
 worktree. Recheck under the lock and return only a ready checkout; roll back
 failed setup without removing local changes, including ignored files, from a
-persistent checkout. Contention fails fast, even for unrelated checkouts.
+persistent checkout. Concurrent setup waits for the lock even across repositories.
 Release the lock before refreshing an existing checkout or running the action.
 Passive file reads do not create or lock a checkout and may see incomplete files.
+
+Git checkout hooks are supported on a best-effort basis. Hooks must not wait
+for a response from the Workdash dashboard while checkout setup is in progress.

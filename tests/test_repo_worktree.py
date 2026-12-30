@@ -143,7 +143,9 @@ def checkout_origin(tmp_path, monkeypatch):
     return github, git
 
 
-def test_actions_cannot_use_an_incomplete_checkout(tmp_path, monkeypatch, checkout_origin):
+def test_terminal_waits_for_a_ready_checkout(
+    tmp_path, monkeypatch, checkout_origin, checkout_setup_threads
+):
     from workdash.config import WorkdashConfig
     from workdash.control import session as control
 
@@ -163,7 +165,12 @@ def test_actions_cannot_use_an_incomplete_checkout(tmp_path, monkeypatch, checko
         set_upstream(self, base, branch)
 
     monkeypatch.setattr(GitHelper, "set_branch_upstream", pause_setup)
-    terminal = MagicMock(return_value=MagicMock(cwd=str(wt)))
+
+    def launch_terminal(cwd, **kwargs):
+        assert git(cwd, "rev-parse", "@{upstream}") == git(cwd, "rev-parse", "HEAD")
+        return MagicMock(cwd=cwd)
+
+    terminal = MagicMock(side_effect=launch_terminal)
     editor = MagicMock()
     monkeypatch.setattr(control, "launch_terminal_context", terminal)
     monkeypatch.setattr(control.agent_execution.executor, "launch_editor", editor)
@@ -186,44 +193,30 @@ def test_actions_cannot_use_an_incomplete_checkout(tmp_path, monkeypatch, checko
         explicit=True,
         git=GitHelper(),
     )
-    # Keep analysis open to verify it no longer blocks checkout setup.
-    with (
-        analysis_worktree(workdir, issue, git=session.git, github_client=github) as analysis,
-        ThreadPoolExecutor(max_workers=1) as pool,
-    ):
+    start, waiting = checkout_setup_threads
+    # Keep analysis open to verify its runtime does not block checkout setup.
+    with analysis_worktree(workdir, issue, git=session.git, github_client=github) as analysis:
         assert (Path(analysis) / "ready.txt").read_text() == "ready"
-        creator = pool.submit(ensure_worktree, workdir, item, github_client=github)
+        creator = start(ensure_worktree, workdir, item, github_client=github)
         try:
             assert ready_to_finish.wait(5)
-            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
-                session.terminal(target="owner/repo#PR-42")
+            opening = start(session.terminal, target="owner/repo#PR-42")
+            assert waiting.wait(5)
             terminal.assert_not_called()
-            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
-                session.edit(target="owner/repo#PR-43", editor="code")
-            editor.assert_not_called()
-            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
-                selection.prepare(github_client=github)
-            with (
-                pytest.raises(RuntimeError, match="Worktree setup is in progress"),
-                analysis_worktree(
-                    workdir, make_issue(number=44), git=session.git, github_client=github
-                ),
-            ):
-                pytest.fail("Analysis entered a checkout while setup was in progress")
         finally:
             finish.set()
         assert creator.result(timeout=5) == str(wt)
+        assert opening.result(timeout=5)["cwd"] == str(wt)
+        terminal.assert_called_once()
 
     with pytest.raises(RuntimeError, match="Retry to check the new path for claims"):
         selection.prepare(github_client=github)
-    assert session.terminal(target="owner/repo#PR-42")["cwd"] == str(wt)
     with monkeypatch.context() as patch:
         pull = MagicMock()
         patch.setattr(GitHelper, "pull_ff_only", pull)
         assert session.edit(target="owner/repo#PR-43", editor="code")["cwd"] == str(wt)
         pull.assert_not_called()
     editor.assert_called_once_with(["code", str(wt)], cwd=str(wt))
-    assert git(wt, "rev-parse", "@{upstream}") == git(wt, "rev-parse", "HEAD")
     assert git(main, "worktree", "list", "--porcelain").count("worktree ") == 2
 
 

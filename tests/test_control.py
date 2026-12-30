@@ -5999,7 +5999,9 @@ def test_launch_resumed_work_takes_over_an_orphaned_pane(
     launch_agent.assert_called_once()
 
 
-def test_launch_resumed_work_does_not_use_a_checkout_still_being_prepared(monkeypatch, tmp_path):
+def test_launch_resumed_work_waits_for_a_ready_checkout(
+    monkeypatch, tmp_path, checkout_setup_threads
+):
     from workdash.autodispatch import _ResumedPullRequestTarget
     from workdash.work_state import PullRequestWorkState
 
@@ -6046,18 +6048,18 @@ def test_launch_resumed_work_does_not_use_a_checkout_still_being_prepared(monkey
             leave_if_clean=True,
         )
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        creator = pool.submit(repo_worktree.ensure_worktree, str(tmp_path), issue, git=session.git)
-        try:
-            assert visible.wait(5)
-            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
-                reconcile()
-            launch_agent.assert_not_called()
-        finally:
-            finish.set()
-        assert creator.result(timeout=5) == str(worktree)
+    start, waiting = checkout_setup_threads
+    creator = start(repo_worktree.ensure_worktree, str(tmp_path), issue, git=session.git)
+    try:
+        assert visible.wait(5)
+        reconciling = start(reconcile)
+        assert waiting.wait(5)
+        launch_agent.assert_not_called()
+    finally:
+        finish.set()
+    assert creator.result(timeout=5) == str(worktree)
 
-    result, reconciliation = reconcile()
+    result, reconciliation = reconciling.result(timeout=5)
     assert (result["status"], reconciliation) == ("launched", worktree)
     launch_agent.assert_called_once()
 

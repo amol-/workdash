@@ -3,9 +3,11 @@ import logging
 import re
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
@@ -326,58 +328,73 @@ def test_review_ignores_unpublished_work_in_the_development_worktree(
 
 @pytest.mark.parametrize("add_fails", [False, True])
 def test_review_only_blocks_other_setup_during_detached_add_and_rollback(
-    setup_review, monkeypatch, add_fails
+    setup_review, monkeypatch, add_fails, checkout_setup_threads
 ):
     session, path = setup_review
-    issue = session.work_items[0]
-    other = path / "other-workdir"
+    issue = replace(session.work_items[0], repo="other/repo")
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
     git.local_branch_exists.return_value = True
-    git.create_worktree.side_effect = lambda _main, checkout, *_: checkout.mkdir()
-    expected = other / "worktrees" / "owner_repo_1"
+    git.create_worktree.side_effect = lambda _main, worktree, *_: worktree.mkdir()
+    other = path / "contender"
+    expected = other / "worktrees" / "other_repo_1"
+    checkout = None
+    start, waiting = checkout_setup_threads
 
-    def prepare_other_checkout():
-        return ensure_worktree(str(other), issue, git=git)
+    def prepare_unlocked_checkout(phase):
+        workdir = path / phase
+        # A separate worker lets review unwind if this phase still holds the setup lock.
+        assert start(ensure_worktree, str(workdir), issue, git=git).result(timeout=5) == str(
+            workdir / "worktrees" / "other_repo_1"
+        )
 
     def fetch_head(*_):
-        assert prepare_other_checkout() == str(expected)
+        prepare_unlocked_checkout("fetch")
 
     def review(*_, **kwargs):
-        assert prepare_other_checkout() == str(expected)
+        prepare_unlocked_checkout("review")
         return {"status": "reviewed"}
 
+    paused, resume = Event(), Event()
     run = subprocess.run
-    checkout = None
 
     def run_git(args, **kwargs):
         nonlocal checkout
         if args[:4] == ["git", "worktree", "add", "--detach"]:
             checkout = Path(args[4])
-            with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
-                prepare_other_checkout()
             result = run(args, **kwargs)
             if add_fails:
                 raise subprocess.CalledProcessError(1, args, stderr="checkout hook failed")
+            paused.set()
+            assert resume.wait(5)
             return result
-        result = run(args, **kwargs)
         if args[:3] == ["git", "worktree", "remove"]:
             if add_fails:
-                with pytest.raises(RuntimeError, match="Worktree setup is in progress"):
-                    prepare_other_checkout()
+                paused.set()
+                assert resume.wait(5)
             else:
-                assert prepare_other_checkout() == str(expected)
-        return result
+                prepare_unlocked_checkout("cleanup")
+        return run(args, **kwargs)
 
     monkeypatch.setattr(session.git, "fetch_origin_branch", fetch_head)
     monkeypatch.setattr(control, "review_pull_request", review)
     monkeypatch.setattr(subprocess, "run", run_git)
+    reviewing = start(session.review, target="owner/repo#PR-2")
+    try:
+        assert paused.wait(5)
+        preparing = start(ensure_worktree, str(other), issue, git=git)
+        assert waiting.wait(5)
+        assert not expected.exists()
+    finally:
+        resume.set()
+
+    assert preparing.result(timeout=5) == str(expected)
     if add_fails:
         with pytest.raises(subprocess.CalledProcessError) as error:
-            session.review(target="owner/repo#PR-2")
+            reviewing.result(timeout=5)
         assert error.value.stderr == "checkout hook failed"
     else:
-        assert session.review(target="owner/repo#PR-2")["status"] == "reviewed"
+        assert reviewing.result(timeout=5)["status"] == "reviewed"
     assert checkout is not None
     assert not checkout.parent.exists()
     assert (

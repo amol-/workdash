@@ -339,16 +339,13 @@ def issue_branch_number(branch: str) -> int | None:
 
 @contextlib.contextmanager
 def _worktree_readiness():
-    """Keep setup and readiness checks exclusive, without waiting under action locks."""
-    if not _SETUP_LOCK.acquire(blocking=False):
-        raise RuntimeError("Worktree setup is in progress. Try again when it finishes.")
-    try:
-        yield
-    except WorktreeRemovalError as exc:
-        _FAILED_WORKTREE_CLEANUPS.add(exc.path.resolve())
-        raise
-    finally:
-        _SETUP_LOCK.release()
+    """Serialize checkout readiness and setup, including failed-setup rollback."""
+    with _SETUP_LOCK:
+        try:
+            yield
+        except WorktreeRemovalError as exc:
+            _FAILED_WORKTREE_CLEANUPS.add(exc.path.resolve())
+            raise
 
 
 def _require_ready_worktree(path: Path) -> None:
