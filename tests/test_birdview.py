@@ -236,6 +236,11 @@ def test_autodispatch_title_follows_scope(monkeypatch, tmp_path):
             {"status": "running", "scope": scope_issue.url},
             {"status": "running", "scope": "all work", "current_item": "owner/repo#ISSUE-2"},
             {"status": "running", "scope": "all work"},
+            {
+                "status": "running",
+                "scope": "owner/repo#ISSUE-99",
+                "current_item": "owner/repo#ISSUE-2",
+            },
         ],
     )
     monkeypatch.setattr(
@@ -250,6 +255,7 @@ def test_autodispatch_title_follows_scope(monkeypatch, tmp_path):
         "Scope issue",
         "Current issue",
         None,
+        None,
     ]
     autodispatch = (
         session.birdview(top=5, format="markdown")["text"]
@@ -259,6 +265,8 @@ def test_autodispatch_title_follows_scope(monkeypatch, tmp_path):
     # The title follows the scope link it describes, never the current item's.
     assert "](https://github.com/owner/repo/issues/1) — Scope issue" in autodispatch
     assert "](https://github.com/owner/repo/issues/1) — Current issue" not in autodispatch
+    assert "](https://github.com/owner/repo/issues/99) · running" in autodispatch
+    assert "](https://github.com/owner/repo/issues/99) — Current issue" not in autodispatch
     assert session.backend.github_client.mock_calls == []
 
 
