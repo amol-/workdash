@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from workdash import dashboard_record, launcher
+from workdash import launcher
 from workdash.config import ZELLIJ_VERSION, WorkdashConfig
 from workdash.control import client as control_client
 from workdash.dashboard_record import DashboardRecord, DashboardRecords
@@ -36,8 +36,8 @@ def test_exited_session_with_pre_upgrade_record(monkeypatch, tmp_path, custom_so
         monkeypatch.delenv("TMPDIR", raising=False)
     elif sys.platform == "linux":
         monkeypatch.setenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    directory = dashboard_record.SESSIONS_DIR
-    directory.mkdir()
+    directory = tmp_path / "data" / "sessions"
+    directory.mkdir(parents=True)
     record = directory / f"{SESSION}.json"
     legacy = {
         "schema_version": 1,
@@ -220,7 +220,7 @@ def test_overlapping_restart_leaves_the_new_dashboard_running(monkeypatch):
         ("foreign dashboard", "serves a different Zellij session instance"),
     ],
 )
-def test_launch_refuses_changes_during_preflight(monkeypatch, change, error):
+def test_launch_refuses_changes_during_preflight(monkeypatch, tmp_path, change, error):
     records = DashboardRecords()
     record = None
     if change != "session":
@@ -229,7 +229,7 @@ def test_launch_refuses_changes_during_preflight(monkeypatch, change, error):
         ):
             pass
         record = records.load(SESSION)
-        path = next(dashboard_record.SESSIONS_DIR.rglob(f"{SESSION}.json"))
+        path = next((tmp_path / "data" / "sessions").rglob(f"{SESSION}.json"))
     session_exists = change in ("restart record", "foreign dashboard")
     foreign_dashboard = None
     monkeypatch.setattr(launcher, "_resolve_zellij_binary", lambda: "/zellij")

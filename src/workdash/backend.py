@@ -10,6 +10,7 @@ from pathlib import Path
 from .analysis_cache import AnalysisCache
 from .analyzer import Analyzer
 from .config import CONFIG_PATH, DEFAULT_MAX_ITEMS, WorkdashConfig, load_pins, save_pins
+from .data_tree import data_root
 from .github_client import (
     GitHubClient,
     TransientFetchError,
@@ -48,7 +49,6 @@ _SUGGESTION_MARKER = "*"
 # Rows the dashboard shows; the oldest discovered work beyond the configured
 # max_items is dropped.
 _MAX_WORK_ITEMS = DEFAULT_MAX_ITEMS
-_DEFAULT_CACHE_ROOT = Path.home() / ".config" / "workdash" / "cache"
 _DEFAULT_INCLUDED_STORE_PATH = Path.home() / ".config" / "workdash" / "included.json"
 
 
@@ -78,7 +78,7 @@ class WorkdashBackend:
     def __init__(
         self,
         *,
-        cache_root: Path = _DEFAULT_CACHE_ROOT,
+        cache_root: Path | None = None,
         github_client: GitHubClient | None = None,
         analysis_cache: AnalysisCache | None = None,
         analyzer: Analyzer | None = None,
@@ -87,11 +87,14 @@ class WorkdashBackend:
         config_path: Path | None = None,
     ) -> None:
         self.github_client = github_client if github_client is not None else GitHubClient()
-        self.analysis_cache = (
-            analysis_cache if analysis_cache is not None else AnalysisCache(cache_root)
-        )
-        self.analyzer = analyzer if analyzer is not None else Analyzer(self.github_client)
         self.config = config if config is not None else WorkdashConfig()
+        if analysis_cache is not None:
+            self.analysis_cache = analysis_cache
+        else:
+            # Without an injected root the cache lives in the workdir data tree.
+            root = cache_root if cache_root is not None else data_root(self.config.workdir)
+            self.analysis_cache = AnalysisCache(root)
+        self.analyzer = analyzer if analyzer is not None else Analyzer(self.github_client)
         self.included_items_store = (
             included_items_store
             if included_items_store is not None

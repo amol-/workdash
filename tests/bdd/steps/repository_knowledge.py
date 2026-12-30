@@ -16,19 +16,19 @@ from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 
 @given("Workdash has an analysis for a repository", target_fixture="knowledge")
-def knowledge(tmp_path, monkeypatch):
+def knowledge(tmp_path):
     cli = os.environ.get("JOPLIN_CLI")
     if not cli:
         pytest.skip("set JOPLIN_CLI to run real Joplin acceptance")
-    monkeypatch.setenv("HOME", str(tmp_path))
-    root = tmp_path / ".config/workdash"
-    analyses = root / "cache" / "analyses"
+    workdir = tmp_path / "wrk"
+    data = workdir / "data"
+    analyses = data / "owner" / "repo" / "analyses"
     analyses.mkdir(parents=True)
-    (analyses / "owner_repo_ISSUE1.json").write_text(
+    (analyses / "ISSUE-1.json").write_text(
         json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
     )
-    (analyses / "owner_repo_ISSUE-1.md").write_text("Analysis for the coding agent")
-    session = SimpleNamespace(webdav_cache_root=root / "cache")
+    (analyses / "ISSUE-1.md").write_text("Analysis for the coding agent")
+    session = SimpleNamespace(webdav_cache_root=data)
     app = make_control_app(session, server_version="test")
     server = make_server("127.0.0.1", 0, app)
     thread = threading.Thread(target=server.serve_forever)
@@ -47,7 +47,7 @@ def knowledge(tmp_path, monkeypatch):
         joplin("config", "revisionService.enabled", "false")
         joplin("config", "sync.target", "5")
         joplin("config", "sync.5.path", f"http://127.0.0.1:{server.server_port}/webdav/")
-        yield {"root": root, "joplin": joplin}
+        yield {"workdir": workdir, "joplin": joplin}
     finally:
         server.shutdown()
         thread.join()
@@ -88,12 +88,17 @@ def notes_available(knowledge):
         updated_at=now,
         url="https://github.com/owner/repo/issues/1",
     )
-    prompt = build_launch_agent_prompt(item=item, github_context={}, repo_path="/checkout")
+    prompt = build_launch_agent_prompt(
+        item=item,
+        github_context={},
+        repo_path="/checkout",
+        workdir=str(knowledge["workdir"]),
+    )
     notes_line = next(
         line for line in prompt.splitlines() if line.startswith("- repository notes: ")
     )
     notes = Path(notes_line.removeprefix("- repository notes: "))
-    assert notes == knowledge["root"] / "notes/owner/repo"
+    assert notes == knowledge["workdir"] / "data" / "owner" / "repo" / "notes"
     (note,) = notes.glob("*.md")
     assert "Useful context" in note.read_text()
     assert "Useful context" not in prompt

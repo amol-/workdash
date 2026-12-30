@@ -19,21 +19,21 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
     cli = os.environ.get("JOPLIN_CLI")
     if not cli:
         pytest.skip("set JOPLIN_CLI to run the real Joplin sync test")
-    analyses = tmp_path / "cache/analyses"
+    analyses = tmp_path / "owner" / "repo" / "analyses"
     analyses.mkdir(parents=True)
-    (analyses / "owner_repo_ISSUE1.json").write_text(
+    (analyses / "ISSUE-1.json").write_text(
         json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
     )
-    (analyses / "owner_repo_ISSUE-1.md").write_text("Analysis for the coding agent")
-    notes = tmp_path / "notes/owner/repo"
-    memory = tmp_path / "memory/owner/repo"
+    (analyses / "ISSUE-1.md").write_text("Analysis for the coding agent")
+    notes = tmp_path / "owner" / "repo" / "notes"
+    memory = tmp_path / "owner" / "repo" / "memory"
     notes.mkdir(parents=True)
     memory.mkdir(parents=True)
     local_note = notes / "local.md"
     local_memory = memory / "memory.md"
     local_note.write_text("# Local note\n\nLocal note content")
     local_memory.write_text("# Local memory\n\nLocal memory content")
-    session = SimpleNamespace(webdav_cache_root=tmp_path / "cache")
+    session = SimpleNamespace(webdav_cache_root=tmp_path)
     app = make_control_app(session, server_version="test")
     downloaded = []
     underlying_app = app
@@ -75,7 +75,7 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
         joplin("sync")
         assert downloaded == []
         assert "false" in joplin("config", "revisionService.enabled").lower()
-        assert not (tmp_path / "cache/joplin-info.json").exists()
+        assert not list(tmp_path.rglob("joplin-info.json"))
         tree = joplin("ls", "-l", "/")
         assert "Workdash" in tree
         assert "owner__repo" in tree

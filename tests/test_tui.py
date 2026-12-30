@@ -3252,7 +3252,11 @@ def test_reincluding_a_hidden_issue_saves_its_url_without_selecting_it(tmp_path)
     store = IncludedItemsStore(tmp_path / "included.json")
     session = WorkdashSession(
         config=replace(_DEFAULT_TUI_CONFIG, excluded_repositories=["owner/repo"]),
-        backend=WorkdashBackend(included_items_store=store, github_client=MagicMock()),
+        backend=WorkdashBackend(
+            included_items_store=store,
+            github_client=MagicMock(),
+            cache_root=tmp_path / "cache",
+        ),
         work_items=[hidden, visible],
         suggestion_markers={},
         zellij_session="workdash-main",

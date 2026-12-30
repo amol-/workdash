@@ -5,16 +5,15 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import re
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypedDict
 
+from .data_tree import analysis_kind, analysis_paths, split_repository
 from .models import WorkItem, WorkItemType
 
 ANALYSIS_CACHE_SCHEMA_VERSION = 3
-_UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class AnalysisCacheWorkItemDocument(TypedDict):
@@ -33,23 +32,10 @@ class AnalysisCacheDocument(TypedDict):
     work_item: AnalysisCacheWorkItemDocument
 
 
-def sanitize_cache_filename_component(component: str) -> str:
-    """Map an arbitrary text component to a filesystem-safe cache token."""
-
-    sanitized = _UNSAFE_FILENAME_CHARS.sub("_", component.strip()).strip("._-")
-    return sanitized or "unknown"
-
-
-def _split_repository(repo: str) -> tuple[str, str]:
-    owner, separator, repository = repo.partition("/")
-    if separator != "/" or not owner or not repository:
-        raise ValueError(f"Work item repo must be in 'owner/repo' format: {repo!r}")
-    return owner, repository
-
-
 class AnalysisCache:
     """Filesystem-backed cache for per-work-item analysis output.
 
+    Entries live in the workdir data tree under ``<owner>/<repo>/analyses``.
     Cache entries are keyed by ``(item_type, repo, number, updated_at)`` so
     any change to the GitHub ``updated_at`` timestamp invalidates the entry
     and forces the next analysis to re-run.
@@ -61,27 +47,24 @@ class AnalysisCache:
     def build_cache_path(self, item: WorkItem) -> Path:
         """Return the cache file path for a work item."""
 
-        owner, repository = _split_repository(item.repo)
-        item_prefix = "ISSUE" if item.item_type == WorkItemType.ISSUE else "PR"
-        filename = (
-            f"{sanitize_cache_filename_component(owner)}_"
-            f"{sanitize_cache_filename_component(repository)}_"
-            f"{item_prefix}{item.number}.json"
-        )
-        return self.root / "analyses" / filename
+        return self._analysis_paths(item)[0]
 
     def build_analysis_path(self, item: WorkItem) -> Path:
         """Return the markdown analysis file path for a work item."""
 
-        path = self.build_cache_path(item)
-        return path.with_name(f"{path.stem[: -len(str(item.number))]}-{item.number}.md")
+        return self._analysis_paths(item)[1]
+
+    def _analysis_paths(self, item: WorkItem) -> tuple[Path, Path]:
+        return analysis_paths(
+            self.root, item.repo, analysis_kind(item.item_type.value), item.number
+        )
 
     @staticmethod
     def build_analysis_url_path(item: WorkItem) -> str:
         """Return the API URL path segment serving this item's analysis markdown."""
 
-        owner, repository = _split_repository(item.repo)
-        prefix = "ISSUE" if item.item_type == WorkItemType.ISSUE else "PR"
+        owner, repository = split_repository(item.repo)
+        prefix = analysis_kind(item.item_type.value)
         return f"/api/items/{owner}/{repository}%23{prefix}-{item.number}/analysis"
 
     def build_cache_document(self, item: WorkItem) -> AnalysisCacheDocument:

@@ -27,6 +27,7 @@ import nh3
 from .agent_context import render_github_context
 from .config import LOCAL_BIN_PATH, ZELLIJ_VERSION, WorkdashConfig, split_agent_assignments
 from .dashboard_record import DashboardRecords
+from .data_tree import data_root, notes_dir
 from .github_client import GitHubClient
 from .models import REVIEW_KINDS, WorkItem, WorkItemKind, WorkItemType, display_repo
 from .prompt_templates import render_prompt
@@ -859,6 +860,7 @@ def build_launch_agent_prompt(
     item: WorkItem,
     github_context: dict[str, Any],
     repo_path: str,
+    workdir: str,
     analysis_path: str | None = None,
     merge_base: str | None = None,
     linked_pr_context: dict[str, Any] | None = None,
@@ -872,6 +874,7 @@ def build_launch_agent_prompt(
 ) -> str:
     """Build the launch prompt for a coding agent.
 
+    :param str workdir: The configured workdir whose data tree holds the repository notes.
     :param str work_action: The autonomous action the agent must carry out, which
         states the task in the header. ``None`` starts an interactive session that
         proposes a plan before changing code.
@@ -922,7 +925,7 @@ def build_launch_agent_prompt(
         # The checkout holds the code being worked on, which for a targeted todo
         # is the target and not the repository the todo issue itself lives in.
         "code_repo": display_repo(item),
-        "notes_path": Path.home() / ".config" / "workdash" / "notes" / display_repo(item),
+        "notes_path": notes_dir(data_root(workdir), display_repo(item)),
         "number": item.number,
         "title": item.title,
         "url": item.url,
@@ -950,6 +953,7 @@ def prepare_launch_agent_prompt(
     merge_base: str | None = None,
     github_client=None,
     *,
+    workdir: str,
     linked_pr_context: dict[str, Any] | None = None,
     github_context: dict[str, Any] | None = None,
     work_action: str | None = None,
@@ -977,6 +981,7 @@ def prepare_launch_agent_prompt(
             else collect_launch_github_context(item)
         ),
         repo_path=repo_path,
+        workdir=workdir,
         analysis_path=analysis_path,
         merge_base=merge_base,
         linked_pr_context=linked_pr_context,

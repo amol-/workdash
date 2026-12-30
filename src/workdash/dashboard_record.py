@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from .config import CONFIG_PATH
+from . import data_tree
+from .config import CONFIG_PATH, load_config
 
-SESSIONS_DIR = CONFIG_PATH.parent / "sessions"
 _SCHEMA_VERSION = 1
 
 
@@ -32,12 +32,14 @@ class DashboardRecord:
 class DashboardRecords:
     """Dashboard records keyed by Zellij session.
 
-    A missing, unreadable, or malformed record loads as no record.
-    Dashboard registrations are written atomically.
+    Records live in the configured workdir's data tree. Without a readable
+    config or workdir there is no record directory: reads load as no record
+    and writes raise a clear error. A missing, unreadable, or malformed record
+    loads as no record. Writes are atomic.
     """
 
     def __init__(self, *, environ: Mapping[str, str] | None = None) -> None:
-        self._directory = SESSIONS_DIR
+        self._directory = _sessions_directory()
         environ = os.environ if environ is None else environ
         socket_dir = environ.get("ZELLIJ_SOCKET_DIR")
         socket_base: str | Path | None = socket_dir
@@ -60,7 +62,7 @@ class DashboardRecords:
         if sys.platform == "linux":
             # A login must not change which records belong to the temp socket.
             scoped = socket_path != Path(f"/run/user/{os.getuid()}/zellij")
-        if scoped:
+        if scoped and self._directory is not None:
             self._directory /= self.socket_namespace
 
     @contextlib.contextmanager
@@ -78,6 +80,8 @@ class DashboardRecords:
                 self._clear(record)
 
     def load(self, session: str) -> DashboardRecord | None:
+        if self._directory is None:
+            return None
         path = self._path(session)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -103,6 +107,9 @@ class DashboardRecords:
 
     def load_assistant(self, session: str) -> tuple[str, str] | None:
         """Read the assistant's launch tag and pane ID."""
+
+        if self._directory is None:
+            return None
         try:
             tag, pane_id = self._assistant_path(session).read_text().split()
         except (OSError, UnicodeError, ValueError):
@@ -129,8 +136,8 @@ class DashboardRecords:
 
     def _save(self, record: DashboardRecord, *, previous: DashboardRecord | None) -> None:
         """Publish the dashboard record if the earlier observation still holds."""
-        self._directory.mkdir(parents=True, exist_ok=True)
         path = self._path(record.session)
+        self._directory.mkdir(parents=True, exist_ok=True)
         file_descriptor, temporary_path = tempfile.mkstemp(
             prefix=f"{path.name}.",
             suffix=".tmp",
@@ -168,4 +175,29 @@ class DashboardRecords:
         return self._path(session).with_suffix(".assistant")
 
     def _path(self, session: str) -> Path:
+        if self._directory is None:
+            raise RuntimeError(
+                "Cannot access Workdash address records: no workdir is configured. "
+                "Run 'workdash --configure' to set one."
+            )
         return self._directory / f"{quote(session, safe='')}.json"
+
+
+def _sessions_directory() -> Path | None:
+    """Return the record directory for the configured workdir, or None without one.
+
+    Reads the module-level CONFIG_PATH so tests can monkeypatch it. An
+    unresolvable workdir means no record directory: reads load as no record
+    and writes raise from _path.
+    """
+
+    try:
+        workdir = load_config(CONFIG_PATH).workdir
+    except RuntimeError:
+        return None
+    if not isinstance(workdir, str) or not workdir.strip():
+        return None
+    try:
+        return data_tree.sessions_dir(data_tree.data_root(workdir))
+    except Exception:
+        return None

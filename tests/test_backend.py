@@ -39,6 +39,30 @@ def make_work_item(
     )
 
 
+def test_backend_derives_the_analysis_cache_root_from_the_config_workdir(tmp_path: Path) -> None:
+    backend = WorkdashBackend(
+        config=WorkdashConfig(workdir=str(tmp_path)), github_client=MagicMock()
+    )
+
+    assert backend.analysis_cache.root == tmp_path / "data"
+
+    item = make_work_item(
+        item_type=WorkItemType.ISSUE,
+        kind=WorkItemKind.TRACKED_ISSUE,
+        number=7,
+        created_at=datetime(2026, 2, 2, 0, 0, 0, tzinfo=UTC),
+    )
+    backend.analysis_cache.save(item, "the analysis")
+
+    assert backend.analysis_cache.load_analysis(item) == "the analysis"
+    assert (tmp_path / "data" / "owner" / "repo" / "analyses" / "ISSUE-7.md").is_file()
+
+
+def test_backend_without_a_workdir_raises_a_clear_error() -> None:
+    with pytest.raises(RuntimeError, match="no workdir is configured"):
+        WorkdashBackend(config=WorkdashConfig(workdir=""), github_client=MagicMock())
+
+
 def test_load_items_parses_selectors_fetches_merges_and_applies_cached_analyses(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1127,7 +1151,7 @@ def test_analyze_item_tool_claude_bypasses_cache() -> None:
     assert analyzer.analyze_calls == [(55, ["claude", "-p"])]
 
 
-def test_analyze_item_uses_config_boundary_for_malformed_agent_command() -> None:
+def test_analyze_item_uses_config_boundary_for_malformed_agent_command(tmp_path) -> None:
     analyzer = MagicMock()
     config = WorkdashConfig(
         github_username="testuser",
@@ -1142,6 +1166,7 @@ def test_analyze_item_uses_config_boundary_for_malformed_agent_command() -> None
         github_client=MagicMock(),
         analyzer=analyzer,
         config=config,
+        cache_root=tmp_path / "cache",
     )
     item = make_work_item(
         item_type=WorkItemType.ISSUE,
@@ -1157,7 +1182,7 @@ def test_analyze_item_uses_config_boundary_for_malformed_agent_command() -> None
     analyzer.analyze.assert_not_called()
 
 
-def test_analyze_item_uses_config_boundary_for_non_string_agent_command() -> None:
+def test_analyze_item_uses_config_boundary_for_non_string_agent_command(tmp_path) -> None:
     analyzer = MagicMock()
     config = WorkdashConfig(
         github_username="testuser",
@@ -1172,6 +1197,7 @@ def test_analyze_item_uses_config_boundary_for_non_string_agent_command() -> Non
         github_client=MagicMock(),
         analyzer=analyzer,
         config=config,
+        cache_root=tmp_path / "cache",
     )
     item = make_work_item(
         item_type=WorkItemType.ISSUE,
@@ -1227,7 +1253,7 @@ def test_analyze_item_runs_pi_with_its_configured_analyze_command() -> None:
     cache.save.assert_called_once_with(item, "## Summary\nanalysis")
 
 
-def test_analyze_item_rejects_unsupported_agent_without_codex_fallback() -> None:
+def test_analyze_item_rejects_unsupported_agent_without_codex_fallback(tmp_path) -> None:
     analyzer = MagicMock()
     config = WorkdashConfig(
         github_username="testuser",
@@ -1241,6 +1267,7 @@ def test_analyze_item_rejects_unsupported_agent_without_codex_fallback() -> None
         github_client=MagicMock(),
         analyzer=analyzer,
         config=config,
+        cache_root=tmp_path / "cache",
     )
     item = make_work_item(
         item_type=WorkItemType.ISSUE,

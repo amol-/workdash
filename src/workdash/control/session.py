@@ -689,7 +689,7 @@ class WorkdashSession:
 
     @property
     def webdav_cache_root(self) -> Path:
-        """Root of the analysis cache projected over WebDAV."""
+        """Root of the workdir data tree projected over WebDAV."""
         return self.backend.analysis_cache.root
 
     def load_cached_analysis(self, target: str) -> str | None:
@@ -1242,6 +1242,7 @@ class WorkdashSession:
             prompt = prepare_launch_agent_prompt(
                 item,
                 repo_path,
+                workdir=self.config.workdir,
                 analysis_path=(
                     self.analysis_url(analysis_item)
                     if analysis_item is not None and analysis_item.analysis is not None

@@ -25,6 +25,7 @@ from workdash.work_state import PullRequestWorkState, ReviewFeedback
 
 GOLDENS_DIR = Path(__file__).parent / "prompts"
 FIXTURE_ROOT = Path("/tmp/wd-prompt-fixture")
+WORKDIR = str(FIXTURE_ROOT)
 CHECKOUT = str(FIXTURE_ROOT / "workdash")
 MERGE_BASE = "4b8f0d1"
 ANALYSIS_URL = "http://127.0.0.1:8765/analysis/workdash-workdash-57.md"
@@ -332,6 +333,7 @@ def launch(
         item=item,
         github_context=LAUNCH_CONTEXTS[item.url],
         repo_path=CHECKOUT,
+        workdir=WORKDIR,
         analysis_path=analysis_path,
         merge_base=MERGE_BASE,
         linked_pr_context=linked_pr_context,
@@ -372,6 +374,7 @@ def autostart(
         item=item,
         github_context=LAUNCH_CONTEXTS[item.url],
         repo_path=CHECKOUT,
+        workdir=WORKDIR,
         analysis_path=analysis_path,
         merge_base=MERGE_BASE,
         work_action=action,

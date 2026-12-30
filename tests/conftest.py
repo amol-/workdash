@@ -121,10 +121,18 @@ def _restore_workdash_host():
 
 
 @pytest.fixture(autouse=True)
-def _dashboard_records_in_tmp_path(tmp_path, monkeypatch):
-    """Keep dashboard session records away from the developer's own config directory."""
+def _dashboard_records_in_tmp_path(tmp_path, tmp_path_factory, monkeypatch):
+    """Keep dashboard session records away from the developer's own config directory.
 
-    monkeypatch.setattr("workdash.dashboard_record.SESSIONS_DIR", tmp_path / "sessions")
+    The config-read seam points at a temporary config whose workdir is the
+    test's tmp_path, so records land in ``tmp_path/data/sessions``. The config
+    file itself lives in the session base directory, not tmp_path, so tests
+    that enumerate their tmp_path contents are unaffected.
+    """
+
+    config_path = tmp_path_factory.getbasetemp() / "workdash-test-config.json"
+    config_path.write_text(json.dumps({"workdir": str(tmp_path)}))
+    monkeypatch.setattr("workdash.dashboard_record.CONFIG_PATH", config_path)
 
 
 @pytest.fixture(autouse=True)

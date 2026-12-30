@@ -48,7 +48,9 @@ def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):
     monkeypatch.setattr(
         app.WorkdashCommands,
         "preload_config",
-        lambda self: setattr(self, "_config", WorkdashConfig()) or self._config,
+        lambda self: (
+            setattr(self, "_config", WorkdashConfig(workdir=str(tmp_path))) or self._config
+        ),
     )
     monkeypatch.setenv("ZELLIJ", "1")
     monkeypatch.setenv("ZELLIJ_SESSION_NAME", "workdash-19876")

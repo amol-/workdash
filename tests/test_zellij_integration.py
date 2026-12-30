@@ -34,12 +34,18 @@ _SHELL_READY = "workdash-test-ready> "
 
 
 def _temporary_home(tmp_path) -> str:
-    """Isolate Zellij and give dashboard harnesses an existing config file."""
+    """Isolate Zellij and give dashboard harnesses an existing config file.
+
+    The config names the harness workdir (``tmp_path``), which is where the
+    dashboard's data tree and session records live.
+    """
 
     config_dir = tmp_path / "home" / ".config"
     (config_dir / "zellij").mkdir(parents=True)
     (config_dir / "workdash").mkdir()
-    (config_dir / "workdash" / "config.json").write_text("{}", encoding="utf-8")
+    (config_dir / "workdash" / "config.json").write_text(
+        json.dumps({"workdir": str(tmp_path)}), encoding="utf-8"
+    )
     return str(tmp_path / "home")
 
 
@@ -1449,7 +1455,7 @@ def test_selected_address_is_inherited_before_the_dashboard_starts(tmp_path):
             assert not agent_info.exists(), (
                 "assistant used the CLI before the dashboard was serving"
             )
-            records = Path(env["HOME"]) / ".config/workdash/sessions"
+            records = tmp_path / "data" / "sessions"
             assert not list(records.rglob(f"{name}.json")), (
                 "dashboard registered before opening its gate"
             )
@@ -1882,7 +1888,6 @@ def test_cli_and_api_analysis_preserve_focus_in_real_zellij(tmp_path, monkeypatc
 def test_restart_uses_current_host_in_existing_zellij_session(
     tmp_path, monkeypatch, selected, repeat
 ):
-    from workdash import dashboard_record
     from workdash.control.client import WorkdashControlClient
     from workdash.control.session import WorkdashControlError
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
@@ -1926,7 +1931,6 @@ def test_restart_uses_current_host_in_existing_zellij_session(
     home = _temporary_home(tmp_path)
     monkeypatch.setenv("HOME", home)
     monkeypatch.delenv("WORKDASH_HOST", raising=False)
-    monkeypatch.setattr(dashboard_record, "SESSIONS_DIR", Path(home) / ".config/workdash/sessions")
     with DashboardRecords().dashboard_registration(
         DashboardRecord(name, os.getpid(), address), previous=None
     ):
@@ -2134,7 +2138,7 @@ def running_dashboard_return(
                 "agents": {"agent": {"analyze": "", "launch": "sh"}},
                 "conversational_agent": "agent",
                 "repositories": ["owner/repo"],
-                "workdir": "/tmp",
+                "workdir": str(tmp_path),
                 "todo_repository": "test/todos",
             }
         ),
@@ -2325,7 +2329,7 @@ def running_dashboard_return(
             action("rename-tab", "renamed")
             action("new-tab", "--name", "dashboard")
             panes = wait_for(lambda ps: any(not p["is_plugin"] and p["id"] == 1 for p in ps))
-        records = tmp_path / "home" / ".config" / "workdash" / "sessions"
+        records = tmp_path / "data" / "sessions"
         deadline = time.monotonic() + 20
         while (record := next(records.rglob(f"{name}.json"), None)) is None:
             assert time.monotonic() < deadline, f"dashboard did not start: {output[-4000:]!r}"
