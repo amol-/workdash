@@ -1696,15 +1696,16 @@ class Zellij:
             raise RuntimeError(f"{context}: no tab is available in {session_name!r}")
         # Detached sessions have no active tab. Use the existing first tab rather than moving panes.
         active = [tab for tab in tabs if tab.get("active")]
+        tab = (active or tabs)[0]
         if len(active) > 1:
-            current = _run_launch_command(
-                [*prefix, "current-tab-info", "--json"],
-                context=context,
-                timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-            )
-            tab = json.loads(current.stdout)
-        else:
-            tab = (active or tabs)[0]
+            # The last-input client can detach while other tabs remain active.
+            with suppress(RuntimeError):
+                current = _run_launch_command(
+                    [*prefix, "current-tab-info", "--json"],
+                    context=context,
+                    timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
+                )
+                tab = json.loads(current.stdout)
         if tab.get("is_fullscreen_active"):
             raise RuntimeError(
                 "Cannot reopen Workdash in a fullscreen tab; exit fullscreen and retry."

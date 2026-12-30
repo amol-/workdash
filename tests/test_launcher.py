@@ -1529,8 +1529,14 @@ def test_exec_zellij_wrapped_workdash_reports_missing_zellij(
         launcher_module.zellij.exec_zellij_wrapped_workdash([], control_address=("127.0.0.1", 8765))
 
 
-@pytest.mark.parametrize("active_count", [0, 1, 2])
-def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(monkeypatch, active_count):
+@pytest.mark.parametrize(
+    ("active_count", "current_available", "expected_tab"),
+    [(0, False, "7"), (1, True, "12"), (2, True, "12"), (2, False, "8")],
+    ids=["detached", "one-active", "current-tab", "missing-current-tab"],
+)
+def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(
+    monkeypatch, active_count, current_available, expected_tab
+):
     zellij = "zellij"
     session = "workdash-9999"
     address = "127.0.0.1:9999"
@@ -1541,7 +1547,8 @@ def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(monkeypatc
         output = (
             json.dumps(
                 [
-                    {"tab_id": 7, "name": "first", "active": active_count == 2},
+                    {"tab_id": 7, "name": "first", "active": False},
+                    {"tab_id": 8, "name": "second", "active": active_count == 2},
                     {"tab_id": 12, "name": "project", "active": active_count > 0},
                 ]
             )
@@ -1549,6 +1556,10 @@ def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(monkeypatc
             else "terminal_9"
         )
         if command[4] == "current-tab-info":
+            if not current_available:
+                raise subprocess.CalledProcessError(
+                    2, command, stderr="No active tab found for current client"
+                )
             output = json.dumps({"tab_id": 12, "name": "project", "active": True})
         return subprocess.CompletedProcess(command, 0, output, "")
 
@@ -1562,7 +1573,7 @@ def test_restart_dashboard_uses_an_existing_tab_without_closing_panes(monkeypatc
         [
             "new-pane",
             "--tab-id",
-            "12" if active_count else "7",
+            expected_tab,
             "--name",
             "workdash tui",
             "--close-on-exit",
