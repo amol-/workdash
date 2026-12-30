@@ -276,7 +276,7 @@ def test_awaiting_launch_carries_publishing_rules_and_a_failing_ci_nudges_it(
     assert "Make reasonable engineering decisions and continue" in instruction
     assert "make the decision yourself" in instruction
     assert "satisfies the requirements" in instruction
-    assert "achieve the goal of the work" in instruction
+    assert "Prefer simple, robust solutions over perfect ones" in instruction
 
 
 def test_the_worker_waits_30_seconds_between_checks(monkeypatch) -> None:
@@ -1016,7 +1016,7 @@ def test_no_pull_request_blocks_after_three_full_windows_and_input_resumes(monke
     assert "Make reasonable engineering decisions and continue" in instruction
     assert "make the decision yourself" in instruction
     assert "satisfies the requirements" in instruction
-    assert "achieve the goal of the work" in instruction
+    assert "Prefer simple, robust solutions over perfect ones" in instruction
     reminder = ("terminal_21", instruction)
     for attempt in range(3):
         supervision.poll((IDLE_MINUTES if attempt == 0 else RESOLVE_MINUTES) - 1)
