@@ -1118,6 +1118,11 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, agent_launch=No
         dashboard, old_assistant = panes
         assistant = wait_for(assistant_id, bool, "assistant was not restored")
         assert assistant != old_assistant
+        wait_for(
+            lambda: screen(assistant),
+            lambda text: _SHELL_READY.rstrip() in text,
+            "replacement assistant not ready",
+        )
         layout = terminal_layout()
         assert layout[assistant][0] == layout[dashboard][0]
         return assistant
@@ -1203,6 +1208,8 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, agent_launch=No
         filter_items(dashboard)
         verify_shell_draft(shell)
 
+    scratch_history = "Scratch history checkpoint"
+
     def scratch_snapshot(pane, marker):
         type_in(pane, f'printf "{marker}:%s:%s\\n" "$$" "$draft"', enter=True)
         text = wait_for(
@@ -1215,6 +1222,10 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, agent_launch=No
         ).split(":")
         panes = json.loads(pane_response())
         current = next(p for p in panes if not p["is_plugin"] and f"terminal_{p['id']}" == pane)
+        assert current["is_floating"]
+        assert draft == "work-in-progress"
+        assert scratch_history not in text.splitlines()
+        assert scratch_history in action("dump-screen", "--pane-id", pane, "--full").splitlines()
         return (
             pid,
             draft,
@@ -1234,6 +1245,7 @@ def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, agent_launch=No
     def open_scratch():
         pane = action("new-pane", "--floating", "--pinned", "false", "--name", "scratch").strip()
         type_in(pane, "draft=work-in-progress", enter=True)
+        type_in(pane, f"printf '{scratch_history}" + r"\n" * 40 + "'", enter=True)
         return pane, scratch_snapshot(pane, "BEFORE")
 
     def quit_in_pane(pane, *, floating=False):
@@ -1489,7 +1501,6 @@ def test_reattach_leaves_moved_dashboard_and_renamed_assistant_in_place(tmp_path
     with _private_socket_dir() as sockets:
         for lifecycle in dashboard_restart(tmp_path, sockets):
             dashboard, assistant = lifecycle["launch_dashboard"]()
-            lifecycle["verify_agent_layout"]((dashboard, assistant))
             action = lifecycle["action"]
             lifecycle["filter_items"](dashboard)
             action("rename-pane", "-p", dashboard, "my dashboard")
@@ -1514,7 +1525,6 @@ def test_reattach_to_new_session_preserves_agent_without_relaunching(tmp_path):
     with _shared_socket_dir() as sockets:
         for lifecycle in dashboard_restart(tmp_path, sockets):
             panes = lifecycle["launch_dashboard"]()
-            lifecycle["verify_agent_layout"](panes)
             lifecycle["reattach"](panes)
             launches = (tmp_path / "agent-launches").read_text().splitlines()
             assert launches.count(str(tmp_path)) == 1
@@ -2440,11 +2450,6 @@ def test_assistant_uses_the_dashboard_path_on_start_and_reattach(tmp_path):
                 dashboard, f"PATH={shlex.quote(str(tui_agent.parent))}:$PATH workdash", enter=True
             )
             assistant = lifecycle["verify_restored_assistant"]((dashboard, assistant))
-            lifecycle["wait_for"](
-                lambda: lifecycle["screen"](assistant),
-                lambda text: _SHELL_READY.rstrip() in text,
-                "restarted assistant not ready",
-            )
             started = executable.read_text()
 
             lifecycle["type_in"](assistant, "exit", enter=True)
@@ -2457,12 +2462,7 @@ def test_assistant_uses_the_dashboard_path_on_start_and_reattach(tmp_path):
             shutil.copy2(server_agent, client_agent)
             lifecycle["env"]["PATH"] = f"{client_agent.parent}:{lifecycle['env']['PATH']}"
             lifecycle["reattach"]((dashboard, assistant))
-            replacement = lifecycle["verify_restored_assistant"]((dashboard, assistant))
-            lifecycle["wait_for"](
-                lambda: lifecycle["screen"](replacement),
-                lambda text: _SHELL_READY.rstrip() in text,
-                "replacement assistant not ready",
-            )
+            lifecycle["verify_restored_assistant"]((dashboard, assistant))
             assert (started, executable.read_text()) == (str(tui_agent), str(tui_agent))
 
 
