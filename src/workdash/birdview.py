@@ -42,6 +42,9 @@ def birdview(session, *, top: int, format: str) -> dict:
     for entry in sessions:
         target = issues.get(session._scope_identity(entry.get("scope") or ""))
         entry["sub_issue_total"] = target.sub_issue_total if target else None
+        current = issues.get(session._scope_identity(entry.get("current_item") or ""))
+        source = target or current
+        entry["title"] = source.title if source else None
     pane_ids = {str(entry["pane_id"]) for entry in sessions if entry.get("pane_id") is not None}
     agents = [
         pane
@@ -99,7 +102,10 @@ def birdview(session, *, top: int, format: str) -> dict:
                 current = item.get("current_item")
                 status = item["status"]
                 stage = item.get("stage") or ""
-                details = f"{target} · {escape(status)}"
+                details = target
+                if item.get("title"):
+                    details += " — " + escape(item["title"])
+                details += f" · {escape(status)}"
                 if stage and stage != status:
                     details += f" · {escape(stage)}"
                 details += f" · {escape(item.get('iteration', 0))}"

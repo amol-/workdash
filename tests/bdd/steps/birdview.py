@@ -78,7 +78,7 @@ def run(scenario_state, capsys):
     scenario_state["birdview"] = capsys.readouterr().out
 
 
-@then("the snapshot shows the current work with links, pane IDs and blocked status")
+@then("the snapshot shows the current work with issue titles, links, pane IDs and blocked status")
 def check(scenario_state):
     text = scenario_state["birdview"]
     autodispatch = text.split("*Autodispatch*")[1].split("*Running agents*")[0]
@@ -86,6 +86,7 @@ def check(scenario_state):
     prs = text.split("*Open pull requests*")[1].split("*Recent items*")[0]
     recent = text.split("*Recent items*")[1]
     assert "](https://github.com/owner/repo/issues/1)" in autodispatch
+    assert " — Build feature" in autodispatch
     assert "developing" in autodispatch and "2" in autodispatch
     assert "blocked" in autodispatch
     assert "3 sub\\-issues" in autodispatch
