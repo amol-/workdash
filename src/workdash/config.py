@@ -261,6 +261,16 @@ class WorkdashConfig:
             raise ValueError(f"Unsupported coding agent: {agent!r}") from error
         return _config_command_tokens(f"agents.{agent}.launch", command)
 
+    def resolve_conversational_agent_command(self) -> list[str]:
+        """Resolve in the dashboard environment so Zellij need not search its own PATH."""
+        if not self.conversational_agent:
+            return []
+        return _resolve_assistant_command(
+            self.code_agent_launch_command_tokens(self.conversational_agent),
+            self.workdir,
+            shutil.which,
+        )
+
 
 def _config_to_json(config: WorkdashConfig) -> str:
     return (
@@ -503,30 +513,32 @@ def split_agent_assignments(command_tokens: Sequence[str]) -> tuple[list[str], l
     return assignments, rest
 
 
-def is_assistant_executable(
+def _resolve_assistant_command(
     command: Sequence[str], workdir: str, which_fn: Callable[[str], str | None]
-) -> bool:
-    """Check a direct command in the assistant's launch directory and declared PATH."""
+) -> list[str]:
+    """Resolve the executable, leaving relative lookup deferred during first setup."""
     assignments, agent = split_agent_assignments(command)
     if not agent:
-        return False
-    executable = agent[0]
+        return []
+    executable, *args = agent
     cwd = Path(workdir).expanduser().absolute()
     if os.path.dirname(executable):
-        # First setup asks for the work directory after choosing the agent.
-        return (not workdir and not os.path.isabs(executable)) or bool(
-            which_fn(str(cwd / executable))
-        )
-    path = dict(assignment.split("=", 1) for assignment in assignments).get("PATH")
-    entries = (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep)
-    relative = any(not os.path.isabs(entry) for entry in entries)
-    if path is None and not relative:
-        return bool(which_fn(executable))
-    if not workdir and relative:
-        return True
-    return bool(
-        shutil.which(executable, path=os.pathsep.join(str(cwd / entry) for entry in entries))
-    )
+        if not workdir and not os.path.isabs(executable):
+            return list(command)
+        resolved = which_fn(str(cwd / executable))
+    else:
+        path = dict(assignment.split("=", 1) for assignment in assignments).get("PATH")
+        entries = (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep)
+        relative = any(not os.path.isabs(entry) for entry in entries)
+        if path is None and not relative:
+            resolved = which_fn(executable)
+        elif not workdir and relative:
+            return list(command)
+        else:
+            resolved = shutil.which(
+                executable, path=os.pathsep.join(str(cwd / entry) for entry in entries)
+            )
+    return [*assignments, resolved, *args] if resolved else []
 
 
 def _is_configured_command(command: object) -> bool:
@@ -862,7 +874,7 @@ def configure(
     def conversational_candidates():
         names = []
         for name, agent in agents.items():
-            if _is_configured_command(agent.launch) and is_assistant_executable(
+            if _is_configured_command(agent.launch) and _resolve_assistant_command(
                 shlex.split(agent.launch), config.workdir, which_fn
             ):
                 names.append(name)

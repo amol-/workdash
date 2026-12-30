@@ -4548,8 +4548,11 @@ def test_probe_refuses_a_server_that_is_not_a_dashboard(monkeypatch) -> None:
         thread.join()
 
 
-def test_show_config_api_reports_session_agents_and_primary_address(monkeypatch):
+def test_show_config_api_reports_session_agents_and_primary_address(monkeypatch, tmp_path):
     monkeypatch.setenv("WORKDASH_HOST", "127.0.0.1:19876")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    agent = tmp_path / "pi"
+    agent.touch(mode=0o755)
     session = WorkdashSession(
         config=WorkdashConfig(
             agents={
@@ -4581,7 +4584,7 @@ def test_show_config_api_reports_session_agents_and_primary_address(monkeypatch)
     assert payload["ok"] is True
     assert payload["result"] == {
         "agents": {"analyze": ["codex", "claude"], "code": ["codex", "claude", "pi"]},
-        "conversational_agent_command": ["pi", "--model", "custom model"],
+        "conversational_agent_command": [str(agent), "--model", "custom model"],
         "editors": [],
         "server": {"host": "127.0.0.1", "port": 18765},
         "workdir": "~/configured-workdir",

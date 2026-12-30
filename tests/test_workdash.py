@@ -3660,7 +3660,9 @@ def test_interactive_diff_prepares_worktree_with_session_git(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize("failing", [False, True])
 def test_tui_records_the_serving_dashboard_for_its_session(monkeypatch, failing) -> None:
-    monkeypatch.setattr(workdash_module, "is_assistant_executable", lambda *args: True)
+    monkeypatch.setattr(
+        WorkdashConfig, "resolve_conversational_agent_command", lambda self: ["/bin/true"]
+    )
     monkeypatch.setattr(workdash_module.launcher.Zellij, "start_dashboard_assistant", MagicMock())
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
@@ -4337,7 +4339,7 @@ def test_in_session_start_restores_running_dashboard(
         side_effect=(
             [
                 {"assistant_pane_id": None},
-                {"workdir": "/work", "conversational_agent_command": ["chat"]},
+                {"workdir": "/work", "conversational_agent_command": ["/active/bin/chat"]},
             ]
             if assistant_status_available
             else RuntimeError("Zellij pane list unavailable")
@@ -4346,7 +4348,7 @@ def test_in_session_start_restores_running_dashboard(
     monkeypatch.setattr(workdash_module.WorkdashControlClient, "request", request)
     assert workdash_module._run_dashboard_tui(MagicMock(), ("127.0.0.1", 9999)) == 0
     if assistant_status_available:
-        assert restore.call_args.args == ("workdash-9999", "4", ["chat"], "/work")
+        assert restore.call_args.args == ("workdash-9999", "4", ["/active/bin/chat"], "/work")
     else:
         restore.assert_not_called()
         assert "already running" in capsys.readouterr().out

@@ -169,6 +169,8 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(
     from workdash.dashboard_record import DashboardRecord, DashboardRecords
 
     run = subprocess.run
+    server_path = os.environ["PATH"]
+    monkeypatch.setenv("PATH", session_path)
 
     def launch_zellij(args, **kwargs):
         assert args[1:5] == ["--session", "workdash-9432", "action", "new-pane"]
@@ -176,7 +178,7 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(
         run(
             args[args.index("--") + 1 :],
             cwd=cwd,
-            env={**os.environ, "PATH": session_path},
+            env={**os.environ, "PATH": server_path},
             check=True,
         )
         return subprocess.CompletedProcess(args, 0, "terminal_5\n", "")
@@ -188,7 +190,7 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(
         launcher.zellij.start_dashboard_assistant(
             "workdash-9432",
             "4",
-            selected.code_agent_launch_command_tokens("second"),
+            selected.resolve_conversational_agent_command(),
             selected.workdir,
             warn=pytest.fail,
         )
@@ -201,17 +203,18 @@ def test_wizard_selection_launches_agent_with_skill_in_workdir(
 
 
 def test_assistant_executable_resolves_inherited_relative_path_from_workdir(monkeypatch, tmp_path):
-    import shutil
-
-    from workdash.config import is_assistant_executable
-
     workdir = tmp_path / "work"
     agent = workdir / "assistant-bin" / "workdash-chat-test"
     agent.parent.mkdir(parents=True)
     agent.touch(mode=0o755)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", "assistant-bin")
-    assert is_assistant_executable([agent.name], str(workdir), shutil.which)
+    config = WorkdashConfig(
+        agents={"chat": AgentConfig(launch=agent.name)},
+        conversational_agent="chat",
+        workdir=str(workdir),
+    )
+    assert config.resolve_conversational_agent_command() == [str(agent)]
 
 
 def test_starting_legacy_assistant_command_suggests_reconfiguration(monkeypatch, tmp_path):
@@ -235,7 +238,7 @@ def test_starting_legacy_assistant_command_suggests_reconfiguration(monkeypatch,
     monkeypatch.setattr(httpserver, "WorkdashControlServer", Mock())
     monkeypatch.setattr(workdash, "WorkdashApp", Mock(return_value=app))
     monkeypatch.setattr(launcher.zellij, "start_dashboard_assistant", start)
-    monkeypatch.setattr(workdash.shutil, "which", lambda command: None)
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("ZELLIJ_PANE_ID", "4")
     assert (
         commands._run_dashboard(

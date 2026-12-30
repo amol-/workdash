@@ -842,11 +842,13 @@ def test_implicit_zellij_socket_directories_keep_separate_dashboard_addresses(tm
         assert dashboard["info"](other_address).returncode == 0
 
 
-def _dashboard_startup_environment(tmp_path, sockets, *, listens=()):
+def _dashboard_startup_environment(tmp_path, sockets, *, listens=(), agent_launch=None):
     agent = tmp_path / "agent"
     agent.write_text(
         f"#!{sys.executable}\n"
         "import os, sys\n"
+        f"with open({str(tmp_path / 'agent-executable')!r}, 'w') as f:\n"
+        "    f.write(sys.argv[0])\n"
         f"with open({str(tmp_path / 'agent-host')!r}, 'w') as f:\n"
         "    f.write(os.getenv('WORKDASH_HOST', '<unset>'))\n"
         f"with open({str(tmp_path / 'agent-launches')!r}, 'a') as f:\n"
@@ -865,7 +867,7 @@ def _dashboard_startup_environment(tmp_path, sockets, *, listens=()):
         "cli.GitHubClient.check_authentication = lambda self: None\n"
         "cli.load_config = lambda: WorkdashConfig(github_username='test', open_command='xdg-open', "
         "analysis_viewer={'command': 'workdash view', 'format': 'markdown', 'needs_pane': True}, "
-        f"agents={{'first': AgentConfig(launch='wrong-agent'), 'second': AgentConfig(launch={shlex.join([sys.executable, str(agent)])!r})}}, conversational_agent='second', "
+        f"agents={{'first': AgentConfig(launch='wrong-agent'), 'second': AgentConfig(launch={agent_launch or shlex.join([sys.executable, str(agent)])!r})}}, conversational_agent='second', "
         f"repositories=('owner/repo',), listens={listens!r}, workdir={str(tmp_path)!r}, "
         "todo_repository='test/todos')\n"
         "cli.WorkdashBackend.load_items = lambda self, progress_callback=None: ([], {})\n"
@@ -937,13 +939,13 @@ def _run_dashboard_terminal(script, env, name, clients, *args):
     pytest.fail(f"Workdash did not exit: {output[-4000:]!r}")
 
 
-def dashboard_restart(tmp_path, sockets, *, quit_on_close=False):
+def dashboard_restart(tmp_path, sockets, *, quit_on_close=False, agent_launch=None):
     from workdash.control.session import WorkdashControlError
 
     zellij = shutil.which("zellij")
     if zellij is None:
         pytest.skip("Zellij is not installed")
-    script, env = _dashboard_startup_environment(tmp_path, sockets)
+    script, env = _dashboard_startup_environment(tmp_path, sockets, agent_launch=agent_launch)
     if quit_on_close:
         Path(env["ZELLIJ_CONFIG_FILE"]).write_text(ZELLIJ_TEST_CONFIG + 'on_force_close "quit"\n')
     address = env["WORKDASH_HOST"]
@@ -2399,6 +2401,57 @@ def test_reattach_replaces_assistant_after_its_command_exits(tmp_path):
             assert assistant not in lifecycle["terminal_layout"]()
             lifecycle["reattach"]((dashboard, assistant))
             lifecycle["verify_restored_assistant"]((dashboard, assistant))
+
+
+@pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")
+def test_assistant_uses_the_dashboard_path_on_start_and_reattach(tmp_path):
+    with _private_socket_dir() as sockets:
+        for lifecycle in dashboard_restart(tmp_path, sockets, agent_launch="agent"):
+            dashboard, assistant = lifecycle["launch_dashboard"]()
+            executable = tmp_path / "agent-executable"
+            server_agent = tmp_path / "agent"
+            assert executable.read_text() == str(server_agent)
+            tui_agent = tmp_path / "active" / "agent"
+            tui_agent.parent.mkdir()
+            shutil.copy2(server_agent, tui_agent)
+
+            lifecycle["filter_items"](dashboard)
+            lifecycle["quit_in_pane"](dashboard)
+            lifecycle["type_in"](assistant, "exit", enter=True)
+            lifecycle["wait_for"](
+                lifecycle["terminal_layout"],
+                lambda layout: assistant not in layout,
+                "assistant did not exit",
+            )
+            executable.unlink()
+            lifecycle["type_in"](
+                dashboard, f"PATH={shlex.quote(str(tui_agent.parent))}:$PATH workdash", enter=True
+            )
+            assistant = lifecycle["verify_restored_assistant"]((dashboard, assistant))
+            lifecycle["wait_for"](
+                lambda: lifecycle["screen"](assistant),
+                lambda text: _SHELL_READY.rstrip() in text,
+                "restarted assistant not ready",
+            )
+            started = executable.read_text()
+
+            lifecycle["type_in"](assistant, "exit", enter=True)
+            lifecycle["wait_for"](
+                lifecycle["assistant_id"], lambda pane: pane is None, "assistant did not exit"
+            )
+            executable.unlink()
+            client_agent = tmp_path / "client" / "agent"
+            client_agent.parent.mkdir()
+            shutil.copy2(server_agent, client_agent)
+            lifecycle["env"]["PATH"] = f"{client_agent.parent}:{lifecycle['env']['PATH']}"
+            lifecycle["reattach"]((dashboard, assistant))
+            replacement = lifecycle["verify_restored_assistant"]((dashboard, assistant))
+            lifecycle["wait_for"](
+                lambda: lifecycle["screen"](replacement),
+                lambda text: _SHELL_READY.rstrip() in text,
+                "replacement assistant not ready",
+            )
+            assert (started, executable.read_text()) == (str(tui_agent), str(tui_agent))
 
 
 @pytest.mark.skipif(shutil.which("zellij") is None, reason="Zellij is not installed")

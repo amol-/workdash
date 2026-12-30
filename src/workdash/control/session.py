@@ -348,7 +348,9 @@ class WorkdashSession:
     def show_config(self) -> dict[str, object]:
         """Return configured automation choices visible to local API clients."""
 
-        return show_config_payload(self.config, address=self.primary_address)
+        payload = show_config_payload(self.config, address=self.primary_address)
+        payload["conversational_agent_command"] = self.config.resolve_conversational_agent_command()
+        return payload
 
     def include_item_by_url(self, url: str) -> IncludeResult:
         """Include a GitHub URL in the shared dashboard session."""

@@ -6,7 +6,6 @@ import argparse
 import json
 import logging
 import os
-import shutil
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -23,7 +22,6 @@ from .config import (
     WorkdashConfigValidationError,
     configure,
     install_dependencies,
-    is_assistant_executable,
     load_config,
 )
 from .control.client import WorkdashControlClient
@@ -690,10 +688,8 @@ class WorkdashCommands:
             if pane_id and config.conversational_agent:
                 try:
                     if launcher.zellij.dashboard_assistant_id(zellij_session) is None:
-                        command = config.code_agent_launch_command_tokens(
-                            config.conversational_agent
-                        )
-                        if not is_assistant_executable(command, config.workdir, shutil.which):
+                        command = config.resolve_conversational_agent_command()
+                        if not command:
                             raise RuntimeError(
                                 "The conversational agent needs an executable, not a shell alias or function. "
                                 "Set an executable launch command in 'agents' and run 'workdash --configure'."
