@@ -21,10 +21,12 @@ from workdash.github_client import GitHubClient, todo_target_from_body
 from workdash.models import WorkItem, WorkItemKind, WorkItemType, display_repo
 from workdash.repo_worktree import (
     analysis_worktree,
+    chat_worktree_path,
     ensure_worktree,
     existing_worktree_for_branch,
     existing_worktree_path,
     main_repo_path,
+    prepare_chat_worktree,
     select_pull_request_checkout,
     worktree_path,
 )
@@ -141,6 +143,119 @@ def checkout_origin(tmp_path, monkeypatch):
     github.clone_repository.side_effect = lambda _repo, path: git(tmp_path, "clone", url, str(path))
     github.fetch_worktree_head.return_value = ("feature", "owner/repo")
     return github, git
+
+
+def test_nonforced_worktree_removal_preserves_ignored_files(tmp_path, checkout_origin):
+    github, _ = checkout_origin
+    main, path = tmp_path / "base", tmp_path / "checkout"
+    github.clone_repository("owner/repo", main)
+    helper = GitHelper()
+    helper.create_worktree(main, path, None, "HEAD")
+    (main / ".git/info/exclude").write_text("notes\n")
+    notes = path / "notes"
+    notes.write_text("keep these notes")
+
+    with pytest.raises(RuntimeError, match="ignored files"):
+        helper.remove_worktree(main, path)
+    assert notes.read_text() == "keep these notes"
+
+    helper.remove_worktree(main, path, force=True)
+    assert not path.exists()
+
+
+def test_chat_recreates_native_checkout_from_changed_default_without_discarding_files(
+    tmp_path, monkeypatch, checkout_origin
+):
+    github, git = checkout_origin
+    origin, workdir = tmp_path / "origin", str(tmp_path / "work")
+    backend = "git.example.com"
+    project = f"https://{backend}/team/nested/repo.git"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", project)
+    path = chat_worktree_path(workdir, project)
+
+    def prepare():
+        prepare_chat_worktree(project, path, git=GitHelper(), github=github)
+
+    git(origin, "branch", "-m", "release")
+    prepare()
+    old_commit = git(path, "rev-parse", "HEAD")
+    assert git(path, "branch", "--show-current") == ""
+    main = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+    git(origin, "switch", "--detach")
+    git(origin, "branch", "-D", "release")
+    git(origin, "switch", "-c", "release/main")
+    (origin / "ready.txt").write_text("new default")
+    git(origin, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-am", "new")
+
+    (Path(git(main, "rev-parse", "--absolute-git-dir")) / "info/exclude").write_text("notes\n")
+    notes = path / "notes"
+    notes.write_text("keep these notes")
+    with pytest.raises(RuntimeError, match="ignored files") as refusal:
+        prepare()
+    assert str(path) in str(refusal.value)
+    assert notes.read_text() == "keep these notes"
+    notes.unlink()
+
+    offline = origin.rename(tmp_path / "offline")
+    with pytest.raises(RuntimeError, match="Cannot refresh chat"):
+        prepare()
+    assert git(path, "rev-parse", "HEAD") == old_commit
+    offline.rename(origin)
+
+    prepare()
+    assert (path / "ready.txt").read_text() == "new default"
+    assert git(path, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
+    assert git(path, "branch", "--show-current") == ""
+    assert git(main, "rev-parse", "HEAD") == old_commit
+    github.clone_repository.assert_not_called()
+
+
+def test_chat_backing_clones_keep_relative_and_absolute_ssh_locators_separate(
+    tmp_path, monkeypatch, checkout_origin
+):
+    github, git = checkout_origin
+    workdir = str(tmp_path / "work")
+    repository = "owner/repo"
+    helper = GitHelper()
+    origin = tmp_path / "origin"
+    projects = (f"git@forge.example:{repository}.git", f"ssh://git@forge.example/{repository}.git")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{origin}.insteadOf")
+    for index, project in enumerate(projects):
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", project)
+    chats = {project: chat_worktree_path(workdir, project) for project in projects}
+    for project, path in chats.items():
+        prepare_chat_worktree(project, path, git=helper, github=github)
+    item_checkout = ensure_worktree(
+        workdir, make_targeted_todo(target=projects[0]), github_client=github
+    )
+
+    common_dirs = {
+        git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        for path in (*chats.values(), item_checkout)
+    }
+    assert len(common_dirs) == 3
+    assert git(item_checkout, "config", "--get", "remote.origin.url") == projects[0]
+    for project, path in chats.items():
+        assert git(path, "config", "--get", "remote.origin.url") == project
+        assert git(path, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
+
+
+def test_failed_chat_checkout_preserves_local_files_from_checkout_hook(tmp_path, checkout_origin):
+    github, git = checkout_origin
+    workdir, project = str(tmp_path / "work"), "owner/repo"
+    path = chat_worktree_path(workdir, project)
+    prepare_chat_worktree(project, path, git=GitHelper(), github=github)
+    hook = (
+        Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        / "hooks/post-checkout"
+    )
+    hook.write_text("#!/bin/sh\nprintf 'keep this' > hook-output\nexit 1\n")
+    hook.chmod(0o700)
+
+    with pytest.raises(RuntimeError, match="contains modified, untracked, or ignored files"):
+        prepare_chat_worktree(project, path, git=GitHelper(), github=github)
+    assert (path / "hook-output").read_text() == "keep this"
 
 
 def test_terminal_waits_for_a_ready_checkout(

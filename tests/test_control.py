@@ -3450,6 +3450,118 @@ def _post_item_action(session, action, target, **fields):
 
 
 @pytest.mark.parametrize(
+    ("project", "repeat", "backend"),
+    [
+        ("owner/repo", "Owner/Repo", "github.com"),
+        (
+            "https://github.com:443/owner/repo.git",
+            "https://github.com:443/owner/repo.git",
+            "github.com:443",
+        ),
+    ],
+)
+def test_chat_api_reuses_the_live_project_chat_before_preparing_git(
+    monkeypatch, tmp_path, project, repeat, backend
+):
+    panes = []
+    session, _, _, _ = _coding_session(monkeypatch, tmp_path, panes)
+    prepare = MagicMock()
+    monkeypatch.setattr(control_module, "prepare_chat_worktree", prepare)
+
+    def launch(path, prompt, *, agent_command_tokens, zellij_session, group, work_action):
+        assert (agent_command_tokens, group, work_action) == (["pi"], "discussion", "chat")
+        assert "READ-ONLY" in prompt
+        assert "workdash-control/SKILL.md" in prompt
+        assert f"--target {project} --json" in prompt
+        assert "workdash code <TODO_ID> --autostart --json" in prompt
+        title = f"chat_{Path(path).name}"
+        panes.extend(
+            [
+                {"id": 28, "title": title, "is_held": True},
+                {"id": 29, "title": "shell", "pane_cwd": str(Path(path) / "docs")},
+                {"id": 30, "title": title, "pane_cwd": "/somewhere-else", "tab_name": group},
+            ]
+        )
+        return launcher_module.ZellijPaneLaunch(zellij_session, "terminal_30", title, path)
+
+    monkeypatch.setattr(control_module.agent_execution.executor, "launch", launch)
+
+    def chat(project, **fields):
+        return _local_control_request(
+            "/api/v0/chat",
+            method="POST",
+            content_type="application/json",
+            body=json.dumps({"project": project, **fields}).encode(),
+        ).get_response(make_control_app(session))
+
+    response = chat(project, group="discussion")
+    assert response.status_int == 200, response.text
+    opened = response.json["result"]
+    assert opened == {
+        "project": project,
+        "backend": backend,
+        "status": "launched",
+        "pane_id": "terminal_30",
+        "worktree": opened["worktree"],
+    }
+    assert Path(opened["worktree"]).parent == tmp_path / "chats"
+    response = chat(repeat, group="other-tab")
+    assert response.status_int == 200, response.text
+    assert response.json["result"] == {**opened, "status": "already_running", "project": repeat}
+    panes.pop()
+    response = chat(project)
+    assert response.status_int == 409, response.text
+    assert response.json["error"]["code"] == "chat_checkout_occupied"
+    prepare.assert_called_once()
+    assert prepare.call_args.args[0] == project
+
+
+@pytest.mark.parametrize(
+    ("project", "hint"),
+    [
+        ("owner/repo#PR-7", "not an issue or pull request"),
+        ("https://github.com/owner/repo/issues/7", "not an issue or pull request"),
+        ("https://github.com:443/owner/repo/tree/main", "not a page within it"),
+        ("file:///tmp/owner/repo", "supported Git URL"),
+        ("https://git-user:secret@example.com/owner/repo", "configure authentication in Git"),
+    ],
+)
+def test_chat_api_rejects_non_project_targets_before_git(monkeypatch, tmp_path, project, hint):
+    session, _, _, _ = _coding_session(monkeypatch, tmp_path, [])
+    prepare = MagicMock()
+    monkeypatch.setattr(control_module, "prepare_chat_worktree", prepare)
+    response = _local_control_request(
+        "/api/v0/chat",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps({"project": project}).encode(),
+    ).get_response(make_control_app(session))
+    assert response.status_int == 400
+    assert hint in response.json["error"]["message"]
+    prepare.assert_not_called()
+
+
+def test_chat_api_accepts_username_only_https_url(monkeypatch, tmp_path):
+    session, _, _, launch = _coding_session(monkeypatch, tmp_path, [])
+    prepare = MagicMock()
+    monkeypatch.setattr(control_module, "prepare_chat_worktree", prepare)
+    project = "https://git-user@example.com/owner/repo"
+    response = _local_control_request(
+        "/api/v0/chat",
+        method="POST",
+        content_type="application/json",
+        body=json.dumps({"project": project}).encode(),
+    ).get_response(make_control_app(session))
+    assert response.status_int == 200
+    assert response.json["result"]["project"] == project
+    assert prepare.call_args.args[0] == project
+    prompt = launch.call_args.args[1]
+    assert f"--target {project} --json" in prompt
+    assert "Autostart publishing is GitHub-only" in prompt
+    assert "workdash code <TODO_ID> --autostart" not in prompt
+
+
+@pytest.mark.parametrize(
     ("fields", "agent", "group", "agents"),
     [
         pytest.param(

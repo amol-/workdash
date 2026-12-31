@@ -6,7 +6,8 @@ description: Coordinate Workdash-launched agents using only workdash subcommands
 # Workdash Control
 
 Use this skill when you may run `workdash` subcommands but should not inspect
-Zellij, GitHub, config files, or worktrees directly.
+Zellij, GitHub, config files, or worktrees directly. A project chat may inspect
+its own checkout read-only.
 
 ## Required server
 
@@ -379,7 +380,41 @@ workdash close PANE_ID --json
 
 Human `read` output is just the pane text so it can be read directly.
 
+## Chat about a project
+
+`workdash chat PROJECT [--agent NAME] [--group NAME] [--host HOST] [--json]`
+accepts the same repository targets as `todo --target`: a GitHub `owner/repo`
+or a supported Git URL using existing Git authentication. It does not accept
+an issue or PR. Use the same Git URL to return to a conversation; a GitHub shorthand
+and a URL are separate. A running chat with its original title is reused without
+moving or refreshing it. If a renamed or unknown pane occupies the checkout, close
+it or restore the original chat title before retrying. Agent and tab options apply
+to new panes only; the defaults are the first launch agent and the repository name.
+
+```bash
+workdash chat owner/repo --json
+workdash todo "Fix validation" --target owner/repo --json
+workdash code 'owner/repo#ISSUE-WT42' --autostart --json
+```
+
+Chat returns `pane_id`, `project`, `backend`, `worktree`, and `status` (`launched`
+or `already_running`). `launched` means the pane opened, not that the configured
+agent started or is still running. Use the pane ID to read, send to, or close the
+chat. A new chat recreates its dedicated checkout from the freshly fetched default
+branch; if local changes block replacement, save and remove them before retrying.
+The checkout is READ-ONLY by instruction, not by filesystem protection. Never
+change files, branches, or commits there. Commits made in chat are not preserved.
+Scope actions to that project.
+
+For requested changes, create a todo with the chat's exact project as `--target`
+and pass the returned `item_id` to `workdash code --autostart --json`. The coding
+agent works in its own checkout; chat does not claim coding work. Automatic PR
+publishing is GitHub-only: for other hosts, capture the targeted todo and explain
+that Workdash cannot automate its publication.
+
 ## Typical orchestration loop
+
+For project discussion without claiming coding work, start with `workdash chat`.
 
 1. `workdash show-config` to know usable agents.
 2. `workdash ready SCOPE` (or `workdash list`) and choose one copy/paste item ID,

@@ -8,10 +8,11 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
-from .git import GitHelper, WorktreeRemovalError
+from .git import GitHelper, WorktreeRemovalError, is_repository_name
 from .github_client import GitHubClient
 from .models import (
     WorkItem,
@@ -49,6 +50,13 @@ def worktree_path(workdir: str, repo: str, number: int, *, todo: bool = False) -
     _repository_name(repo)
     name = GitHelper().worktree_name(repo, number, todo=todo)
     return _worktrees_dir(workdir) / name
+
+
+def chat_worktree_path(workdir: str, project: str) -> Path:
+    """Name the chat checkout by shorthand or the exact Git locator."""
+    # Native locators with similar paths can resolve to different repositories.
+    key = project.lower() if is_repository_name(project) else project
+    return Path(workdir).expanduser() / "chats" / sha256(key.encode()).hexdigest()
 
 
 def existing_worktree_path(
@@ -275,6 +283,40 @@ def select_existing_pull_request_checkout(
         return selection, selection.path.exists()
 
 
+def prepare_chat_worktree(repo: str, path: Path, *, git: GitHelper, github: GitHubClient) -> None:
+    """Replace a closed chat's checkout with a detached snapshot of origin's default."""
+    # Duplicate the clone rather than sharing refs or colliding with an item repository.
+    main = path.parent / "base" / path.name
+    with _worktree_readiness():
+        _require_ready_worktree(path)
+        native = not is_repository_name(repo)
+        if native:
+            for checkout in (main, path):
+                if checkout.exists() and git.remote_url(checkout, "origin") != repo:
+                    raise RuntimeError(f"Local directory {checkout} does not have origin {repo}.")
+        else:
+            _require_repository_paths(repo, main, path, git=git)
+        try:
+            _clone_repository_base(main, repo, git=git, github=github, native=native)
+            # Fetch before removal, without updating named tracking refs that may conflict
+            # when the remote default branch is renamed.
+            subprocess.run(
+                ["git", "fetch", "--refmap=", "--no-tags", "origin", "HEAD"],
+                cwd=main,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            if path.exists():
+                git.remove_worktree(main, path)
+            git.create_worktree(main, path, None, "FETCH_HEAD", preserve_local_files=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise RuntimeError(
+                f"Cannot refresh chat for {repo} at {path}. Check the Git checkout, "
+                "origin and your Git authentication, then retry."
+            ) from exc
+
+
 def prepare_detached_worktree(main: Path, path: Path, commit: str, *, git: GitHelper) -> None:
     """Prepare a fresh detached checkout, rolling back a failed add before releasing setup."""
     with _worktree_readiness():
@@ -389,10 +431,16 @@ def _reuse_or_clone_for_item(
 def _clone_item_base(
     main: Path, repo: str, item: WorkItem, *, git: GitHelper, github: GitHubClient
 ) -> None:
-    main.parent.mkdir(parents=True, exist_ok=True)
-    git.clone_repository_if_missing(
-        repo, main, github_client=github, native=item.todo_target is not None and ":" in repo
+    _clone_repository_base(
+        main, repo, git=git, github=github, native=item.todo_target is not None and ":" in repo
     )
+
+
+def _clone_repository_base(
+    main: Path, repo: str, *, git: GitHelper, github: GitHubClient, native: bool
+) -> None:
+    main.parent.mkdir(parents=True, exist_ok=True)
+    git.clone_repository_if_missing(repo, main, github_client=github, native=native)
 
 
 def _pull_worktree(path: Path, *, git: GitHelper) -> None:

@@ -134,6 +134,7 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash autodispatch-stop SESSION_ID` | Stop a running session. |
 | `workdash analyze ITEM [--agent NAME]` | Analyze an item; result is cached and viewable. |
 | `workdash review ITEM [--agent NAME]` | Start an autonomous review of an open PR. |
+| `workdash chat PROJECT [--agent NAME] [--group NAME] [--json]` | Open or reuse a read-only conversation about a repository. |
 | `workdash code ITEM [--agent NAME] [--group NAME] [--autostart] [--autoclose]` | Launch a coding agent in the item's worktree. |
 | `workdash edit ITEM [--editor NAME]` | Open a configured editor in the item's worktree. |
 | `workdash terminal ITEM [--group NAME]` | Open a shell in the item's worktree. |

@@ -73,6 +73,7 @@ class AgentExecution:
         *,
         zellij_session: str | None = None,
         group: str | None = None,
+        work_action: str = "code",
     ) -> launcher.ZellijPaneLaunch:
         if not isinstance(repo_path, str) or not repo_path.strip():
             raise ValueError("Repository path must be a non-empty string.")
@@ -93,8 +94,8 @@ class AgentExecution:
         return launcher.zellij.launch_pane(
             repo_path,
             agent_command,
-            context="Failed to launch coding agent in zellij",
-            work_action="code",
+            context=f"Failed to launch {'coding' if work_action == 'code' else work_action} agent in zellij",
+            work_action=work_action,
             zellij_session=zellij_session,
             group=group,
             tmpdir_prefix=tmpdir_prefix,

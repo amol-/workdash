@@ -81,6 +81,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "autodispatch-stop",
         "analyze",
         "review",
+        "chat",
         "code",
         "edit",
         "read",
@@ -252,6 +253,29 @@ class WorkdashCommands:
                 f"Review started: {result['item_id']}\nAgent: {result['agent']}"
                 f"\nDocument (on server): {result['document_path']}"
             )
+        return 0
+
+    def chat_cli(
+        self, *, project: str, agent: str | None, group: str | None, json_output: bool
+    ) -> int:
+        """Open or reuse a read-only project chat through the Workdash server."""
+        payload: dict[str, object] = {"project": project, "agent": agent}
+        if group is not None:
+            payload["group"] = group
+        try:
+            result = self._client.request("chat", payload)
+        except WorkdashControlError as error:
+            _print_control_error(error)
+            return 1
+        if json_output:
+            print(json.dumps(result, ensure_ascii=True, indent=2))
+        else:
+            message = (
+                "Chat already running"
+                if result["status"] == "already_running"
+                else "Read-only chat opened"
+            )
+            print(f"{message} for {result['project']}: {result['pane_id']}")
         return 0
 
     def code_cli(
@@ -934,6 +958,13 @@ def _run_server_backed_command(commands: WorkdashCommands, options: CLIOptions) 
             group=options.group,
             json_output=options.json_output,
         )
+    if options.command == "chat":
+        return commands.chat_cli(
+            project=options.target or "",
+            agent=options.agent,
+            group=options.group,
+            json_output=options.json_output,
+        )
     if options.command == "code":
         return commands.code_cli(
             target=options.target or "",
@@ -1140,6 +1171,19 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
     review_parser.add_argument("--agent", help="Configured analysis agent to run.")
     review_parser.add_argument("--group", help="Zellij tab for the review pane.")
     review_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit machine-readable JSON.",
+    )
+    chat_parser = subparsers.add_parser(
+        "chat", help="Open or reuse a read-only project conversation."
+    )
+    chat_parser.add_argument("target", metavar="PROJECT", help="GitHub owner/repo or Git URL.")
+    chat_parser.add_argument("--agent", help="Configured agent to launch.")
+    chat_parser.add_argument("--group", help="Zellij tab for the new chat pane.")
+    chat_parser.add_argument(
         "--json",
         dest="json_output",
         action="store_true",
@@ -1381,6 +1425,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         autodispatch_stop_parser,
         analyze_parser,
         review_parser,
+        chat_parser,
         code_parser,
         edit_parser,
         terminal_parser,
@@ -1464,6 +1509,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> CLIOptions:
         "autodispatch-stop",
         "analyze",
         "review",
+        "chat",
         "code",
         "edit",
         "terminal",

@@ -15,6 +15,7 @@ import workdash.github_client as github_client_module
 from gh_work_state_fake import failure, install_fake_github
 from workdash.backend import compute_suggestion_markers
 from workdash.config import AgentConfig, WorkdashConfig
+from workdash.git import GitHelper
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
 
 from .common import NOW_UTC, ensure_api_session, install_zellij_agent_fakes, make_work_item
@@ -128,6 +129,8 @@ def _run_workdash(
                         agent=payload.get("agent"),
                         group=payload.get("group"),
                     )
+                if endpoint == "chat":
+                    return scenario_state["api_session"].chat(**payload)
                 if endpoint == "code":
                     return scenario_state["api_session"].code(
                         target=payload["target"],
@@ -242,6 +245,7 @@ def _run_workdash(
         control_module,
         "GitHelper",
         lambda: SimpleNamespace(
+            repository_identity=GitHelper.repository_identity,
             worktree_proves_item=lambda path, item: (
                 scenario_state.get("git_origins", {}).get(str(path)) == item.repo
             ),
@@ -283,6 +287,29 @@ def _run_workdash(
     scenario_state["stdout"] = captured.out
     scenario_state["stderr"] = captured.err
     scenario_state["output"] = captured.out + captured.err
+
+
+@when("the user runs `workdash chat owner/repo`")
+@when("the user runs `workdash chat owner/repo` again")
+def _chat_with_project(scenario_state, monkeypatch, capsys):
+    monkeypatch.delenv("WORKDASH_HOST", raising=False)
+    monkeypatch.setattr("workdash.control.session.prepare_chat_worktree", lambda *a, **k: None)
+    _run_workdash(["chat", "owner/repo"], scenario_state, monkeypatch, capsys)
+
+
+@then("the command reports a new read-only chat pane for `owner/repo`")
+def _reports_open_chat(scenario_state):
+    assert scenario_state["exit_code"] == 0
+    assert scenario_state["stdout"].startswith("Read-only chat opened for owner/repo: ")
+    scenario_state["chat_pane_id"] = scenario_state["stdout"].strip().split()[-1]
+
+
+@then("the command reports that the same chat pane is already running")
+def _reports_same_chat(scenario_state):
+    assert scenario_state["exit_code"] == 0
+    assert scenario_state["stdout"].strip() == (
+        f"Chat already running for owner/repo: {scenario_state['chat_pane_id']}"
+    )
 
 
 @given("exactly one active Workdash-owned Zellij session exists")
