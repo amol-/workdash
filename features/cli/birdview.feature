@@ -6,4 +6,4 @@ Feature: Share a snapshot of current work
   Scenario: Share current work from a remote server
     Given a Workdash server with ongoing work
     When the user requests a birdview from that server
-    Then the snapshot shows the current work with links, pane IDs and blocked status
+    Then the snapshot shows the current work with issue titles, links, pane IDs and blocked status

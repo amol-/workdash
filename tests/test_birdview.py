@@ -62,6 +62,7 @@ def test_snapshot_reports_loaded_work_without_fetching(monkeypatch, tmp_path):
     )
     result = session.birdview(top=5, format="json")
     assert result["autodispatch"]["items"][0]["sub_issue_total"] == 3
+    assert result["autodispatch"]["items"][0]["title"] == "Test item"
     assert result["autodispatch"]["items"][0]["agent"] == "claude"
     assert [p["pane_id"] for p in result["running_agents"]["items"]] == ["terminal_4"]
     assert result["open_pull_requests"]["items"][0]["has_unresolved_comments"] is True
@@ -71,8 +72,11 @@ def test_snapshot_reports_loaded_work_without_fetching(monkeypatch, tmp_path):
     assert "https://github.com/owner/repo/pull/2" in text
     assert "APPROVED" in text and "unresolved comments" in text
     assert "3 sub-issues" in text
+    assert " — Test item · running" in text
     assert "claude" in text
-    assert "claude" in session.birdview(top=5, format="telegram")["text"]
+    telegram_text = session.birdview(top=5, format="telegram")["text"]
+    assert "claude" in telegram_text
+    assert " — Test item · running" in telegram_text
 
 
 @pytest.mark.parametrize(
@@ -204,6 +208,65 @@ def test_autodispatch_links_unloaded_references(monkeypatch, tmp_path, format, s
     assert f"[{label}](https://github.com/owner/repo/issues/99)" in text
     assert f"[{current}](https://github.com/owner/repo/issues/100)" in text
     assert "all work" in text
+    assert session.backend.github_client.mock_calls == []
+
+
+def test_autodispatch_title_follows_scope(monkeypatch, tmp_path):
+    scope_issue = replace(
+        make_work_item(url="https://github.com/owner/repo/issues/1"), title="Scope issue"
+    )
+    current_issue = replace(
+        make_work_item(url="https://github.com/owner/repo/issues/2"),
+        number=2,
+        title="Current issue",
+    )
+    session = WorkdashSession(
+        config=replace(make_valid_config(), workdir=str(tmp_path)),
+        backend=SimpleNamespace(github_client=MagicMock()),
+        work_items=[scope_issue, current_issue],
+        suggestion_markers={},
+        zellij_session="test",
+        primary_address=("127.0.0.1", 18765),
+    )
+    monkeypatch.setattr(
+        session,
+        "autodispatch_sessions",
+        lambda: [
+            {"status": "running", "scope": scope_issue.url, "current_item": "owner/repo#ISSUE-2"},
+            {"status": "running", "scope": scope_issue.url},
+            {"status": "running", "scope": "all work", "current_item": "owner/repo#ISSUE-2"},
+            {"status": "running", "scope": "all work"},
+            {
+                "status": "running",
+                "scope": "owner/repo#ISSUE-99",
+                "current_item": "owner/repo#ISSUE-2",
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        "workdash.control.session.launcher.zellij.list_workdash_panes", lambda _: []
+    )
+    monkeypatch.setattr(
+        "workdash.control.session.existing_worktree_path", lambda *args, **kwargs: None
+    )
+    items = session.birdview(top=5, format="json")["autodispatch"]["items"]
+    assert [item["title"] for item in items] == [
+        "Scope issue",
+        "Scope issue",
+        "Current issue",
+        None,
+        None,
+    ]
+    autodispatch = (
+        session.birdview(top=5, format="markdown")["text"]
+        .split("## Autodispatch")[1]
+        .split("## Running agents")[0]
+    )
+    # The title follows the scope link it describes, never the current item's.
+    assert "](https://github.com/owner/repo/issues/1) — Scope issue" in autodispatch
+    assert "](https://github.com/owner/repo/issues/1) — Current issue" not in autodispatch
+    assert "](https://github.com/owner/repo/issues/99) · running" in autodispatch
+    assert "](https://github.com/owner/repo/issues/99) — Current issue" not in autodispatch
     assert session.backend.github_client.mock_calls == []
 
 
