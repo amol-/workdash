@@ -2,9 +2,7 @@ import json
 import os
 import subprocess
 import threading
-from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from wsgiref.simple_server import make_server
 
 import pytest
@@ -12,7 +10,8 @@ from pytest_bdd import given, then, when
 
 from workdash.control.httpserver.app import make_control_app
 from workdash.launcher import build_launch_agent_prompt
-from workdash.models import WorkItem, WorkItemKind, WorkItemType
+
+from .common import ensure_api_session, make_work_item
 
 
 @given("Workdash has an analysis for a repository", target_fixture="knowledge")
@@ -28,7 +27,9 @@ def knowledge(tmp_path):
         json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
     )
     (analyses / "ISSUE-1.md").write_text("Analysis for the coding agent")
-    session = SimpleNamespace(webdav_cache_root=data)
+    state = {"zellij_session": None}
+    session = ensure_api_session(state, [make_work_item()], tmp_path)
+    session.backend.analysis_cache.root = data
     app = make_control_app(session, server_version="test")
     server = make_server("127.0.0.1", 0, app)
     thread = threading.Thread(target=server.serve_forever)
@@ -47,7 +48,7 @@ def knowledge(tmp_path):
         joplin("config", "revisionService.enabled", "false")
         joplin("config", "sync.target", "5")
         joplin("config", "sync.5.path", f"http://127.0.0.1:{server.server_port}/webdav/")
-        yield {"workdir": workdir, "joplin": joplin}
+        yield {"workdir": workdir, "joplin": joplin, "state": state, "session": session}
     finally:
         server.shutdown()
         thread.join()
@@ -55,6 +56,7 @@ def knowledge(tmp_path):
 
 
 @when("I sync Joplin with the running Workdash dashboard")
+@when("I sync Joplin again")
 def sync(knowledge):
     knowledge["joplin"]("sync")
 
@@ -66,10 +68,32 @@ def read_analysis(knowledge):
     assert "Analysis for the coding agent" in joplin("cat", "ISSUE-1")
 
 
-@when("I add a note to the repository notes notebook and sync")
+@when("I refresh Workdash and it shows work for another repository with no notes or analyses")
+def refresh(knowledge):
+    joplin = knowledge["joplin"]
+    assert "owner__new" not in joplin("ls", "/")
+    item = make_work_item(repo="owner/new")
+    knowledge["item"] = item
+    knowledge["state"]["refreshed_items"] = [*knowledge["session"].work_items, item]
+    knowledge["session"].list_items(refresh=True)
+
+
+@then("the newly listed repository has a notes notebook in Joplin")
+def find_notes(knowledge):
+    folders = json.loads(knowledge["joplin"]("ls", "/", "--format", "json"))
+    (repo,) = (folder for folder in folders if folder["title"] == "owner__new")
+    (notes,) = (
+        folder
+        for folder in folders
+        if folder["title"] == "notes" and folder["parent_id"] == repo["id"]
+    )
+    knowledge["notes_id"] = notes["id"]
+
+
+@when("I add a note to that notebook and sync")
 def add_note(knowledge):
     joplin = knowledge["joplin"]
-    joplin("use", "notes")
+    joplin("use", knowledge["notes_id"])
     joplin("mknote", "My note")
     joplin("set", "My note", "body", "Useful context")
     joplin("sync")
@@ -77,19 +101,8 @@ def add_note(knowledge):
 
 @then("a coding agent can find the note in the repository notes directory")
 def notes_available(knowledge):
-    now = datetime.now(UTC)
-    item = WorkItem(
-        kind=WorkItemKind.ASSIGNED_ISSUE,
-        item_type=WorkItemType.ISSUE,
-        repo="owner/repo",
-        number=1,
-        title="Implement issue",
-        created_at=now,
-        updated_at=now,
-        url="https://github.com/owner/repo/issues/1",
-    )
     prompt = build_launch_agent_prompt(
-        item=item,
+        item=knowledge["item"],
         github_context={},
         repo_path="/checkout",
         workdir=str(knowledge["workdir"]),
@@ -98,7 +111,7 @@ def notes_available(knowledge):
         line for line in prompt.splitlines() if line.startswith("- repository notes: ")
     )
     notes = Path(notes_line.removeprefix("- repository notes: "))
-    assert notes == knowledge["workdir"] / "data" / "owner" / "repo" / "notes"
+    assert notes == knowledge["workdir"] / "data" / "owner" / "new" / "notes"
     (note,) = notes.glob("*.md")
     assert "Useful context" in note.read_text()
     assert "Useful context" not in prompt

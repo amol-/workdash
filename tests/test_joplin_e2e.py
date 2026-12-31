@@ -33,7 +33,7 @@ def test_joplin_syncs_analysis_and_notes(tmp_path):
     local_memory = memory / "memory.md"
     local_note.write_text("# Local note\n\nLocal note content")
     local_memory.write_text("# Local memory\n\nLocal memory content")
-    session = SimpleNamespace(webdav_cache_root=tmp_path)
+    session = SimpleNamespace(webdav_cache_root=tmp_path, work_items=())
     app = make_control_app(session, server_version="test")
     downloaded = []
     underlying_app = app

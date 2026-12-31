@@ -15,6 +15,7 @@ from webob import Response
 from webob.exc import HTTPBadRequest, HTTPException, HTTPMethodNotAllowed
 
 from ...log_diagnostics import safe_error
+from ...models import WorkItemType
 from ..session import WorkdashControlError, WorkdashSession
 
 logger = logging.getLogger("workdash.control")
@@ -41,6 +42,14 @@ class WebDAVRoute:
             partial(
                 serve_webdav,
                 data_root=self._session.webdav_cache_root,
+                dashboard_repositories=frozenset(
+                    item.repo
+                    for item in self._session.work_items
+                    if not (
+                        item.item_type == WorkItemType.ISSUE
+                        and item.repo.lower() == self._session.config.todo_repository.lower()
+                    )
+                ),
                 sync_state=self._sync_state,
             )
         )
