@@ -15,12 +15,23 @@ from xml.etree import ElementTree as ET
 from ...data_tree import analysis_kind, repo_data_dir
 
 
-def serve_webdav(environ, start_response, data_root: Path, sync_state: dict):
+def serve_webdav(
+    environ,
+    start_response,
+    data_root: Path,
+    dashboard_repositories: frozenset[str],
+    sync_state: dict,
+):
     method = environ["REQUEST_METHOD"]
     path = environ.get("PATH_INFO", "").removeprefix("/webdav").strip("/")
     try:
         entries, writable, note_paths = _sync_projection(
-            data_root, sync_state, method, path, environ.get("HTTP_DEPTH", "infinity")
+            data_root,
+            dashboard_repositories,
+            sync_state,
+            method,
+            path,
+            environ.get("HTTP_DEPTH", "infinity"),
         )
     except (OSError, UnicodeError):
         content = b"Unable to read repository knowledge; retry sync."
@@ -116,8 +127,11 @@ def serve_webdav(environ, start_response, data_root: Path, sync_state: dict):
     return [b"" if method == "HEAD" else content]
 
 
-def _sync_projection(data_root, sync_state, method, path, depth):
-    cached = sync_state.get("items", {}).get(path)
+def _sync_projection(data_root, dashboard_repositories, sync_state, method, path, depth):
+    cached_repositories, cached_items = sync_state.get("items", (None, {}))
+    if dashboard_repositories != cached_repositories:
+        cached_items = {}
+    cached = cached_items.get(path)
     if method in ("GET", "HEAD") and cached:
         data, modified, source, metadata, signature = cached
         stat = None
@@ -133,8 +147,9 @@ def _sync_projection(data_root, sync_state, method, path, depth):
             cached = None
     if method not in ("GET", "HEAD") or not cached:
         root_listing = method == "PROPFIND" and not path and depth != "0"
-        entries, writable, note_paths, sources = _project_knowledge(
+        entries, writable, note_paths, sources, dashboard_folders = _project_knowledge(
             data_root,
+            dashboard_repositories,
             path if method in ("GET", "HEAD", "PROPFIND") else None,
             method == "PROPFIND" and depth != "0",
         )
@@ -159,15 +174,17 @@ def _sync_projection(data_root, sync_state, method, path, depth):
             for name, digest in fingerprints.items():
                 source, metadata = sources.get(name, (None, None))
                 stat = source.stat() if source else None
-                if name not in changes:
-                    modified = entries[name][1]
-                    changes[name] = (
-                        digest,
-                        stat.st_ctime_ns // 1_000_000 if stat else int(modified * 1000),
-                    )
-                elif changes[name][0] != digest:
-                    changed_at = stat.st_ctime_ns // 1_000_000 if stat else sync_state["clock"]
-                    changes[name] = (digest, max(changed_at, changes[name][1] + 1))
+                if name not in changes or changes[name][0] != digest:
+                    if stat:
+                        changed_at = stat.st_ctime_ns // 1_000_000
+                    elif name in changes or name in dashboard_folders:
+                        # Empty notebooks have no disk timestamp for incremental sync.
+                        changed_at = sync_state["clock"]
+                    else:
+                        changed_at = int(entries[name][1] * 1000)
+                    if name in changes:
+                        changed_at = max(changed_at, changes[name][1] + 1)
+                    changes[name] = (digest, changed_at)
                 timestamp = (
                     datetime.fromtimestamp(changes[name][1] / 1000, UTC)
                     .isoformat(timespec="milliseconds")
@@ -183,11 +200,12 @@ def _sync_projection(data_root, sync_state, method, path, depth):
                 if name not in note_paths or note_paths[name] is not None:
                     items[name] = (*entries[name], source, metadata, signature)
             if root_listing:
-                sync_state["items"] = items
                 sync_state["changes"] = {name: changes[name] for name in fingerprints}
             else:
-                sync_state.setdefault("items", {}).pop(path, None)
-                sync_state["items"].update(items)
+                cached_items.pop(path, None)
+                cached_items.update(items)
+                items = cached_items
+            sync_state["items"] = (dashboard_repositories, items)
     return entries, writable, note_paths
 
 
@@ -204,15 +222,15 @@ def _write_direct(environ, method, path, writable):
     parts = path.split("/")
     destination = None
     if len(parts) >= 3 and parts[1] in ("notes", "memory"):
-        repo = next(
+        repo, dashboard_seed = next(
             (
-                directory
-                for directory, _origin_prefix in writable.values()
+                (directory, dashboard_seed)
+                for directory, _origin_prefix, dashboard_seed in writable.values()
                 if directory.name == parts[1]
                 and directory.parent.name == parts[0].partition("__")[2]
                 and directory.parent.parent.name == parts[0].partition("__")[0]
             ),
-            None,
+            (None, False),
         )
         if repo and all(part not in ("", ".", "..") for part in parts[2:]):
             candidate = repo.joinpath(*parts[2:])
@@ -240,10 +258,11 @@ def _write_direct(environ, method, path, writable):
             status = "204 No Content"
         else:
             exists = destination.exists()
+            body = environ["wsgi.input"].read(int(environ.get("CONTENT_LENGTH") or 0))
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(
-                environ["wsgi.input"].read(int(environ.get("CONTENT_LENGTH") or 0))
-            )
+            if dashboard_seed and not exists and _has_directory_alias(repo.parent):
+                raise ValueError("Invalid repository spelling")
+            destination.write_bytes(body)
             status = "204 No Content" if exists else "201 Created"
     except (ValueError, OSError):
         status = "403 Forbidden"
@@ -259,7 +278,7 @@ def _write_joplin_item(environ, method, path, entries, writable, note_paths):
         text, metadata = data.rsplit("\n\n", 1)
         title, _, body = text.partition("\n\n")
         fields = dict(line.split(": ", 1) for line in metadata.splitlines() if ": " in line)
-        root, origin_prefix = writable[fields["parent_id"]]
+        root, origin_prefix, dashboard_seed = writable[fields["parent_id"]]
         if (
             fields.get("type_") != "1"
             or fields.get("id") != path[:-3]
@@ -287,6 +306,8 @@ def _write_joplin_item(environ, method, path, entries, writable, note_paths):
             return "204 No Content"
         body = f"<!-- workdash-title: {json.dumps(title)} -->\n{body}"
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if dashboard_seed and path not in note_paths and _has_directory_alias(root.parent):
+            raise ValueError("Invalid repository spelling")
         destination.write_text(body, encoding="utf-8")
         status = "204 No Content" if path in note_paths else "201 Created"
     except (ValueError, KeyError, UnicodeError, OSError):
@@ -294,7 +315,9 @@ def _write_joplin_item(environ, method, path, entries, writable, note_paths):
     return status
 
 
-def _project_knowledge(data_root: Path, requested: str | None, listing: bool):
+def _project_knowledge(
+    data_root: Path, dashboard_repositories: frozenset[str], requested: str | None, listing: bool
+):
     entries = {
         "": (None, 0),
         ".sync": (None, 0),
@@ -387,40 +410,64 @@ def _project_knowledge(data_root: Path, requested: str | None, listing: bool):
             modified,
         )
 
-    writable = _project_notebooks(data_root, notebooks, entries, note_paths, needed, sources)
+    dashboard_only = dashboard_repositories.difference(notebooks.values())
+    for repo in sorted(dashboard_only):
+        # A first write through a directory alias would be discovered under a different notebook ID.
+        if _has_directory_alias(repo_data_dir(data_root, repo)):
+            continue
+        notebook_id = hashlib.md5(f"repo:{repo}".encode(), usedforsecurity=False).hexdigest()
+        notebooks[notebook_id] = repo
+        entries[f"{notebook_id}.md"] = (
+            _serialize_item(repo.replace("/", "__"), notebook_id, root_id, 0),
+            0,
+        )
+    writable, dashboard_folders = _project_notebooks(
+        data_root, notebooks, entries, note_paths, needed, sources, dashboard_only
+    )
 
-    return entries, writable, note_paths, sources
+    return entries, writable, note_paths, sources, dashboard_folders
 
 
-def _project_notebooks(data_root, notebooks, entries, note_paths, needed, sources):
+def _has_directory_alias(repo_dir: Path) -> bool:
+    for directory in (repo_dir.parent, repo_dir):
+        if directory.is_symlink() or not directory.is_dir():
+            break
+        if not any(entry.name == directory.name for entry in directory.parent.iterdir()):
+            return True
+    return False
+
+
+def _project_notebooks(data_root, notebooks, entries, note_paths, needed, sources, dashboard_only):
     writable = {}
+    dashboard_folders = set()
     for notebook_id, repo in notebooks.items():
         virtual_repo = repo.replace("/", "__")
         entries[virtual_repo] = (None, entries[f"{notebook_id}.md"][1])
         repo_dir = repo_data_dir(data_root, repo)
-        for category in ("analyses", "notes", "memory"):
+        safe_repo = not (repo_dir.parent.is_symlink() or repo_dir.is_symlink())
+        dashboard_seed = repo in dashboard_only
+        categories = ("notes",) if dashboard_seed else ("analyses", "notes", "memory")
+        for category in categories:
             category_dir = repo_dir / category
-            if category == "memory" and (
-                category_dir.parent.is_symlink()
-                or category_dir.is_symlink()
-                or not category_dir.is_dir()
-            ):
+            safe_category = safe_repo and not category_dir.is_symlink()
+            exists = safe_category and category_dir.is_dir()
+            if category == "memory" and not exists:
                 continue
             child_id = hashlib.md5(f"{category}:{repo}".encode(), usedforsecurity=False).hexdigest()
+            if dashboard_seed:
+                dashboard_folders.update((f"{notebook_id}.md", f"{child_id}.md"))
             modified = entries[f"{notebook_id}.md"][1]
-            if category_dir.is_dir() and not category_dir.is_symlink():
+            if exists:
                 modified = max(modified, category_dir.stat().st_mtime)
             entries[f"{child_id}.md"] = (
                 _serialize_item(category, child_id, notebook_id, modified),
                 modified,
             )
             entries[f"{virtual_repo}/{category}"] = (None, modified)
-            if category == "analyses":
+            if category == "analyses" or not safe_category:
                 continue
-            if category_dir.parent.is_symlink() or category_dir.is_symlink():
-                continue
-            writable[child_id] = (category_dir, f"{category}/{repo}")
-            if not category_dir.is_dir():
+            writable[child_id] = (category_dir, f"{category}/{repo}", dashboard_seed)
+            if not exists:
                 continue
             for note_path, modified, is_directory in _discover_notes(category_dir):
                 if is_directory:
@@ -481,7 +528,7 @@ def _project_notebooks(data_root, notebooks, entries, note_paths, needed, source
                     data = _serialize_item(title, note_id, child_id, modified, body)
                 entries[item_path] = (data, modified)
 
-    return writable
+    return writable, dashboard_folders
 
 
 def _discover_analyses(data_root: Path):
