@@ -84,11 +84,21 @@
 
     <section id="changes">
       <div class="container">
-        <h2>Read the diff in your terminal</h2>
-        <p class="lead">Press <span class="kbd">e</span> and choose the branchdiff entry from the edit menu to open the branch diff. Pick a file and compare the old and new code side by side.</p>
+        <h2>Review and edit the diff in your terminal</h2>
+        <p class="lead">Press <span class="kbd">e</span> and choose <code>branchdiff</code> from the edit menu. Pick a file and compare the old and new code side by side.</p>
         <figure class="detail-shot">
           <a href="img/branch-diff.png"><img src="img/branch-diff.png" alt="Full-width branch diff showing a changed-file list and code before and after the change" loading="lazy" /></a>
           <figcaption>The file list stays visible as you move through the diff. <a href="img/branch-diff.png">View full size &nearr;</a></figcaption>
+        </figure>
+        <h3 id="inline-collaboration">Leave instructions right in the code</h3>
+        <ol class="workflow-list">
+          <li><strong>Select a working-tree line</strong> on the right with <span class="kbd">&uarr;</span> or <span class="kbd">&darr;</span>. Press <span class="kbd">i</span> to insert above it, <span class="kbd">e</span> to edit it, or <span class="kbd">d</span> to delete it.</li>
+          <li><strong>Write a note in context.</strong> In the insert or edit box, <span class="kbd">Enter</span> saves, <span class="kbd">Shift+Enter</span> adds a new line, and <span class="kbd">Esc</span> cancels. A note like <code># fixme: handle blank names</code> is saved as an ordinary source comment, not in a separate comment store. It shows up in the diff and in the file your agent can read.</li>
+          <li><strong>Continue in the adjacent agent pane.</strong> Ask the agent working in the same worktree to address the note. If the diff opens fullscreen, use Zellij’s <span class="kbd">Ctrl+p</span>, then <span class="kbd">f</span> to see both panes. Press <span class="kbd">r</span> in the diff to see the agent’s changes. Removing the source comment resolves the note.</li>
+        </ol>
+        <figure class="detail-shot">
+          <a href="img/branchdiff-collaboration.gif"><img src="img/branchdiff-collaboration.gif" alt="First, a fixme is typed into the branch diff’s insert box. After saving, the diff shows the comment and the adjacent agent pane reads it and starts the fix in the same worktree." loading="lazy" /></a>
+          <figcaption>One worktree, two panes: leave a note in the diff and pick it up in the agent pane. <a href="img/branchdiff-collaboration.gif">View full size &nearr;</a></figcaption>
         </figure>
       </div>
     </section>
