@@ -325,7 +325,7 @@ class AutocloseSupervisor:
             fingerprint = _state_fingerprint(action, state)
             if fingerprint != entry.notified:
                 instruction = render_autonomous_work_instruction(action, state)
-                self._send(entry, instruction, fingerprint, bounded=False)
+                self._send(entry, instruction, fingerprint, bounded=False, action=action)
         elif state is not None and _finished(state):
             if (
                 state.observed_ci_status is not None
@@ -394,7 +394,7 @@ class AutocloseSupervisor:
                     instruction = render_autonomous_work_instruction(
                         WorkAction.IMPLEMENT, entry.item
                     )
-                self._send(entry, instruction, fingerprint, bounded=True)
+                self._send(entry, instruction, fingerprint, bounded=True, action=kind)
 
     def _work_state(self, entry: _SupervisedPane) -> PullRequestWorkState | None:
         """The pull request carrying the pane's work, by the same resolution as the briefing."""
@@ -426,7 +426,13 @@ class AutocloseSupervisor:
         return self._github_client.pull_request_states([pull_request])[pull_request]
 
     def _send(
-        self, entry: _SupervisedPane, instruction: str, fingerprint: str, *, bounded: bool
+        self,
+        entry: _SupervisedPane,
+        instruction: str,
+        fingerprint: str,
+        *,
+        bounded: bool,
+        action: str,
     ) -> None:
         """Send an instruction to an idle pane, revalidating the pane and its last screen."""
 
@@ -442,9 +448,13 @@ class AutocloseSupervisor:
             launcher.zellij.send_zellij_pane_input(
                 entry.session, entry.pane_id, instruction, raw=True
             )
+            logger.info(
+                "Sent the autoclose instruction to pane %s: action=%s", entry.pane_id, action
+            )
             # The text carries the instruction, so it counts as delivered before its Enter,
             # and the pane now shows it, which is what a retried Enter is compared against.
             entry.notified, entry.awaiting_enter = fingerprint, True
+            entry.notified_action = action
             if bounded:
                 entry.attempts += 1
             entry.screen = launcher.zellij.dump_zellij_pane(entry.session, entry.pane_id)
@@ -470,6 +480,11 @@ class AutocloseSupervisor:
                 logger.info("Dropped the autoclose instruction for pane %s", entry.pane_id)
                 return
             launcher.zellij.press_zellij_pane_enter(entry.session, entry.pane_id)
+            logger.info(
+                "Submitted the autoclose instruction for pane %s: action=%s",
+                entry.pane_id,
+                entry.notified_action,
+            )
             entry.awaiting_enter = False
             entry.last_activity = time.monotonic()
 
@@ -540,6 +555,7 @@ class _SupervisedPane:
     screen_known: bool = False
     pull_request: tuple[str, int] | None = None
     notified: str | None = None
+    notified_action: str | None = None
     awaiting_enter: bool = False
     discover_at: float = 0.0
     decide_at: float = 0.0
