@@ -4258,12 +4258,19 @@ def test_automerge_waits_for_readiness(monkeypatch, merge_session, pending, outc
     )
     github = owner.backend.github_client
     entry = _AutodispatchSession(owner, "owner/repo", None, None, automerge=True)
-    owner.review.side_effect = lambda **kwargs: {
-        "status": "reviewed",
-        "item_id": "owner/repo#PR-2",
-        "head_sha": state.head_sha,
-        "base_ref": "main",
-    }
+    reviews = []
+
+    def review(**kwargs):
+        github.merge_pull_request.assert_not_called()
+        reviews.append((state.head_sha, entry.snapshot()["stage"]))
+        return {
+            "status": "reviewed",
+            "item_id": "owner/repo#PR-2",
+            "head_sha": state.head_sha,
+            "base_ref": "main",
+        }
+
+    owner.review.side_effect = review
     calls = 0
 
     def lookup(*args, **kwargs):
@@ -4274,7 +4281,7 @@ def test_automerge_waits_for_readiness(monkeypatch, merge_session, pending, outc
         elif calls == 1 and outcome == "toggle":
             entry.automerge = False
         elif calls == 2:
-            assert entry.status == "running"
+            assert entry.snapshot()["stage"] == "waiting"
             github.merge_pull_request.assert_not_called()
             assert owner.dispatch_once.call_count == 1
             state.ci_status = "passing"
@@ -4291,11 +4298,13 @@ def test_automerge_waits_for_readiness(monkeypatch, merge_session, pending, outc
     monkeypatch.setattr("workdash.autodispatch.launcher.zellij.load_zellij_panes", lambda _: [])
     entry.run()
     assert entry.status == ("stopped" if outcome == "stop" else "finished"), entry.error
+    if outcome == "head":
+        assert reviews == [("head", "reviewing"), ("new-head", "reviewing")]
+    else:
+        assert reviews == [("head", "reviewing")]
     if outcome in {"merge", "head"}:
-        assert github.merge_pull_request.call_args.args[2] == (
-            "new-head" if outcome == "head" else "head"
-        )
-        assert owner.review.call_count == (2 if outcome == "head" else 1)
+        merged_head = "new-head" if outcome == "head" else "head"
+        assert [args[2] for args, _ in github.merge_pull_request.call_args_list] == [merged_head]
     else:
         github.merge_pull_request.assert_not_called()
 

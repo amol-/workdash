@@ -630,8 +630,6 @@ class _AutodispatchSession:
             if pr and pr.state == "OPEN" and pr.review_decision == "APPROVED":
                 approved = pr
         with self.lock:
-            if not approved:
-                self.stage = "reviewing"
             self.pane = None
             self.launch_reason = None
 
@@ -646,6 +644,8 @@ class _AutodispatchSession:
             ):
                 return True
             with self.lock:
+                if not approved:
+                    self.stage = "reviewing"
                 require_fresh = self.automerge
 
             if approved:
