@@ -338,3 +338,11 @@ Feature: Run and monitor autodispatch from the command line
     When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
     Then GitHub shows that pull request as merged
     And `workdash info` shows the session working on `owner/repo#ISSUE-1`
+
+  @id:F-AUTODISPATCH-S074
+  Scenario: Continue with the parent issue after merging its last open sub-issue's pull request
+    Given an autodispatch server with `owner/repo#2` as the only open sub-issue of `owner/repo#1`
+    And issue `owner/repo#2` has an approved pull request `owner/repo#9` with passing checks
+    When the user runs `workdash autodispatch owner/repo#ISSUE-1 --automerge`
+    Then GitHub shows that pull request as merged
+    And `workdash info` shows the session working on `owner/repo#ISSUE-1`
