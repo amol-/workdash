@@ -129,7 +129,7 @@ _LAUNCH_ISSUE_CONTEXT_JSON_FIELDS = (
 )
 _LAUNCH_PR_CONTEXT_JSON_FIELDS = (
     "number,title,body,author,assignees,labels,url,state,createdAt,updatedAt,"
-    "isDraft,reviewDecision,additions,deletions,changedFiles,headRefName,baseRefName,"
+    "isDraft,reviewDecision,additions,deletions,changedFiles,headRefName,headRefOid,baseRefName,"
     "comments,reviews"
 )
 _ANALYSIS_ISSUE_CONTEXT_JSON_FIELDS = (
@@ -1885,6 +1885,37 @@ class GitHubClient:
             context.update(self._fetch_pr_discussion(item))
         return context
 
+    @classmethod
+    def linked_issues_from_context(
+        cls, context: dict[str, Any], *, todo_repository: str
+    ) -> tuple[WorkItem, ...]:
+        """Normalize linked issues already loaded for the prompt, without another lookup."""
+        return tuple(
+            cls._issue_item(
+                {**issue, "repository": {"nameWithOwner": issue["repository"]}}, todo_repository
+            )
+            for issue in context.get("linkedIssues", ())
+        )
+
+    def fetch_review_metadata(self, item: WorkItem) -> dict[str, Any]:
+        """Read PR state and refs without evaluating readiness or loading discussion."""
+        metadata = self._run_json_command(
+            item=item,
+            command=[
+                "gh",
+                "pr",
+                "view",
+                str(item.number),
+                "--repo",
+                item.repo,
+                "--json",
+                "state,headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner",
+            ],
+            context_label="review metadata",
+        )
+        metadata["headRepo"] = self._head_repo_from_payload(metadata, "")
+        return metadata
+
     def fetch_analysis_context(self, item: WorkItem) -> dict[str, Any]:
         return self._fetch_item_context(
             item,
@@ -1969,6 +2000,16 @@ class GitHubClient:
             raise RuntimeError(
                 f"Failed to create linked branch {branch} for {repo}#{number}."
             ) from exc
+
+    def repository_clone_url(self, repo: str) -> str:
+        """Use gh's configured transport so Git can apply the user's URL rewrites."""
+        protocol = _run_gh_operation(
+            ["gh", "config", "get", "git_protocol", "--host", "github.com"],
+            operation="read the configured Git transport",
+        ).strip()
+        if protocol == "ssh":
+            return f"git@github.com:{repo}.git"
+        return f"https://github.com/{repo}.git"
 
     def clone_repository(self, repo: str, target: Path) -> None:
         try:
@@ -2969,7 +3010,8 @@ class GitHubClient:
             ),
         )
 
-    def _issue_item(self, node: dict, todo_repository: str) -> WorkItem:
+    @staticmethod
+    def _issue_item(node: dict, todo_repository: str) -> WorkItem:
         repo = node["repository"]["nameWithOwner"]
         return WorkItem(
             kind=WorkItemKind.TRACKED_ISSUE,
@@ -3342,7 +3384,8 @@ class GitHubClient:
             f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
             f"{{ pullRequest(number: {item.number}) {{ "
             f"closingIssuesReferences(first: 100) {{ nodes {{ "
-            f"number title body author {{ login }} repository {{ nameWithOwner }} {comments} }} }} "
+            f"number title body author {{ login }} repository {{ nameWithOwner }} "
+            f"url createdAt updatedAt {comments} }} }} "
             f"reviewThreads(first: 100) {{ nodes {{ isResolved path line {comments} }} }} "
             "} } }"
         )

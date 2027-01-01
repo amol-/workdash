@@ -31,6 +31,7 @@ import workdash.control.httpserver.app as app_module
 import workdash.control.session as control_module
 import workdash.github_client as github_client_module
 import workdash.workdash as workdash_module
+from gh_work_state_fake import HEAD_SHA
 from view_fake import ISSUE_URL, fake_gh_view_run
 from workdash.backend import compute_suggestion_markers
 from workdash.config import ZELLIJ_VERSION, AgentConfig, WorkdashConfig, load_config, save_config
@@ -789,38 +790,24 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
     release_review = threading.Event()
     review_finished = threading.Event()
 
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(tmp_path),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "initial",
-        ],
-        check=True,
-    )
-    head = subprocess.check_output(
-        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
-    ).strip()
-
     class FakeBackend:
         def toggle_pin(self, item):
             return False
 
         def __init__(self, config=None, **kwargs) -> None:
             self.github_client = SimpleNamespace(
-                fetch_launch_context=lambda _item: {"state": "OPEN"},
+                fetch_launch_context=lambda _item: {
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "headRefOid": HEAD_SHA,
+                },
                 fetch_worktree_head=lambda _item: ("main", "owner/repo"),
-                work_pull_request=lambda *args, **kwargs: SimpleNamespace(
-                    state="OPEN", head_sha=head, linked_issues=()
-                ),
+                clone_repository=lambda _repo, path: path.mkdir(),
+                fetch_review_metadata=lambda _item: {
+                    "state": "OPEN",
+                    "headRefOid": HEAD_SHA,
+                    "baseRefName": "main",
+                },
             )
 
         def load_items(self, progress_callback=None):
@@ -847,16 +834,21 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
 
     monkeypatch.setattr(github_client_module.shutil, "which", lambda cmd: "/usr/bin/gh")
     _auth_status_succeeds(monkeypatch)
-    monkeypatch.setattr(workdash_module, "load_config", lambda: _VALID_CONFIG)
+    monkeypatch.setattr(
+        workdash_module, "load_config", lambda: replace(_VALID_CONFIG, workdir=str(tmp_path))
+    )
     monkeypatch.setattr(workdash_module, "WorkdashBackend", FakeBackend)
     monkeypatch.setattr(workdash_module, "WorkdashApp", FakeApp)
-    monkeypatch.setattr(control_module, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
     monkeypatch.setattr(control_module, "review_pull_request", blocking_review)
     monkeypatch.setattr(
         subprocess,
         "run",
         lambda cmd, **kwargs: SimpleNamespace(
-            stdout=head if "rev-parse" in cmd else "", returncode=0
+            stdout={
+                ("git", "rev-parse", "HEAD"): HEAD_SHA,
+                ("git", "rev-parse", "--symbolic-full-name", "HEAD"): "HEAD",
+            }.get(tuple(cmd), ""),
+            returncode=0,
         ),
     )
     monkeypatch.setenv("ZELLIJ", "0")
@@ -886,7 +878,8 @@ def test_main_tui_review_callback_waits_for_the_review_to_finish(
             "status": "reviewed",
             "document_path": str(tmp_path / "review.md"),
             "agent": "codex",
-            "head_sha": head,
+            "head_sha": HEAD_SHA,
+            "base_ref": "main",
         }
     ]
 

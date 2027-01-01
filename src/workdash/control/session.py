@@ -8,7 +8,6 @@ import os
 import re
 import shlex
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -31,9 +30,10 @@ from ..autodispatch import AutodispatchCompletion, _AutodispatchSession, _Resume
 from ..backend import IncludeResult, SuggestionMarkers, WorkdashBackend, compute_suggestion_markers
 from ..birdview import birdview
 from ..config import WorkdashConfig
+from ..data_tree import data_root, repo_data_dir
 from ..editors import BRANCHDIFF_EDITOR
 from ..git import GitHelper, is_repository_name, is_todo_target
-from ..github_client import parse_github_item_url
+from ..github_client import GitHubClient, parse_github_item_url
 from ..launcher import (
     ZellijPaneLaunch,
     _zellij_pane_name_for_work_action,
@@ -55,6 +55,7 @@ from ..prompt_templates import render_prompt
 from ..repo_resolver import dashboard_items, validate_repository_selectors
 from ..repo_worktree import (
     PullRequestCheckout,
+    ReviewSnapshotChangedError,
     analysis_worktree,
     chat_worktree_path,
     ensure_worktree,
@@ -62,7 +63,8 @@ from ..repo_worktree import (
     existing_worktree_path,
     get_merge_base,
     prepare_chat_worktree,
-    prepare_detached_worktree,
+    prepare_review_repository,
+    review_worktree,
     select_existing_pull_request_checkout,
     select_pull_request_checkout,
     verify_pr_checkout,
@@ -762,7 +764,45 @@ class WorkdashSession:
 
         if owner:
             try:
-                context = self.backend.github_client.fetch_launch_context(item)
+                metadata = self.backend.github_client.fetch_review_metadata(item)
+                if metadata.get("state") == "OPEN":
+                    agents = self.config.configured_analyze_agents()
+                    if agent is not None and agent not in agents:
+                        raise self._unusable_agent_error(agent, "review", "analyze")
+                    selected = agent or (agents[0] if agents else None)
+                    if selected is None:
+                        raise WorkdashControlError(
+                            "no_agent",
+                            "No analysis agents are configured.",
+                            status=HTTPStatus.CONFLICT,
+                        )
+                    if not self.zellij_session:
+                        raise WorkdashControlError(
+                            "zellij_session_required",
+                            "Review requires a known Workdash Zellij session.",
+                            status=HTTPStatus.CONFLICT,
+                        )
+                if metadata.get("state") in {"CLOSED", "MERGED"}:
+                    result = {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
+                    with self._review_lock:
+                        del self._starting_reviews[key]
+                        starting.set_result(result)
+                    return result
+                head_sha = metadata.get("headRefOid")
+                if metadata.get("state") != "OPEN" or not isinstance(head_sha, str) or not head_sha:
+                    raise RuntimeError("Cannot determine the pull request head before review.")
+                base_ref = metadata.get("baseRefName")
+                if not isinstance(base_ref, str) or not base_ref:
+                    raise RuntimeError("Cannot determine the pull request base before review.")
+                selected_group = group or _default_group(item)
+                timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+                document = (
+                    repo_data_dir(data_root(self.config.workdir), item.repo)
+                    / "reviews"
+                    / f"PR-{item.number}"
+                    / f"{timestamp}_{head_sha}_{uuid4()}.md"
+                )
+                tokens = self.backend.resolve_analyze_command_tokens(selected)
             except BaseException as error:
                 with self._review_lock:
                     del self._starting_reviews[key]
@@ -778,51 +818,6 @@ class WorkdashSession:
                     f"Pull request is already being reviewed by {active[0]['agent']}."
                 )
             if active is None:
-                if context.get("state", "").upper() != "OPEN":
-                    result = {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
-                    del self._starting_reviews[key]
-                    starting.set_result(result)
-                    return result
-                agents = self.config.configured_analyze_agents()
-                if agent is not None and agent not in agents:
-                    raise self._unusable_agent_error(agent, "review", "analyze")
-                selected = agent or (agents[0] if agents else None)
-                if selected is None:
-                    raise WorkdashControlError(
-                        "no_agent", "No analysis agents are configured.", status=HTTPStatus.CONFLICT
-                    )
-                if not self.zellij_session:
-                    raise WorkdashControlError(
-                        "zellij_session_required",
-                        "Review requires a known Workdash Zellij session.",
-                        status=HTTPStatus.CONFLICT,
-                    )
-                selected_group = group or _default_group(item)
-                with self._lock:
-                    github = self.backend.github_client
-                    if isinstance(target, _ResumedPullRequestTarget):
-                        checkout = self._select_resumed_checkout(target)
-                        cwd = checkout.prepare(github_client=github)
-                    else:
-                        cwd = ensure_worktree(
-                            self.config.workdir,
-                            item,
-                            git=self.git,
-                            github_client=github,
-                            todo_repository=self.config.todo_repository,
-                        )
-                tokens = self.backend.resolve_analyze_command_tokens(selected)
-                document = Path(cwd) / ".workdash" / "reviews" / f"review-{uuid4().hex}.md"
-                active_documents = {
-                    Path(started["document_path"]) for started, _ in self._active_reviews.values()
-                }
-                for old_document in document.parent.glob("review-*.md"):
-                    if (
-                        re.fullmatch(r"review-[0-9a-f]{32}\.md", old_document.name)
-                        and old_document not in active_documents
-                        and old_document.is_file()
-                    ):
-                        old_document.unlink()
                 started = {
                     "status": "started",
                     "item_id": f"{item.repo}#PR-{item.number}",
@@ -860,93 +855,77 @@ class WorkdashSession:
                     callback(pane_id)
 
         def run_review():
-            def fetch_head():
-                branch, repo = self.backend.github_client.fetch_worktree_head(item)
-                if repo.lower() == item.repo.lower():
-                    self.git.fetch_origin_branch(Path(cwd), branch)
-                    return
-                remotes = subprocess.run(
-                    ["git", "remote"], cwd=cwd, check=True, capture_output=True, text=True
-                ).stdout.splitlines()
-                remote = next(
-                    (
-                        name
-                        for name in remotes
-                        if (self.git.remote_repo(Path(cwd), name) or "").lower() == repo.lower()
-                    ),
-                    f"https://github.com/{repo}.git",
-                )
-                subprocess.run(
-                    ["git", "fetch", remote, f"refs/heads/{branch}"],
-                    cwd=cwd,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-
             try:
-                with ExitStack() as stack:
-                    # Every review runs in its own temporary worktree at the pull
-                    # request's current head, so a reviewer's checkout can never
-                    # detach the development worktree autodispatch resumes later.
-                    state = self.backend.github_client.work_pull_request(
-                        item,
-                        github_username=self.config.github_username,
-                        todo_repository=self.config.todo_repository,
+                main = prepare_review_repository(
+                    self.config.workdir, item.repo, git=self.git, github=self.backend.github_client
+                )
+                context = self.backend.github_client.fetch_launch_context(item)
+                if context.get("state", "OPEN") != "OPEN":
+                    result = {"status": "nothing_to_review", "item_id": format_work_item_id(item)}
+                else:
+                    moved = None
+                    for ref, field, pinned in (
+                        ("base", "baseRefName", base_ref),
+                        ("head", "headRefOid", head_sha),
+                    ):
+                        current = context.get(field)
+                        if current == pinned:
+                            continue
+                        if (
+                            not isinstance(current, str)
+                            or not current.strip()
+                            or (ref == "head" and not re.fullmatch(r"[0-9a-f]{40}", current))
+                        ):
+                            raise RuntimeError(f"Pull request {ref} could not be confirmed.")
+                        moved = ReviewSnapshotChangedError(
+                            f"Pull request {ref} changed from {pinned!r} to {current!r}; retry the review."
+                        )
+                    if moved is not None:
+                        raise moved
+                    # Same counting keys as launch: merge-triggered resets apply at the next launch.
+                    linked_issues = GitHubClient.linked_issues_from_context(
+                        context, todo_repository=self.config.todo_repository
                     )
-                    if not state or state.state != "OPEN" or not state.head_sha:
-                        raise RuntimeError("Cannot determine the pull request head before review.")
-                    # Same counting keys as the launch path, without its merged-PR
-                    # lookups: a merge-triggered reset applies at the next launch.
-                    round_items = state.linked_issues or (item,)
                     review_round = max(
-                        (
-                            self._implement_rounds.get(format_work_item_id(i), 0)
-                            for i in round_items
-                        ),
-                        default=0,
+                        self._implement_rounds.get(format_work_item_id(round_item), 0)
+                        for round_item in linked_issues or (item,)
                     )
-                    fetch_head()
-                    directory = tempfile.mkdtemp(prefix="workdash-review-")
-                    checkout = Path(directory) / "checkout"
-                    repo_path = Path(cwd)
-                    try:
-                        prepare_detached_worktree(repo_path, checkout, state.head_sha, git=self.git)
-                    except BaseException:
-                        # Keep the setup error if rollback left the checkout behind.
-                        with suppress(OSError):
-                            os.rmdir(directory)
-                        raise
-
-                    def cleanup_review_checkout():
-                        try:
-                            self.git.remove_worktree(repo_path, checkout, force=True)
-                            os.rmdir(directory)
-                        except (subprocess.CalledProcessError, OSError) as error:
-                            # A leftover temporary checkout must not fail an already
-                            # delivered review or mask a review error.
-                            logger.warning(
-                                "Could not clean up review checkout at %s: %s",
-                                checkout,
-                                safe_error(error),
-                            )
-
-                    stack.callback(cleanup_review_checkout)
-                    result = review_pull_request(
-                        item,
-                        context=context,
-                        cwd=str(checkout),
-                        tokens=tokens,
-                        document=document,
+                    head_ref = f"refs/pull/{item.number}/head"
+                    fork_head = None
+                    branch = context.get("headRefName")
+                    if isinstance(branch, str) and branch:
+                        if metadata.get("isCrossRepository") is False:
+                            head_ref = f"refs/heads/{branch}"
+                        elif metadata.get("isCrossRepository") is True:
+                            fork_repo = metadata.get("headRepo")
+                            if isinstance(fork_repo, str) and is_repository_name(fork_repo):
+                                fork_head = (branch, fork_repo)
+                    with review_worktree(
+                        main,
+                        head_ref,
+                        head_sha,
+                        base_ref,
                         git=self.git,
-                        zellij_session=self.zellij_session,
-                        group=selected_group,
-                        pane_callback=report_pane,
-                        stop_event=stop_event,
-                        review_round=review_round,
-                    )
-                    result["agent"] = selected
-                    result["head_sha"] = state.head_sha
+                        github=self.backend.github_client,
+                        fork_head=fork_head,
+                    ) as (cwd, base_commit):
+                        result = review_pull_request(
+                            item,
+                            context={**context, "baseCommit": base_commit},
+                            cwd=cwd,
+                            tokens=tokens,
+                            document=document,
+                            git=self.git,
+                            zellij_session=self.zellij_session,
+                            group=selected_group,
+                            pane_callback=report_pane,
+                            stop_event=stop_event,
+                            review_round=review_round,
+                        )
+                        result["agent"] = selected
+                        result["head_sha"] = head_sha
+                        if result["status"] == "reviewed":
+                            result["base_ref"] = base_ref
             except BaseException as error:
                 with self._review_lock:
                     del self._active_reviews[key]
@@ -965,12 +944,19 @@ class WorkdashSession:
         def run_background():
             try:
                 result = run_review()
-                logger.info(
-                    "Review completed for %s#%s: %s",
-                    item.repo,
-                    item.number,
-                    result["document_path"],
-                )
+                if "document_path" in result:
+                    logger.info(
+                        "Review completed for %s#%s: %s",
+                        item.repo,
+                        item.number,
+                        result["document_path"],
+                    )
+                elif result["status"] == "nothing_to_review":
+                    logger.info(
+                        "Review skipped for %s#%s: pull request is no longer open.",
+                        item.repo,
+                        item.number,
+                    )
             except Exception as error:
                 logger.error(
                     "Review failed for %s#%s: %s", item.repo, item.number, safe_error(error)

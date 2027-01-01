@@ -1,9 +1,12 @@
 """Git command helpers for Workdash-owned repositories."""
 
+import ast
 import os
 import re
-import shutil
 import subprocess
+import tempfile
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -569,20 +572,14 @@ class GitHelper:
         """Clone the base repository using the transport chosen by the caller."""
         if target.exists():
             return
-        try:
+        # Keep incomplete clones off the published path, even if cloning is interrupted.
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".workdash-clone-") as stage:
+            staged_clone = Path(stage) / target.name
             if native:
-                self.clone_repository(repo, target)
+                self.clone_repository(repo, staged_clone)
             else:
-                self.clone_github_repository(repo, target, github_client=github_client)
-        except BaseException as exc:
-            if target.exists():
-                try:
-                    shutil.rmtree(target)
-                except OSError as cleanup_exc:
-                    raise RuntimeError(
-                        f"Failed to clone {repo} at {target}; cleanup failed: {cleanup_exc}"
-                    ) from exc
-            raise
+                self.clone_github_repository(repo, staged_clone, github_client=github_client)
+            staged_clone.rename(target)
 
     def clone_github_repository(self, repo: str, target: Path, *, github_client) -> None:
         github_client.clone_repository(repo, target)
@@ -613,10 +610,13 @@ class GitHelper:
             text=True,
         )
 
-    def fetch_remote(self, main_path: Path, remote: str) -> None:
+    def fetch_remote(self, main_path: Path, remote: str, *, write_fetch_head: bool = True) -> None:
+        command = ["git", "fetch", "--prune"]
+        if not write_fetch_head:
+            command.append("--no-write-fetch-head")
         try:
             subprocess.run(
-                ["git", "fetch", "--prune", remote],
+                [*command, remote],
                 cwd=main_path,
                 check=True,
                 capture_output=True,
@@ -631,6 +631,96 @@ class GitHelper:
             raise RuntimeError(
                 f"Failed to fetch {remote}: {stderr or f'exit code {exc.returncode}'}"
             ) from exc
+
+    def fetch_pull_request_head(
+        self,
+        main_path: Path,
+        ref: str,
+        pinned: str,
+        *,
+        fork_head: tuple[str, str] | None = None,
+        fork_url: Callable[[str], str],
+    ) -> tuple[str, str]:
+        """Fetch the missing pinned head and return the source used to fetch it."""
+        remote = "origin"
+        if self._review_head_object(main_path, pinned) == f"{pinned} commit":
+            return remote, ref
+        try:
+            self._fetch_review_ref(main_path, remote, ref)
+        except subprocess.CalledProcessError:
+            if fork_head is None:
+                raise
+            # Only a successful remote connection with no match permits using the fork.
+            probe = subprocess.run(
+                ["git", "ls-remote", "--exit-code", remote, ref],
+                cwd=main_path,
+                capture_output=True,
+            )
+            if probe.returncode != 2:
+                raise
+            branch, repo = fork_head
+            names = subprocess.check_output(["git", "remote"], cwd=main_path, text=True)
+            remote = next(
+                (
+                    name
+                    for name in names.splitlines()
+                    if (self.remote_repo(main_path, name) or "").casefold() == repo.casefold()
+                ),
+                None,
+            ) or fork_url(repo)
+            ref = f"refs/heads/{branch}"
+            self._fetch_review_ref(main_path, remote, ref)
+        return remote, ref
+
+    def _fetch_review_ref(self, main_path: Path, remote: str, ref: str) -> None:
+        subprocess.run(
+            [
+                "git",
+                "fetch",
+                "--no-tags",
+                "--refmap=",
+                "--no-write-fetch-head",
+                remote,
+                ref,
+            ],
+            cwd=main_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def review_head_changed(self, main_path: Path, source: tuple[str, str], pinned: str) -> bool:
+        """Confirm a change only when the pinned object is missing locally."""
+        if self._review_head_object(main_path, pinned) != f"{pinned} missing":
+            return False
+        remote, ref = source
+        advertised = subprocess.check_output(
+            ["git", "ls-remote", "--exit-code", remote, ref], cwd=main_path, text=True
+        )
+        sha, _, name = advertised.strip().partition("\t")
+        return name == ref and sha != pinned and re.fullmatch(r"[0-9a-f]{40}", sha) is not None
+
+    def _review_head_object(self, main_path: Path, pinned: str) -> str:
+        return subprocess.check_output(
+            ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            cwd=main_path,
+            input=f"{pinned}\n",
+            text=True,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        ).strip()
+
+    def fetch_review_base(self, main_path: Path, base_ref: str) -> str:
+        """Snapshot the base using the maintenance clone's Git configuration."""
+        subprocess.run(
+            ["git", "fetch", "--no-tags", "--refmap=", "origin", f"refs/heads/{base_ref}"],
+            cwd=main_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return subprocess.check_output(
+            ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"], cwd=main_path, text=True
+        ).strip()
 
     def fetch_origin_branch(
         self, main_path: Path, branch: str, *, missing_ok: bool = False
@@ -764,6 +854,87 @@ class GitHelper:
                 f"{stderr or f'exit code {exc.returncode}'}"
             ) from exc
 
+    def add_detached_worktree(self, main_path: Path, wt_path: Path, commit: str) -> None:
+        """Add a detached checkout; its owning caller handles any setup failure."""
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt_path), commit],
+            cwd=main_path,
+            check=True,
+            capture_output=True,
+            text=True,
+            errors="surrogateescape",
+        )
+
+    def rollback_disposable_worktrees(self, main_path: Path, attempted: Path) -> None:
+        """Remove registrations owned by a fresh disposable parent after a failed add."""
+
+        def remove(checkout: Path, *, locked: bool) -> None:
+            subprocess.run(
+                ["git", "worktree", "remove", *(["--force"] * (2 if locked else 1)), str(checkout)],
+                cwd=main_path,
+                check=True,
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+            )
+
+        result = subprocess.run(
+            ["git", "worktree", "list", "--porcelain", "-z"],
+            cwd=main_path,
+            capture_output=True,
+        )
+        separator = b"\0"
+        if result.returncode == 129:
+            # Older porcelain can print embedded newlines literally. Try the known path first;
+            # the hook may have relocated it, so still look for registrations under its parent.
+            with suppress(subprocess.CalledProcessError):
+                remove(attempted, locked=True)
+            separator = b"\n"
+            result = subprocess.run(
+                ["git", "-c", "core.quotePath=true", "worktree", "list", "--porcelain"],
+                cwd=main_path,
+                capture_output=True,
+            )
+        if result.returncode:
+            raise subprocess.CalledProcessError(
+                result.returncode, result.args, stderr=os.fsdecode(result.stderr)
+            )
+        parent = attempted.parent.resolve()
+        if separator == b"\n":
+            # Raw paths can contain record separators. Anchor on the owned parent and
+            # consume the path through its HEAD field before looking for the record end.
+            entries = re.findall(
+                rb"(?:\A|\n\n)(worktree (?:"
+                + re.escape(os.fsencode(parent) + b"/")
+                + rb'.*?\nHEAD [0-9a-f]{40,64}\n|"[^\n]*"\n).*?)(?=\n\n|\Z)',
+                result.stdout,
+                re.DOTALL,
+            )
+        else:
+            entries = result.stdout.split(b"\0\0")
+        for entry in entries:
+            if separator == b"\n":
+                # Legacy Git can print newlines inside the path; HEAD is the next porcelain field.
+                path, marker, rest = entry.rpartition(b"\nHEAD ")
+                if not marker:
+                    continue
+                fields = rest.split(b"\n")[1:]
+            else:
+                path, *fields = entry.split(separator)
+            if not path.startswith(b"worktree "):
+                continue
+            path = path.removeprefix(b"worktree ")
+            if separator == b"\n" and path.startswith(b'"'):
+                path = ast.literal_eval(os.fsdecode(b"b" + path))
+            checkout = Path(os.fsdecode(path))
+            if not checkout.is_relative_to(parent):
+                continue
+            if separator == b"\n" and not Path(os.path.realpath(checkout)).is_relative_to(parent):
+                continue
+            # A failed hook may have locked or relocated the new checkout.
+            locked = any(field == b"locked" or field.startswith(b"locked ") for field in fields)
+            remove(checkout, locked=locked)
+
     def create_worktree(
         self,
         main_path: Path,
@@ -779,14 +950,14 @@ class GitHelper:
         new_branch = None
         try:
             if branch is None:
-                command = ["--detach", str(wt_path), start_point]
+                self.add_detached_worktree(main_path, wt_path, start_point)
+                return
+            subprocess.run(["git", "worktree", "prune"], cwd=main_path, capture_output=True)
+            if self.local_branch_exists(main_path, branch):
+                command = [str(wt_path), branch]
             else:
-                subprocess.run(["git", "worktree", "prune"], cwd=main_path, capture_output=True)
-                if self.local_branch_exists(main_path, branch):
-                    command = [str(wt_path), branch]
-                else:
-                    new_branch = branch
-                    command = ["-b", branch, str(wt_path), start_point]
+                new_branch = branch
+                command = ["-b", branch, str(wt_path), start_point]
             subprocess.run(
                 ["git", "worktree", "add", *command],
                 cwd=main_path,

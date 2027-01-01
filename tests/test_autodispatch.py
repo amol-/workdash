@@ -1971,7 +1971,9 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
         for n in (1, 51, 52)
     ]
     session = WorkdashSession(
-        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        config=WorkdashConfig(
+            workdir=str(tmp_path), agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}
+        ),
         backend=MagicMock(),
         work_items=items,
         suggestion_markers={},
@@ -1990,7 +1992,7 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
             {"status": "no_ready_task"},
         ]
     )
-    stub_review_git(monkeypatch, session, tmp_path)
+    stub_review_git(monkeypatch, session)
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN", head_sha=HEAD_SHA, linked_issues=()
     )
@@ -2012,8 +2014,15 @@ def test_autodispatch_waits_for_selected_pull_request_review(monkeypatch, tmp_pa
     monkeypatch.setattr(session, "dispatch_once", dispatch)
     stub_session_dispatch(monkeypatch, session)
     session.backend.github_client.linked_open_pull_request.return_value = ("owner/repo", 51)
-    session.backend.github_client.fetch_launch_context.side_effect = lambda item: {
-        "state": "OPEN" if item.number == 51 or selected_open else "CLOSED"
+    session.backend.github_client.fetch_review_metadata.side_effect = lambda item: {
+        "state": "OPEN" if item.number == 51 or selected_open else "CLOSED",
+        "headRefOid": HEAD_SHA,
+        "baseRefName": "main",
+    }
+    session.backend.github_client.fetch_launch_context.return_value = {
+        "state": "OPEN",
+        "baseRefName": "main",
+        "headRefOid": HEAD_SHA,
     }
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
@@ -2055,7 +2064,9 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
         for n in (1, 51)
     ]
     session = WorkdashSession(
-        config=WorkdashConfig(agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}),
+        config=WorkdashConfig(
+            workdir=str(tmp_path), agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}
+        ),
         backend=MagicMock(),
         work_items=items,
         suggestion_markers={},
@@ -2078,7 +2089,11 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     session.backend.github_client.linked_open_pull_request.return_value = (
         None if outcome == "no_pr" else ("owner/repo", 51)
     )
-    session.backend.github_client.fetch_launch_context.return_value = {"state": "OPEN"}
+    session.backend.github_client.fetch_launch_context.return_value = {
+        "state": "OPEN",
+        "baseRefName": "main",
+        "headRefOid": HEAD_SHA,
+    }
     session.backend.github_client.fetch_item.side_effect = lambda repo, number, **kwargs: next(
         (item for item in items if item.repo == repo and item.number == number), None
     )
@@ -2086,10 +2101,16 @@ def test_autodispatch_real_review_controls_merge(monkeypatch, tmp_path, outcome)
     monkeypatch.setattr(
         "workdash.control.session.ensure_worktree", lambda *args, **kwargs: str(tmp_path)
     )
-    stub_review_git(monkeypatch, session, tmp_path)
+    stub_review_git(monkeypatch, session)
+    session.backend.github_client.fetch_review_metadata.return_value = {
+        "state": "OPEN",
+        "headRefOid": HEAD_SHA,
+        "baseRefName": "main",
+    }
     session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha=HEAD_SHA,
+        base_ref="main",
         linked_issues=(),
         reasons=(),
         changes_requested=False,
@@ -2245,13 +2266,23 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         def default_branch(self, repo):
             return "main"
 
+        def fetch_review_metadata(self, item):
+            return {
+                "state": "OPEN",
+                "headRefOid": "fixed-head" if self.resolved else "original-head",
+                "baseRefName": "main",
+            }
+
         def fetch_launch_context(self, item):
-            return {"state": "OPEN"}
+            return self.fetch_review_metadata(item)
 
         def fetch_worktree_head(self, item):
             return "branch", "owner/repo"
 
     class FakeGit(GitHelper):
+        def get_current_branch(self, path):
+            return "HEAD"
+
         def worktree_proves_item(self, path, item):
             return True
 
@@ -2272,9 +2303,6 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
 
         def merge_base_with_origin_default(self, path):
             return None
-
-        def get_git_path(self, name, cwd):
-            return cwd / ".git" / name
 
     class FakeZellij:
         def __init__(self):
@@ -2344,13 +2372,15 @@ def test_autodispatch_review_feedback_cycle(monkeypatch, tmp_path):
         lambda cmd, **kwargs: SimpleNamespace(
             stdout=("fixed-head" if github.resolved else "original-head")
             if cmd[1] == "rev-parse"
-            else ""
+            else "",
+            returncode=0,
         ),
     )
     zellij = FakeZellij()
     agent = FakeAgent()
     worktree = tmp_path / "worktrees" / "owner_repo_1"
-    (worktree / ".git/info").mkdir(parents=True)
+    worktree.mkdir(parents=True)
+    (tmp_path / "base/owner_repo").mkdir(parents=True)
     monkeypatch.setattr("workdash.launcher.zellij", zellij)
     monkeypatch.setattr("workdash.agent_execution.executor", agent)
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.01)
@@ -3232,10 +3262,19 @@ def merge_session(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "automerge,reviewed,merge_error",
-    [(False, True, False), (True, True, False), (True, False, False), (True, True, True)],
+    "automerge,reviewed,merge_error,base_ref",
+    [
+        (False, True, False, "main"),
+        (True, True, False, "main"),
+        (True, False, False, "main"),
+        (True, True, True, "main"),
+        (True, True, False, None),
+        (True, True, False, ""),
+    ],
 )
-def test_automerge_after_review(monkeypatch, merge_session, automerge, reviewed, merge_error):
+def test_automerge_after_review(
+    monkeypatch, merge_session, automerge, reviewed, merge_error, base_ref
+):
     from workdash.autodispatch import _AutodispatchSession
 
     owner = merge_session
@@ -3250,16 +3289,18 @@ def test_automerge_after_review(monkeypatch, merge_session, automerge, reviewed,
         },
         {"status": "no_ready_task"},
     ]
+    reviewed_result = {"status": "reviewed", "item_id": "other/repo#PR-2", "head_sha": "head"}
+    if base_ref is not None:
+        reviewed_result["base_ref"] = base_ref
     owner.review.side_effect = [
         {"status": "nothing_to_review"},
-        {"status": "reviewed", "item_id": "other/repo#PR-2", "head_sha": "head"}
-        if reviewed
-        else {"status": "nothing_to_review"},
+        reviewed_result if reviewed else {"status": "nothing_to_review"},
     ]
     owner.require_item.return_value = MagicMock(repo="other/repo", number=2)
     owner.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
+        base_ref="main",
         reasons=(),
         changes_requested=False,
         review_threads_complete=True,
@@ -3273,16 +3314,19 @@ def test_automerge_after_review(monkeypatch, merge_session, automerge, reviewed,
     monkeypatch.setattr("workdash.autodispatch.launcher.zellij.load_zellij_panes", lambda _: [])
     entry = _AutodispatchSession(owner, "owner/repo", None, None, automerge=automerge)
     entry.run()
-    assert entry.snapshot()["status"] == ("failed" if merge_error else "finished")
+    missing_base = automerge and reviewed and not base_ref
+    assert entry.snapshot()["status"] == ("failed" if merge_error or missing_base else "finished")
     assert owner.review.call_args_list[1].kwargs["target"] == "owner/repo#ISSUE-1"
     owner.git.has_unpublished_work.assert_not_called()
-    if automerge and reviewed:
+    if automerge and reviewed and base_ref:
         owner.require_item.assert_called_once_with("other/repo#PR-2")
         merge.assert_called_once_with("other/repo", 2, "head")
     else:
         merge.assert_not_called()
     if merge_error:
         assert "merge rejected" in entry.snapshot()["error"]
+    if missing_base:
+        assert "reviewed pull request base is unavailable" in entry.snapshot()["error"]
 
 
 @pytest.mark.parametrize("permission_error", [False, True])
@@ -3332,7 +3376,12 @@ def test_automerge_retries_conflicting_pull_request(monkeypatch, permission_erro
         owner,
         "review",
         MagicMock(
-            return_value={"status": "reviewed", "item_id": "owner/repo#PR-2", "head_sha": "head"}
+            return_value={
+                "status": "reviewed",
+                "item_id": "owner/repo#PR-2",
+                "head_sha": "head",
+                "base_ref": state.base_ref,
+            }
         ),
     )
     clean = replace(state, mergeability="mergeable")
@@ -3480,11 +3529,13 @@ def test_stopping_during_merge_refreshes_after_it_finishes(monkeypatch, merge_se
         "status": "reviewed",
         "item_id": "owner/repo#PR-2",
         "head_sha": "head",
+        "base_ref": "main",
     }
     owner.require_item.return_value = MagicMock(repo="owner/repo", number=2)
     owner.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
+        base_ref="main",
         reasons=(),
         changes_requested=False,
         review_threads_complete=True,
@@ -3571,7 +3622,12 @@ def test_automerge_redispatches_real_ready_work(monkeypatch, tmp_path, problem):
     def review(**_):
         if problem == "review_conflict" and len(prompts) == 1:
             pr["mergeable"] = "CONFLICTING"
-        return {"status": "reviewed", "item_id": "owner/repo#PR-51", "head_sha": HEAD_SHA}
+        return {
+            "status": "reviewed",
+            "item_id": "owner/repo#PR-51",
+            "head_sha": HEAD_SHA,
+            "base_ref": pr["base_ref"],
+        }
 
     monkeypatch.setattr(session, "review", review)
     session.start_autodispatch(scope="owner/repo", automerge=True)
@@ -3669,7 +3725,12 @@ def test_review_feedback_redispatches_real_ready_work(monkeypatch, tmp_path):
     def review(**_):
         if len(prompts) == 1:
             pr["threads"].append(thread(comment("reviewer", created="2026-03-03T00:00:00Z")))
-        return {"status": "reviewed", "item_id": "owner/repo#PR-51", "head_sha": HEAD_SHA}
+        return {
+            "status": "reviewed",
+            "item_id": "owner/repo#PR-51",
+            "head_sha": HEAD_SHA,
+            "base_ref": pr["base_ref"],
+        }
 
     monkeypatch.setattr(session, "review", review)
     session.start_autodispatch(scope="owner/repo", automerge=True)
@@ -3719,6 +3780,7 @@ def test_automerge_rereviews_head_when_needed(monkeypatch, merge_session, change
     state = SimpleNamespace(
         state="OPEN",
         head_sha="old",
+        base_ref="main",
         reasons=(),
         changes_requested=False,
         review_threads_complete=True,
@@ -3741,7 +3803,12 @@ def test_automerge_rereviews_head_when_needed(monkeypatch, merge_session, change
             head = None
         elif change == "during_review" and head == "old":
             state.head_sha = "new"
-        return {"status": "reviewed", "item_id": "owner/repo#PR-2", "head_sha": head}
+        return {
+            "status": "reviewed",
+            "item_id": "owner/repo#PR-2",
+            "head_sha": head,
+            "base_ref": state.base_ref,
+        }
 
     def merge(repo, number, head):
         if change == "during_review":
@@ -3790,11 +3857,13 @@ def test_automerge_rechecks_readiness_after_review(
         "status": "reviewed",
         "item_id": "owner/repo#PR-2",
         "head_sha": "head",
+        "base_ref": "main",
     }
     owner.require_item.return_value = MagicMock(repo="owner/repo", number=2)
     owner.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
+        base_ref="main",
         reasons=reasons,
         changes_requested=False,
         review_threads_complete=True,
@@ -3831,10 +3900,12 @@ def test_automerge_fails_when_feedback_is_not_cleared(
         "status": "reviewed",
         "item_id": "owner/repo#PR-2",
         "head_sha": "head",
+        "base_ref": "main",
     }
     owner.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
+        base_ref="main",
         reasons=(),
         changes_requested=changes_requested,
         review_threads_complete=review_threads_complete,
@@ -3850,8 +3921,12 @@ def test_automerge_fails_when_feedback_is_not_cleared(
     owner.backend.github_client.merge_pull_request.assert_not_called()
 
 
-def test_automerge_stops_retrying_a_continually_changing_head(monkeypatch, merge_session):
+@pytest.mark.parametrize("during_review_setup", [False, True])
+def test_automerge_stops_retrying_a_continually_changing_head(
+    monkeypatch, merge_session, during_review_setup
+):
     from workdash.autodispatch import _AutodispatchSession
+    from workdash.repo_worktree import ReviewSnapshotChangedError
 
     owner = merge_session
     owner.dispatch_once.return_value = {
@@ -3864,10 +3939,13 @@ def test_automerge_stops_retrying_a_continually_changing_head(monkeypatch, merge
         "status": "reviewed",
         "item_id": "owner/repo#PR-2",
         "head_sha": "old",
+        "base_ref": "main",
     }
     owner.backend.github_client.work_pull_request.return_value = SimpleNamespace(
         state="OPEN", head_sha="new"
     )
+    if during_review_setup:
+        owner.review.side_effect = ReviewSnapshotChangedError("Pull request head changed.")
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.001)
     monkeypatch.setattr("workdash.autodispatch.launcher.zellij.load_zellij_panes", lambda _: [])
     entry = _AutodispatchSession(owner, "owner/repo", None, None, automerge=True)
@@ -3878,10 +3956,68 @@ def test_automerge_stops_retrying_a_continually_changing_head(monkeypatch, merge
     owner.backend.github_client.merge_pull_request.assert_not_called()
 
 
-@pytest.mark.parametrize("force_push", [False, True])
-def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, force_push):
+def test_automerge_rechecks_reviewed_base_on_final_resumed_read(monkeypatch, merge_session):
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    from workdash.autodispatch import (
+        _AutodispatchSession,
+        _ResumedPullRequest,
+        _ResumedPullRequestTarget,
+    )
+
+    issue = _issue_item(1)
+    pr = replace(issue, item_type=WorkItemType.PR, kind=WorkItemKind.AUTHORED_PR, number=2)
+    initial = SimpleNamespace(
+        item=pr,
+        state="OPEN",
+        head_sha=HEAD_SHA,
+        base_ref="main",
+        review_decision=None,
+        reasons=(),
+        changes_requested=False,
+        review_threads_complete=True,
+        mergeability="mergeable",
+        ci_status="passing",
+    )
+    retargeted = SimpleNamespace(**(vars(initial) | {"base_ref": "release"}))
+    result = {"status": "finished", "item_id": "owner/repo#ISSUE-1", "session": "s"}
+    target = _ResumedPullRequestTarget(issue, pr, explicit=True)
+    resumed = _ResumedPullRequest(result, target, initial, reconciliation=None)
+    github = merge_session.backend.github_client
+    github.work_pull_request.side_effect = [initial, retargeted, retargeted, retargeted]
+    github.fetch_linked_issues_for_pull_request.return_value = [(issue.repo, issue.number)]
+    github.resolve_issue_scope.return_value = [SimpleNamespace(blocked=False)]
+    github.branch_issue.return_value = SimpleNamespace(state="CLOSED")
+    review = MagicMock(
+        side_effect=[
+            {"status": "reviewed", "head_sha": HEAD_SHA, "base_ref": "main"},
+            {"status": "reviewed", "head_sha": HEAD_SHA, "base_ref": "release"},
+        ]
+    )
+    monkeypatch.setattr(merge_session, "_review", review)
+    monkeypatch.setattr(merge_session, "_resumed_work_claim", lambda _: None)
+    monkeypatch.setattr(
+        merge_session, "_protect_resumed_checkout", lambda *_: nullcontext((None, False))
+    )
+
+    def merge(*args):
+        assert review.call_count == 2, "must review the new base before merging the same head"
+
+    github.merge_pull_request.side_effect = merge
+    entry = _AutodispatchSession(merge_session, "owner/repo#ISSUE-1", None, None, automerge=True)
+    assert not entry._review_and_merge(result, resumed, "pi")
+    assert [call.kwargs["target"] for call in review.call_args_list] == [target, target]
+    github.merge_pull_request.assert_called_once_with(pr.repo, pr.number, HEAD_SHA)
+
+
+@pytest.mark.parametrize(
+    "change", ["push", "force push", "push during setup", "force push after context"]
+)
+def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, change):
     from workdash.autodispatch import _AutodispatchSession
 
+    force_push = change == "force push"
     source = tmp_path / "source"
     source.mkdir()
 
@@ -3902,13 +4038,21 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "clone", "-q", "--bare", str(source), str(origin)], check=True)
     git(origin, "symbolic-ref", "HEAD", f"refs/heads/{default_branch}")
+    git(origin, "update-ref", "refs/pull/2/head", old_head)
     git(source, "remote", "add", "origin", str(origin))
     workdir = tmp_path / "work"
     workdir.mkdir()
     clone = workdir / "base" / "owner_repo"
-    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+    clone_options = (
+        ["--no-local", "--single-branch"] if change == "force push after context" else []
+    )
+    subprocess.run(["git", "clone", "-q", *clone_options, str(origin), str(clone)], check=True)
     git(clone, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
     git(clone, "config", f"url.{origin}.insteadOf", "https://github.com/owner/repo.git")
+
+    worktree = workdir / "worktrees" / "owner_repo_2"
+    if force_push:
+        git(clone, "worktree", "add", "--track", "-b", "feature", str(worktree), "origin/feature")
 
     now = datetime.now(UTC)
     pr = WorkItem(
@@ -3923,14 +4067,12 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
     )
     backend = MagicMock()
     client = backend.github_client
-    client.fetch_launch_context.return_value = {"state": "OPEN"}
     client.fetch_worktree_head.return_value = ("feature", "owner/repo")
     local_heads = []
 
     def pull_request(*args, **kwargs):
         head = git(origin, "rev-parse", "refs/heads/feature")
         if force_push and head != old_head and not local_heads:
-            worktree = workdir / "worktrees" / "owner_repo_2"
             git(worktree, "config", "user.name", "Test")
             git(worktree, "config", "user.email", "test@example.com")
             (worktree / "commit.txt").write_text("local commit")
@@ -3941,6 +4083,7 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
         return SimpleNamespace(
             state="OPEN",
             head_sha=head,
+            base_ref=default_branch,
             linked_issues=(),
             reasons=(),
             changes_requested=False,
@@ -3951,6 +4094,11 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
         )
 
     client.work_pull_request.side_effect = pull_request
+    client.fetch_review_metadata.side_effect = lambda _item: {
+        "state": "OPEN",
+        "headRefOid": git(origin, "rev-parse", "refs/pull/2/head"),
+        "baseRefName": default_branch,
+    }
     session = WorkdashSession(
         config=WorkdashConfig(
             workdir=str(workdir), agents={"pi": AgentConfig(launch="pi", analyze="pi -p")}
@@ -3984,9 +4132,29 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
     reviewed = []
     artifact_checkout = []
 
+    def push_new_head():
+        forced = force_push or change == "force push after context"
+        if forced:
+            git(source, "reset", "--hard", "HEAD^")
+        (source / "change.txt").write_text("new change")
+        git(source, "commit", "-qam", "new")
+        git(source, "push", "-q", "--force" if forced else "--", "origin", "feature")
+        git(origin, "update-ref", "refs/pull/2/head", "refs/heads/feature")
+
+    def launch_context(item):
+        if change == "push during setup" and client.fetch_launch_context.call_count == 1:
+            push_new_head()
+        context = client.fetch_review_metadata.side_effect(item)
+        if change == "force push after context" and client.fetch_launch_context.call_count == 1:
+            push_new_head()
+        return context
+
+    client.fetch_launch_context.side_effect = launch_context
+
     def agent(*, prompt, cwd, **kwargs):
-        reviewed.append((git(cwd, "rev-parse", "HEAD"), (Path(cwd) / "change.txt").read_text()))
-        if len(reviewed) == 2:
+        head = git(cwd, "rev-parse", "HEAD")
+        reviewed.append((head, (Path(cwd) / "change.txt").read_text()))
+        if head != old_head:
             artifact_checkout.append(Path(cwd))
             (Path(cwd) / ".pytest_cache").mkdir()
             (Path(cwd) / ".pytest_cache" / "data").write_text("keep")
@@ -3994,12 +4162,8 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
                 git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
             )
             exclude.write_text(".pytest_cache/\n")
-        if len(reviewed) == 1:
-            if force_push:
-                git(source, "reset", "--hard", "HEAD^")
-            (source / "change.txt").write_text("new change")
-            git(source, "commit", "-qam", "new")
-            git(source, "push", "-q", "--force" if force_push else "--", "origin", "feature")
+        elif change != "push during setup":
+            push_new_head()
         Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
             "Review outcome: success\nreviewed"
         )
@@ -4011,11 +4175,14 @@ def test_automerge_reviews_changed_git_head_before_merge(monkeypatch, tmp_path, 
     new_head = git(origin, "rev-parse", "refs/heads/feature")
     assert new_head != old_head
     assert entry.status == "finished", entry.error
-    assert reviewed == [(old_head, "old change"), (new_head, "new change")]
+    if change in {"push during setup", "force push after context"}:
+        assert reviewed == [(new_head, "new change")]
+        assert client.fetch_review_metadata.call_count == 2
+    else:
+        assert reviewed == [(old_head, "old change"), (new_head, "new change")]
     client.merge_pull_request.assert_called_once_with("owner/repo", 2, new_head)
     assert not artifact_checkout[0].parent.exists()
     if force_push:
-        worktree = workdir / "worktrees" / "owner_repo_2"
         assert git(worktree, "rev-parse", "HEAD") == local_heads[0]
         assert (worktree / "commit.txt").read_text() == "local commit"
         assert (worktree / "local.txt").read_text() == "unpublished"
@@ -4051,6 +4218,7 @@ def test_automerge_rejects_incomplete_github_feedback(monkeypatch, merge_session
         "status": "reviewed",
         "item_id": "owner/repo#PR-2",
         "head_sha": HEAD_SHA,
+        "base_ref": "main",
     }
     owner.backend.github_client.work_pull_request.return_value = state
     monkeypatch.setattr("workdash.autodispatch._AUTODISPATCH_POLL_SECONDS", 0.001)
@@ -4080,6 +4248,7 @@ def test_automerge_waits_for_readiness(monkeypatch, merge_session, pending, outc
     state = SimpleNamespace(
         state="OPEN",
         head_sha="head",
+        base_ref="main",
         reasons=(),
         changes_requested=pending == "review",
         review_threads_complete=True,
@@ -4093,6 +4262,7 @@ def test_automerge_waits_for_readiness(monkeypatch, merge_session, pending, outc
         "status": "reviewed",
         "item_id": "owner/repo#PR-2",
         "head_sha": state.head_sha,
+        "base_ref": "main",
     }
     calls = 0
 
@@ -4150,12 +4320,14 @@ def test_automerge_does_not_resume_after_disabled_observation(
         "status": "reviewed",
         "item_id": "owner/repo#PR-2",
         "head_sha": "head",
+        "base_ref": "main",
     }
     entry = _AutodispatchSession(owner, "owner/repo", None, None, automerge=True)
     github = owner.backend.github_client
     github.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
+        base_ref="main",
         reasons=(),
         changes_requested=False,
         review_threads_complete=True,

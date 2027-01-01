@@ -252,7 +252,9 @@ def test_dashboard_selects_agent_or_cancels(scenario_state, monkeypatch, tmp_pat
     session.backend.resolve_agent_command_tokens.side_effect = lambda agent: [agent]
     session.backend.resolve_analyze_command_tokens.side_effect = lambda agent: [agent, "-p"]
     monkeypatch.setattr(
-        session.backend.github_client, "fetch_launch_context", lambda item: {"state": "OPEN"}
+        session.backend.github_client,
+        "fetch_launch_context",
+        lambda item: {"state": "OPEN", "headRefOid": HEAD_SHA, "baseRefName": "main"},
     )
     exclude = tmp_path / "exclude"
     session.git.get_git_path.return_value = exclude
@@ -1179,7 +1181,12 @@ def test_pinned_pr_stops_before_tenth_launch(scenario_state, monkeypatch, reques
     def review_completed(**kwargs):
         nonlocal cleanup_next
         cleanup_next = next_launch == "cleanup" and len(launches) == 9
-        return {"status": "reviewed", "item_id": "owner/repo#PR-9", "head_sha": pr["head"]}
+        return {
+            "status": "reviewed",
+            "item_id": "owner/repo#PR-9",
+            "head_sha": pr["head"],
+            "base_ref": pr["base_ref"],
+        }
 
     def check_pr(*args, **kwargs):
         nonlocal cleanup_next
@@ -1465,6 +1472,7 @@ def test_exact_pr_repair_leaves_the_other_prs_issue_checkout_untouched(
     assert "has failing checks: tests" in prompt
     assert Path(cwd) == session.config.workdir / "worktrees" / "owner_repo_9"
     assert scenario_state["git"]("branch", "--show-current", cwd=cwd) == "branch"
+    assert scenario_state["git"]("rev-parse", "HEAD", cwd=cwd) == selected["head"]
     competing_checkout_untouched(scenario_state)
 
 
@@ -1516,6 +1524,7 @@ def test_automerge_refuses_unpublished_work_in_detached_repair_checkout(
     assert "configure its upstream to the PR head branch" in entry["error"]
     assert local_work.read_text() == "Unpublished repair"
     assert not git("branch", "--show-current", cwd=cwd)
+    assert git("rev-parse", "HEAD", cwd=cwd) == pr["head"]
     assert len(scenario_state["agent_launches"]) == 1
     assert not scenario_state.get("review_started")
     competing_checkout_untouched(scenario_state)

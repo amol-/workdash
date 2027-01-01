@@ -148,6 +148,9 @@ control API in the same process (default `127.0.0.1:8765`, override with
 | `workdash show-config [--json]` | Show the effective configuration. |
 | `workdash view DOCUMENT [--target ITEM]` | Read a document — a GitHub item, local file, or URL — in the built-in viewer, and launch work on the item it is about. |
 
+`workdash review` queues a review; its acknowledgement does not mean checkout or review succeeded.
+For failures after acknowledgement, check `~/.config/workdash/workdash.log` on the machine running the dashboard.
+
 Global flags: `--configure` (rerun the setup wizard), `--host HOST[:PORT]`
 (launch outside Zellij or override the address for a client command), `--debug`, `--version`.
 

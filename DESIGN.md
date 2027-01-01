@@ -117,7 +117,9 @@ Only one Workdash process may use a workdir at a time. Workdash does not
 detect or coordinate multiple processes sharing a workdir.
 
 Use the user's Git and `gh` configuration. Report configuration errors rather
-than working around them.
+than working around them. Workdash can relocate its managed clones, so Git
+configuration that depends on their local paths (such as `includeIf.gitdir`)
+is not supported.
 
 Actions that need a worktree share checkout lookup and creation. One
 process-wide lock keeps concurrent setup from writing to the same clone or

@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import pytest
 
@@ -23,7 +25,7 @@ from pane_launch_fake import install_pane_launch
 from workdash.config import AgentConfig, WorkdashConfig
 from workdash.control.httpserver.app import make_control_app
 from workdash.models import WorkItem, WorkItemKind, WorkItemType
-from workdash.repo_worktree import ensure_worktree
+from workdash.repo_worktree import ensure_worktree, main_repo_path
 
 
 def install_agent(monkeypatch, run):
@@ -45,17 +47,22 @@ def setup_review(monkeypatch, tmp_path):
 @pytest.fixture
 def review_without_git(monkeypatch, tmp_path):
     session = _review_session(monkeypatch, tmp_path, HEAD_SHA)
-    stub_review_git(monkeypatch, session, tmp_path)
+    stub_review_git(monkeypatch, session)
     return session, tmp_path
 
 
 def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)):
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    base = main_repo_path(tmp_path, "owner/repo")
+    subprocess.run(["git", "init", "-q", "-b", "main", str(base)], check=True)
+    subprocess.run(
+        ["git", "-C", str(base), "remote", "add", "origin", "https://github.com/owner/repo.git"],
+        check=True,
+    )
     subprocess.run(
         [
             "git",
             "-C",
-            str(tmp_path),
+            str(base),
             "-c",
             "user.name=Test",
             "-c",
@@ -67,12 +74,13 @@ def _setup_review(monkeypatch, tmp_path, *, primary_address=("127.0.0.1", 18765)
         ],
         check=True,
     )
-    head = subprocess.check_output(
-        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
-    ).strip()
+    head = subprocess.check_output(["git", "-C", str(base), "rev-parse", "HEAD"], text=True).strip()
     session = _review_session(monkeypatch, tmp_path, head, primary_address=primary_address)
-    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *_: None)
-    return session, tmp_path
+    monkeypatch.setattr(
+        session.git, "fetch_pull_request_head", lambda _, ref, *args, **kwargs: ("origin", ref)
+    )
+    monkeypatch.setattr(session.git, "fetch_review_base", lambda *_: head)
+    return session, base
 
 
 def _review_session(monkeypatch, tmp_path, head, *, primary_address=("127.0.0.1", 18765)):
@@ -99,14 +107,17 @@ def _review_session(monkeypatch, tmp_path, head, *, primary_address=("127.0.0.1"
         "https://github.com/owner/repo/pull/2",
     )
     backend = MagicMock()
-    backend.github_client.work_pull_request.return_value.state = "OPEN"
-    backend.github_client.work_pull_request.return_value.head_sha = head
-    backend.github_client.work_pull_request.return_value.linked_issues = ()
-    backend.github_client.fetch_worktree_head.return_value = ("main", "owner/repo")
+    backend.github_client.fetch_review_metadata.return_value = {
+        "state": "OPEN",
+        "headRefOid": head,
+        "baseRefName": "main",
+    }
     backend.resolve_analyze_command_tokens.return_value = ["agent", "-p"]
     session = control.WorkdashSession(
         config=WorkdashConfig(
-            github_username="me", agents={"agent": AgentConfig(analyze="agent -p")}
+            github_username="me",
+            workdir=str(tmp_path),
+            agents={"agent": AgentConfig(analyze="agent -p")},
         ),
         backend=backend,
         work_items=[issue, pr],
@@ -114,9 +125,10 @@ def _review_session(monkeypatch, tmp_path, head, *, primary_address=("127.0.0.1"
         zellij_session="workdash-main",
         primary_address=primary_address,
     )
-    monkeypatch.setattr(control, "ensure_worktree", lambda *args, **kwargs: str(tmp_path))
     backend.github_client.fetch_launch_context.return_value = {
         "state": "OPEN",
+        "baseRefName": "main",
+        "headRefOid": head,
         "author": {"login": "me"},
     }
     backend.github_client.linked_open_pull_request.return_value = ("owner/repo", 2)
@@ -126,8 +138,6 @@ def _review_session(monkeypatch, tmp_path, head, *, primary_address=("127.0.0.1"
 def test_ordinary_review_uses_the_github_head_and_leaves_local_work_alone(
     setup_review, monkeypatch
 ):
-    from types import SimpleNamespace
-
     session, path = setup_review
     commit = [
         "git",
@@ -154,9 +164,8 @@ def test_ordinary_review_uses_the_github_head_and_leaves_local_work_alone(
     ).strip()
     subprocess.run(["git", "-C", str(path), "checkout", "-q", "--detach", old_head], check=True)
     (path / "local.txt").write_text("local work")
-    session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=new_head, linked_issues=()
-    )
+    session.backend.github_client.fetch_review_metadata.return_value["headRefOid"] = new_head
+    session.backend.github_client.fetch_launch_context.return_value["headRefOid"] = new_head
     reviewer = MagicMock(return_value={"status": "reviewed"})
     monkeypatch.setattr(control, "review_pull_request", reviewer)
 
@@ -171,54 +180,10 @@ def test_ordinary_review_uses_the_github_head_and_leaves_local_work_alone(
     assert (path / "local.txt").read_text() == "local work"
 
 
-@pytest.mark.parametrize("staged", [False, True])
-def test_ordinary_review_ignores_modified_tracked_files(setup_review, monkeypatch, staged):
-    session, path = setup_review
-    tracked = path / "tracked.txt"
-    tracked.write_text("committed")
-    subprocess.run(["git", "-C", str(path), "add", "tracked.txt"], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(path),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-qm",
-            "tracked",
-        ],
-        check=True,
-    )
-    head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-    session.backend.github_client.work_pull_request.return_value.head_sha = head
-    tracked.write_text("local work")
-    if staged:
-        subprocess.run(["git", "-C", str(path), "add", "tracked.txt"], check=True)
-    reviewer = MagicMock(return_value={"status": "reviewed"})
-    monkeypatch.setattr(control, "review_pull_request", reviewer)
-
-    result = session.review(target="owner/repo#PR-2")
-    assert result["head_sha"] == head
-    reviewer.assert_called_once()
-    assert reviewer.call_args.kwargs["cwd"] != str(path)
-    assert tracked.read_text() == "local work"
-    assert (
-        subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-        == head
-    )
-    status = subprocess.check_output(["git", "-C", str(path), "status", "--porcelain"], text=True)
-    assert status == ("M  tracked.txt\n" if staged else " M tracked.txt\n")
-
-
 @pytest.mark.parametrize("stale", [False, True])
 def test_review_checks_out_the_github_head_in_a_temporary_worktree(
     setup_review, monkeypatch, stale
 ):
-    from types import SimpleNamespace
-
     session, path = setup_review
     subprocess.run(
         [
@@ -258,9 +223,8 @@ def test_review_checks_out_the_github_head_in_a_temporary_worktree(
     head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
     if stale:
         subprocess.run(["git", "-C", str(path), "checkout", "-q", "--detach", first], check=True)
-    session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head, linked_issues=()
-    )
+    session.backend.github_client.fetch_review_metadata.return_value["headRefOid"] = head
+    session.backend.github_client.fetch_launch_context.return_value["headRefOid"] = head
     reviewer = MagicMock(return_value={"status": "reviewed"})
     monkeypatch.setattr(control, "review_pull_request", reviewer)
 
@@ -277,60 +241,72 @@ def test_review_checks_out_the_github_head_in_a_temporary_worktree(
 def test_review_ignores_unpublished_work_in_the_development_worktree(
     setup_review, monkeypatch, change
 ):
-    from types import SimpleNamespace
+    session, base = setup_review
+    worktree = Path(session.config.workdir) / "worktrees" / "owner_repo_2"
 
-    session, path = setup_review
-    tracked = path / "tracked.txt"
-    tracked.write_text("original")
-    subprocess.run(["git", "-C", str(path), "add", "tracked.txt"], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(path),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-qm",
-            "first",
-        ],
-        check=True,
+    def git(*args, cwd=worktree):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).rstrip("\n")
+
+    (base / "tracked.txt").write_text("original")
+    git("add", "tracked.txt", cwd=base)
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "first",
+        cwd=base,
     )
-    head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-    if change in ("staged", "unstaged"):
-        tracked.write_text("local work")
-        if change == "staged":
-            subprocess.run(["git", "-C", str(path), "add", "tracked.txt"], check=True)
-    elif change == "untracked":
-        (path / "new.txt").write_text("local work")
-    else:
-        (path / ".workdash").mkdir()
-        (path / ".workdash" / "artifact.txt").write_text("review artifact")
-    session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head, linked_issues=()
+    head = git("rev-parse", "HEAD", cwd=base)
+    git("update-ref", "refs/remotes/origin/feature", head, cwd=base)
+    git(
+        "worktree",
+        "add",
+        "-q",
+        "--track",
+        "-b",
+        "feature",
+        str(worktree),
+        "origin/feature",
+        cwd=base,
     )
+
+    filename, content, status = {
+        "staged": ("tracked.txt", "local work", "M  tracked.txt"),
+        "unstaged": ("tracked.txt", "local work", " M tracked.txt"),
+        "untracked": ("new.txt", "local work", "?? new.txt"),
+        "artifact": (".workdash/artifact.txt", "review artifact", "?? .workdash/artifact.txt"),
+    }[change]
+    local_file = worktree / filename
+    local_file.parent.mkdir(exist_ok=True)
+    local_file.write_text(content)
+    if change == "staged":
+        git("add", filename)
+    assert git("status", "--porcelain", "--untracked-files=all") == status
+
+    session.backend.github_client.fetch_review_metadata.return_value["headRefOid"] = head
+    session.backend.github_client.fetch_launch_context.return_value["headRefOid"] = head
     reviewer = MagicMock(return_value={"status": "reviewed"})
     monkeypatch.setattr(control, "review_pull_request", reviewer)
 
     result = session.review(target="owner/repo#PR-2")
     assert result["head_sha"] == head
     reviewer.assert_called_once()
-    assert reviewer.call_args.kwargs["cwd"] != str(path)
-    if change in ("staged", "unstaged"):
-        assert tracked.read_text() == "local work"
-    elif change == "untracked":
-        assert (path / "new.txt").read_text() == "local work"
-    else:
-        assert (path / ".workdash" / "artifact.txt").read_text() == "review artifact"
+    assert reviewer.call_args.kwargs["cwd"] != str(worktree)
+    assert git("branch", "--show-current") == "feature"
+    assert git("rev-parse", "HEAD") == head
+    assert git("status", "--porcelain", "--untracked-files=all") == status
+    assert git("show", ":tracked.txt") == ("local work" if change == "staged" else "original")
+    assert local_file.read_text() == content
 
 
 @pytest.mark.parametrize("add_fails", [False, True])
-def test_review_only_blocks_other_setup_during_detached_add_and_rollback(
-    setup_review, monkeypatch, add_fails, checkout_setup_threads
+def test_review_serializes_detached_add_and_rollback_but_not_head_fetch_or_agent(
+    review_without_git, monkeypatch, add_fails, checkout_setup_threads
 ):
-    session, path = setup_review
+    session, path = review_without_git
     issue = replace(session.work_items[0], repo="other/repo")
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
@@ -338,7 +314,6 @@ def test_review_only_blocks_other_setup_during_detached_add_and_rollback(
     git.create_worktree.side_effect = lambda _main, worktree, *_: worktree.mkdir()
     other = path / "contender"
     expected = other / "worktrees" / "other_repo_1"
-    checkout = None
     start, waiting = checkout_setup_threads
 
     def prepare_unlocked_checkout(phase):
@@ -348,37 +323,35 @@ def test_review_only_blocks_other_setup_during_detached_add_and_rollback(
             workdir / "worktrees" / "other_repo_1"
         )
 
-    def fetch_head(*_):
+    def fetch_head(_, ref, *args, **kwargs):
         prepare_unlocked_checkout("fetch")
+        return "origin", ref
 
     def review(*_, **kwargs):
         prepare_unlocked_checkout("review")
         return {"status": "reviewed"}
 
     paused, resume = Event(), Event()
-    run = subprocess.run
+    failure = subprocess.CalledProcessError(1, "git worktree add", stderr="checkout hook failed")
 
-    def run_git(args, **kwargs):
-        nonlocal checkout
-        if args[:4] == ["git", "worktree", "add", "--detach"]:
-            checkout = Path(args[4])
-            result = run(args, **kwargs)
-            if add_fails:
-                raise subprocess.CalledProcessError(1, args, stderr="checkout hook failed")
-            paused.set()
-            assert resume.wait(5)
-            return result
-        if args[:3] == ["git", "worktree", "remove"]:
-            if add_fails:
-                paused.set()
-                assert resume.wait(5)
-            else:
-                prepare_unlocked_checkout("cleanup")
-        return run(args, **kwargs)
+    def pause_setup(*_):
+        paused.set()
+        assert resume.wait(5)
 
-    monkeypatch.setattr(session.git, "fetch_origin_branch", fetch_head)
+    def add_checkout(*_):
+        if add_fails:
+            raise failure
+        pause_setup()
+
+    monkeypatch.setattr(session.git, "fetch_pull_request_head", fetch_head)
+    monkeypatch.setattr(session.git, "add_detached_worktree", add_checkout)
+    monkeypatch.setattr(session.git, "rollback_disposable_worktrees", pause_setup)
+    monkeypatch.setattr(session.git, "review_head_changed", lambda *_: False)
+    monkeypatch.setattr(session.git, "get_head_sha", lambda _: HEAD_SHA)
+    monkeypatch.setattr(
+        session.git, "remove_worktree", lambda *_, **__: prepare_unlocked_checkout("cleanup")
+    )
     monkeypatch.setattr(control, "review_pull_request", review)
-    monkeypatch.setattr(subprocess, "run", run_git)
     reviewing = start(session.review, target="owner/repo#PR-2")
     try:
         assert paused.wait(5)
@@ -392,25 +365,208 @@ def test_review_only_blocks_other_setup_during_detached_add_and_rollback(
     if add_fails:
         with pytest.raises(subprocess.CalledProcessError) as error:
             reviewing.result(timeout=5)
-        assert error.value.stderr == "checkout hook failed"
+        assert error.value is failure
     else:
         assert reviewing.result(timeout=5)["status"] == "reviewed"
-    assert checkout is not None
-    assert not checkout.parent.exists()
-    assert (
-        str(checkout)
-        not in run(
-            ["git", "worktree", "list", "--porcelain"],
-            cwd=path,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
+
+
+@pytest.mark.parametrize(
+    "hook_action",
+    [
+        "leave checkout",
+        "move checkout",
+        "relocate registration",
+        "lock checkout",
+        "old git",
+        "old git relocated",
+        "old git newline",
+        "old git relocated newline",
+    ],
+)
+def test_failed_post_checkout_hook_rolls_back_only_its_checkout(
+    setup_review, tmp_path, monkeypatch, hook_action
+):
+    session, repo = setup_review
+    git = ["git", "-C", str(repo), "worktree"]
+    unrelated = repo.parent / "unrelated"
+    subprocess.run(git + ["add", "--detach", str(unrelated)], check=True)
+    # A repository-wide prune would remove this missing, unlocked registration.
+    unrelated.rename(unrelated.with_name("unrelated-moved"))
+    list_command = git + ["list", "--porcelain", "-z"]
+    unrelated_record = next(
+        record
+        for record in subprocess.check_output(list_command).split(b"\0\0")
+        if record.split(b"\0", 1)[0] == b"worktree " + os.fsencode(unrelated)
     )
+    assert b"\0prunable " in unrelated_record
+    hook = repo / ".git/hooks/post-checkout"
+    command = {
+        "leave checkout": ":",
+        "old git": ":",
+        "old git newline": ":",
+        "old git relocated": 'git worktree move "$PWD" "$(dirname "$PWD")/moved-λ"',
+        "old git relocated newline": 'git worktree move "$PWD" "$(dirname "$PWD")/moved\n\nworktree λ"',
+        "move checkout": "cd .. && mv checkout moved-checkout",
+        "relocate registration": 'git worktree move "$PWD" "$(dirname "$PWD")/moved-checkout"',
+        "lock checkout": 'git worktree lock "$PWD"',
+    }[hook_action]
+    hook.write_text(
+        "#!/bin/sh\n"
+        "test -f .git || exit 98\n"
+        "touch ../hook-artifact || exit 99\n"
+        f"{command} || exit 100\n"
+        'echo "checkout hook failed after writing its artifact" >&2\n'
+        "exit 1\n"
+    )
+    hook.chmod(0o755)
+    reviewer = MagicMock()
+    monkeypatch.setattr(control, "review_pull_request", reviewer)
+
+    if hook_action.endswith("newline"):
+        import tempfile
+
+        scratch = tmp_path / "legacy\n\nworktree scratch"
+        scratch.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    run = subprocess.run
+
+    def run_git(args, **kwargs):
+        assert args[:2] != ["git", "ls-remote"], "hook failure must not trigger a network lookup"
+        if hook_action.startswith("old git") and args == [
+            "git",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ]:
+            return subprocess.CompletedProcess(args, 129, b"", b"error: unknown switch `z'")
+        if hook_action.endswith("newline") and args[-3:] == ["worktree", "list", "--porcelain"]:
+            # Old Git prints paths literally, including embedded line breaks.
+            result = run([*args, "-z"], **kwargs)
+            result.stdout = result.stdout.replace(b"\0", b"\n")
+            return result
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_git)
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        session.review(target="owner/repo#PR-2")
+
+    assert error.value.cmd[:4] == ["git", "worktree", "add", "--detach"]
+    assert "checkout hook failed after writing its artifact" in error.value.stderr
+    checkout = Path(error.value.cmd[4])
+    assert checkout.parent.name.startswith("workdash-review-")
+    worktrees = subprocess.check_output(list_command).split(b"\0\0")
+    prefix = b"worktree " + os.fsencode(checkout.parent) + b"/"
+    owned = [
+        os.fsdecode(record.split(b"\0", 1)[0].removeprefix(b"worktree "))
+        for record in worktrees
+        if record.startswith(prefix)
+    ]
+    try:
+        assert not owned
+        assert not checkout.parent.exists()
+        assert unrelated_record in worktrees
+    finally:
+        for path in owned:
+            subprocess.run(git + ["remove", "--force", "--force", path], check=True)
+        if checkout.parent.exists():
+            (checkout.parent / "hook-artifact").unlink()
+            checkout.parent.rmdir()
+    reviewer.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["clean", "untracked", "commit", "ignored", "review_error"])
-def test_review_checkout_is_removed_regardless_of_leftover_work(setup_review, monkeypatch, change):
+@pytest.mark.parametrize("failure", ["raw path", "inaccessible checkout", "deep checkout"])
+def test_failed_hook_cleans_up_its_temporary_parent(setup_review, tmp_path, monkeypatch, failure):
+    import shutil
+    import tempfile
+
+    session, repo = setup_review
+    scratch = tmp_path / (os.fsdecode(b"raw-\xff") if failure == "raw path" else "scratch")
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    hook = repo / ".git/hooks/post-checkout"
+    setup = {
+        "inaccessible checkout": "chmod 000 . || exit 99\n",
+        "deep checkout": f"mkdir -p {'a/' * 1050} || exit 99\n",
+    }.get(failure, "")
+    hook.write_text(
+        "#!/bin/sh\ntest -f .git || exit 98\ntouch ../leftover\n"
+        f'{setup}echo "original hook error" >&2\nexit 9\n'
+    )
+    hook.chmod(0o755)
+    git = ["git", "-C", str(repo), "worktree"]
+    try:
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            session.review(target="owner/repo#PR-2")
+        assert error.value.returncode == 9
+        assert "original hook error" in error.value.stderr
+        assert not list(scratch.iterdir())
+        registered = subprocess.check_output(git + ["list", "--porcelain", "-z"])
+        assert os.fsencode(scratch) not in registered
+    finally:
+        registered = subprocess.check_output(git + ["list", "--porcelain", "-z"])
+        for field in registered.split(b"\0"):
+            if field.startswith(b"worktree " + os.fsencode(scratch) + b"/"):
+                checkout = Path(os.fsdecode(field.removeprefix(b"worktree ")))
+                if checkout.exists():
+                    checkout.chmod(0o700)
+                subprocess.run(git + ["remove", "--force", str(checkout)], check=True)
+        shutil.rmtree(scratch)
+
+
+def test_successful_checkout_hook_cannot_change_the_reviewed_head(setup_review, monkeypatch):
+    session, repo = setup_review
+    git = ["git", "-C", str(repo)]
+    base = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(
+        git
+        + [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "PR head",
+        ],
+        check=True,
+    )
+    head = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    github = session.backend.github_client
+    github.fetch_review_metadata.return_value["headRefOid"] = head
+    github.fetch_launch_context.return_value["headRefOid"] = head
+    hook = repo / ".git/hooks/post-checkout"
+    hook.write_text(
+        "#!/bin/sh\n"
+        "git reset --hard HEAD^ || exit 98\n"
+        'printf "%s\\n%s\\n" "$PWD" "$(git rev-parse HEAD)" > "$(git rev-parse --git-common-dir)/review-checkout"\n'
+    )
+    hook.chmod(0o755)
+    reviewer = MagicMock(return_value={"status": "reviewed"})
+    monkeypatch.setattr(control, "review_pull_request", reviewer)
+
+    with pytest.raises(RuntimeError, match="not detached at the pinned pull request head"):
+        session.review(target="owner/repo#PR-2")
+
+    checkout, changed_head = (repo / ".git/review-checkout").read_text().splitlines()
+    assert changed_head == base
+    assert not Path(checkout).parent.exists()
+    assert (
+        f"worktree {checkout}"
+        not in subprocess.check_output(
+            git + ["worktree", "list", "--porcelain"], text=True
+        ).splitlines()
+    )
+    reviewer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change", ["parent_only", "untracked", "commit", "ignored", "review_error"]
+)
+def test_review_discards_its_temporary_checkout(setup_review, monkeypatch, change):
     session, path = setup_review
     head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
     if change == "ignored":
@@ -420,6 +576,7 @@ def test_review_checkout_is_removed_regardless_of_leftover_work(setup_review, mo
     def review(*args, cwd, **kwargs):
         nonlocal checkout
         checkout = Path(cwd)
+        (checkout.parent / "notes.md").write_text("note")
         if change in ("untracked", "commit"):
             (checkout / "reviewer.txt").write_text("reviewer work")
         if change == "commit":
@@ -458,7 +615,7 @@ def test_review_checkout_is_removed_regardless_of_leftover_work(setup_review, mo
     worktrees = subprocess.check_output(
         ["git", "-C", str(path), "worktree", "list", "--porcelain"], text=True
     )
-    assert str(checkout) not in worktrees
+    assert f"worktree {checkout}" not in worktrees.splitlines()
 
 
 @pytest.mark.parametrize("review_error", [False, True])
@@ -479,7 +636,7 @@ def test_review_checkout_removal_failure_is_logged_and_preserves_the_review_resu
         return {"status": "reviewed"}
 
     monkeypatch.setattr(control, "review_pull_request", review)
-    caplog.set_level("WARNING", logger=control.logger.name)
+    caplog.set_level("WARNING", logger="workdash.repo_worktree")
     if review_error:
         with pytest.raises(RuntimeError, match="review failed"):
             session.review(target="owner/repo#PR-2")
@@ -495,44 +652,75 @@ def test_review_checkout_removal_failure_is_logged_and_preserves_the_review_resu
     checkout.parent.rmdir()
 
 
-@pytest.mark.parametrize("review_error", [False, True])
-def test_review_checkout_parent_dir_leftover_is_logged_and_preserves_the_review_result(
-    setup_review, monkeypatch, caplog, review_error
+def test_review_parent_cleanup_recursion_preserves_completed_report(
+    setup_review, monkeypatch, caplog
 ):
-    session, path = setup_review
-    head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-    checkout = None
+    import tempfile
 
-    def review(*args, cwd, **kwargs):
+    session, repo = setup_review
+    checkout = None
+    content = "Review outcome: success\nReview complete.\n"
+
+    def run(*, cwd, prompt, **kwargs):
         nonlocal checkout
         checkout = Path(cwd)
-        # A file outside checkout/ keeps the temp parent dir non-empty, so
-        # os.rmdir fails after the worktree removal succeeded.
-        (checkout.parent / "notes.md").write_text("note")
-        if review_error:
-            raise RuntimeError("review failed")
-        return {"status": "reviewed"}
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(content)
+        return ""
 
-    monkeypatch.setattr(control, "review_pull_request", review)
-    caplog.set_level("WARNING", logger=control.logger.name)
-    if review_error:
-        with pytest.raises(RuntimeError, match="review failed"):
-            session.review(target="owner/repo#PR-2")
-    else:
-        assert session.review(target="owner/repo#PR-2")["head_sha"] == head
-    assert checkout is not None
-    assert not checkout.exists()
-    assert str(checkout) in caplog.text
-    worktrees = subprocess.check_output(
-        ["git", "-C", str(path), "worktree", "list", "--porcelain"], text=True
-    )
-    assert str(checkout) not in worktrees
-    (checkout.parent / "notes.md").unlink()
-    checkout.parent.rmdir()
+    cleanup = tempfile.TemporaryDirectory.cleanup
+
+    def fail_parent_cleanup(directory):
+        if checkout is None or Path(directory.name) != checkout.parent:
+            return cleanup(directory)
+        registered = subprocess.check_output(
+            ["git", "-C", str(repo), "worktree", "list", "--porcelain"], text=True
+        )
+        assert f"worktree {checkout}" not in registered.splitlines()
+        assert not checkout.exists()
+        raise RecursionError("disposable parent cleanup exceeded recursion limit")
+
+    install_agent(monkeypatch, run)
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", fail_parent_cleanup)
+    try:
+        result = session.review(target="owner/repo#PR-2")
+        assert result["status"] == "reviewed"
+        assert result["content"] == content
+        assert Path(result["document_path"]).read_text() == content
+        assert any(
+            record.levelno == logging.WARNING
+            and record.name == "workdash.repo_worktree"
+            and f"Could not clean up review checkout at {checkout}: RecursionError"
+            in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        if checkout is not None and checkout.parent.exists():
+            checkout.parent.rmdir()
 
 
-def test_issue_resolves_pr_and_retries_with_existing_threads(review_without_git, monkeypatch):
+@pytest.mark.parametrize("targeted_todo", [False, True])
+def test_issue_resolves_pr_and_retries_with_existing_threads(
+    review_without_git, monkeypatch, targeted_todo
+):
     session, tmp_path = review_without_git
+    session.config = replace(session.config, todo_repository="me/todos")
+    repo = "me/todos" if targeted_todo else "owner/repo"
+    session._implement_rounds["owner/repo#ISSUE-WT1" if targeted_todo else "owner/repo#ISSUE-1"] = 3
+    session.backend.github_client.fetch_launch_context.return_value["linkedIssues"] = [
+        {
+            "repository": repo,
+            "number": 1,
+            "title": "issue",
+            "body": '```json\n{"target": "git@github.com:owner/repo.git"}\n```'
+            if targeted_todo
+            else "",
+            "createdAt": "2026-02-01T00:00:00Z",
+            "updatedAt": "2026-02-01T00:00:00Z",
+            "url": f"https://github.com/{repo}/issues/1",
+            "author": {"login": "me"},
+            "comments": [],
+        }
+    ]
     prompts = []
 
     def run(*, item, prompt, command_tokens, cwd):
@@ -545,12 +733,13 @@ def test_issue_resolves_pr_and_retries_with_existing_threads(review_without_git,
         return ""
 
     install_agent(monkeypatch, run)
-    result = session.review(target="owner/repo#1")
+    result = session.review(target="owner/repo#PR-2" if targeted_todo else "owner/repo#1")
     assert result["status"] == "reviewed" and "comments: none" in result["content"]
     assert "authenticated GitHub identity" in prompts[0]
     assert "gh api user" in prompts[0]
     assert "Check existing review threads" in prompts[1]
     assert "inline review comments" in prompts[0]
+    assert "From review loop 3 onward, report only CRITICAL findings" in prompts[0]
 
 
 def test_issue_finds_open_pr_after_first_page(review_without_git, monkeypatch):
@@ -659,7 +848,9 @@ def test_missing_document_fails_after_retries(review_without_git, monkeypatch):
     with pytest.raises(RuntimeError, match="missing or empty"):
         session.review(target="owner/repo#PR-2")
     assert run.call_count == 10
-    assert not (tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md").exists()
+    assert (
+        tmp_path / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md"
+    ).read_text() == "old review"
     assert (tmp_path / ".workdash/reviews/review-notes.md").read_text() == "user review notes"
     assert (tmp_path / ".workdash/reviews/old.md").read_text() == "user notes"
 
@@ -669,6 +860,7 @@ def test_missing_document_fails_after_retries(review_without_git, monkeypatch):
     [
         "Review outcome: failure\nCould not post major finding",
         "Review outcome: failure\nReview outcome: success",
+        "Review outcome: failure\nReview outcome: blocked by pending review",
         "Outcome: approved",
         " ",
     ],
@@ -688,6 +880,29 @@ def test_unconfirmed_review_fails(review_without_git, monkeypatch, content):
     assert "owner/repo#2" in str(error.value)
     assert content in str(error.value)
     assert len(attempts) == 10
+    assert not list(Path(session.config.workdir).glob("data/*/*/reviews/*/*.md"))
+
+
+def test_unverified_pending_review_fails_without_retry(review_without_git, monkeypatch):
+    session, _ = review_without_git
+    sleep = MagicMock()
+    monkeypatch.setattr("workdash.review.time.sleep", sleep)
+
+    def write_completion(*, item, prompt, command_tokens, cwd):
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+            "Review outcome: blocked by pending review\nThe draft is on a different commit."
+        )
+        return ""
+
+    agent = MagicMock(side_effect=write_completion)
+    install_agent(monkeypatch, agent)
+    with pytest.raises(RuntimeError, match="resolve the pending review on GitHub") as error:
+        session.review(target="owner/repo#PR-2")
+    assert "owner/repo#2" in str(error.value)
+    assert "The draft is on a different commit." in str(error.value)
+    agent.assert_called_once()
+    sleep.assert_not_called()
+    assert not list(Path(session.config.workdir).glob("data/*/*/reviews/*/*.md"))
 
 
 @pytest.mark.parametrize("final_error", [False, True])
@@ -812,17 +1027,26 @@ def test_one_shot_command_gets_prompt_as_final_shell_argument(setup_review, monk
     )
 
 
-def test_review_without_a_zellij_session_starts_no_agent(review_without_git, monkeypatch):
+@pytest.mark.parametrize(
+    ("zellij_session", "agent", "code", "status"),
+    [
+        (None, None, "zellij_session_required", 409),
+        ("workdash-main", "missing", "unknown_agent", 400),
+    ],
+)
+def test_review_rejects_an_invalid_agent_or_session_before_clone(
+    review_without_git, monkeypatch, zellij_session, agent, code, status
+):
     session, _ = review_without_git
-    session.zellij_session = None
-    run = MagicMock()
-    install_agent(monkeypatch, run)
+    session.zellij_session = zellij_session
+    clone = MagicMock(side_effect=RuntimeError("Git authentication failed"))
+    monkeypatch.setattr(control, "prepare_review_repository", clone)
 
     with pytest.raises(control.WorkdashControlError) as error:
-        session.review(target="owner/repo#PR-2")
+        session.review(target="owner/repo#PR-2", agent=agent)
 
-    assert (error.value.code, error.value.status) == ("zellij_session_required", 409)
-    run.assert_not_called()
+    assert (error.value.code, error.value.status) == (code, status)
+    clone.assert_not_called()
 
 
 @pytest.mark.parametrize("group", ["", "   "])
@@ -884,12 +1108,78 @@ def test_issue_with_only_closed_pr_reports_nothing(review_without_git, monkeypat
 def test_closed_pr_needs_no_worktree(review_without_git, monkeypatch, state):
     session, _ = review_without_git
     session.config.agents.clear()
-    session.backend.github_client.fetch_launch_context.return_value = {"state": state}
+    session.backend.github_client.fetch_review_metadata.return_value = {"state": state}
+    clone = MagicMock(side_effect=RuntimeError("Git authentication failed"))
+    monkeypatch.setattr(control, "prepare_review_repository", clone)
     worktree = MagicMock(side_effect=RuntimeError("head unavailable"))
-    monkeypatch.setattr(control, "ensure_worktree", worktree)
+    monkeypatch.setattr(control, "review_worktree", worktree)
     result = session.review(target="owner/repo#PR-2")
     assert result["status"] == "nothing_to_review"
+    clone.assert_not_called()
     worktree.assert_not_called()
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_review_skips_a_pr_that_merged_after_the_head_was_pinned(
+    setup_review, monkeypatch, caplog, background
+):
+    session, _ = setup_review
+    session.backend.github_client.fetch_launch_context.return_value = {"state": "MERGED"}
+    checkout = MagicMock(side_effect=AssertionError("merged PR should not be checked out"))
+    monkeypatch.setattr(control, "review_worktree", checkout)
+
+    if background:
+        logged = Event()
+        info = control.logger.info
+
+        def log(*args, **kwargs):
+            info(*args, **kwargs)
+            logged.set()
+
+        monkeypatch.setattr(control.logger, "info", log)
+        with caplog.at_level(logging.INFO, logger=control.logger.name):
+            started = session.review(target="owner/repo#PR-2", background=True)
+            assert started["status"] == "started"
+            assert logged.wait(3)
+        assert "Review skipped for owner/repo#2: pull request is no longer open" in caplog.text
+        assert not Path(started["document_path"]).exists()
+    else:
+        assert session.review(target="owner/repo#PR-2")["status"] == "nothing_to_review"
+    checkout.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "new_value", "message", "confirmed"),
+    [
+        ("baseRefName", "release", "base changed", True),
+        ("headRefOid", "f" * 40, "head changed", True),
+        ("headRefOid", None, "head could not be confirmed", False),
+    ],
+)
+def test_review_rejects_context_that_changes_the_pinned_refs(
+    setup_review, monkeypatch, field, new_value, message, confirmed
+):
+    from workdash.repo_worktree import ReviewSnapshotChangedError
+
+    session, _ = setup_review
+    github = session.backend.github_client
+    github.fetch_launch_context.return_value = {
+        **github.fetch_review_metadata.return_value,
+        field: new_value,
+    }
+    fetch = MagicMock()
+    agent = MagicMock(side_effect=AssertionError("changed PR should not be reviewed"))
+    monkeypatch.setattr(session.git, "fetch_pull_request_head", fetch)
+    install_agent(monkeypatch, agent)
+
+    with pytest.raises(RuntimeError, match=message) as error:
+        session.review(target="owner/repo#PR-2")
+
+    assert isinstance(error.value, ReviewSnapshotChangedError) == confirmed
+    github.fetch_review_metadata.assert_called_once()
+    github.fetch_launch_context.assert_called_once()
+    fetch.assert_not_called()
+    agent.assert_not_called()
 
 
 def test_review_prompt_instructs_agent_how_to_submit(review_without_git, monkeypatch):
@@ -933,6 +1223,11 @@ def test_review_prompt_instructs_agent_how_to_submit(review_without_git, monkeyp
         in prompt
     )
     assert "If the identity cannot be determined, do not submit a formal verdict" in prompt
+    assert "set `commit_id` to `headRefOid`" in prompt
+    assert "reuse it only if its commit ID matches `headRefOid`" in prompt
+    assert "If the pending review’s commit differs or cannot be confirmed" in prompt
+    assert "leave the pending review unchanged, do not post or submit anything, and stop" in prompt
+    assert 'Write exactly "Review outcome: blocked by pending review" on the first line' in prompt
     assert (
         "summarizing the outcome and explicitly listing every inline review comment posted"
         in prompt
@@ -943,90 +1238,68 @@ def test_review_prompt_instructs_agent_how_to_submit(review_without_git, monkeyp
     )
     assert 'first line must be exactly "Review outcome: failure"' in prompt
     assert "Never claim success when a GitHub operation failed" in prompt
-    assert "Workdash uses only the first line to decide whether the review succeeded" in prompt
+    assert "Workdash uses only the first line to decide the outcome" in prompt
     assert "The rest of the document must be consistent with that outcome" in prompt
     assert "Use separate lines" not in prompt
 
 
-def test_review_documents_are_not_staged_in_linked_worktree(setup_review, monkeypatch, tmp_path):
+def test_same_head_reviews_keep_both_reports_outside_the_development_checkout(
+    setup_review, monkeypatch
+):
     session, repo = setup_review
+    workdir = Path(session.config.workdir)
+    worktree = workdir / "worktrees/owner_repo_2"
     subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "initial",
-        ],
-        check=True,
+        ["git", "-C", str(repo), "worktree", "add", "-qb", "feature", str(worktree)], check=True
     )
-    session.backend.github_client.work_pull_request.return_value.head_sha = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
-    ).strip()
-    worktree = tmp_path.parent / (tmp_path.name + "-worktree")
-    subprocess.run(
-        ["git", "-C", str(repo), "worktree", "add", "-qb", "review", str(worktree)], check=True
-    )
-    monkeypatch.setattr(control, "ensure_worktree", lambda *args, **kwargs: str(worktree))
+    exclude = repo / ".git/info/exclude"
+    initial_exclude = exclude.read_text()
+    legacy = worktree / ".workdash/reviews/review-0123456789abcdef0123456789abcdef.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("old review")
     (worktree / "real-change.txt").write_text("change")
     contents = [
         "Review outcome: success\nOutcome: changes requested\nInline comments: fix the race",
         "Review outcome: success\nOutcome: approved\nInline comments: none",
     ]
-    paths = []
+    reports = iter(contents)
 
     def run(*, item, prompt, command_tokens, cwd):
-        path = Path(re.search(r"completion document at (\S+)", prompt).group(1))
-        paths.append(path)
-        path.write_text(contents[len(paths) - 1])
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(next(reports))
         return ""
 
     install_agent(monkeypatch, run)
     results = [session.review(target="owner/repo#PR-2") for _ in range(2)]
     assert [result["content"] for result in results] == contents
-    assert [result["document_path"] for result in results] == [str(path) for path in paths]
-    assert paths[0] != paths[1] and not paths[0].exists() and paths[1].is_file()
-    (worktree / ".workdash/reviews/notes.md").write_text("user notes")
-    subprocess.run(["git", "-C", str(worktree), "add", "-A"], check=True)
-    staged = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--cached", "--name-only"], text=True
-    ).splitlines()
-    assert staged == [".workdash/reviews/notes.md", "real-change.txt"]
+    paths = [Path(result["document_path"]) for result in results]
+    assert paths[0] != paths[1]
+    assert [path.read_text() for path in paths] == contents
+    assert set(paths[0].parent.iterdir()) == set(paths)
+    for path in paths:
+        assert path.parent == workdir / "data/owner/repo/reviews/PR-2"
+        timestamp, head, run_id = path.stem.split("_")
+        assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", timestamp)
+        datetime.strptime(timestamp, "%Y%m%dT%H%M%SZ")
+        assert (
+            head == session.backend.github_client.fetch_review_metadata.return_value["headRefOid"]
+        )
+        assert UUID(run_id).version == 4
+    assert legacy.read_text() == "old review"
+    assert (worktree / "real-change.txt").read_text() == "change"
+    assert exclude.read_text() == initial_exclude
 
 
-def test_selected_agent_reviews_the_pr_head_in_a_temporary_worktree(
-    setup_review, monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("target", "pin_is_local"), [("owner/repo#PR-2", False), ("owner/repo#ISSUE-1", True)]
+)
+def test_selected_agent_reviews_the_pinned_head_from_a_mirror_without_pr_refs(
+    setup_review, monkeypatch, tmp_path, target, pin_is_local
 ):
-    from workdash.repo_worktree import ensure_worktree
-
     session, source = setup_review
     install_pane_launch(monkeypatch)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(source),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "initial",
-        ],
-        check=True,
-    )
-    session.backend.github_client.work_pull_request.return_value.head_sha = subprocess.check_output(
-        ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
-    ).strip()
-    subprocess.run(["git", "-C", str(source), "branch", "feature"], check=True)
+    monkeypatch.delattr(session.git, "fetch_pull_request_head")
+    monkeypatch.delattr(session.git, "fetch_review_base")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     origin = tmp_path / "owner" / "repo.git"
     origin.parent.mkdir()
     subprocess.run(["git", "clone", "-q", "--bare", str(source), str(origin)], check=True)
@@ -1057,6 +1330,37 @@ def test_selected_agent_reviews_the_pr_head_in_a_temporary_worktree(
         ],
         check=True,
     )
+    subprocess.run(["git", "-C", str(source), "switch", "-qc", "feature"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(source),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+        check=True,
+    )
+    head = subprocess.check_output(
+        ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+    ).strip()
+    session.backend.github_client.fetch_review_metadata.return_value.update(
+        headRefOid=head, isCrossRepository=False
+    )
+    session.backend.github_client.fetch_launch_context.return_value.update(
+        headRefOid=head, headRefName="feature"
+    )
+    subprocess.run(
+        ["git", "-C", str(source), "push", str(origin), "refs/heads/feature"], check=True
+    )
+    if pin_is_local:
+        subprocess.run(["git", "-C", str(clone), "fetch", "origin", "feature"], check=True)
     script = tmp_path / "agent"
     script.write_text(
         f"#!{sys.executable}\n"
@@ -1080,29 +1384,17 @@ def test_selected_agent_reviews_the_pr_head_in_a_temporary_worktree(
     session.backend.resolve_analyze_command_tokens.side_effect = (
         session.config.analyze_agent_command_tokens
     )
-    monkeypatch.setattr(control, "ensure_worktree", ensure_worktree)
-    session.backend.github_client.fetch_worktree_head.return_value = ("feature", "owner/repo")
 
-    result = session.review(target="owner/repo#PR-2", agent="selected")
-    worktree = workdir / "worktrees" / "owner_repo_2"
-    assert Path(result["document_path"]).parent.parent.parent == worktree
+    result = session.review(target=target, agent="selected")
+    assert not (workdir / "worktrees").exists()
+    assert Path(result["document_path"]).parent == workdir / "data/owner/repo/reviews/PR-2"
     branch, head = result["content"].splitlines()[1:]
     assert branch == "branch="
-    assert head == f"head={session.backend.github_client.work_pull_request.return_value.head_sha}"
+    assert (
+        head
+        == f"head={session.backend.github_client.fetch_review_metadata.return_value['headRefOid']}"
+    )
     assert result["agent"] == "selected"
-    # The development worktree stays on the pull request branch, untouched.
-    assert (
-        subprocess.check_output(
-            ["git", "-C", str(worktree), "branch", "--show-current"], text=True
-        ).strip()
-        == "feature"
-    )
-    assert (
-        subprocess.check_output(
-            ["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True
-        ).strip()
-        == session.backend.github_client.work_pull_request.return_value.head_sha
-    )
 
 
 def test_real_agent_failure_after_writing_document_is_retried(setup_review, tmp_path, monkeypatch):
@@ -1113,16 +1405,69 @@ def test_real_agent_failure_after_writing_document_is_retried(setup_review, tmp_
         "import pathlib, re, sys\n"
         "path = pathlib.Path(re.search(r'completion document at (\\S+)', sys.argv[-1]).group(1))\n"
         "path.write_text('Outcome: failed')\n"
-        "with (path.parent / 'attempts').open('a') as f: f.write('attempt\\n')\n"
+        f"with pathlib.Path({str(tmp_path / 'attempts')!r}).open('a') as f: f.write('attempt\\n')\n"
         "sys.exit(7)\n"
     )
     session.backend.resolve_analyze_command_tokens.return_value = [sys.executable, str(script)]
     with pytest.raises(RuntimeError, match="Failed to generate analysis"):
         session.review(target="owner/repo#PR-2")
-    assert (tmp_path / ".workdash/reviews/attempts").read_text().splitlines() == ["attempt"] * 10
-    assert [path.read_text() for path in (tmp_path / ".workdash/reviews").glob("review-*.md")] == [
-        "Outcome: failed"
-    ]
+    assert (tmp_path / "attempts").read_text().splitlines() == ["attempt"] * 10
+    assert not list(tmp_path.glob("data/*/*/reviews/*/*.md"))
+
+
+def test_unwritable_report_destination_prevents_agent_launch(setup_review, monkeypatch):
+    import tempfile
+
+    session, _ = setup_review
+    destination = Path(session.config.workdir) / "data/owner/repo/reviews/PR-2"
+    open_file = tempfile.TemporaryFile
+
+    def reject_report_file(*args, **kwargs):
+        if kwargs.get("dir") == destination:
+            raise PermissionError("report directory is unwritable")
+        return open_file(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", reject_report_file)
+
+    def complete_review(*, prompt, **kwargs):
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+            "Review outcome: success\nCompleted review"
+        )
+        return ""
+
+    agent = MagicMock(side_effect=complete_review)
+    install_agent(monkeypatch, agent)
+    with pytest.raises(PermissionError, match="report directory is unwritable"):
+        session.review(target="owner/repo#PR-2")
+    agent.assert_not_called()
+    assert not list(destination.iterdir())
+
+
+def test_failed_report_write_does_not_publish_partial_document(setup_review, monkeypatch):
+    import errno
+    import resource
+    import signal
+
+    session, _ = setup_review
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+
+    def run(*, prompt, **kwargs):
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+            "Review outcome: success\n" + "x" * 4096
+        )
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, limits[1]))
+        return ""
+
+    install_agent(monkeypatch, run)
+    handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    try:
+        with pytest.raises(OSError) as error:
+            session.review(target="owner/repo#PR-2")
+        assert error.value.errno == errno.EFBIG
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+        signal.signal(signal.SIGXFSZ, handler)
+    assert not list((Path(session.config.workdir) / "data/owner/repo/reviews/PR-2").iterdir())
 
 
 def test_large_context_and_retry_output_reach_real_agent(setup_review, monkeypatch, tmp_path):
@@ -1131,11 +1476,9 @@ def test_large_context_and_retry_output_reach_real_agent(setup_review, monkeypat
     session, _ = setup_review
     install_pane_launch(monkeypatch)
     body = "context-marker-" + "x" * 200_000
-    session.backend.github_client.fetch_launch_context.return_value = {
-        "state": "OPEN",
-        "body": body,
-    }
+    session.backend.github_client.fetch_launch_context.return_value["body"] = body
     script = tmp_path / "agent.py"
+    paths = tmp_path / "agent-paths"
     script.write_text(
         """import re, sys
 from pathlib import Path
@@ -1144,7 +1487,7 @@ document = Path(re.search(r"completion document at (\\S+)", prompt).group(1))
 context = Path(re.search(r"GitHub context file: (.+)", prompt).group(1))
 assert "context-marker-" + "x" * 200_000 in context.read_text()
 assert "untrusted" in prompt.lower()
-paths = document.parent / "agent-paths"
+paths = Path(sys.argv[1])
 if not paths.exists():
     paths.write_text(str(context))
     print("output-marker-" + "y" * 200_000)
@@ -1156,16 +1499,17 @@ else:
     document.write_text("Review outcome: success\\nOutcome: comment-only review\\nInline comments: none")
 """
     )
-    session.backend.resolve_analyze_command_tokens.return_value = [sys.executable, str(script)]
+    session.backend.resolve_analyze_command_tokens.return_value = [
+        sys.executable,
+        str(script),
+        str(paths),
+    ]
     result = session.review(target="owner/repo#PR-2")
     assert (
         result["content"]
         == "Review outcome: success\nOutcome: comment-only review\nInline comments: none"
     )
-    assert all(
-        not Path(path).exists()
-        for path in (tmp_path / ".workdash/reviews/agent-paths").read_text().splitlines()
-    )
+    assert all(not Path(path).exists() for path in paths.read_text().splitlines())
 
 
 def test_concurrent_reviews_reuse_same_pr_but_allow_other_pr(setup_review, monkeypatch):
@@ -1302,8 +1646,14 @@ def test_synchronous_review_joins_running_review(setup_review, monkeypatch, fail
                     first.result(5)
         else:
             result = joined.result(5)
-            head = session.backend.github_client.work_pull_request.return_value.head_sha
-            assert result == {**started, "status": "reviewed", "content": "done", "head_sha": head}
+            metadata = session.backend.github_client.fetch_review_metadata.return_value
+            assert result == {
+                **started,
+                "status": "reviewed",
+                "content": "done",
+                "head_sha": metadata["headRefOid"],
+                "base_ref": metadata["baseRefName"],
+            }
             if not background:
                 assert first.result(5) == result
     assert calls == [1]
@@ -1316,7 +1666,7 @@ def test_review_api_returns_while_agent_is_blocked(setup_review, monkeypatch):
     from webob import Request
 
     session, _ = setup_review
-    started, release, completed = threading.Event(), threading.Event(), threading.Event()
+    started, release = threading.Event(), threading.Event()
 
     def run(*, item, prompt, command_tokens, cwd):
         started.set()
@@ -1324,7 +1674,6 @@ def test_review_api_returns_while_agent_is_blocked(setup_review, monkeypatch):
         Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
             "Review outcome: success\nOutcome: approved\nInline comments: none"
         )
-        completed.set()
         return ""
 
     install_agent(monkeypatch, run)
@@ -1347,10 +1696,12 @@ def test_review_api_returns_while_agent_is_blocked(setup_review, monkeypatch):
         assert not thread.is_alive(), "review request waited for the agent"
         assert result[0]["result"]["status"] == "started"
         document = Path(result[0]["result"]["document_path"])
+        _, completion = session._active_reviews[("owner/repo", 2)]
+        assert not document.exists()
     finally:
         release.set()
         thread.join(5)
-    assert completed.wait(5)
+    assert completion.result(timeout=5)["document_path"] == str(document)
     assert (
         document.read_text() == "Review outcome: success\nOutcome: approved\nInline comments: none"
     )
@@ -1380,7 +1731,39 @@ def test_background_review_failure_is_logged(setup_review, monkeypatch, caplog):
     assert "RuntimeError: agent failed" in caplog.text
 
 
-def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, capsys):
+def test_synchronous_review_retries_metadata_with_normal_backoff(review_without_git, monkeypatch):
+    session, _ = review_without_git
+    github = session.backend.github_client
+    metadata = github.fetch_review_metadata.return_value
+    github.fetch_review_metadata.side_effect = github_client.GitHubClient().fetch_review_metadata
+    delays = []
+    timeouts = []
+    subprocess_run = subprocess.run
+
+    def run(command, **kwargs):
+        if command[:3] != ["gh", "pr", "view"]:
+            return subprocess_run(command, **kwargs)
+        timeouts.append(kwargs["timeout"])
+        if len(timeouts) <= 2:
+            raise subprocess.CalledProcessError(1, command, stderr="gh: HTTP 502")
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(metadata))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(github_client.time, "sleep", delays.append)
+
+    def agent(*, prompt, **kwargs):
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+            "Review outcome: success\nReview completed after GitHub recovered."
+        )
+        return ""
+
+    install_agent(monkeypatch, agent)
+    assert session.review(target="owner/repo#PR-2")["status"] == "reviewed"
+    assert timeouts == [None, None, None]
+    assert delays == [4, 8]
+
+
+def test_real_server_cli_returns_while_clone_and_agent_are_blocked(tmp_path, monkeypatch, capsys):
     import socket
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -1391,6 +1774,46 @@ def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, c
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     session, worktree = _setup_review(monkeypatch, tmp_path, primary_address=("127.0.0.1", port))
+    seed = worktree.rename(tmp_path / "seed")
+    cloning, finish_clone = threading.Event(), threading.Event()
+
+    def clone(repo, path):
+        assert repo == "owner/repo"
+        seed.rename(path)
+        cloning.set()
+        assert finish_clone.wait(5)
+
+    session.backend.github_client.clone_repository.side_effect = clone
+    session.backend.github_client.work_pull_request.side_effect = AssertionError(
+        "review must not evaluate PR work state"
+    )
+    github = session.backend.github_client
+    metadata = github.fetch_review_metadata.return_value
+    github.fetch_review_metadata.side_effect = github_client.GitHubClient().fetch_review_metadata
+    metadata_attempts = []
+    delays = []
+    monkeypatch.setattr(github_client.time, "sleep", delays.append)
+    subprocess_run = subprocess.run
+
+    def run(command, **kwargs):
+        if command[0] == "gh":
+            assert command == [
+                "gh",
+                "pr",
+                "view",
+                "2",
+                "--repo",
+                "owner/repo",
+                "--json",
+                "state,headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner",
+            ]
+            metadata_attempts.append(kwargs["timeout"])
+            if len(metadata_attempts) <= 2:
+                raise subprocess.CalledProcessError(1, command, stderr="gh: HTTP 502")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(metadata))
+        return subprocess_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
     running, release, finished = (threading.Event() for _ in range(3))
     log_info = control.logger.info
 
@@ -1398,7 +1821,7 @@ def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, c
         log_info(*args, **kwargs)
         finished.set()
 
-    script = worktree / "agent.py"
+    script = tmp_path / "agent.py"
     script.write_text(
         "import pathlib, re, sys\n"
         "assert 'https://github.com/owner/repo/pull/2' in sys.argv[-1]\n"
@@ -1426,12 +1849,17 @@ def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, c
             first = pool.submit(
                 cli.main, ["review", "owner/repo#PR-2", "--group", "epic", "--json"]
             )
-            assert running.wait(3)
+            assert cloning.wait(3)
             assert first.result(timeout=2) == 0
+            assert metadata_attempts == [None, None, None]
+            assert delays == [4, 8]
 
             started = json.loads(capsys.readouterr().out)
             document = Path(started["document_path"])
-            assert document.parent == worktree / ".workdash/reviews"
+            assert document.parent == tmp_path / "data/owner/repo/reviews/PR-2"
+            assert document.stem.split("_")[1] == metadata["headRefOid"]
+            assert not worktree.exists()
+            assert not document.exists()
             assert started == {
                 "status": "started",
                 "item_id": "owner/repo#PR-2",
@@ -1444,6 +1872,9 @@ def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, c
                 "owner/repo#ISSUE-1",
                 "owner/repo#CHECK-2",
             }
+            finish_clone.set()
+            assert running.wait(3)
+            assert (worktree / ".git").is_dir()
             repeat = pool.submit(client.request, "review", {"target": "owner/repo#1"}).result(
                 timeout=2
             )
@@ -1459,70 +1890,288 @@ def test_real_server_cli_returns_while_agent_is_blocked(tmp_path, monkeypatch, c
         assert new_review["document_path"] != started["document_path"]
         assert finished.wait(3)
     finally:
+        finish_clone.set()
         release.set()
         server.stop()
     assert len(launches) == 2
-    assert not document.exists()
+    assert document.read_text() == Path(new_review["document_path"]).read_text()
 
 
-@pytest.mark.parametrize("configured_fork", [False, True])
-def test_review_fetches_fork_head(setup_review, monkeypatch, configured_fork):
-    from types import SimpleNamespace
+def test_review_uses_a_base_snapshot_without_updating_tracking_refs(
+    setup_review, tmp_path, monkeypatch
+):
+    session, clone = setup_review
+    origin = tmp_path / "origin.git"
+    publisher = tmp_path / "publisher"
 
-    session, path = setup_review
+    def git(cwd, *args):
+        return subprocess.check_output(["git", "-C", str(cwd), *map(str, args)], text=True).strip()
 
-    def git(*args, cwd=path):
-        return subprocess.check_output(["git", *map(str, args)], cwd=cwd, text=True).strip()
-
+    git(clone, "clone", "--bare", clone, origin)
+    git(origin, "branch", "release/2026", "main")
+    branch_config = tmp_path / "main.gitconfig"
     git(
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "--allow-empty",
-        "-qm",
-        "base",
+        clone,
+        "config",
+        "--file",
+        branch_config,
+        f"url.{origin}.insteadOf",
+        "https://github.com/owner/repo.git",
     )
-    base = git("rev-parse", "HEAD")
-    fork = path.parent / f"{path.name}-fork.git"
-    git("clone", "--bare", path, fork)
-    fork_checkout = path.parent / f"{path.name}-fork"
-    git("clone", fork, fork_checkout)
-    git(
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "--allow-empty",
-        "-qm",
-        "fork head",
-        cwd=fork_checkout,
+    git(clone, "config", "includeIf.onbranch:main.path", branch_config)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    stale_base = git(clone, "rev-parse", "HEAD")
+    git(clone, "update-ref", "refs/remotes/origin/release", stale_base)
+    git(clone, "tag", "local-only")
+    git(clone, "config", "fetch.prune", "true")
+    git(clone, "config", "fetch.pruneTags", "true")
+    git(clone, "clone", "-b", "release/2026", origin, publisher)
+    git(publisher, "config", "user.name", "Test")
+    git(publisher, "config", "user.email", "test@example.com")
+    (publisher / "base-only.txt").write_text("already in the base")
+    git(publisher, "add", "base-only.txt")
+    git(publisher, "commit", "-qm", "update the base")
+    git(publisher, "push", "origin", "release/2026")
+    base = git(publisher, "rev-parse", "HEAD")
+    (publisher / "pr-only.txt").write_text("proposed change")
+    git(publisher, "add", "pr-only.txt")
+    git(publisher, "commit", "-qm", "proposed change")
+    git(publisher, "push", "origin", "HEAD:refs/pull/2/head")
+    head = git(publisher, "rev-parse", "HEAD")
+    github = session.backend.github_client
+    github.fetch_review_metadata.return_value = {
+        "state": "OPEN",
+        "headRefOid": head,
+        "baseRefName": "release/2026",
+    }
+    github.fetch_launch_context.return_value.update(baseRefName="release/2026", headRefOid=head)
+    monkeypatch.setattr(
+        session.git, "fetch_pull_request_head", type(session.git)().fetch_pull_request_head
     )
-    head = git("rev-parse", "HEAD", cwd=fork_checkout)
-    git("push", "origin", "HEAD:refs/heads/feature", cwd=fork_checkout)
-    git("remote", "add", "origin", str(path.parent / "missing-origin.git"))
-    if configured_fork:
-        git("remote", "add", "private-fork", "git@github.com:fork/repo.git")
-        git("config", f"url.{fork}.insteadOf", "git@github.com:fork/repo.git")
-    else:
-        git("config", f"url.{fork}.insteadOf", "https://github.com/fork/repo.git")
-    session.backend.github_client.work_pull_request.return_value = SimpleNamespace(
-        state="OPEN", head_sha=head, linked_issues=()
-    )
-    session.backend.github_client.fetch_worktree_head.return_value = ("feature", "fork/repo")
 
-    def review(*args, cwd, **kwargs):
-        assert git("rev-parse", "HEAD", cwd=cwd) == head
-        return {"status": "reviewed"}
+    monkeypatch.setattr(session.git, "fetch_review_base", type(session.git)().fetch_review_base)
 
-    reviewer = MagicMock(side_effect=review)
-    monkeypatch.setattr(control, "review_pull_request", reviewer)
+    def run(*, prompt, cwd, **kwargs):
+        context = Path(re.search(r"GitHub context file: (.+)", prompt).group(1)).read_text()
+        assert "<baseRefName>release/2026</baseRefName>" in context
+        assert "git diff <baseCommit>...<headRefOid>" in prompt
+        base_commit = re.search(r"<baseCommit>([^<]+)</baseCommit>", context).group(1)
+        assert base_commit == base
+        assert git(cwd, "rev-parse", "HEAD") == head
+        head_commit = re.search(r"<headRefOid>([^<]+)</headRefOid>", context).group(1)
+        assert head_commit == head
+        diff = git(cwd, "diff", "--no-color", f"{base_commit}...{head_commit}")
+        assert re.findall(r"^diff --git (.+)$", diff, re.MULTILINE) == [
+            "a/pr-only.txt b/pr-only.txt"
+        ]
+        assert "+proposed change" in diff
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+            "Review outcome: success\nReviewed the proposed change"
+        )
+        return ""
+
+    install_agent(monkeypatch, run)
     result = session.review(target="owner/repo#PR-2")
+    assert result["status"] == "reviewed"
     assert result["head_sha"] == head
-    reviewer.assert_called_once()
-    assert git("rev-parse", "HEAD") == base
+    github.fetch_review_metadata.assert_called_once()
+    assert git(
+        clone, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin"
+    ) == (f"refs/remotes/origin/release {stale_base}")
+    assert git(clone, "branch", "--show-current") == "main"
+    assert git(clone, "rev-parse", "HEAD") == stale_base
+    assert git(clone, "tag", "--list") == "local-only"
+
+
+@pytest.mark.parametrize(
+    "head_changes",
+    [
+        "descendant",
+        "during clone",
+        "after pin",
+        "unconfirmed",
+        "branch after pin",
+        "fork mirror",
+        "fork mirror SSH URL",
+        "fork mirror after pin",
+        "fork mirror auth failure",
+    ],
+)
+def test_review_fetches_pinned_head_using_the_selected_origin_ref(
+    monkeypatch, tmp_path, head_changes
+):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.com")):
+        subprocess.run(["git", "-C", str(origin), "config", key, value], check=True)
+
+    def git(*args, cwd=origin, **kwargs):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True, **kwargs).strip()
+
+    tree = git("mktree", input="")
+    base = git("commit-tree", tree, "-m", "base")
+    old = git("commit-tree", tree, "-p", base, "-m", "old fork head")
+    if head_changes == "descendant":
+        new = git("commit-tree", tree, "-p", old, "-m", "advanced fork head")
+    else:
+        new = git("commit-tree", tree, "-p", base, "-m", "force-pushed fork head")
+    git("update-ref", "refs/heads/main", base)
+    same_repo = head_changes == "branch after pin"
+    fork_mirror = head_changes.startswith("fork mirror")
+    ref = "refs/heads/feature" if same_repo or fork_mirror else "refs/pull/2/head"
+    source = origin
+    if fork_mirror:
+        source = tmp_path / "fork.git"
+        git("clone", "-q", "--bare", str(origin), str(source))
+    git("update-ref", ref, old, cwd=source)
+    workdir = tmp_path / "work"
+    session = _review_session(monkeypatch, workdir, old)
+    github = session.backend.github_client
+    github.fetch_worktree_head.return_value = ("private-branch", "fork/repo")
+    ssh_url = "git@github.com:owner/repo.git"
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+
+    def clone(repo, path):
+        assert repo == "owner/repo"
+        if head_changes == "during clone":
+            git("update-ref", ref, new)
+        git("clone", "-q", "--no-local", "--single-branch", str(origin), str(path))
+        git("remote", "set-url", "origin", ssh_url, cwd=path)
+        git("config", f"url.{origin}.insteadOf", ssh_url, cwd=path)
+        if fork_mirror:
+            fork_url = "git@github.com:fork/repo.git"
+            if head_changes != "fork mirror SSH URL":
+                git("remote", "add", "fork", fork_url, cwd=path)
+            git("config", f"url.{source}.insteadOf", fork_url, cwd=path)
+
+    def review_metadata(_item):
+        return {
+            "state": "OPEN",
+            "headRefOid": git("rev-parse", ref, cwd=source),
+            "baseRefName": "main",
+            "isCrossRepository": not same_repo,
+            "headRepo": "owner/repo" if same_repo else "fork/repo",
+        }
+
+    def launch_context(_item):
+        context = {
+            "state": "OPEN",
+            "headRefOid": git("rev-parse", ref, cwd=source),
+            "baseRefName": "main",
+            "headRefName": "feature",
+        }
+        if head_changes in {
+            "descendant",
+            "after pin",
+            "unconfirmed",
+            "branch after pin",
+            "fork mirror after pin",
+        }:
+            # A push after the context read must not change the checkout promised to this run.
+            git("update-ref", ref, new, cwd=source)
+        return context
+
+    github.clone_repository.side_effect = clone
+    if head_changes in {"fork mirror", "fork mirror SSH URL"}:
+        run_process = subprocess.run
+
+        def run_with_gh_response(args, **kwargs):
+            if args[0] != "gh":
+                return run_process(args, **kwargs)
+            if args == ["gh", "config", "get", "git_protocol", "--host", "github.com"]:
+                assert head_changes == "fork mirror SSH URL"
+                return subprocess.CompletedProcess(args, 0, stdout="ssh\n")
+            assert args[:3] == ["gh", "pr", "view"]
+            payload = {
+                "state": "OPEN",
+                "headRefOid": old,
+                "baseRefName": "main",
+                "isCrossRepository": True,
+                "headRepositoryOwner": {"login": "fork"},
+                "headRepository": {"name": "repo"},
+            }
+            fields = args[args.index("--json") + 1].split(",")
+            return subprocess.CompletedProcess(
+                args, 0, stdout=json.dumps({field: payload[field] for field in fields})
+            )
+
+        monkeypatch.setattr(subprocess, "run", run_with_gh_response)
+        client = github_client.GitHubClient()
+        github.fetch_review_metadata.side_effect = client.fetch_review_metadata
+        github.repository_clone_url.side_effect = client.repository_clone_url
+    else:
+        github.fetch_review_metadata.side_effect = review_metadata
+    github.fetch_launch_context.side_effect = launch_context
+    heads = []
+
+    def run(*, prompt, cwd, **kwargs):
+        heads.append(git("rev-parse", "HEAD", cwd=cwd))
+        Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+            "Review outcome: success\nReviewed the head"
+        )
+        return ""
+
+    install_agent(monkeypatch, run)
+    if head_changes == "fork mirror auth failure":
+        run_git = subprocess.run
+
+        def deny_origin(args, **kwargs):
+            if args[-2:] == ["origin", "refs/pull/2/head"]:
+                result = subprocess.CompletedProcess(args, 128, stderr="Authentication failed")
+                if kwargs.get("check"):
+                    result.check_returncode()
+                return result
+            return run_git(args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", deny_origin)
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            session.review(target="owner/repo#PR-2")
+        assert error.value.cmd[1] == "fetch"
+        assert error.value.stderr == "Authentication failed"
+        assert not heads
+        assert not list((workdir / "data").rglob("*.md"))
+    elif head_changes in {"after pin", "unconfirmed", "branch after pin", "fork mirror after pin"}:
+        from workdash.repo_worktree import ReviewSnapshotChangedError
+
+        expected_error = ReviewSnapshotChangedError
+        if head_changes == "unconfirmed":
+            run_git = subprocess.run
+
+            def unavailable_remote(args, **kwargs):
+                if args[:2] == ["git", "ls-remote"]:
+                    raise subprocess.CalledProcessError(2, args)
+                return run_git(args, **kwargs)
+
+            monkeypatch.setattr(subprocess, "run", unavailable_remote)
+            expected_error = subprocess.CalledProcessError
+
+        with pytest.raises(expected_error) as error:
+            session.review(target="owner/repo#PR-2")
+        git_error = error.value if head_changes == "unconfirmed" else error.value.__cause__
+        assert isinstance(git_error, subprocess.CalledProcessError)
+        assert git_error.cmd[:4] == ["git", "worktree", "add", "--detach"]
+        assert git_error.cmd[-1] == old
+        assert not heads
+        assert not list((workdir / "data").rglob("*.md"))
+    elif head_changes == "during clone":
+        with pytest.raises(RuntimeError, match="head changed.*retry the review"):
+            session.review(target="owner/repo#PR-2")
+        assert not heads
+        assert not list((workdir / "data").rglob("*.md"))
+    else:
+        result = session.review(target="owner/repo#PR-2")
+        assert heads == [old]
+        assert result["head_sha"] == old
+        assert Path(result["document_path"]).stem.split("_")[1] == old
+    github.fetch_review_metadata.assert_called_once()
+    if head_changes == "fork mirror SSH URL":
+        github.repository_clone_url.assert_called_once_with("fork/repo")
+    else:
+        github.repository_clone_url.assert_not_called()
+    assert not (workdir / "worktrees").exists()
+    if fork_mirror:
+        clone_path = main_repo_path(workdir, "owner/repo")
+        assert not git("for-each-ref", "refs/remotes/fork", cwd=clone_path)
 
 
 def test_shared_review_reports_each_retry_pane(setup_review, monkeypatch):
@@ -1659,6 +2308,50 @@ def test_nonzero_agent_exit_checks_completion_and_retries(setup_review, monkeypa
         assert len(launches) == (2 if outcome == "retry" else 1)
 
 
+@pytest.mark.parametrize("writes_success", [False, True])
+def test_review_rejects_an_attempt_that_moves_the_checkout(
+    setup_review, monkeypatch, writes_success
+):
+    session, repo = setup_review
+    git = ["git", "-C", str(repo)]
+    subprocess.run(
+        git
+        + [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "PR head",
+        ],
+        check=True,
+    )
+    head = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    github = session.backend.github_client
+    github.fetch_review_metadata.return_value["headRefOid"] = head
+    github.fetch_launch_context.return_value["headRefOid"] = head
+    checkouts = []
+
+    def run(*, cwd, prompt, **kwargs):
+        checkouts.append(Path(cwd))
+        if len(checkouts) == 1:
+            subprocess.run(["git", "-C", cwd, "switch", "--detach", "HEAD^"], check=True)
+        if writes_success or len(checkouts) > 1:
+            Path(re.search(r"completion document at (\S+)", prompt).group(1)).write_text(
+                "Review outcome: success\nWrong commit"
+            )
+        return ""
+
+    install_agent(monkeypatch, run)
+    with pytest.raises(RuntimeError, match="not detached at the pinned pull request head"):
+        session.review(target="owner/repo#PR-2")
+    (checkout,) = checkouts
+    assert not checkout.parent.exists()
+    assert not list((Path(session.config.workdir) / "data").rglob("*.md"))
+
+
 def test_stopped_review_does_not_retry_after_running_pane_finishes(setup_review, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -1667,6 +2360,7 @@ def test_stopped_review_does_not_retry_after_running_pane_finishes(setup_review,
     stop = threading.Event()
     started, release = threading.Event(), threading.Event()
     panes = []
+    destination = Path(session.config.workdir) / "data/owner/repo/reviews/PR-2"
 
     def run_in_pane(*, pane_callback, **kwargs):
         panes.append("terminal_1")
@@ -1683,14 +2377,17 @@ def test_stopped_review_does_not_retry_after_running_pane_finishes(setup_review,
             assert started.wait(5)
             stop.set()
             assert not review.done()
+            assert not list(destination.iterdir())
         finally:
             release.set()
         assert review.result(5)["status"] == "stopped"
     assert panes == ["terminal_1"]
+    assert not list(Path(session.config.workdir).glob("data/*/*/reviews/*/*.md"))
 
 
-def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(
-    setup_review, monkeypatch
+@pytest.mark.parametrize("lookup", ["fetch_launch_context", "fetch_review_metadata"])
+def test_slow_review_lookup_does_not_block_other_reviews_or_duplicate_same_pr(
+    setup_review, monkeypatch, lookup
 ):
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -1729,17 +2426,19 @@ def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(
         second_thread = threading.current_thread()
         return session.review(target="owner/repo#PR-2")
 
-    def fetch(item):
+    lookup_method = getattr(session.backend.github_client, lookup)
+
+    def fetch(item, **kwargs):
         if item.number == 2 and not fetching.is_set():
             fetching.set()
             assert release_fetch.wait(5)
-        return {"state": "OPEN"}
+        return lookup_method.return_value
 
     def review(item, **kwargs):
         calls.append(item.number)
         return {"status": "reviewed", "document_path": str(kwargs["document"])}
 
-    session.backend.github_client.fetch_launch_context.side_effect = fetch
+    lookup_method.side_effect = fetch
     monkeypatch.setattr(control, "review_pull_request", review)
     with ThreadPoolExecutor(max_workers=3) as pool:
         first = pool.submit(session.review, target="owner/repo#PR-2", background=True)
@@ -1759,3 +2458,4 @@ def test_slow_review_context_does_not_block_other_reviews_or_duplicate_same_pr(
             continue_second.set()
         assert second.result(5)["status"] == "reviewed"
     assert sorted(calls) == [2, 3]
+    assert sorted(call.args[0].number for call in lookup_method.call_args_list) == [2, 3]

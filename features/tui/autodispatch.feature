@@ -109,26 +109,25 @@ Feature: Control autodispatch from the dashboard
     Then the pull request is left open
 
   @id:F-AUTODISPATCH-S053
-  Scenario Outline: Review a selected pull request in a temporary worktree
+  Scenario Outline: Review published work without creating or changing an issue checkout
     Given an authored pull request awaiting review is selected and another pull request also closes its issue
     And the linked issue's checkout is <checkout>
     When the user presses d, chooses an autodispatch agent, and enables automerge
-    Then the session is scoped to the linked issue and reviews the selected pull request
-    And the review runs in a temporary worktree at the selected pull request's head
-    And the linked issue's checkout is left untouched
+    Then the session is scoped to the linked issue and reviews the selected pull request's published revision
+    And <checkout outcome>
+    And no development checkout is created for the selected pull request
 
     Examples:
-      | checkout                               |
-      | not yet created                        |
-      | already on the selected request branch |
+      | checkout                               | checkout outcome                              |
+      | not yet created                        | the linked issue still has no checkout        |
+      | already on the selected request branch | the linked issue's checkout is left untouched |
 
   @id:F-AUTODISPATCH-S055
   Scenario: Review a selected pull request without disturbing its earlier checkout
     Given an authored pull request awaiting review is selected and another pull request also closes its issue
     And the selected pull request already has a checkout from before the issue was linked
     When the user presses d, chooses an autodispatch agent, and enables automerge
-    Then the session is scoped to the linked issue and reviews the selected pull request
-    And the review runs in a temporary worktree at the selected pull request's head
+    Then the session is scoped to the linked issue and reviews the selected pull request's published revision
     And the pull request's checkout is left untouched
 
   @id:F-AUTODISPATCH-S049
@@ -136,8 +135,9 @@ Feature: Control autodispatch from the dashboard
     Given an authored pull request awaiting review is selected and another pull request also closes its issue
     And the only local checkout is the issue checkout on the other pull request's branch
     When the user presses d, chooses an autodispatch agent, and enables automerge
-    Then the session is scoped to the linked issue and reviews the selected pull request
+    Then the session is scoped to the linked issue and reviews the selected pull request's published revision
     And the other pull request's checkout stays untouched
+    And no development checkout is created for the selected pull request
 
   @id:F-AUTODISPATCH-S033
   Scenario: Choose automerge before starting a session

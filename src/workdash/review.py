@@ -12,6 +12,7 @@ from .git import GitHelper
 from .log_diagnostics import safe_error
 from .models import WorkItem, WorkItemType
 from .prompt_templates import render_prompt
+from .repo_worktree import verify_review_head
 
 logger = logging.getLogger(__name__)
 
@@ -31,18 +32,8 @@ def review_pull_request(
     review_round: int = 0,
 ) -> dict:
     """Run a review and return the fresh completion document."""
-    # The document lives in the item's own worktree, so that repository — not
-    # the temporary review checkout — excludes review documents from staging.
-    exclude = git.get_git_path("info/exclude", document.parents[2])
-    pattern = "/.workdash/reviews/review-*.md"
-    existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-    if pattern not in existing.splitlines():
-        with exclude.open("a", encoding="utf-8") as file:
-            if existing and not existing.endswith("\n"):
-                file.write("\n")
-            file.write(f"{pattern}\n")
-    document.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="workdash-review-") as temp_dir:
+        attempt_document = Path(temp_dir) / "completion.md"
         context_file = Path(temp_dir) / "github-context.txt"
         context_file.write_text(render_github_context(context, WorkItemType.PR), encoding="utf-8")
         output_file = Path(temp_dir) / "previous-output.txt"
@@ -55,10 +46,14 @@ def review_pull_request(
             last_error = None
             if attempt:
                 output_file.write_text(output, encoding="utf-8")
-            document.unlink(missing_ok=True)
+            else:
+                document.parent.mkdir(parents=True, exist_ok=True)
+                # Check writability without leaving a file behind while the agent runs.
+                tempfile.TemporaryFile(dir=document.parent).close()
+            attempt_document.unlink(missing_ok=True)
             prompt = build_review_prompt(
                 item,
-                document,
+                attempt_document,
                 context_file=context_file,
                 previous_output=output_file if attempt else None,
                 review_round=review_round,
@@ -77,10 +72,27 @@ def review_pull_request(
             except RuntimeError as error:
                 last_error = error
                 output = str(error)
+            verify_review_head(Path(cwd), context["headRefOid"], git=git)
             content = (
-                document.read_text(encoding="utf-8", errors="replace") if document.is_file() else ""
+                attempt_document.read_text(encoding="utf-8", errors="replace")
+                if attempt_document.is_file()
+                else ""
             )
-            if content and content.splitlines()[0] == "Review outcome: success":
+            outcome = content.splitlines()[0] if content else ""
+            if outcome == "Review outcome: blocked by pending review":
+                details = content.partition("\n")[2].strip()
+                raise RuntimeError(
+                    f"Review failed for {item.repo}#{item.number}: the pending review is on a "
+                    "different commit or its commit could not be verified; resolve the pending "
+                    "review on GitHub before retrying." + (f" {details}" if details else "")
+                ) from last_error
+            if outcome == "Review outcome: success":
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=document.parent, delete_on_close=False
+                ) as report:
+                    report.write(content)
+                    report.close()
+                    Path(report.name).replace(document)
                 return {
                     "status": "reviewed",
                     "item_id": f"{item.repo}#PR-{item.number}",

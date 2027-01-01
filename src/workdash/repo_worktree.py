@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import subprocess
@@ -14,6 +15,7 @@ from threading import Lock
 
 from .git import GitHelper, WorktreeRemovalError, is_repository_name
 from .github_client import GitHubClient
+from .log_diagnostics import safe_error
 from .models import (
     WorkItem,
     WorkItemKind,
@@ -21,6 +23,8 @@ from .models import (
     accepted_worktree_numbers,
     worktree_item_number,
 )
+
+logger = logging.getLogger(__name__)
 
 _ISSUE_BRANCH_RE = re.compile(r"^issue-(\d+)$")
 _SETUP_LOCK = Lock()
@@ -184,7 +188,8 @@ def ensure_worktree(
         and (refresh or item.kind != WorkItemKind.AUTHORED_PR)
     ):
         git.ensure_upstream_remote(checkout.main, item.repo)
-        git.fetch_remote(checkout.main, "upstream")
+        # This refresh runs outside the setup gate and must not overwrite a review's base snapshot.
+        git.fetch_remote(checkout.main, "upstream", write_fetch_head=False)
     return str(path)
 
 
@@ -317,10 +322,67 @@ def prepare_chat_worktree(repo: str, path: Path, *, git: GitHelper, github: GitH
             ) from exc
 
 
-def prepare_detached_worktree(main: Path, path: Path, commit: str, *, git: GitHelper) -> None:
-    """Prepare a fresh detached checkout, rolling back a failed add before releasing setup."""
+def prepare_review_repository(
+    workdir: str, repo: str, *, git: GitHelper, github: GitHubClient
+) -> Path:
+    """Prepare the base clone for review without touching development worktrees."""
+    main = main_repo_path(workdir, repo)
     with _worktree_readiness():
-        git.create_worktree(main, path, None, commit)
+        _require_repository_paths(repo, main, git=git)
+        _clone_repository_base(main, repo, git=git, github=github, native=False)
+    return main
+
+
+class ReviewSnapshotChangedError(RuntimeError):
+    """The pull request moved before the pinned snapshot could be reviewed."""
+
+
+@contextlib.contextmanager
+def review_worktree(
+    main: Path,
+    head_ref: str,
+    head_sha: str,
+    base_ref: str,
+    *,
+    git: GitHelper,
+    github: GitHubClient,
+    fork_head: tuple[str, str] | None = None,
+):
+    """Check out exactly the reviewed commit using only the base repository."""
+    source = git.fetch_pull_request_head(
+        main,
+        head_ref,
+        head_sha,
+        fork_head=fork_head,
+        fork_url=lambda repo: github.repository_clone_url(repo),
+    )
+
+    with contextlib.ExitStack() as cleanup:
+        try:
+            with _worktree_readiness():
+                path = cleanup.enter_context(
+                    _disposable_worktree(main, "checkout", head_sha, git=git, review=True)
+                )
+        except subprocess.CalledProcessError as error:
+            with contextlib.suppress(subprocess.CalledProcessError, OSError):
+                if git.review_head_changed(main, source, head_sha):
+                    raise ReviewSnapshotChangedError(
+                        f"Pull request head changed and {head_sha} is no longer available; retry the review."
+                    ) from error
+            raise
+        verify_review_head(path, head_sha, git=git)
+        # Capture the base before another setup can overwrite the maintenance clone's FETCH_HEAD.
+        with _worktree_readiness():
+            base_commit = git.fetch_review_base(main, base_ref)
+        yield str(path), base_commit
+
+
+def verify_review_head(path: Path, head_sha: str, *, git: GitHelper) -> None:
+    """Require the disposable review checkout to remain detached at the pinned commit."""
+    if git.get_head_sha(path) != head_sha or git.get_current_branch(path) != "HEAD":
+        raise RuntimeError(
+            f"Review checkout is not detached at the pinned pull request head {head_sha}."
+        )
 
 
 def verify_pr_checkout(path: str | Path, head: tuple[str, str] | None, *, git: GitHelper) -> None:
@@ -353,12 +415,9 @@ def analysis_worktree(
                 if existing is None:
                     main = checkout.main
                     _refresh_origin_head(main, configure_fetch=False)
-                    directory = cleanup.enter_context(
-                        tempfile.TemporaryDirectory(prefix="workdash-analysis-")
+                    path = cleanup.enter_context(
+                        _disposable_worktree(main, checkout.path.name, "origin/HEAD", git=git)
                     )
-                    path = Path(directory) / checkout.path.name
-                    git.create_worktree(main, path, None, "origin/HEAD")
-                    cleanup.callback(git.remove_worktree, main, path, force=True)
         if existing is not None:
             _pull_worktree(existing, git=git)
             path = existing
@@ -377,6 +436,64 @@ def issue_branch_number(branch: str) -> int | None:
     """Return the issue number of a branch named the way ``ensure_worktree`` names an issue's."""
     match = _ISSUE_BRANCH_RE.match(branch)
     return int(match.group(1)) if match else None
+
+
+@contextlib.contextmanager
+def _disposable_worktree(
+    main: Path, name: str, commit: str, *, git: GitHelper, review: bool = False
+):
+    """Enter under the setup gate; let Git release the checkout before its parent is deleted."""
+    action = "review" if review else "analysis"
+    temporary = tempfile.TemporaryDirectory(prefix=f"workdash-{action}-", delete=False)
+    path = Path(temporary.name) / name
+    try:
+        git.add_detached_worktree(main, path, commit)
+    except BaseException:
+        rollback_error = None
+        try:
+            # Parent cleanup could fail partway through and leave Git without its checkout marker.
+            git.rollback_disposable_worktrees(main, path)
+        except (subprocess.CalledProcessError, OSError) as error:
+            rollback_error = error
+        try:
+            temporary.cleanup()
+        except (OSError, RecursionError) as error:
+            logger.warning(
+                "Could not clean up %s checkout at %s: %s", action, path, safe_error(error)
+            )
+        else:
+            if rollback_error is not None:
+                # Git can unregister a missing checkout even if it could not delete it.
+                try:
+                    git.rollback_disposable_worktrees(main, path)
+                except (subprocess.CalledProcessError, OSError) as error:
+                    rollback_error = error
+                else:
+                    rollback_error = None
+        if rollback_error is not None:
+            logger.warning(
+                "Could not roll back %s checkout at %s: %s",
+                action,
+                path,
+                safe_error(rollback_error),
+            )
+        raise
+    try:
+        yield path
+    finally:
+        removed = False
+        try:
+            try:
+                git.remove_worktree(main, path, force=True)
+                removed = True
+            finally:
+                # Review leaves a refused checkout for inspection; analysis still discards its scratch files.
+                if removed or not review:
+                    temporary.cleanup()
+        except (subprocess.CalledProcessError, OSError, RecursionError) as error:
+            if not review:
+                raise
+            logger.warning("Could not clean up review checkout at %s: %s", path, safe_error(error))
 
 
 @contextlib.contextmanager

@@ -46,7 +46,7 @@ def _install_fake_git(
     """
 
     recorded: list[list[str]] = []
-    cloned_repositories: dict[Path, str] = {}
+    cloned_repositories: dict[str, str] = {}
     target_source = scenario_state.get("target_source", {})
     source_repository = scenario_state["todo_item"].todo_target if target_source else None
     existing = existing_worktrees or {}
@@ -67,7 +67,7 @@ def _install_fake_git(
         if cmd[:3] == ["gh", "repo", "clone"] or cmd[:2] == ["git", "clone"]:
             target = Path(cmd[-1])
             target.mkdir(parents=True, exist_ok=True)
-            cloned_repositories[target] = cmd[-2]
+            cloned_repositories[target.name] = cmd[-2]
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd == ["git", "rev-parse", "--show-toplevel"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(kwargs["cwd"]), stderr="")
@@ -118,7 +118,7 @@ def _install_fake_git(
                 wt_path = Path(cmd[3])
             wt_path.mkdir(parents=True, exist_ok=True)
             if source_repository is not None and (
-                cloned_repositories.get(kwargs.get("cwd")) == source_repository
+                cloned_repositories.get(Path(kwargs["cwd"]).name) == source_repository
             ):
                 for name, content in target_source.items():
                     source = wt_path / name
