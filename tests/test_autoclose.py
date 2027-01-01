@@ -604,8 +604,9 @@ def test_a_new_failing_check_or_another_review_is_messaged_again(monkeypatch, tm
     assert len(supervision.sent) == 4
 
 
-def test_an_idle_pane_is_told_to_resolve_merge_conflicts(monkeypatch, tmp_path):
+def test_an_idle_pane_is_told_to_resolve_merge_conflicts(monkeypatch, tmp_path, caplog):
     supervision = Supervision(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger=autoclose_module.logger.name)
     supervision.github.pull_requests["owner/repo#51"]["mergeable"] = "CONFLICTING"
     supervision.launch(autoclose=True)
     supervision.poll(IDLE_MINUTES)
@@ -614,6 +615,10 @@ def test_an_idle_pane_is_told_to_resolve_merge_conflicts(monkeypatch, tmp_path):
     assert pane_id == "terminal_21"
     assert "cannot merge cleanly into main" in instruction
     assert supervision.enters == [pane_id]
+    assert (
+        "Sent the autoclose instruction to pane terminal_21: action=fix_merge_conflicts"
+        in caplog.text
+    )
 
 
 def test_base_and_mergeability_changes_prompt_another_instruction(monkeypatch, tmp_path):
@@ -666,9 +671,10 @@ def test_pane_content_change_restarts_the_idle_window(monkeypatch, tmp_path):
 
 
 def test_a_screen_that_changes_after_the_idle_check_cancels_the_message(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ) -> None:
     supervision = Supervision(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger=autoclose_module.logger.name)
     failing_head(supervision)
     supervision.launch(autoclose=True)
     supervision.poll(IDLE_MINUTES - 1)
@@ -677,6 +683,7 @@ def test_a_screen_that_changes_after_the_idle_check_cancels_the_message(
     supervision.sequence = ["idle\n", "a new line\n"]
     supervision.poll()
     assert supervision.sent == []
+    assert "Postponed the autoclose instruction for pane terminal_21" in caplog.text
 
     supervision.screen = "a new line\n"  # the agent goes quiet on what it printed
     supervision.poll(RESOLVE_MINUTES)
@@ -801,23 +808,31 @@ def test_finished_work_is_not_closed_when_the_pane_left_before_the_action(
     assert (supervision.sent, supervision.enters, supervision.closed) == ([], [], [])
 
 
-def test_an_instruction_whose_enter_failed_is_not_typed_again(monkeypatch, tmp_path) -> None:
+def test_an_instruction_whose_enter_failed_is_not_typed_again(
+    monkeypatch, tmp_path, caplog
+) -> None:
     supervision = Supervision(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger=autoclose_module.logger.name)
     failing_head(supervision)
     supervision.enter_fails = True
     supervision.launch(autoclose=True)
 
     supervision.poll(IDLE_MINUTES)
     assert len(supervision.sent) == 1
+    assert "Sent the autoclose instruction to pane terminal_21: action=fix_ci" in caplog.text
 
     # The text reached the pane, so the next check only submits it.
     supervision.enter_fails = False
     supervision.poll(3)
     assert (len(supervision.sent), supervision.enters) == (1, ["terminal_21"] * 2)
+    assert "Submitted the autoclose instruction for pane terminal_21: action=fix_ci" in caplog.text
 
 
-def test_a_submit_is_not_repeated_into_a_prompt_that_since_appeared(monkeypatch, tmp_path) -> None:
+def test_a_submit_is_not_repeated_into_a_prompt_that_since_appeared(
+    monkeypatch, tmp_path, caplog
+) -> None:
     supervision = Supervision(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger=autoclose_module.logger.name)
     failing_head(supervision)
     supervision.enter_fails = True
     supervision.launch(autoclose=True)
@@ -832,6 +847,7 @@ def test_a_submit_is_not_repeated_into_a_prompt_that_since_appeared(monkeypatch,
     # The abandoned instruction is not typed again either.
     supervision.poll(RESOLVE_MINUTES)
     assert (len(supervision.sent), len(supervision.enters)) == (1, 1)
+    assert "Dropped the autoclose instruction for pane terminal_21" in caplog.text
 
 
 def test_a_failed_github_lookup_backs_off_and_never_touches_the_pane(monkeypatch, tmp_path) -> None:
@@ -1352,8 +1368,9 @@ def test_idle_pane_on_an_issue_deferred_to_open_dependencies_is_closed_without_a
     assert supervision.enters == []
 
 
-def test_idle_pane_on_an_issue_without_dependencies_is_still_nudged(monkeypatch, tmp_path):
+def test_idle_pane_on_an_issue_without_dependencies_is_still_nudged(monkeypatch, tmp_path, caplog):
     supervision = Supervision(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger=autoclose_module.logger.name)
     supervision.github.pull_requests.clear()
     supervision.launch(autoclose=True)
 
@@ -1361,6 +1378,7 @@ def test_idle_pane_on_an_issue_without_dependencies_is_still_nudged(monkeypatch,
     assert not supervision.closed
     assert len(supervision.sent) == 1
     assert supervision.enters == ["terminal_21"]
+    assert "action=no_pull_request" in caplog.text
 
 
 def test_closing_a_deferred_pane_is_postponed_while_its_screen_changes(monkeypatch, tmp_path):
