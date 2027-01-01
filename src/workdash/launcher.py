@@ -672,6 +672,7 @@ def _launch_zellij_pane(
                 marker = claim_dir / f"pane-{attempt}"
                 launch_argv = [*argv, str(marker), checked_executable or "", *command]
                 error = None
+                stdout = ""
                 stderr = ""
                 with ExitStack() as clients:
                     client = None
@@ -689,7 +690,7 @@ def _launch_zellij_pane(
                             while not marker.is_symlink():
                                 remaining = deadline - time.monotonic()
                                 try:
-                                    _, stderr = client.communicate(
+                                    stdout, stderr = client.communicate(
                                         timeout=max(0, min(remaining, _ZELLIJ_PANE_POLL_SECONDS))
                                     )
                                     break
@@ -697,11 +698,12 @@ def _launch_zellij_pane(
                                     if remaining <= 0:
                                         raise
                         else:
-                            stderr = _run_launch_command(
+                            completed = _run_launch_command(
                                 launch_argv,
                                 context=context,
                                 timeout=_ZELLIJ_COMMAND_TIMEOUT_SECONDS,
-                            ).stderr
+                            )
+                            stdout, stderr = completed.stdout, completed.stderr
                             deadline = time.monotonic() + _ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS
                             while not marker.is_symlink() and time.monotonic() < deadline:
                                 time.sleep(_ZELLIJ_PANE_POLL_SECONDS)
@@ -714,6 +716,14 @@ def _launch_zellij_pane(
                                 f"{prefix}Executable {checked_executable!r} is not available in the Zellij pane."
                             )
                         pane_id = _format_zellij_pane_id(pane_id)
+                        logger.info(
+                            "%sZellij pane launch attempt %d/%d started pane %s (session=%s)",
+                            prefix,
+                            attempt + 1,
+                            _ZELLIJ_PANE_LAUNCH_ATTEMPTS,
+                            pane_id,
+                            zellij_session,
+                        )
                         if client is not None:
                             try:
                                 if pane_callback is not None:
@@ -739,6 +749,18 @@ def _launch_zellij_pane(
                         return pane_id
                     if client is not None and client.returncode is None:
                         client.kill()
+
+                logger.info(
+                    "%sZellij pane launch attempt %d/%d produced no pane (session=%s): "
+                    "stdout=%r stderr=%r error=%s",
+                    prefix,
+                    attempt + 1,
+                    _ZELLIJ_PANE_LAUNCH_ATTEMPTS,
+                    zellij_session,
+                    stdout,
+                    stderr,
+                    error,
+                )
 
                 if isinstance(error, subprocess.TimeoutExpired) or (
                     error is not None and isinstance(error.__cause__, subprocess.TimeoutExpired)
