@@ -242,6 +242,17 @@ def server_blocked_issue(dashboard_dispatch, scenario_state, monkeypatch, issue,
     _install_cli(monkeypatch, session)
 
 
+@given(
+    parsers.parse("an autodispatch server with `{child}` as the only open sub-issue of `{parent}`")
+)
+def server_with_sub_issue(dashboard_dispatch, scenario_state, monkeypatch, child, parent):
+    github = scenario_state["github"]
+    github.pull_requests.clear()
+    github.add_issue(parent)
+    github.add_issue(child, parent=parent)
+    _install_cli(monkeypatch, scenario_state["dashboard_session"])
+
+
 @given(parsers.parse("issue `{issue}` has an approved pull request `{pr}` with passing checks"))
 def approved_pull_request_for_issue(scenario_state, monkeypatch, issue, pr):
     github = scenario_state["github"]
