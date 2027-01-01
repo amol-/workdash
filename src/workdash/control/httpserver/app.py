@@ -16,6 +16,7 @@ from webob.exc import HTTPNotFound
 
 from ..session import WorkdashSession
 from .api import V0Controller
+from .birdview_page import BirdviewPageController
 from .items import ItemsController
 from .middleware import (
     ErrorEnvelopeWrapper,
@@ -68,6 +69,7 @@ def make_control_app(
 class RootController(TGController):
     def __init__(self, workdash_session: WorkdashSession) -> None:
         self.api = ApiController(workdash_session)
+        self.birdview = BirdviewPageController()
         self._webdav = WebDAVRoute(workdash_session)
 
     def __call__(self, environ, context):

@@ -151,6 +151,10 @@ control API in the same process (default `127.0.0.1:8765`, override with
 Global flags: `--configure` (rerun the setup wizard), `--host HOST[:PORT]`
 (launch outside Zellij or override the address for a client command), `--debug`, `--version`.
 
+The running server also serves a read-only birdview page at `/birdview` (for example
+`http://127.0.0.1:8765/birdview`): ongoing autodispatch sessions and the 10 most recent
+items, loaded in the browser from the same birdview JSON API; it never changes state.
+
 ### Reading a document
 
 `workdash view DOCUMENT [--target ITEM]` shows a file, URL or GitHub item in

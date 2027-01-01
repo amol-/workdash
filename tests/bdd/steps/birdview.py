@@ -1,5 +1,7 @@
 """Share a work snapshot from a remote server."""
 
+import json
+import re
 from dataclasses import replace
 from io import BytesIO
 from urllib.parse import urlsplit
@@ -96,3 +98,36 @@ def check(scenario_state):
     assert "Feature pull request" in prs and "APPROVED" in prs
     assert "unresolved comments" in prs
     assert "Build feature" in recent and "Feature pull request" in recent
+
+
+@when("the user opens the birdview web page")
+def open_page(scenario_state):
+    app = make_control_app(scenario_state["api_session"])
+    request = Request.blank("/birdview")
+    request.environ["REMOTE_ADDR"] = "127.0.0.1"
+    response = request.get_response(app)
+    assert response.status_int == 200, response.text
+    assert response.content_type == "text/html"
+    scenario_state["birdview_app"] = app
+    scenario_state["birdview_page"] = response.text
+
+
+@then("the page is served and loads the ongoing autodispatches and most recent items")
+def check_page(scenario_state):
+    html = scenario_state["birdview_page"]
+    match = re.search(r'const version = "([^"]+)";', html)
+    assert match, "the served page does not embed the server version"
+    # Perform the page's own API call with the version the page embedded.
+    request = Request.blank(
+        "/api/v0/birdview",
+        method="POST",
+        body=json.dumps({"top": 10, "format": "json"}).encode("utf-8"),
+    )
+    request.headers["X-Workdash"] = match.group(1)
+    request.headers["Content-Type"] = "application/json"
+    request.environ["REMOTE_ADDR"] = "127.0.0.1"
+    response = request.get_response(scenario_state["birdview_app"])
+    assert response.status_int == 200, response.text
+    result = response.json["result"]
+    assert result["autodispatch"]["items"]
+    assert result["recent_items"]["items"]
