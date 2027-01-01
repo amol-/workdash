@@ -88,7 +88,7 @@ def test_fetch_launch_context_for_pr_adds_linked_issues_and_unresolved_threads(
     }
     view_command, graphql_command = calls
     assert view_command[:7] == ["gh", "pr", "view", "42", "--repo", "owner/repo", "--json"]
-    assert {"comments", "reviews"} <= set(view_command[7].split(","))
+    assert {"comments", "reviews", "headRefOid"} <= set(view_command[7].split(","))
     assert "latestReviews" not in view_command[7]
     assert graphql_command[:4] == ["gh", "api", "graphql", "-f"]
     assert 'repository(owner: "owner", name: "repo")' in graphql_command[4]

@@ -19,7 +19,9 @@ _SCALAR_KEYS = frozenset(
         "deletions",
         "changedFiles",
         "headRefName",
+        "headRefOid",
         "baseRefName",
+        "baseCommit",
     }
 )
 

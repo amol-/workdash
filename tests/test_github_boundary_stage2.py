@@ -15,6 +15,7 @@ def isolated_home(tmp_path, monkeypatch):
 
 def test_worktree_uses_supplied_client_for_github_clone(tmp_path, monkeypatch):
     client = MagicMock()
+    client.clone_repository.side_effect = lambda _repo, target: target.mkdir()
     git = MagicMock()
     git.find_worktree_for_branch.return_value = None
     git.clone_repository_if_missing.side_effect = GitHelper().clone_repository_if_missing
@@ -31,7 +32,9 @@ def test_worktree_uses_supplied_client_for_github_clone(tmp_path, monkeypatch):
         updated_at=now,
     )
     repo_worktree.ensure_worktree(str(tmp_path), item, github_client=client)
-    client.clone_repository.assert_called_once_with("owner/repo", tmp_path / "base" / "owner_repo")
+    client.clone_repository.assert_called_once()
+    assert client.clone_repository.call_args.args[0] == "owner/repo"
+    assert (tmp_path / "base" / "owner_repo").is_dir()
 
 
 def test_startup_and_backend_use_same_github_client(monkeypatch, tmp_path):

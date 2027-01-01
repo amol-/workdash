@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from . import launcher
 from .github_client import MergeConflictError, MergeHeadChangedError
 from .log_diagnostics import safe_error
+from .repo_worktree import ReviewSnapshotChangedError
 from .work_state import CIConfirmation, effective_ci_status, select_actionable_pull_request
 
 if TYPE_CHECKING:
@@ -649,6 +650,7 @@ class _AutodispatchSession:
 
             if approved:
                 item, head = approved.item, approved.head_sha
+                reviewed_base_ref = None
             else:
 
                 def pane_callback(pane_id, session=str(result["session"])):
@@ -663,26 +665,29 @@ class _AutodispatchSession:
                 }
                 review_target = resumed.target if resumed else target
                 run_review = self.owner._review if resumed else self.owner.review
-                review = run_review(
-                    target=review_target,
-                    agent=selected,
-                    group=self.group,
-                    require_fresh=require_fresh,
-                    **review_options,
-                )
-                if (
-                    resumed is None
-                    and "pr_id" in result
-                    and review["status"] == "nothing_to_review"
-                ):
-                    target = str(result["item_id"])
-                    review = self.owner.review(
-                        target=target,
+                try:
+                    review = run_review(
+                        target=review_target,
                         agent=selected,
                         group=self.group,
                         require_fresh=require_fresh,
                         **review_options,
                     )
+                    if (
+                        resumed is None
+                        and "pr_id" in result
+                        and review["status"] == "nothing_to_review"
+                    ):
+                        target = str(result["item_id"])
+                        review = self.owner.review(
+                            target=target,
+                            agent=selected,
+                            group=self.group,
+                            require_fresh=require_fresh,
+                            **review_options,
+                        )
+                except ReviewSnapshotChangedError:
+                    continue
                 with self.lock:
                     merge = self.automerge and not self.stop_event.is_set()
                 if review.get("status") != "reviewed" or self.stop_event.is_set():
@@ -698,6 +703,9 @@ class _AutodispatchSession:
                     return state is not None and state.ready
                 if not require_fresh:
                     continue
+                reviewed_base_ref = review.get("base_ref")
+                if not isinstance(reviewed_base_ref, str) or not reviewed_base_ref.strip():
+                    raise RuntimeError("The reviewed pull request base is unavailable.")
                 item = (
                     resumed.target.pr
                     if resumed
@@ -708,7 +716,11 @@ class _AutodispatchSession:
             try:
                 while self._automerge_enabled():
                     outcome = self._attempt_merge(
-                        item, head, resumed, require_approval=bool(approved)
+                        item,
+                        head,
+                        resumed,
+                        require_approval=bool(approved),
+                        reviewed_base_ref=reviewed_base_ref,
                     )
                     if outcome in {"merged", "merged_unclosed"}:
                         self._merged_pr = item
@@ -740,7 +752,7 @@ class _AutodispatchSession:
                 if not state or "fix_merge_conflicts" not in state.reasons:
                     raise
                 return True
-        raise RuntimeError("Pull request head changed too often to merge safely.")
+        raise RuntimeError("Pull request changed too often to merge safely.")
 
     def _attempt_merge(
         self,
@@ -749,6 +761,7 @@ class _AutodispatchSession:
         resumed: _ResumedPullRequest | None,
         *,
         require_approval: bool,
+        reviewed_base_ref: str | None = None,
     ) -> Literal["done", "merged", "merged_unclosed", "redispatch", "head_changed", "waiting"]:
         """Authorize and merge once, or tell the session why it should continue."""
         if resumed and self._wait_for_claim(self.owner._resumed_work_claim(resumed.target)):
@@ -760,7 +773,9 @@ class _AutodispatchSession:
             github_username=self.owner.config.github_username,
             todo_repository=self.owner.config.todo_repository,
         )
-        readiness = self._merge_readiness(state, head, require_approval=require_approval)
+        readiness = self._merge_readiness(
+            state, head, require_approval=require_approval, reviewed_base_ref=reviewed_base_ref
+        )
         if readiness == "ready":
             with self.lock:
                 self.stage = "awaiting_merge" if require_approval else "reviewing"
@@ -793,7 +808,10 @@ class _AutodispatchSession:
                 if not claim:
                     if resumed:
                         readiness = self._merge_readiness(
-                            state, head, require_approval=require_approval
+                            state,
+                            head,
+                            require_approval=require_approval,
+                            reviewed_base_ref=reviewed_base_ref,
                         )
                     if readiness == "ready":
                         if self._automerge_enabled():
@@ -847,13 +865,17 @@ class _AutodispatchSession:
             return "redispatch" if self._automerge_enabled() else "done"
         return "waiting"
 
-    def _merge_readiness(self, state, head, *, require_approval):
+    def _merge_readiness(self, state, head, *, require_approval, reviewed_base_ref=None):
         observed = getattr(state, "observed_ci_status", None)
         status = effective_ci_status(state) if state is not None else None
         if state and getattr(state, "no_checks_observed", False):
             self.ci_no_checks_head = (state.item.repo, state.item.number, state.head_sha)
         readiness = _merge_readiness(
-            state, head, require_approval=require_approval, ci_status=status
+            state,
+            head,
+            require_approval=require_approval,
+            ci_status=status,
+            reviewed_base_ref=reviewed_base_ref,
         )
         if readiness != "ready":
             self.ci_confirmation.reset()
@@ -1032,11 +1054,17 @@ def _merge_readiness(
     *,
     require_approval: bool,
     ci_status: str | None = None,
+    reviewed_base_ref: str | None = None,
 ) -> Literal["head_changed", "repair", "ready", "waiting"]:
     if not head or not state or state.state != "OPEN" or not state.head_sha:
         raise RuntimeError("Pull request head is unavailable after review.")
     if state.head_sha != head:
         return "head_changed"
+    if reviewed_base_ref is not None:
+        if not state.base_ref:
+            raise RuntimeError("Pull request base is unavailable after review.")
+        if state.base_ref != reviewed_base_ref:
+            return "head_changed"
     if not state.review_threads_complete:
         raise RuntimeError("Cannot verify all pull request review feedback.")
     if state.reasons:

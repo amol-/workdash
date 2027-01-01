@@ -191,10 +191,12 @@ Feature: CLI orchestration commands
     And the terminal opens in tab `epic`
 
   @id:F-CLI-ORCHESTRATION-S046
-  Scenario: Start a pull request review
+  Scenario: Start a pull request review and keep its report
     Given an open pull request is available for review
     When the user runs `workdash review owner/repo#PR-2`
     Then the command reports that the review started and where to find its document
+    When the user runs the same review again after it completes
+    Then the user can still read both review reports
 
   @id:F-CLI-ORCHESTRATION-S044 @id:F-CODING-AUTOCLOSE-S010
   Scenario: Close an idle coding pane when its work is ready to merge

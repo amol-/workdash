@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -535,7 +534,7 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
     original_run = subprocess.run
 
     def run(command, *args, **kwargs):
-        if not is_linked_issues_query(command):
+        if not is_linked_issues_query(command) or "reviewThreads(" in command[-1]:
             return original_run(command, *args, **kwargs)
         if scenario_state.get("linked_issue_lookup_denied"):
             return subprocess.CompletedProcess(
@@ -580,6 +579,13 @@ def dashboard_dispatch(scenario_state, monkeypatch, tmp_path):
         session.backend.github_client, "fetch_worktree_head", lambda item: ("branch", item.repo)
     )
     session.git = MagicMock()
+    session.git.clone_repository_if_missing.side_effect = lambda _repo, path, **_: path.mkdir(
+        exist_ok=True
+    )
+    session.git.get_head_sha.side_effect = lambda _: (
+        session.git.add_detached_worktree.call_args.args[-1]
+    )
+    session.git.get_current_branch.return_value = "HEAD"
     session.git.find_worktree_for_branch.return_value = None
     install_zellij_agent_fakes(scenario_state, monkeypatch)
     worktree = tmp_path / "worktrees" / "owner_repo_9"
@@ -886,6 +892,7 @@ def prepare_merge(autodispatch_state, monkeypatch):
     github.work_pull_request.return_value = SimpleNamespace(
         state="OPEN",
         head_sha="head",
+        base_ref="main",
         reasons=(),
         changes_requested=False,
         review_threads_complete=True,
@@ -914,6 +921,7 @@ def prepare_merge(autodispatch_state, monkeypatch):
             "item_id": "owner/repo#PR-2",
             "content": "Review completed.",
             "head_sha": head,
+            "base_ref": "main",
         }
 
     monkeypatch.setattr(session, "review", MagicMock(side_effect=review))
@@ -1497,7 +1505,6 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
         assert "https://github.com/owner/repo/pull/9" in prompt
         scenario_state.setdefault("review_prompts", []).append(prompt)
         document = Path(re.search(r"completion document at (\S+)", prompt).group(1))
-        scenario_state["review_worktree"] = Path(kwargs["cwd"])
         if "git" in scenario_state:
             scenario_state["review_head"] = scenario_state["git"](
                 "rev-parse", "HEAD", cwd=kwargs["cwd"]
@@ -1514,7 +1521,7 @@ def resumable_pull_request(dashboard_dispatch, scenario_state, monkeypatch, requ
         session.git.get_git_path.return_value = session.config.workdir / "exclude"
     session.backend.resolve_analyze_command_tokens.return_value = ["pi", "-p"]
     monkeypatch.setattr(
-        session.backend.github_client, "fetch_launch_context", lambda _: {"state": "OPEN"}
+        session.backend.github_client, "fetch_launch_context", GitHubClient().fetch_launch_context
     )
     monkeypatch.setattr(control_module.agent_execution.executor, "run_in_pane", run_agent)
     scenario_state["finish_review"] = release.set
@@ -1602,11 +1609,17 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
     git("fetch", "-q", "origin")
     git("branch", "--set-upstream-to=origin/branch")
     pr["head"] = git("rev-parse", "HEAD")
-    if todo:
-        main = session.config.workdir / "base" / "owner_repo"
-        git("clone", "-q", str(origin), str(main))
+
+    def clone_repository(repo, main):
+        assert repo == "owner/repo"
+        git("clone", "-q", str(origin), str(main), cwd=origin)
         git("remote", "set-url", "origin", url, cwd=main)
         git("config", f"url.{origin}.insteadOf", url, cwd=main)
+
+    monkeypatch.setattr(session.backend.github_client, "clone_repository", clone_repository)
+    if todo:
+        main = session.config.workdir / "base" / "owner_repo"
+        clone_repository("owner/repo", main)
         shutil.rmtree(worktree)
         git("checkout", "-q", "--detach", cwd=main)
         git("worktree", "add", "-q", str(worktree), "branch", cwd=main)
@@ -1629,6 +1642,8 @@ def _real_pr_checkout(scenario_state, monkeypatch, pr, *, todo=False, behind=Fal
         )
         pr["head"] = git("rev-parse", "HEAD", cwd=publisher)
         git("push", "-q", "origin", "branch", cwd=publisher)
+    git("update-ref", f"refs/heads/{pr['base_ref']}", pr["head"], cwd=origin)
+    git("update-ref", "refs/pull/9/head", pr["head"], cwd=origin)
     pr["checks"][pr["head"]] = next(iter(pr["checks"].values()))
     monkeypatch.setattr(control_module, "existing_worktree_path", existing_worktree_path)
     monkeypatch.setattr(control_module, "ensure_worktree", ensure_worktree)
@@ -2154,42 +2169,44 @@ def dashboard_linked_prs(dashboard_dispatch, scenario_state, monkeypatch, reques
     )
 
 
-@then("the session is scoped to the linked issue and reviews the selected pull request")
+@then(
+    "the session is scoped to the linked issue and reviews the selected pull request's published revision"
+)
 def dashboard_reviews_selected_pr(scenario_state):
     session = scenario_state["dashboard_session"]
     pass_resumed_review(scenario_state)
     assert session.autodispatch_sessions()[0]["scope"] == "owner/repo#ISSUE-1"
     assert not scenario_state.get("agent_launches")
+    assert (
+        scenario_state["review_head"]
+        == scenario_state["github"].pull_requests["owner/repo#9"]["head"]
+    )
 
 
-@given(parsers.parse("the linked issue's checkout is {checkout}"))
-def linked_issue_checkout(scenario_state, checkout):
+@given("the linked issue's checkout is not yet created")
+def no_linked_issue_checkout(scenario_state):
     base = scenario_state["dashboard_session"].config.workdir
-    if checkout == "not yet created":
-        _prepare_main_clone(scenario_state)
-        shutil.rmtree(base / "worktrees" / "owner_repo_1")
+    _prepare_main_clone(scenario_state)
+    shutil.rmtree(base / "worktrees" / "owner_repo_1")
 
 
-@then("the review runs in a temporary worktree at the selected pull request's head")
-def review_runs_in_temporary_worktree(scenario_state):
-    session = scenario_state["dashboard_session"]
-    workdir = str(session.config.workdir)
-    review_cwd = scenario_state["review_worktree"]
-    assert not str(review_cwd).startswith(workdir + os.sep)
-    pr = scenario_state["github"].pull_requests["owner/repo#9"]
-    assert scenario_state["review_head"] == pr["head"]
+@given("the linked issue's checkout is already on the selected request branch")
+def existing_linked_issue_checkout(scenario_state):
+    scenario_state["original_head"] = scenario_state["git"]("rev-parse", "HEAD")
+
+
+@then("the linked issue still has no checkout")
+def linked_issue_checkout_absent(scenario_state):
+    base = scenario_state["dashboard_session"].config.workdir
+    assert not (base / "worktrees" / "owner_repo_1").exists()
 
 
 @then("the linked issue's checkout is left untouched")
 def linked_issue_checkout_untouched(scenario_state):
-    base = scenario_state["dashboard_session"].config.workdir
-    checkout = base / "worktrees" / "owner_repo_1"
     git = scenario_state["git"]
-    pr = scenario_state["github"].pull_requests["owner/repo#9"]
-    assert git("branch", "--show-current", cwd=checkout) == "branch"
-    assert git("rev-parse", "HEAD", cwd=checkout) == pr["head"]
-    assert not git("status", "--porcelain", cwd=checkout)
-    assert not (base / "worktrees" / "owner_repo_9").exists()
+    assert git("branch", "--show-current") == "branch"
+    assert git("rev-parse", "HEAD") == scenario_state["original_head"]
+    assert not git("status", "--porcelain")
 
 
 @given("the selected pull request already has a checkout from before the issue was linked")
@@ -2227,7 +2244,6 @@ def _prepare_main_clone(scenario_state):
     main_clone = base / "base" / "owner_repo"
     origin = base / "published"
     url = "https://github.com/owner/repo.git"
-    git("branch", "main", "branch", cwd=origin)
     git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
     git("clone", "-q", str(origin), str(main_clone), cwd=origin)
     git("remote", "set-url", "origin", url, cwd=main_clone)
@@ -2258,6 +2274,10 @@ def competing_issue_checkout(scenario_state):
     )
     git("push", "-q", "origin", "issue-1", cwd=checkout)
     github.pull_requests["owner/repo#10"]["head"] = git("rev-parse", "HEAD", cwd=checkout)
+    assert (
+        github.pull_requests["owner/repo#10"]["head"]
+        != github.pull_requests["owner/repo#9"]["head"]
+    )
     scenario_state["competing_checkout"] = checkout
 
 
@@ -2269,11 +2289,12 @@ def competing_checkout_untouched(scenario_state):
     assert git("branch", "--show-current", cwd=checkout) == "issue-1"
     assert git("rev-parse", "HEAD", cwd=checkout) == pr["head"]
     assert not git("status", "--porcelain", cwd=checkout)
+
+
+@then("no development checkout is created for the selected pull request")
+def selected_pr_has_no_development_checkout(scenario_state):
     session = scenario_state["dashboard_session"]
-    assert (
-        git("rev-parse", "HEAD", cwd=session.config.workdir / "worktrees" / "owner_repo_9")
-        == (scenario_state["github"].pull_requests["owner/repo#9"]["head"])
-    )
+    assert not (session.config.workdir / "worktrees" / "owner_repo_9").exists()
 
 
 @given("a repository contains an authored pull request awaiting review")

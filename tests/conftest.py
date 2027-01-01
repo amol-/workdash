@@ -375,12 +375,20 @@ def quit_branchdiff_in_zellij(tmp_path, monkeypatch):
     return quit_while_loading
 
 
-def stub_review_git(monkeypatch, session, worktree):
-    """Use a distinct checkout directory when the test is not about Git worktrees."""
-    (worktree / "info").mkdir()
-    monkeypatch.setattr(session.git, "get_git_path", lambda path, repo: repo / path)
-    monkeypatch.setattr(session.git, "fetch_origin_branch", lambda *_: None)
-    monkeypatch.setattr(session.git, "create_worktree", lambda _repo, path, *_: path.mkdir())
+def stub_review_git(monkeypatch, session):
+    """Use distinct checkout directories when the test is not about Git worktrees."""
+    monkeypatch.setattr(session.git, "repository_matches", lambda *_: True)
+    monkeypatch.setattr(
+        session.backend.github_client, "clone_repository", lambda _repo, path: path.mkdir()
+    )
+    monkeypatch.setattr(
+        session.git, "fetch_pull_request_head", lambda _, ref, *args, **kwargs: ("origin", ref)
+    )
+    monkeypatch.setattr(session.git, "fetch_review_base", lambda *_: "test-base")
+    add = MagicMock(side_effect=lambda _repo, path, _head: path.mkdir())
+    monkeypatch.setattr(session.git, "add_detached_worktree", add)
+    monkeypatch.setattr(session.git, "get_head_sha", lambda _: add.call_args.args[-1])
+    monkeypatch.setattr(session.git, "get_current_branch", lambda _: "HEAD")
     monkeypatch.setattr(
         session.git, "remove_worktree", lambda _repo, path, **_: shutil.rmtree(path)
     )

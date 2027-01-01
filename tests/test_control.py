@@ -9438,7 +9438,8 @@ def test_targeted_todo_analysis_uses_target_default_branch(tmp_path, monkeypatch
     if target_url:
         backend.github_client.clone_repository.assert_not_called()
     else:
-        backend.github_client.clone_repository.assert_called_once_with("owner/target", main)
+        backend.github_client.clone_repository.assert_called_once()
+        assert backend.github_client.clone_repository.call_args.args[0] == "owner/target"
     backend.github_client.create_issue_branch.assert_not_called()
 
 
