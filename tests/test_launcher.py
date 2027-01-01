@@ -2708,6 +2708,95 @@ def test_launch_retries_without_running_queued_duplicates(
         assert not runs.exists()
 
 
+def test_launch_logs_every_attempt_with_captured_output(monkeypatch, caplog):
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setattr(launcher_module, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout="", stderr=""),
+    )
+
+    with caplog.at_level(logging.INFO, logger="workdash.launcher"):
+        with pytest.raises(RuntimeError, match="the Zellij pane never ran"):
+            launcher_module.zellij.launch_pane(
+                "/tmp/owner_repo",
+                ["/bin/sh", "-c", "agent"],
+                context="Failed to launch agent",
+                work_action="code",
+                zellij_session="workdash-main",
+            )
+
+    attempts = [
+        record for record in caplog.records if "Zellij pane launch attempt" in record.getMessage()
+    ]
+    assert len(attempts) == launcher_module._ZELLIJ_PANE_LAUNCH_ATTEMPTS
+    for index, record in enumerate(attempts, start=1):
+        message = record.getMessage()
+        assert f"attempt {index}/{launcher_module._ZELLIJ_PANE_LAUNCH_ATTEMPTS}" in message
+        assert "session=workdash-main" in message
+        # Empty output is still logged explicitly.
+        assert "stdout='' stderr=''" in message
+
+
+def test_launch_logs_attempt_error_and_stderr(monkeypatch, caplog):
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setattr(launcher_module, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
+
+    def run(command, **kwargs):
+        raise subprocess.CalledProcessError(2, command, stderr="Session not found")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with caplog.at_level(logging.INFO, logger="workdash.launcher"):
+        with pytest.raises(RuntimeError, match="Session not found"):
+            launcher_module.zellij.launch_pane(
+                "/tmp/owner_repo",
+                ["/bin/sh", "-c", "agent"],
+                context="Failed to launch agent",
+                work_action="code",
+                zellij_session="missing",
+            )
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "Zellij pane launch attempt" in record.getMessage()
+    ]
+    assert len(messages) == 1
+    assert "Session not found" in messages[0]
+
+
+def test_launch_logs_successful_attempt(monkeypatch, caplog):
+    monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
+    monkeypatch.setattr(launcher_module, "_ZELLIJ_PANE_MARKER_TIMEOUT_SECONDS", 0)
+
+    def run(command, **kwargs):
+        mark_pane_started(command, "42")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with caplog.at_level(logging.INFO, logger="workdash.launcher"):
+        result = launcher_module.zellij.launch_pane(
+            "/tmp/owner_repo",
+            ["/bin/sh", "-c", "agent"],
+            context="Failed to launch agent",
+            work_action="code",
+            zellij_session="workdash-main",
+        )
+
+    assert result.pane_id == "terminal_42"
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "Zellij pane launch attempt" in record.getMessage()
+    ]
+    assert len(messages) == 1
+    assert "attempt 1/3 started pane terminal_42" in messages[0]
+    assert "session=workdash-main" in messages[0]
+
+
 def test_workdash_pane_listing_and_lookup_ignore_plugins(monkeypatch):
     monkeypatch.setattr(launcher_module, "_resolve_zellij_binary", lambda: "zellij")
     monkeypatch.setattr(
