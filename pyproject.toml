@@ -63,6 +63,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 workdash = [
+    "control/httpserver/templates/*.xhtml",
     "layouts/*.txt",
     "prompts/*.txt",
     "skills/workdash-control/*",
