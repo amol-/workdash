@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="919" viewBox="0 0 600 919" role="img" aria-labelledby="title desc">
+  <title id="title">What Workdash does while you’re away</title>
+  <desc id="desc">Workdash checks pane output every 30 seconds. After three quiet minutes it can act on GitHub state. It waits, nudges, follows dependencies, protects unpublished work, or winds down the pane depending on what it finds.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" markerWidth="7" markerHeight="7" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8z" fill="#9cb0bf"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="598" height="917" rx="19" fill="#101922" stroke="#334655" stroke-width="2"/>
+  <g font-family="system-ui, sans-serif">
+    <text x="24" y="39" fill="#f1f6fa" font-size="25" font-weight="700">While you’re away</text>
+    <rect x="24" y="56" width="552" height="82" rx="9" fill="#203343"/>
+    <text x="300" y="89" text-anchor="middle" fill="#f1f6fa" font-size="22" font-weight="650">Check agent output every 30 seconds</text>
+    <text x="300" y="116" text-anchor="middle" fill="#c4d2dd" font-size="19">After 3 quiet minutes, consider a nudge</text>
+    <path d="M300 138v21" stroke="#9cb0bf" stroke-width="2" marker-end="url(#arrow)"/>
+    <g fill="#a9bfce" font-size="17" font-weight="700" letter-spacing="1.2">
+      <text x="36" y="187">WHAT CHANGED</text>
+      <text x="318" y="187">WORKDASH RESPONSE</text>
+    </g>
+    <g fill="#182632">
+      <rect x="24" y="201" width="552" height="53" rx="6"/>
+      <rect x="24" y="304" width="552" height="51" rx="6"/>
+      <rect x="24" y="405" width="552" height="51" rx="6"/>
+      <rect x="24" y="506" width="552" height="51" rx="6"/>
+      <rect x="24" y="610" width="552" height="51" rx="6"/>
+      <rect x="24" y="711" width="552" height="51" rx="6"/>
+    </g>
+    <path d="M279 227h22m-22 49h22m-22 54h22m-22 50h22m-22 51h22m-22 50h22m-22 51h22m-22 52h22m-22 51h22m-22 51h22m-22 50h22m-22 50h22" fill="none" stroke="#9cb0bf" stroke-width="2" marker-end="url(#arrow)"/>
+    <g fill="#ecf3f8" font-size="19" font-weight="600">
+      <text x="36" y="234">New agent output</text>
+      <text x="36" y="283">Checks still running</text>
+      <text x="36" y="337">Ready issue, no PR</text>
+      <text x="36" y="387">Checks fail</text>
+      <text x="36" y="438">Merge conflicts</text>
+      <text x="36" y="488">Actionable feedback</text>
+      <text x="36" y="539">Deferred issue, no PR</text>
+      <text x="36" y="579">PR ready, work still</text>
+      <text x="36" y="601">unpublished</text>
+      <text x="36" y="642">Ready, all published</text>
+      <text x="36" y="693">PR merged</text>
+      <text x="36" y="743">Closed without merge</text>
+      <text x="36" y="793">State check fails</text>
+    </g>
+    <g fill="#c4d2dd" font-size="19">
+      <text x="318" y="234">Skip the idle nudge</text>
+      <text x="318" y="283">Wait for a result</text>
+      <text x="318" y="326" fill="#f7cb8d">Ask agent to publish;</text>
+      <text x="318" y="348" fill="#f7cb8d">report if still blocked</text>
+      <text x="318" y="387" fill="#91def2">Name the checks to fix</text>
+      <text x="318" y="438" fill="#91def2">Send base and commit</text>
+      <text x="318" y="488" fill="#91def2">Send reviewer and links</text>
+      <text x="318" y="539">Look for ready work</text>
+      <text x="318" y="579" fill="#f7cb8d">Keep pane open; report</text>
+      <text x="318" y="601" fill="#f7cb8d">if still blocked</text>
+      <text x="318" y="642" fill="#a9e3b2">Close idle coding pane</text>
+      <text x="318" y="693" fill="#a9e3b2">Close the coding pane</text>
+      <text x="318" y="743">Leave pane for you</text>
+      <text x="318" y="793">Back off and retry</text>
+    </g>
+    <rect x="24" y="824" width="552" height="77" rx="9" fill="#203343"/>
+    <text x="36" y="853" fill="#f1f6fa" font-size="20" font-weight="650">Ready to ship?</text>
+    <text x="36" y="880" fill="#c4d2dd" font-size="19">You merge by default. Automerge checks the commit.</text>
+  </g>
+</svg>
