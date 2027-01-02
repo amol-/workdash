@@ -108,7 +108,7 @@ def test_dashboard_repositories_sync_alongside_disk_knowledge(tmp_path):
     for todo_repo in (targeted.repo, targeted.todo_target):
         todo_notes_id = item_file("notes", todo_repo)[:-3]
         todo_note = note.replace(f"parent_id: {notes_file[:-3]}", f"parent_id: {todo_notes_id}")
-        assert request(f"{note_id}.md", "PUT", todo_note.encode()).status_int == 403
+        assert request(f"{note_id}.md", "PUT", todo_note.encode()).status_int == 204
         assert not (tmp_path / todo_repo / "notes").exists()
     assert request(f"{note_id}.md", "PUT", note.encode()).status_int == 201
     assert "First note\n\nOriginal text" in request(f"{note_id}.md").text
@@ -174,7 +174,7 @@ def test_dashboard_projection_requires_exact_existing_directory_names(
         ).hexdigest()
         new_id = "a" * 32
         body = f"First note\n\nNew text\n\nid: {new_id}\nparent_id: {notes_id}\ntype_: 1"
-        assert request(f"{new_id}.md", "PUT", body.encode()).status_int == 403
+        assert request(f"{new_id}.md", "PUT", body.encode()).status_int == 204
         if aliased_component == "owner":
             assert not (tmp_path / dashboard_repo).exists()
     note_id = hashlib.md5(
@@ -269,8 +269,8 @@ def test_dashboard_projection_does_not_follow_symlinks(tmp_path, boundary):
     assert request("owner__repo/notes/local.md").status_int == 404
     note_id = "a" * 32
     body = f"New note\n\nNew body\n\nid: {note_id}\nparent_id: {notes_id}\ntype_: 1"
-    assert request(f"{note_id}.md", "PUT", body.encode()).status_int == 403
-    assert request("owner__repo/notes/new.md", "PUT", b"New body").status_int == 403
+    assert request(f"{note_id}.md", "PUT", body.encode()).status_int == 204
+    assert request("owner__repo/notes/new.md", "PUT", b"New body").status_int == 204
     assert list(outside_notes.iterdir()) == [outside_notes / "local.md"]
 
 
@@ -307,7 +307,7 @@ def test_joplin_can_read_analyses_without_access_to_control_state(tmp_path):
     assert f"parent_id: {folder.split('id: ')[1].splitlines()[0]}" in note
     analysis.write_text("Updated analysis")
     assert "Updated analysis" in request(items[contents.index(note)]).text
-    assert request(items[0], "PUT").status_int == 403
+    assert request(items[0], "PUT").status_int == 204
     assert request("/webdav/owner__repo/analyses/ISSUE-42.json").status_int == 404
     assert request("/api/v0/info").status_int == 403
 
@@ -389,7 +389,7 @@ def test_joplin_can_sync_repository_notes(tmp_path):
     assert request(note_path).status_int == 404
 
 
-def test_joplin_rejects_writes_outside_known_notes(tmp_path):
+def test_joplin_ignores_writes_outside_known_notes(tmp_path):
     analyses = tmp_path / "owner" / "repo" / "analyses"
     analyses.mkdir(parents=True)
     (analyses / "ISSUE-1.json").write_text(
@@ -421,15 +421,79 @@ def test_joplin_rejects_writes_outside_known_notes(tmp_path):
     assert (
         next((tmp_path / "owner/repo/notes").glob(f"{note_id}--*.md"))
     ).read_text() == '<!-- workdash-title: "Title" -->\nBody'
-    assert request(analysis_path, "DELETE").status_int == 403
-    assert request(analysis_path, "PUT", body).status_int == 403
+    assert request(analysis_path, "DELETE").status_int == 204
+    assert request(analysis_path, "PUT", body).status_int == 204
     assert analysis.read_text() == "Protected analysis"
     assert (
         request(
             f"/webdav/{'c' * 32}.md", "PUT", body.replace(folder_id.encode(), b"0" * 32)
         ).status_int
-        == 403
+        == 204
     )
+
+
+def test_joplin_ignores_writes_to_read_only_items(tmp_path):
+    analyses = tmp_path / "owner" / "repo" / "analyses"
+    analyses.mkdir(parents=True)
+    (analyses / "ISSUE-1.json").write_text(
+        json.dumps({"work_item": {"repo": "owner/repo", "number": 1, "item_type": "issue"}})
+    )
+    analysis = analyses / "ISSUE-1.md"
+    analysis.write_text("Protected analysis")
+    notes = tmp_path / "owner" / "repo" / "notes"
+    notes.mkdir()
+    app = make_control_app(
+        SimpleNamespace(webdav_cache_root=tmp_path, work_items=()), server_version="test"
+    )
+
+    def request(path, method="GET", body=None):
+        return Request.blank(
+            path, method=method, body=body, environ={"REMOTE_ADDR": "127.0.0.1"}
+        ).get_response(app)
+
+    listing = request("/webdav/", "PROPFIND")
+    items = {
+        node.text: request(node.text).text
+        for node in ElementTree.fromstring(listing.body).iter("{DAV:}href")
+        if node.text.endswith(".md")
+    }
+    analysis_path, analysis_item = next(
+        (path, content) for path, content in items.items() if content.startswith("ISSUE-1\n")
+    )
+
+    # Read-only items are acknowledged and ignored, never modified or deleted.
+    assert request(analysis_path, "DELETE").status_int == 204
+    assert request(analysis_path, "PUT", analysis_item.encode()).status_int == 204
+    trashed = analysis_item + "\ndeleted_time: 123"
+    assert request(analysis_path, "PUT", trashed.encode()).status_int == 204
+    assert analysis.read_text() == "Protected analysis"
+    assert request(f"/webdav/{'d' * 32}.md", "DELETE").status_int == 404
+
+    # Creates into read-only notebooks and attachment uploads are ignored too.
+    analyses_folder_id = next(
+        path.rsplit("/", 1)[1][:-3]
+        for path, content in items.items()
+        if content.startswith("analyses\n")
+    )
+    note_id = "e" * 32
+    body = f"Title\n\nBody\n\nid: {note_id}\nparent_id: {analyses_folder_id}\ntype_: 1".encode()
+    assert request(f"/webdav/{note_id}.md", "PUT", body).status_int == 204
+    assert request("/webdav/.resource/attachment", "PUT", b"blob").status_int == 204
+    assert analysis.read_text() == "Protected analysis"
+    assert not list(notes.iterdir())
+    assert not (tmp_path / ".resource").exists()
+
+    # Writable notes still sync after the ignored writes.
+    notes_folder_id = next(
+        path.rsplit("/", 1)[1][:-3]
+        for path, content in items.items()
+        if content.startswith("notes\n")
+    )
+    body = f"Title\n\nBody\n\nid: {note_id}\nparent_id: {notes_folder_id}\ntype_: 1".encode()
+    assert request(f"/webdav/{note_id}.md", "PUT", body).status_int == 201
+    assert request(f"/webdav/{note_id}.md").status_int == 200
+    assert request(f"/webdav/{note_id}.md", "DELETE").status_int == 204
+    assert not list(notes.iterdir())
 
 
 @pytest.mark.parametrize("category", ["notes", "memory"])
@@ -596,7 +660,7 @@ def test_repository_subnotebooks_and_trash(tmp_path):
         assert not file.exists()
     analysis_path, analysis = next((p, v) for p, v in items.items() if v.startswith("ISSUE-1\n"))
     assert (
-        request(analysis_path, "PUT", (analysis + "\ndeleted_time: 123").encode()).status_int == 403
+        request(analysis_path, "PUT", (analysis + "\ndeleted_time: 123").encode()).status_int == 204
     )
     assert (analyses / "ISSUE-1.md").read_text() == "Read only"
     memory.rename(tmp_path / "owner" / "repo" / "removed-memory")
@@ -691,7 +755,7 @@ def test_virtual_repository_paths_are_readable_and_writable(tmp_path):
     assert request("/webdav/owner__repo/", "PROPFIND").status_int == 207
     analysis = "/webdav/owner__repo/analyses/ISSUE-1.md"
     assert request(analysis).text == "Analysis"
-    assert request(analysis, "PUT", b"bad").status_int == 403
+    assert request(analysis, "PUT", b"bad").status_int == 204
     for category in ("notes", "memory"):
         path = f"/webdav/owner__repo/{category}/test.md"
         file = tmp_path / "owner" / "repo" / category / "test.md"
@@ -771,8 +835,8 @@ def test_webdav_nested_directories_and_history_setting(tmp_path):
         assert request(path).status_int == 404
         assert request(base + "/nested/deeper", "DELETE").status_int == 204
         assert request(base + "/nested", "DELETE").status_int == 204
-    assert request("/webdav/owner__repo/analyses/nested", "MKCOL").status_int == 403
-    assert request("/webdav/unknown__repo/notes/nested", "MKCOL").status_int == 403
+    assert request("/webdav/owner__repo/analyses/nested", "MKCOL").status_int == 204
+    assert request("/webdav/unknown__repo/notes/nested", "MKCOL").status_int == 204
     (notes / "link").symlink_to(tmp_path, target_is_directory=True)
     assert request("/webdav/owner__repo/notes/link/escape", "MKCOL").status_int == 403
 
@@ -782,6 +846,8 @@ def test_webdav_nested_directories_and_history_setting(tmp_path):
 def test_virtual_paths_do_not_follow_symlinks_outside_repository(tmp_path, category, link_kind):
     root = tmp_path / "owner" / "repo" / category
     root.mkdir(parents=True)
+    # Memory is only projected for repositories discovered through their notes directory.
+    (root.parent / "notes").mkdir(exist_ok=True)
     outside = tmp_path / "state.md"
     outside.write_text("private Workdash state")
     if link_kind == "file":
@@ -1017,8 +1083,8 @@ def test_webdav_does_not_expose_or_modify_workdash_state(tmp_path):
         assert name not in listing.text
         for path in (f"/webdav/{name}", f"/webdav/{name.rsplit('/', 1)[-1]}"):
             assert request(path).status_int in (403, 404)
-            assert request(path, "PUT", b"replacement").status_int in (403, 404, 405)
-            assert request(path, "DELETE").status_int in (403, 404, 405)
+            assert request(path, "PUT", b"replacement").status_int in (204, 403, 404, 405)
+            assert request(path, "DELETE").status_int in (204, 403, 404, 405)
         assert (tmp_path / name).read_text() == content
 
 

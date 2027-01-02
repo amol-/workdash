@@ -116,8 +116,10 @@ def serve_webdav(
         method == "DELETE" and path in note_paths
     ):
         status = _write_joplin_item(environ, method, path, entries, writable, note_paths)
-    elif method in ("PUT", "MKCOL", "DELETE"):
-        status = "403 Forbidden"
+    elif method == "DELETE":
+        status = "204 No Content" if path in entries else "404 Not Found"
+    elif method in ("PUT", "MKCOL"):
+        status = "204 No Content"
     else:
         status = "404 Not Found"
     if method in ("PUT", "DELETE", "MKCOL") and status.startswith(("201", "204")):
@@ -220,7 +222,7 @@ def _file_signature(path):
 
 def _write_direct(environ, method, path, writable):
     parts = path.split("/")
-    destination = None
+    repo, dashboard_seed = None, False
     if len(parts) >= 3 and parts[1] in ("notes", "memory"):
         repo, dashboard_seed = next(
             (
@@ -232,16 +234,19 @@ def _write_direct(environ, method, path, writable):
             ),
             (None, False),
         )
-        if repo and all(part not in ("", ".", "..") for part in parts[2:]):
-            candidate = repo.joinpath(*parts[2:])
-            if (
-                (candidate.parent.is_dir() or candidate.parent == repo)
-                and candidate.resolve().is_relative_to(repo.resolve())
-                and not any(
-                    p.is_symlink() for p in (candidate, *candidate.parents) if p != repo.parent
-                )
-            ):
-                destination = candidate
+    if repo is None:
+        # Writes with no writable destination are acknowledged and ignored so
+        # sync clients continue past read-only paths instead of aborting.
+        return "204 No Content"
+    destination = None
+    if all(part not in ("", ".", "..") for part in parts[2:]):
+        candidate = repo.joinpath(*parts[2:])
+        if (
+            (candidate.parent.is_dir() or candidate.parent == repo)
+            and candidate.resolve().is_relative_to(repo.resolve())
+            and not any(p.is_symlink() for p in (candidate, *candidate.parents) if p != repo.parent)
+        ):
+            destination = candidate
     try:
         if destination is None:
             raise ValueError("Read-only path")
@@ -270,6 +275,9 @@ def _write_direct(environ, method, path, writable):
 
 
 def _write_joplin_item(environ, method, path, entries, writable, note_paths):
+    if path in entries and path not in note_paths:
+        # Read-only projection items are acknowledged and ignored so sync continues.
+        return "204 No Content"
     try:
         if method == "DELETE":
             note_paths[path].unlink()
@@ -278,6 +286,11 @@ def _write_joplin_item(environ, method, path, entries, writable, note_paths):
         text, metadata = data.rsplit("\n\n", 1)
         title, _, body = text.partition("\n\n")
         fields = dict(line.split(": ", 1) for line in metadata.splitlines() if ": " in line)
+        if "parent_id" not in fields:
+            raise ValueError("Missing parent")
+        if fields["parent_id"] not in writable:
+            # Creates into read-only or unknown notebooks are acknowledged and ignored.
+            return "204 No Content"
         root, origin_prefix, dashboard_seed = writable[fields["parent_id"]]
         if (
             fields.get("type_") != "1"
@@ -287,8 +300,6 @@ def _write_joplin_item(environ, method, path, entries, writable, note_paths):
             or fields.get("is_todo", "0") != "0"
         ):
             raise ValueError("Not a note")
-        if path in entries and path not in note_paths:
-            raise ValueError("Read-only item")
         if path in note_paths and not note_paths[path].is_relative_to(root):
             raise ValueError("Cannot move note")
         # The origin hash keys the note logically, never by its filesystem path.
@@ -300,9 +311,8 @@ def _write_joplin_item(environ, method, path, entries, writable, note_paths):
         if destination.is_symlink() or not destination.resolve().is_relative_to(root.resolve()):
             raise ValueError("Invalid note path")
         if fields.get("deleted_time", "0") != "0":
-            if path not in note_paths:
-                raise ValueError("Unknown note")
-            destination.unlink()
+            if path in note_paths:
+                destination.unlink()
             return "204 No Content"
         body = f"<!-- workdash-title: {json.dumps(title)} -->\n{body}"
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -310,7 +320,7 @@ def _write_joplin_item(environ, method, path, entries, writable, note_paths):
             raise ValueError("Invalid repository spelling")
         destination.write_text(body, encoding="utf-8")
         status = "204 No Content" if path in note_paths else "201 Created"
-    except (ValueError, KeyError, UnicodeError, OSError):
+    except (ValueError, UnicodeError, OSError):
         status = "403 Forbidden"
     return status
 
