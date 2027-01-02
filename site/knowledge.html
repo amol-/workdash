@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Shared knowledge — workdash</title>
+    <meta
+      name="description"
+      content="Read agent analyses in Joplin, leave notes for the next coding session, and share repository knowledge in both directions."
+    />
+    <meta property="og:title" content="Shared knowledge — workdash" />
+    <meta
+      property="og:description"
+      content="Read agent analyses in Joplin, leave notes for the next coding session, and share repository knowledge in both directions."
+    />
+    <meta property="og:image" content="https://alessandro.molina.fyi/workdash/img/og-card.png" />
+    <meta property="og:image:width" content="967" />
+    <meta property="og:image:height" content="520" />
+    <meta property="og:image:alt" content="workdash dashboard showing GitHub issues and pull requests" />
+    <meta property="og:url" content="https://alessandro.molina.fyi/workdash/knowledge.html" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Shared knowledge — workdash" />
+    <meta
+      name="twitter:description"
+      content="Read agent analyses in Joplin, leave notes for the next coding session, and share repository knowledge in both directions."
+    />
+    <meta name="twitter:image" content="https://alessandro.molina.fyi/workdash/img/og-card.png" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="container site-nav">
+        <a class="brand" href="index.html"><span class="mark" aria-hidden="true">&#9889;</span> workdash</a>
+        <nav aria-label="Main navigation">
+          <a href="work.html">Work</a>
+          <a href="review.html">Review</a>
+          <a href="agentic.html">Agentic loop</a>
+          <a href="control.html">Automation</a>
+          <a href="knowledge.html" aria-current="page">Knowledge</a>
+          <a href="news.html">News</a>
+          <a class="install" href="index.html#install">Install</a>
+          <a class="github" href="https://github.com/amol-/workdash" aria-label="workdash on GitHub">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+    <section id="loop">
+      <div class="container loop-intro">
+        <div>
+          <p class="eyebrow">Your shared memory</p>
+          <h1>Share what you know. Read what your agent learns.</h1>
+          <p class="lead">An agent analyzes a GitHub issue. You read the analysis in Joplin and leave a note with one more thing to verify. When you open the issue’s coding pane, the agent can pick up that note without you having to paste it into the chat. That’s the Workdash–Joplin loop in both directions.</p>
+          <a class="cta primary" href="#analyses">See the loop &darr;</a>
+        </div>
+        <ol class="workflow-list intro-map" aria-label="On this page">
+          <li><strong><a href="#analyses">Read the analysis</a></strong> Workdash analyses reach Joplin through sync, in the terminal and on the desktop.</li>
+          <li><strong><a href="#notes">Leave a note</a></strong> Add what the analysis missed, from either Joplin interface.</li>
+          <li><strong><a href="#agent">The agent picks it up</a></strong> The coding agent reads your note from its launch context.</li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="analyses">
+      <div class="container">
+        <h2>Read what your agent learns</h2>
+        <p class="lead">Launch an analysis from the Workdash dashboard or with <code>workdash analyze</code>. After a sync, it waits for you in Joplin, in the terminal UI and in the desktop app alike.</p>
+        <div class="features analysis-gallery">
+          <figure class="feature">
+            <h3>In the Joplin terminal</h3>
+            <a href="img/joplin-analysis-terminal.png"><img src="img/joplin-analysis-terminal.png" alt="Joplin terminal showing the ISSUE-493 analysis and its summary of the missing-tab race" loading="lazy" /></a>
+            <figcaption>The analysis in the Joplin terminal UI, under Workdash &rarr; amol-__workdash &rarr; analyses.</figcaption>
+          </figure>
+          <figure class="feature">
+            <h3>In the Joplin desktop app</h3>
+            <a href="img/joplin-analysis-desktop.png"><img src="img/joplin-analysis-desktop.png" alt="The same ISSUE-493 analysis open in Joplin desktop, with the repository’s analyses notebook selected" loading="lazy" /></a>
+            <figcaption>The same analysis in Joplin desktop. Both interfaces read the same notebook.</figcaption>
+          </figure>
+        </div>
+        <p>Analyses and review documents produced by Workdash are read-only through Joplin. You read them where you take notes, next to your own thinking.</p>
+      </div>
+    </section>
+
+    <section id="notes">
+      <div class="container">
+        <h2>Leave a note for the next session</h2>
+        <p class="lead">Open the repository’s <code>notes</code> notebook in either Joplin interface, write a regular Markdown note, and sync. Workdash writes it under <code>&lt;workdir&gt;/data/&lt;owner&gt;/&lt;repo&gt;/notes/</code>, where the next coding agent can read it.</p>
+        <figure class="detail-shot">
+          <a href="img/joplin-note-desktop.png"><img src="img/joplin-note-desktop.png" alt="Joplin desktop showing the Pane retry acceptance check note in the Workdash repository’s notes notebook" loading="lazy" /></a>
+          <figcaption>Your note in Joplin desktop: one more acceptance check for the issue, synced to the repository’s notes notebook. <a href="img/joplin-note-desktop.png">View full size &nearr;</a></figcaption>
+        </figure>
+        <p>The notes notebook syncs in both directions, even when the repository has no analysis yet, so a note can start the knowledge for a repository.</p>
+      </div>
+    </section>
+
+    <section id="agent">
+      <div class="container">
+        <h2>The agent picks up your note</h2>
+        <p class="lead">Start a coding session from the Workdash dashboard or with <code>workdash code</code>. Workdash supplies the notes directory in the agent’s launch prompt as <code>repository notes: ...</code>, so the agent reads your note without you pasting it into the chat.</p>
+        <figure class="detail-shot">
+          <a href="img/joplin-note-agent.png"><img src="img/joplin-note-agent.png" alt="A Workdash coding pane answering from the synced note: verify that the replacement pane can read the marker file in the original worktree" loading="lazy" /></a>
+          <figcaption>The coding agent answering from that note in its Workdash pane: verify the replacement pane can read the marker file in the original worktree.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="notebook">
+      <div class="container">
+        <h2>One notebook per repository</h2>
+        <p class="lead">Workdash serves its repository knowledge through WebDAV, a protocol Joplin already knows how to sync. No Joplin plugin is needed.</p>
+        <p>Under the <code>Workdash</code> notebook, look for <code>owner__repo</code>: Joplin shows <code>amol-/workdash</code> as <code>amol-__workdash</code>. The <code>analyses</code> subnotebook contains read-only analyses and review documents. The <code>notes</code> subnotebook syncs in both directions, even if the repository has no analysis yet. A <code>memory</code> subnotebook is also shown when the repository already has a memory directory; sync does not generate or consolidate memory.</p>
+      </div>
+    </section>
+
+    <section id="setup">
+      <div class="container">
+        <h2>Set up a dedicated Joplin profile</h2>
+        <p class="lead">Use a fresh, dedicated profile for Workdash. Never point an existing personal Joplin profile at it.</p>
+        <p>The WebDAV endpoint is <strong>unauthenticated plain HTTP</strong>, for localhost or a trusted LAN only: anyone who can reach it can access the notebook data, and placeholder credentials do not protect it. The default URL is <code>http://&lt;host&gt;:8765/webdav/</code>; substitute your actual Workdash address if it differs. Disable note history and leave encryption off.</p>
+        <p><strong>Desktop</strong> (tested on Joplin 3.7.27): choose <strong>File &rarr; Switch profile &rarr; Create new profile</strong> and name it <code>Workdash</code>. In <strong>Tools &rarr; Options &rarr; Note History</strong>, turn off <strong>Enable note history</strong>. Under <strong>Synchronization</strong>, choose <strong>WebDAV</strong> and enter the URL. If the client asks for a username and password, use placeholders such as <code>workdash</code> and <code>unused</code>. Save the settings and click <strong>Synchronize</strong>.</p>
+        <p><strong>Terminal</strong> (tested on Joplin 3.7.1): pass <code>--profile</code> before the command each time, with a path that does not contain existing Joplin data. This example uses a Workdash dashboard on the same machine:</p>
+        <pre><code>profile="$HOME/.config/joplin-workdash"
+joplin --profile "$profile" config revisionService.enabled false
+joplin --profile "$profile" config sync.target 6
+joplin --profile "$profile" config sync.6.path http://127.0.0.1:8765/webdav/
+joplin --profile "$profile"</code></pre>
+        <p>In the terminal UI, type <code>:sync</code> and press Enter. Both interfaces then show the same analysis &rarr; note &rarr; agent loop.</p>
+      </div>
+    </section>
+
+    <section id="limits">
+      <div class="container">
+        <h2>Safety and limits</h2>
+        <p>Use only a dedicated profile on localhost or a trusted LAN. Anyone who can reach the WebDAV endpoint can access the notebook data; placeholder credentials do not protect it. The integration supports plain Markdown notes, not note history, encryption, attachments, to-dos, trash, or other Joplin sync features. Analyses and reviews are read-only through Joplin, and Workdash restricts note writes to known repositories and safe paths.</p>
+      </div>
+    </section>
+    </main>
+
+    <footer>
+      <div class="container">
+        <p>
+          <a href="https://github.com/amol-/workdash">Source</a>
+          &middot;
+          <a href="https://github.com/amol-/workdash/blob/main/features/"
+            >Product spec (BDD)</a
+          >
+          &middot;
+          <a href="https://github.com/amol-/workdash/blob/main/LICENSE">GPL-3.0</a>
+        </p>
+        <p>&copy; Alessandro Molina</p>
+      </div>
+    </footer>
+  </body>
+</html>

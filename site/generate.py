@@ -24,7 +24,7 @@ from capture.shots import SHOTS
 from capture.world import build
 from capture.zellij_teardown import ZellijTeardownError
 
-PAGES = ("index", "work", "review", "agentic", "control", "news")
+PAGES = ("index", "work", "review", "agentic", "control", "knowledge", "news")
 DEMO_DIGESTS = "capture/demo-digests.json"
 DEMO_REFERENCES = {
     "viewer": ("work.html", (("view", "img", "src"), ("view", "figure", "data-full"))),
@@ -315,6 +315,7 @@ def check_pages(site, *, verify_news=False):
             "review.html",
             "agentic.html",
             "control.html",
+            "knowledge.html",
             "news.html",
             "index.html#install",
         } - page.navigation:
