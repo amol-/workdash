@@ -115,3 +115,41 @@ def notes_available(knowledge):
     (note,) = notes.glob("*.md")
     assert "Useful context" in note.read_text()
     assert "Useful context" not in prompt
+
+
+@when("I trash the analysis in Joplin and sync")
+def trash_analysis(knowledge):
+    joplin = knowledge["joplin"]
+    joplin("use", "analyses")
+    joplin("rmnote", "ISSUE-1", "-f")
+    # The Joplin CLI exits zero even when sync reports errors, so check the output.
+    assert "Last error" not in joplin("sync")
+
+
+@then("the analysis file on disk is unchanged")
+def analysis_unchanged(knowledge):
+    analysis = knowledge["workdir"] / "data" / "owner" / "repo" / "analyses" / "ISSUE-1.md"
+    assert analysis.read_text() == "Analysis for the coding agent"
+
+
+@when("I add a note in Joplin and sync")
+def add_note_and_sync(knowledge):
+    joplin = knowledge["joplin"]
+    folders = json.loads(joplin("ls", "/", "--format", "json"))
+    (repo,) = (folder for folder in folders if folder["title"] == "owner__repo")
+    (notes,) = (
+        folder
+        for folder in folders
+        if folder["title"] == "notes" and folder["parent_id"] == repo["id"]
+    )
+    joplin("use", notes["id"])
+    joplin("mknote", "Sync note")
+    joplin("set", "Sync note", "body", "Still syncing")
+    assert "Last error" not in joplin("sync")
+
+
+@then("the note is stored in the repository notes directory")
+def note_stored(knowledge):
+    notes = knowledge["workdir"] / "data" / "owner" / "repo" / "notes"
+    (note,) = notes.glob("*.md")
+    assert "Still syncing" in note.read_text()
