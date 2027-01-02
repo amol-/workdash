@@ -60,6 +60,8 @@ def make_control_app(
             "disable_request_extensions": True,
             # Responses are rendered before the body is sent.
             "registry_streaming": False,
+            "renderers": ["kajiki"],
+            "paths": {"templates": [str(Path(__file__).parent / "templates")]},
         }
     )
     config.register_application_wrapper(ErrorEnvelopeWrapper)
