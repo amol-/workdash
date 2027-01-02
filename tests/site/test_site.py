@@ -56,8 +56,14 @@ SITE = ROOT / "site"
             "Use the workdash CLI to let agents and scripts inspect your work, read live panes, "
             "and send input while you keep visibility.",
         ),
+        (
+            "knowledge",
+            "Shared knowledge — workdash",
+            "Read agent analyses in Joplin, leave notes for the next coding session, and share "
+            "repository knowledge in both directions.",
+        ),
     ],
-    ids=["index", "work", "review", "agentic", "control"],
+    ids=["index", "work", "review", "agentic", "control", "knowledge"],
 )
 def test_social_preview_metadata(page, title, description):
     parsed = _SitePage()
@@ -98,6 +104,7 @@ def test_published_pages_have_navigation_and_resolving_local_references():
             "review.html",
             "agentic.html",
             "control.html",
+            "knowledge.html",
             "news.html",
             "index.html#install",
             repository,
@@ -146,12 +153,12 @@ def test_homepage_quickstart():
     )
 
 
-def test_site_check_reports_six_pages_without_changing_images(site_copy, monkeypatch, capsys):
+def test_site_check_reports_seven_pages_without_changing_images(site_copy, monkeypatch, capsys):
     shutil.copyfile(site_copy / "work.html", site_copy / "extra.html")
     images = site_copy / "img"
     before = {p: p.read_bytes() for p in images.iterdir() if p.is_file()}
     assert _run_site_command(site_copy, monkeypatch, "--check") == 0
-    assert "Checked 6 pages:" in capsys.readouterr().out
+    assert "Checked 7 pages:" in capsys.readouterr().out
     assert {p: p.read_bytes() for p in images.iterdir() if p.is_file()} == before
 
 
@@ -214,7 +221,7 @@ def test_site_check_reports_missing_navigation_and_metadata(site_copy, monkeypat
 def test_site_check_validates_generated_news(news_site, monkeypatch, capsys):
     post = news_site / "news-2026-04-04-example.html"
     assert _run_site_command(news_site, monkeypatch, "--check") == 0
-    assert "Checked 7 pages:" in capsys.readouterr().out
+    assert "Checked 8 pages:" in capsys.readouterr().out
     post.write_text(
         post.read_text().replace('href="work.html#analyze"', 'href="work.html#missing"')
     )
