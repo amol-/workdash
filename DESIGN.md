@@ -49,6 +49,145 @@ Use a floating pane and warn when tiling would rearrange other panes. Warn
 and skip insertion in fullscreen. Never move or close other panes as part of
 layout restoration.
 
+## Autodispatch state machine
+
+Autodispatch starts at `checking`. A pass normally returns to `checking`;
+a terminal outcome ends the session instead. **Nothing dispatchable** means
+the session cannot start more work now, not necessarily that every issue is
+closed.
+
+A **stage** says what the session is doing. Its **status** is normally
+`running`. Brackets mark terminal outcomes: the session will not retry.
+
+```text
+start → checking
+           ├─ code needed               → developing → review decision
+           ├─ PR needs no coding        → review decision
+           ├─ deferred for observed CI  → pause → checking
+           ├─ another session has work we need
+           │    └─ queued → pause → checking
+           │         └─ 24-hour limit reached → [finished: gave up waiting]
+           ├─ dependency is open but not dispatchable → [finished: blocked by issue]
+           └─ nothing else can start    → [finished: nothing dispatchable]
+
+review decision
+           ├─ usable approval and automerge on → merge check
+           └─ reviewing → automerge on  → merge check
+                        → automerge off → checking
+
+merge check
+           ├─ not yet ready             → waiting ┬─ automerge on  → merge check
+           │                                      └─ automerge off → checking
+           ├─ fresh review needed       → reviewing
+           ├─ ready with prior approval → awaiting_merge → merge → checking
+           └─ ready after fresh review  → merge → checking
+
+Resumed PR merged but linked issues do not close in time → [finished: closure timeout]
+
+New dependencies, repairs, or an existing pane finishing → checking
+Unresponsive pane: running → blocked → activity → running (same stage)
+Any active stage: stop → [stopped]    error that ends the run → [failed]
+```
+
+### Active stages and statuses
+
+- **`checking`** — pick a ready issue or resume a PR. When using observed
+  checks because required checks are unknown, pending or unknown CI can defer
+  the PR during work selection. If nothing else is ready, pause and repeat
+  work selection.
+- **`queued`** — another session is working on a sub-issue or dependency we
+  need. Both stage and status say `queued` during the pause. Retry from
+  `checking`, not from the point where the other session left off. Poll every
+  five minutes for the first hour, every ten minutes until hour four, then
+  hourly until the 24-hour deadline.
+- **`developing`** — wait for a coding pane to close. If the pane was already
+  running or new dependencies appeared, return to `checking` instead of review.
+- **`reviewing`** — an agent reviews the PR. With automerge on, the session
+  can merge the reviewed commit directly. Otherwise it returns to `checking`.
+- **`waiting`** — after a fresh review or when relying on an existing approval,
+  pause if the same PR is not ready to merge. This retries merge readiness,
+  not work selection. If automerge is disabled, return to `checking` instead.
+- **`awaiting_merge`** — the session is about to merge using an existing
+  approval instead of a fresh agent review.
+
+**`blocked`** replaces the displayed `running` status when a supervised pane
+stops responding. The stage stays the same. Pane activity restores `running`.
+
+### Terminal statuses
+
+- **`finished`** — the session ended normally, with outcomes including:
+  - **Nothing dispatchable** (“No work available to dispatch”): no eligible
+    work remains and there is nothing to wait for. For example, an approved
+    PR may still be open because automerge is off.
+  - **Blocked by issue**: an open dependency prevents work on the selected
+    issue. The session names the dependency and ends, unlike a `blocked` pane.
+  - **Gave up waiting**: the queue wait limit expired. The session names the
+    work it was waiting for.
+  - **Linked issues did not close**: after merging a resumed PR, wait up to
+    a minute for GitHub to close its linked issues. If they remain open,
+    finish and ask the user to rerun rather than dispatching duplicate work.
+- **`stopped`** — someone requested a stop, including while queued or blocked.
+- **`failed`** — an error ended the session. For example, the same issue was
+  selected too many times in a row.
+
+### Pane supervision
+
+Two independent mechanisms observe coding panes:
+
+- A **supervisor** (`AutocloseSupervisor` in `autoclose.py`) watches individual
+  panes. When a pane has been idle long enough and GitHub reports the work
+  finished, it closes the pane. When GitHub reports more work is needed, it
+  sends the agent a new instruction instead. When it detects a merge that
+  happened after pane launch, it closes the pane without waiting for idle.
+  An older merge does not close the pane. A pane that becomes unresponsive
+  after repeated reminders is marked blocked.
+- The **session** (`_AutodispatchSession` in `autodispatch.py`) polls Zellij to
+  detect when a pane it launched or is waiting on has disappeared. It requires
+  the pane to be absent across consecutive polls before treating it as finished,
+  to tolerate transient listing gaps.
+
+The supervisor decides when to close a pane. The session checks for
+its disappearance independently, but pauses those checks while the supervisor
+reports its own pane as blocked. A resumed checkout scan respects an
+active pane claimed by this server (supervised, deliberately released alive,
+or launched manually here). It closes an orphaned agent pane rather than
+waiting for unsupervised work to finish.
+
+### Work actions versus stages
+
+`WorkAction` (in `work_state.py`) classifies work, not the session's current
+stage. For an open PR, known repairs take precedence over pending or unknown
+CI, then approval determines the action. The session checks merge readiness
+separately, including whether GitHub has confirmed mergeability.
+
+| Work action | Meaning |
+| --- | --- |
+| `implement` | Issue has no PR yet; needs initial development. |
+| `address_review`, `fix_merge_conflicts`, `fix_ci` | PR needs repairs. Drives a developing pass or an idle-pane nudge. |
+| `awaiting_ci` | CI is pending or unknown and no repairs are needed. This classification does not by itself defer review. |
+| `awaiting_review` | Not approved, with no known repairs or CI hold. |
+| `awaiting_merge` | Approved, with no known repairs or CI hold. |
+| `merged`, `closed` | PR lifecycle ended. |
+
+### Corner cases and recovery
+
+**Changed review snapshot.** If the head commit or base branch changes after
+an agent review, return to `reviewing` for the new snapshot before merging.
+Repeated changes end the session with `failed`. When
+relying on a prior approval, a changed commit or lost approval can fail the
+session immediately.
+
+**Unpublished work.** If the worktree holds unpushed commits, the supervisor
+reminds the agent instead of closing the pane. Repeated reminders without
+resolution block the pane.
+
+**Supervision failures.** If GitHub or Zellij checks fail repeatedly, the
+supervisor waits longer between attempts. It reports stalled supervision
+but keeps retrying.
+
+**Identity loss.** If a supervised pane no longer matches its registered
+session, ID, or title, the supervisor stops watching it without closing it.
+
 ## Session and host rules
 
 **The Workdash TUI is intended for Zellij sessions created or recovered by its
