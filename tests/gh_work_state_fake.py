@@ -529,6 +529,7 @@ class FakeGitHub:
             "author": actor(pr["author"]),
             "repository": {"nameWithOwner": repo},
             "headRefOid": pr["head"],
+            "headRefName": f"branch-{number}",
             "maintainerCanModify": pr["maintainer_can_modify"],
             "headRef": pr["head_ref"],
             "headRepository": {"viewerPermission": pr["head_permission"]}
